@@ -25,7 +25,12 @@ priv fn TifField.get(f: TifField, data: [u8], i: u64, fallback: u64) -> u64 {
 
 priv fn tif_directory(data: [u8], le: bool) -> Vec<TifField> fails { heme.core.HemeError } {
     let off = tif_long(data, 4, le)
-    if off < 8 || off + 2 > data.len() { fail .MalformedInput { detail: "bad TIFF IFD offset" } }
+    if off < 8 { fail .MalformedInput { detail: "bad TIFF IFD offset" } }
+    tif_fields(data, off, le, data.len())?
+}
+
+priv fn tif_fields(data: [u8], off: u64, le: bool, file_size: u64) -> Vec<TifField> fails { heme.core.HemeError } {
+    if off + 2 > data.len() { fail .MalformedInput { detail: "bad TIFF IFD offset" } }
     let n = tif_short(data, off, le)
     if off + 6 + n * 12 > data.len() { fail .MalformedInput { detail: "truncated TIFF directory" } }
     let tags = Vec.filled<TifField>(341, TifField {})
@@ -45,7 +50,7 @@ priv fn tif_directory(data: [u8], le: bool) -> Vec<TifField> fails { heme.core.H
         let count = tif_long(data, p + 4, le)
         let size = unit * count
         let at = if size <= 4 { p + 8 } else { tif_long(data, p + 8, le) }
-        if at + size > data.len() { fail .MalformedInput { detail: "TIFF value outside file" } }
+        if at + size > file_size { fail .MalformedInput { detail: "TIFF value outside file" } }
         tags[slot] = TifField { at, unit, count, le }
     }
     tags
@@ -86,21 +91,14 @@ priv fn tif_expand(src: [u8], size: u64, compression: u64) -> Vec<u8> fails { he
     out
 }
 
-/// Read the first classic TIFF directory. Color maps are expanded to RGB,
-/// while separated CMYK samples retain their original channels.
-pub fn decode_tiff(data: [u8], options: DecodeOptions) -> DecodedImage fails { heme.core.HemeError } {
-    if data.len() < 8 || sniff_format(data) != .Some(.Tiff) {
-        fail .MalformedInput { detail: "bad TIFF header" }
-    }
-    let le = data[0] == 73
-    let t = tif_directory(data, le)?
+priv fn tif_description(data: [u8], t: Vec<TifField>, options: DecodeOptions)
+    -> (heme.core.ImageMeta, ImageMetadata) fails { heme.core.HemeError } {
     let w = t[256].get(data, 0, 0)
     let h = t[257].get(data, 0, 0)
-    validate_decode_dims(w.to_u32(), h.to_u32(), options,"TIFF")?
+    validate_decode_dims(w.to_u32(), h.to_u32(), options, "TIFF")?
     let channels = t[277].get(data, 0, 1)
     let bits = t[258].get(data, 0, 1)
     let photo = t[262].get(data, 0, 1)
-    let compression = t[259].get(data, 0, 1)
     let planar = t[284].get(data, 0, 1)
     let predictor = t[317].get(data, 0, 1)
     if channels < 1 || channels > 4 || (bits != 8 && bits != 16) || (planar != 1 && planar != 2)
@@ -138,6 +136,27 @@ pub fn decode_tiff(data: [u8], options: DecodeOptions) -> DecodedImage fails { h
         if t[0].unit == 1 { metadata.icc.push_bytes(data[t[0].at..t[0].at + t[0].count]) }
         meta.icc = profile_kind(metadata.icc.view_of())
     }
+    (meta, move metadata)
+}
+
+/// Read the first classic TIFF directory. Color maps are expanded to RGB,
+/// while separated CMYK samples retain their original channels.
+pub fn decode_tiff(data: [u8], options: DecodeOptions) -> DecodedImage fails { heme.core.HemeError } {
+    if data.len() < 8 || sniff_format(data) != .Some(.Tiff) {
+        fail .MalformedInput { detail: "bad TIFF header" }
+    }
+    let le = data[0] == 73
+    let t = tif_directory(data, le)?
+    let (meta, metadata) = tif_description(data, t, options)?
+    let w = meta.width.to_u64()
+    let h = meta.height.to_u64()
+    let channels = t[277].get(data, 0, 1)
+    let bits = meta.format.bits_per_sample().to_u64()
+    let entries = 1u64 << bits
+    let photo = t[262].get(data, 0, 1)
+    let compression = t[259].get(data, 0, 1)
+    let planar = t[284].get(data, 0, 1)
+    let predictor = t[317].get(data, 0, 1)
     let tiled = t[324].count > 0
     let tw = if tiled { t[322].get(data, 0, 0) } else { w }
     let th = if tiled { t[323].get(data, 0, 0) } else { std.num.min(h, t[278].get(data, 0, h)) }
@@ -245,7 +264,6 @@ pub fn encode_tiff(image: heme.core.RasterImage, metadata: ImageMetadata, option
     }
     let compressed = options.compression_level != 0
     let ch = m.channels().to_u64()
-    let bits = m.format.bits_per_sample().to_u64()
     let h = m.height.to_u64()
     let rows = std.num.min(h, std.num.max(1u64, 65536u64 / m.row_bytes()))
     let strips = (h + rows - 1) / rows
@@ -280,44 +298,69 @@ pub fn encode_tiff(image: heme.core.RasterImage, metadata: ImageMetadata, option
         let end = std.num.min(h, first + rows)
         let start = out.len()
         offsets.push_u32_le(start.to_u32())
-        if !compressed {
-            let lo = first * m.row_elems()
-            let hi = end * m.row_elems()
-            if bits == 8 { out.push_bytes(image.tile.u8_data.view_of()[lo..hi]) }
-            else { for v in image.tile.u16_data.view_of()[lo..hi] { out.push_u16_le(v) } }
-        } else {
-            raw.clear()
-            for y in first..end {
-                let prev: [u32; 4] = [0, 0, 0, 0]
-                for i in 0..m.row_elems() {
-                    let p = y * m.row_elems() + i
-                    let v = if bits == 8 { image.tile.u8_data[p].to_u32() } else { image.tile.u16_data[p].to_u32() }
-                    let delta = (65536u32 + v) - prev[i % ch]
-                    prev[i % ch] = v
-                    if bits == 8 { raw.push(delta.to_u8()) } else { raw.push_u16_le(delta.to_u16()) }
-                }
-            }
-            let bytes = std.compress.deflate.deflate_zlib_level(raw.view_of(), std.num.min(9u8, options.compression_level))
-            out.append_copy(bytes)
-        }
+        tif_pack(mut out, image.tile, m, first, end, options.compression_level, mut raw)
         sizes.push_u32_le((out.len() - start).to_u32())
         if out.len() % 2 != 0 { out.push(0) }
     }
-    let off = out.len()
+    let ifd = tif_append_directory(mut out, 0, m, metadata, options, rows, offsets, sizes)
+    out.put_u32_le(4, ifd.to_u32())
+    out
+}
+
+priv fn tif_pack(
+    mut out: Vec<u8>, tile: heme.core.TileBuffer, m: heme.core.ImageMeta,
+    first: u64, end: u64, level: u8, mut raw: Vec<u8>,
+) {
+    let ch = m.channels().to_u64()
+    let bits = m.format.bits_per_sample().to_u64()
+    if level == 0 {
+        let lo = first * m.row_elems()
+        let hi = end * m.row_elems()
+        if bits == 8 { out.push_bytes(tile.u8_data.view_of()[lo..hi]) }
+        else { for v in tile.u16_data.view_of()[lo..hi] { out.push_u16_le(v) } }
+    } else {
+        raw.clear()
+        for y in first..end {
+            let prev: [u32; 4] = [0, 0, 0, 0]
+            for i in 0..m.row_elems() {
+                let p = y * m.row_elems() + i
+                let v = if bits == 8 { tile.u8_data[p].to_u32() } else { tile.u16_data[p].to_u32() }
+                let delta = (65536u32 + v) - prev[i % ch]
+                prev[i % ch] = v
+                if bits == 8 { raw.push(delta.to_u8()) } else { raw.push_u16_le(delta.to_u16()) }
+            }
+        }
+        let bytes = std.compress.deflate.deflate_zlib_level(raw.view_of(), std.num.min(9u8, level))
+        out.append_copy(bytes)
+    }
+}
+
+// Use absolute file offsets for referenced values and buffer-relative
+// offsets when patching the IFD count in either the file or memory encoder.
+priv fn tif_append_directory(
+    mut out: Vec<u8>, base: u64, m: heme.core.ImageMeta, metadata: ImageMetadata, options: EncodeOptions,
+    rows: u64, offsets: Vec<u8>, sizes: Vec<u8>,
+) -> u64 {
+    let ch = m.channels().to_u64()
+    let h = m.height.to_u64()
+    let bits = m.format.bits_per_sample().to_u64()
+    let compressed = options.compression_level != 0
+    let icc = !options.strip_metadata && !metadata.icc.is_empty()
+    let strips = sizes.len() / 4
+    let off = base + out.len()
     if strips > 1 { out.append_copy(offsets) }
-    let size_at = out.len()
+    let size_at = base + out.len()
     if strips > 1 { out.append_copy(sizes) }
-    let depth = out.len()
+    let depth = base + out.len()
     if ch > 2 {
         for _ in 0..ch { out.push_u16_le(bits.to_u16()) }
     }
-    let icc_at = out.len()
+    let icc_at = base + out.len()
     if icc && metadata.icc.len() > 4 {
         out.append_copy(metadata.icc)
         if out.len() % 2 != 0 { out.push(0) }
     }
     let ifd = out.len()
-    out.put_u32_le(4, ifd.to_u32())
     out.push_u16_le(0)
     tif_tag(mut out, 256, 4, 1, m.width.to_u64())
     tif_tag(mut out, 257, 4, 1, h)
@@ -347,5 +390,214 @@ pub fn encode_tiff(image: heme.core.RasterImage, metadata: ImageMetadata, option
     let count = (out.len() - ifd - 2) / 12
     out.put_u16_le(ifd, count.to_u16())
     out.push_u32_le(0)
-    out
+    base + ifd
+}
+
+/// Validated classic TIFF strip locations. The caller keeps the same file
+/// open from the probe through the last rectangular read.
+pub struct TiffStreamLayout {
+    priv meta: heme.core.ImageMeta,
+    priv rows: u64,
+    priv offsets: Vec<u64>,
+}
+
+pub fn TiffStreamLayout.meta(layout: TiffStreamLayout) -> heme.core.ImageMeta {
+    layout.meta
+}
+
+pub struct TiffFileProbe {
+    pub layout: TiffStreamLayout,
+    pub metadata: ImageMetadata,
+    pub file_size: u64,
+}
+
+priv fn tif_read_exact(fd: std.os.Fd, offset: u64, len: u64, mut bytes: std.bytes.Bytes)
+    needs { std.sys.Fs } fails { std.sys.IoError, heme.core.HemeError } {
+    if std.sys.Fs.read_at(fd, offset, len, mut bytes)? != len {
+        fail .MalformedInput { detail: "truncated TIFF file" }
+    }
+}
+
+/// Read only the directory, required tag values and preserved metadata.
+/// Other codecs and TIFF layouts continue through the in-memory decoder.
+pub fn probe_uncompressed_tiff_fd(fd: std.os.Fd, options: DecodeOptions) -> Option<TiffFileProbe>
+    needs { std.sys.Fs } fails { std.sys.IoError, heme.core.HemeError } {
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if stat.kind != .File || stat.len < 8 { return .None }
+    let buf = std.bytes.Bytes.with_capacity(512)
+    tif_read_exact(fd, 0, 8, mut buf)?
+    if sniff_format(buf.view_of()) != .Some(.Tiff) { return .None }
+    let le = buf.view_of()[0] == 73
+    let off = tif_long(buf.view_of(), 4, le)
+    if off < 8 || off + 2 > stat.len { fail .MalformedInput { detail: "bad TIFF IFD offset" } }
+    buf.clear()
+    tif_read_exact(fd, off, 2, mut buf)?
+    let bytes = 12 * tif_short(buf.view_of(), 0, le) + 4
+    tif_read_exact(fd, off + 2, bytes, mut buf)?
+    let t = tif_fields(buf.view_of(), 0, le, stat.len)?
+    if t[324].count != 0 { return .None }
+    // Rebase out-of-line values into the compact directory. Bound each
+    // count before reading anything at an offset supplied by the file.
+    for id in [256u64, 257, 258, 259, 262, 266, 274, 277, 278, 284, 317, 338, 339] {
+        let field = t[id]
+        if field.count > 4 { return .None }
+        let size = field.count * field.unit
+        if size > 4 {
+            t[id].at = buf.len()
+            tif_read_exact(fd, field.at, size, mut buf)?
+        }
+    }
+    let photo = t[262].get(buf.view_of(), 0, 1)
+    if (photo != 1 && photo != 2) || t[258].get(buf.view_of(), 0, 1) != 8
+        || t[259].get(buf.view_of(), 0, 1) != 1 || t[284].get(buf.view_of(), 0, 1) != 1
+        || t[317].get(buf.view_of(), 0, 1) != 1 { return .None }
+    let h = t[257].get(buf.view_of(), 0, 0)
+    validate_decode_dims(t[256].get(buf.view_of(), 0, 0).to_u32(), h.to_u32(), options, "TIFF")?
+    let rows = std.num.min(h, t[278].get(buf.view_of(), 0, h))
+    if rows == 0 { fail .MalformedInput { detail: "invalid TIFF block dimensions" } }
+    let strips = (h + rows - 1) / rows
+    for id in [273u64, 279] {
+        let field = t[id]
+        if field.count != strips || strips > heme.core.MAX_DIMENSION.to_u64() {
+            fail .MalformedInput { detail: "incorrect TIFF block count" }
+        }
+        let size = field.count * field.unit
+        if size > 4 {
+            t[id].at = buf.len()
+            tif_read_exact(fd, field.at, size, mut buf)?
+        }
+    }
+    if options.preserve_metadata && t[0].unit == 1 && t[0].count > 4 {
+        let field = t[0]
+        if field.count > heme.core.MAX_BUFFER_SAMPLES { fail .LimitExceeded { detail: "TIFF profile too large" } }
+        t[0].at = buf.len()
+        tif_read_exact(fd, field.at, field.count, mut buf)?
+    }
+    let (meta, metadata) = tif_description(buf.view_of(), t, options)?
+    let offsets = Vec.with_capacity<u64>(strips)
+    let encoded = 0u64
+    for i in 0..strips {
+        let pos = t[273].get(buf.view_of(), i, 0)
+        let len = t[279].get(buf.view_of(), i, 0)
+        if pos + len > stat.len { fail .MalformedInput { detail: "TIFF block outside file" } }
+        if len < std.num.min(rows, h - i * rows) * meta.row_bytes() {
+            fail .MalformedInput { detail: "short TIFF strip" }
+        }
+        encoded += len
+        offsets.push(pos)
+    }
+    if encoded > stat.len + 2 * meta.total_bytes() + 64 * strips {
+        fail .LimitExceeded { detail: "TIFF blocks overlap excessively" }
+    }
+    .Some(TiffFileProbe {
+        layout: TiffStreamLayout { meta, rows, offsets: move offsets }, metadata: move metadata, file_size: stat.len,
+    })
+}
+
+/// Coalesce physically adjacent rows and strips. Partial-width requests
+/// (e.g. a 90-degree rotation) read only the selected columns of each row.
+pub fn read_tiff_rect_fd(fd: std.os.Fd, layout: TiffStreamLayout, rect: heme.core.TileRect, move reuse: Vec<u8> = [])
+    -> heme.core.TileBuffer needs { std.sys.Fs } fails { std.sys.IoError, heme.core.HemeError } {
+    let m = layout.meta
+    if !m.bounds().contains_rect(rect) {
+        fail .InvalidRect { x: rect.x, y: rect.y, w: rect.w, h: rect.h }
+    }
+    if rect.is_empty() { return heme.core.TileBuffer.zeros(rect, .U8, m.channels())? }
+    let row = rect.w.to_u64() * m.channels().to_u64()
+    let size = row * rect.h.to_u64()
+    if size > heme.core.MAX_BUFFER_SAMPLES { fail .LimitExceeded { detail: "TIFF window too large" } }
+    let pixels = std.bytes.Bytes.from_vec(move reuse)
+    pixels.clear()
+    pixels.reserve(size)
+    let y = rect.y.to_u64()
+    let end = rect.bottom().to_u64()
+    while y < end {
+        let strip = y / layout.rows
+        let at = layout.offsets[strip] + (y % layout.rows) * m.row_bytes() + rect.x.to_u64() * m.channels().to_u64()
+        let next = y + 1
+        if rect.w == m.width {
+            next = std.num.min((strip + 1) * layout.rows, end)
+            while next < end && layout.offsets[next / layout.rows] == at + (next - y) * row {
+                next = std.num.min(next + layout.rows, end)
+            }
+        }
+        tif_read_exact(fd, at, (next - y) * row, mut pixels)?
+        y = next
+    }
+    heme.core.TileBuffer.from_u8(rect, m.channels(), std.bytes.Bytes.into_vec(move pixels))?
+}
+
+/// State for an ordered sequence of complete strips on an empty file.
+/// The descriptor is borrowed so publication and cleanup stay with the caller.
+pub struct TiffStreamWriter {
+    priv meta: heme.core.ImageMeta,
+    priv options: EncodeOptions,
+    priv plan: heme.core.StripPlan,
+    priv position: u64,
+    priv offsets: Vec<u8>,
+    priv sizes: Vec<u8>,
+    priv packed: Vec<u8>,
+    priv raw: Vec<u8>,
+}
+
+pub fn TiffStreamWriter.start(
+    fd: std.os.Fd, meta: heme.core.ImageMeta, strip_height: u32, options: EncodeOptions,
+) -> TiffStreamWriter needs { std.sys.Fs } fails { std.sys.IoError, heme.core.HemeError } {
+    meta.validate()?
+    if meta.format == .F32 || meta.layout == .Cmyk {
+        fail .UnsupportedFormat { detail: "TIFF encoder requires integer gray or RGB" }
+    }
+    let plan = heme.core.StripPlan.strips(meta.bounds(), strip_height)?
+    let capacity = plan.rows.to_u64() * 4
+    std.sys.Fs.write_all(fd, b"II\x2a\x00\x00\x00\x00\x00")?
+    TiffStreamWriter {
+        meta, options, plan, position: 8, offsets: Vec.with_capacity<u8>(capacity),
+        sizes: Vec.with_capacity<u8>(capacity), packed: [], raw: [],
+    }
+}
+
+pub fn TiffStreamWriter.write_strip(mut w: TiffStreamWriter, fd: std.os.Fd, tile: heme.core.TileBuffer)
+    needs { std.sys.Fs } fails { std.sys.IoError, heme.core.HemeError } {
+    let expected = w.plan.rect_at((w.sizes.len() / 4).to_u32())
+    let m = w.meta
+    if expected.is_empty() || expected != tile.rect || tile.format != m.format || tile.channels != m.channels()
+        || tile.stride_elems != m.row_elems() || tile.sample_len() != tile.stride_elems * tile.rect.h.to_u64() {
+        fail .InvalidParameter { detail: "invalid or out-of-order TIFF strip" }
+    }
+    let size = tile.sample_len()
+    if w.options.compression_level == 0 && m.format == .U8 {
+        std.sys.Fs.write_all(fd, tile.u8_data.view_of())?
+    } else {
+        w.packed.clear()
+        tif_pack(mut w.packed, tile, m, 0, tile.rect.h.to_u64(), w.options.compression_level, mut w.raw)
+        size = w.packed.len()
+        std.sys.Fs.write_all(fd, w.packed.view_of())?
+    }
+    if w.position + size + size % 2 > std.u32.MAX.to_u64() {
+        fail .LimitExceeded { detail: "classic TIFF offset overflow" }
+    }
+    if size % 2 != 0 { std.sys.Fs.write_all(fd, b"\x00")? }
+    w.offsets.push_u32_le(w.position.to_u32())
+    w.sizes.push_u32_le(size.to_u32())
+    w.position += size + size % 2
+}
+
+pub fn TiffStreamWriter.finish(move w: TiffStreamWriter, fd: std.os.Fd, metadata: ImageMetadata)
+    needs { std.sys.Fs } fails { std.sys.IoError, heme.core.HemeError } {
+    if w.sizes.len() != w.plan.rows.to_u64() * 4 {
+        fail .InvalidParameter { detail: "incomplete TIFF image" }
+    }
+    if !w.options.strip_metadata && metadata.icc.len() > heme.core.MAX_BUFFER_SAMPLES {
+        fail .LimitExceeded { detail: "TIFF profile too large" }
+    }
+    let tail: Vec<u8> = []
+    let at = tif_append_directory(mut tail, w.position, w.meta, metadata, w.options,
+        w.plan.rect_at(0).h.to_u64(), w.offsets, w.sizes)
+    if w.position + tail.len() > std.u32.MAX.to_u64() {
+        fail .LimitExceeded { detail: "classic TIFF directory overflow" }
+    }
+    std.sys.Fs.write_all(fd, tail.view_of())?
+    let pointer: Vec<u8> = []
+    pointer.push_u32_le(at.to_u32())
+    let _ = std.sys.Fs.write_at(fd, 4, pointer.view_of())?
 }

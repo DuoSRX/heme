@@ -153,25 +153,20 @@ priv fn decode_owned(
 priv fn render_image(
     move image: heme.core.RasterImage, mut metadata: heme.codecs.ImageMetadata, target: Option<Size>, job: Job,
 ) -> heme.core.RasterImage needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    if job.steps.is_empty() { return move image }
     let pipe = heme.core.Pipeline.new()
-    let id = pipe.add_raster(move image)?
+    let source = pipe.add_raster(move image)?
+    let id = source
     let first = target
     for step in job.steps {
-        id = apply_step(mut pipe, id, step, first, job.max_pixels)?
-        if step is .Scale { first = .None }
-        if step is .Orient && metadata.orientation != .Normal {
-            metadata.orientation = .Normal
-            metadata.exif.clear()
-        }
-        let m = pipe.meta_of(id)?
-        check_pixels(m.width, m.height, job.max_pixels)?
+        id = append_step(mut pipe, id, step, mut first, mut metadata, job.max_pixels)?
     }
-    // Bound the live F32 working set of wide filters to 144 KiB per RGB
-    // tile before halos. Pure conversions can write whole strips directly.
-    let config = match job.strips {
-        .Some(h) => heme.core.RenderConfig.strips(h),
-        .None => if job.steps.is_empty() { heme.core.RenderConfig.default() }
-            else { heme.core.RenderConfig.tiles(192, 64) },
+    let config = render_config(job)
+    let meta = pipe.meta_of(id)?
+    let original = pipe.meta_of(source)?
+    if original.format == .U8 && meta.format == .U8 && meta.total_samples() <= original.total_samples()
+        && meta.total_bytes() >= 8388608 && can_reuse_raster(pipe, source, id, config)? {
+        return render_reusing_raster(mut pipe, id, config)?
     }
     let result = heme.core.render_full(heme.ops.FullBackend.new(), pipe, id, config)?
     move result.0
@@ -185,4 +180,211 @@ priv fn transform(move data: Vec<u8>, job: Job) -> Product needs { std.tasks.Tas
     let meta = image.meta
     let bytes = heme.codecs.encode_image(image, format, metadata, job.encode)?
     Product { bytes, format, width: meta.width, height: meta.height }
+}
+
+priv fn append_step(
+    mut pipe: heme.core.Pipeline, input: heme.core.NodeId, step: Step, mut first: Option<Size>,
+    mut metadata: heme.codecs.ImageMetadata, limit: u64,
+) -> heme.core.NodeId fails { heme.core.HemeError } {
+    let id = apply_step(mut pipe, input, step, first, limit)?
+    if step is .Scale { first = .None }
+    if step is .Orient && metadata.orientation != .Normal {
+        metadata.orientation = .Normal
+        metadata.exif.clear()
+    }
+    let m = pipe.meta_of(id)?
+    check_pixels(m.width, m.height, limit)?
+    id
+}
+
+priv fn render_config(job: Job) -> heme.core.RenderConfig {
+    // Bound the live F32 working set of wide filters to 144 KiB per RGB
+    // tile before halos. Pure conversions can write whole strips directly.
+    match job.strips {
+        .Some(h) => heme.core.RenderConfig.strips(h),
+        .None => if job.steps.is_empty() { heme.core.RenderConfig.default() }
+            else { heme.core.RenderConfig.tiles(192, 64) },
+    }
+}
+
+priv struct FileGraph {
+    pipe: heme.core.Pipeline,
+    source: heme.core.NodeId,
+    root: heme.core.NodeId,
+    layout: Option<heme.codecs.TiffStreamLayout>,
+    metadata: heme.codecs.ImageMetadata,
+}
+
+priv fn FileGraph.pull(mut g: FileGraph, fd: std.os.Fd, mut stream: heme.core.StripStream,
+    window: heme.core.TileRect) -> Vec<heme.core.TileBuffer>
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, heme.core.HemeError } {
+    if g.layout is .Some(tiff) {
+        let rect = g.pipe.source_demand(g.root, g.source, window)?
+        // For broad crops read complete rows so adjacent rows share one
+        // pread. A transpose instead demands a narrow column of every row.
+        if rect.w > tiff.meta().width / 2 {
+            rect.x = 0
+            rect.w = tiff.meta().width
+        }
+        let prior = g.pipe.take_window(g.source)?
+        let tile = heme.codecs.read_tiff_rect_fd(fd, tiff, rect, move prior.u8_data)?
+        g.pipe.set_window(g.source, move tile)?
+    }
+    stream.pull(heme.ops.FullBackend.new(), g.pipe)?
+}
+
+// The ordinary trim and normalize builders pull their input during graph
+// construction. Run these reductions over loaded windows before continuing.
+priv fn reduce_global(mut g: FileGraph, fd: std.os.Fd, step: Step)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, heme.core.HemeError } {
+    let meta = g.pipe.meta_of(g.root)?
+    if step is .Trim(threshold) && (!std.f32.is_finite(threshold) || threshold < 0.0f32) {
+        fail .InvalidParameter { detail: "trim threshold must be finite and nonnegative" }
+    }
+    let stream = heme.core.StripStream.new(g.pipe, g.root, window_config(g, meta)?)?
+    let bg = [0.0f32; 4]
+    let bounds = heme.core.TileRect.empty()
+    let lo = std.f32.INFINITY
+    let hi = -std.f32.INFINITY
+    while stream.window() is .Some(window) {
+        let strips = g.pull(fd, mut stream, window)?
+        for tile in move strips {
+            let r = tile.rect
+            if step is .Trim(threshold) {
+                if r.y == 0 {
+                    for c in 0u8..tile.channels { bg[c.to_u64()] = tile.sample_f32(0, 0, c) }
+                }
+                for y in r.y..r.bottom() {
+                    for x in r.x..r.right() {
+                        for c in 0u8..tile.channels {
+                            if std.f32.abs(tile.sample_f32(x, y, c) - bg[c.to_u64()]) > threshold {
+                                bounds = bounds.union_bounds(heme.core.TileRect { x, y, w: 1, h: 1 })
+                                break
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Delegate channel, alpha and finite-sample rules to the
+                // existing reduction, in local coordinates for this strip.
+                let local = heme.core.Pipeline.new()
+                tile.rect.y = 0
+                let src = local.add_raster(heme.core.RasterImage { meta: meta.with_size(r.w, r.h)?, tile: move tile })?
+                let range = heme.ops.compute_min_max(heme.ops.FullBackend.new(), local, src)?
+                lo = std.f32.min(lo, range.0)
+                hi = std.f32.max(hi, range.1)
+            }
+        }
+    }
+    if step is .Normalize && lo != hi {
+        g.root = heme.ops.add_levels(mut g.pipe, g.root, lo, hi, 1.0f32)?
+    } else if !bounds.is_empty() {
+        g.root = g.pipe.add_crop(g.root, bounds)?
+    }
+}
+
+priv fn write_tiff_file(
+    mut g: FileGraph, input: std.os.Fd, output: str, job: Job,
+) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, heme.core.HemeError } {
+    let meta = g.pipe.meta_of(g.root)?
+    let config = stream_config(g, job)?
+    let stream = heme.core.StripStream.new(g.pipe, g.root, config)?
+    let height = stream.strip_height()
+    // Take ownership of the exclusive sibling's fd for seekable header
+    // patching. Close before rename, including on a late render failure.
+    let staged = std.sys.AtomicFile.create(output, 0o644)?
+    let (temp, fd) = std.sys.AtomicFile.into_parts(move staged)
+    errdefer { let _ = try std.sys.Fs.remove_os(temp) }
+    {
+        defer std.sys.Fs.close(move fd)?
+        let writer = heme.codecs.TiffStreamWriter.start(fd, meta, height, job.encode)?
+        while stream.window() is .Some(window) {
+            let strips = g.pull(input, mut stream, window)?
+            for strip in strips { writer.write_strip(fd, strip)? }
+        }
+        heme.codecs.TiffStreamWriter.finish(move writer, fd, g.metadata)?
+    }
+    std.sys.Fs.rename_os(temp, std.path.OsPath.from_str(output))?
+}
+
+// Other encoders require a raster, but never need the full TIFF input.
+priv fn render_to_raster(mut g: FileGraph, fd: std.os.Fd, job: Job) -> heme.core.RasterImage
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, heme.core.HemeError } {
+    let image = heme.core.RasterImage.zeros(g.pipe.meta_of(g.root)?)?
+    let stream = heme.core.StripStream.new(g.pipe, g.root, stream_config(g, job)?)?
+    while stream.window() is .Some(window) {
+        let strips = g.pull(fd, mut stream, window)?
+        for strip in strips { image.tile.blit_from(strip, strip.rect)? }
+    }
+    image
+}
+
+priv fn stream_config(g: FileGraph, job: Job) -> heme.core.RenderConfig
+    needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    if job.strips is .Some { return render_config(job) }
+    let config = window_config(g, g.pipe.meta_of(g.root)?)?
+    if job.steps.is_empty() && config.partition is .Tiles { tile_h, .. } {
+        config.partition = .Strips { strip_height: tile_h }
+    }
+    config
+}
+
+// Aim for 8 MiB of rows on the larger side of a resize, before halos.
+// In particular, a tiny thumbnail should not pull a whole large source
+// just because the output fits into one ordinary window.
+priv fn window_config(g: FileGraph, out: heme.core.ImageMeta) -> heme.core.RenderConfig
+    needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let src = g.pipe.meta_of(g.source)?
+    let bytes = std.num.max(src.total_bytes(), out.total_bytes())
+    let rows = std.num.max(1u64, 8388608u64 * out.height.to_u64() / bytes)
+    let workers = std.num.min(rows, std.num.max(std.tasks.Tasks.width(), 1u64))
+    let height = std.num.min(64u64, rows / workers).to_u32()
+    let width = std.num.clamp(256u64 * out.width.to_u64() / src.width.to_u64(), 1u64, 192u64).to_u32()
+    let config = heme.core.RenderConfig.tiles(width, height)
+    config.max_concurrency = workers
+    config
+}
+
+// For large, shrinking in-memory jobs, reuse the decoded byte buffer only
+// when every strip reads entirely beyond all previously emitted bytes.
+// The demand includes halos and both branches of a sharpen. A flip or
+// overlapping convolution naturally fails this test.
+priv fn can_reuse_raster(pipe: heme.core.Pipeline, source: heme.core.NodeId, root: heme.core.NodeId,
+    config: heme.core.RenderConfig) -> bool fails { heme.core.HemeError } {
+    let original = pipe.meta_of(source)?
+    let meta = pipe.meta_of(root)?
+    let plan = heme.core.StripPlan.new(meta.bounds(), config.partition)?
+    let strips = heme.core.StripPlan.strips(meta.bounds(), plan.rect_at(0).h)?
+    for i in 1u32..strips.rows {
+        let r = strips.rect_at(i)
+        let need = pipe.source_demand(root, source, r)?
+        if !need.is_empty() && need.y.to_u64() * original.row_bytes() < r.y.to_u64() * meta.row_bytes() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn render_reusing_raster(mut pipe: heme.core.Pipeline, root: heme.core.NodeId, config: heme.core.RenderConfig)
+    -> heme.core.RasterImage needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let meta = pipe.meta_of(root)?
+    let stream = heme.core.StripStream.new(pipe, root, config)?
+    while stream.window() is .Some {
+        let strips = stream.pull(heme.ops.FullBackend.new(), pipe)?
+        // The CLI builds a single-source DAG. Take that source only after
+        // the worker barrier and restore it before the next parallel read.
+        let .Raster(image) = pipe.sources.pop() ?? fail .InvalidSource { id: 0 } else {
+            fail .InvalidSource { id: 0 }
+        }
+        for strip in strips {
+            let start = strip.rect.y.to_u64() * meta.row_bytes()
+            let _ = std.slice.copy_from(mut image.tile.u8_data.slice_mut(start, start + strip.sample_len()), strip.u8_data.view_of())
+        }
+        if stream.window() is .None {
+            image.tile.u8_data.truncate(meta.total_samples())
+            return heme.core.RasterImage.from_u8(meta, move image.tile.u8_data)?
+        }
+        pipe.sources.push(.Raster(move image))
+    }
+    fail .InvalidSource { id: 0 }
 }

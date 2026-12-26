@@ -151,3 +151,124 @@ test "tiled resize and sharpen retain the exact byte boundary of separate CLI st
         assert tiled.bytes == strips.bytes && tiled.bytes == separate.bytes
     }
 }
+
+test "TIFF stream preserves padded rows, metadata and mixed-codec pipeline results" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let input = temp.join("source.dat")?
+        let output = temp.join("result.dat")?
+        let raw = heme.codecs.EncodeOptions { compression_level: 0 }
+        let md = heme.codecs.ImageMetadata { orientation: .Rotate90, icc: [10,20,30,40,50], exif: [] }
+        let data = heme.codecs.encode_tiff(pattern(257)?, md, raw)?
+        std.sys.Fs.write(input, data)?
+        let options = heme.codecs.DecodeOptions {}
+        let report = std.json.decode<Info>(info(input, true)?)?
+        assert report.bytes == data.len() && report.orientation == 6
+        let steps = "orient,crop:3,2,249,251,resize:201x179:force,sharpen:1:0.8"
+        for ops in [steps.clone(), "rotate:90,blur:2", "flip,normalize,trim:0.12,grayscale", "extend:5,2,1,3:wrap,blur:1"] {
+            let job = Job { steps: parse_ops(ops)?, format: .Some(.Tiff), strips: .Some(7), encode: raw }
+            let expected = heme.codecs.decode_tiff(transform(data.clone(), job)?.bytes, options)?
+            write_image(input, output, job)?
+            let got = heme.codecs.decode_tiff(std.sys.Fs.read(output)?, options)?
+            assert got == expected
+        }
+        for format in [heme.codecs.CodecFormat.Jpeg, .Png, .Qoi] {
+            let job = Job { steps: parse_ops(steps)?, format: .Some(format), strips: .Some(5) }
+            write_image(input, output, job)?
+            assert std.sys.Fs.read(output)? == transform(data.clone(), job)?.bytes
+        }
+        // The default Deflate writer and its non-streamable input fallback.
+        write_image(input, output, Job { steps: [], format: .Some(.Tiff) })?
+        assert heme.codecs.decode_tiff(std.sys.Fs.read(output)?, options)? == heme.codecs.decode_tiff(data, options)?
+        write_image(output, output, Job { steps: [], encode: raw })?
+        assert heme.codecs.decode_tiff(std.sys.Fs.read(output)?, options)? == heme.codecs.decode_tiff(data, options)?
+        let jpeg = sample_jpeg()?
+        std.sys.Fs.write(input, jpeg)?
+        let job = Job { steps: parse_ops("resize:21x17:fit")?, format: .Some(.Tiff), encode: raw }
+        write_image(input, output, job)?
+        assert heme.codecs.decode_tiff(std.sys.Fs.read(output)?, options)? ==
+            heme.codecs.decode_tiff(transform(move jpeg, job)?.bytes, options)?
+    }
+}
+
+test "TIFF stream aborts atomic replacement on late source truncation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let input = temp.join("input.tif")?
+        let output = temp.join("prior.tif")?
+        let raw = heme.codecs.EncodeOptions { compression_level: 0 }
+        let data = heme.codecs.encode_tiff(pattern(129)?, heme.codecs.ImageMetadata.empty(), raw)?
+        std.sys.Fs.write(input, data)?
+        std.sys.Fs.write(output, b"previous")?
+        let fd = std.sys.Fs.open(input, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let .Some(tiff) = heme.codecs.probe_uncompressed_tiff_fd(fd, heme.codecs.DecodeOptions {})? else {
+            fail heme.core.HemeError.InvalidSource { id: 0 }
+        }
+        let pipe = heme.core.Pipeline.new()
+        let source = pipe.add_windowed_source(tiff.layout.meta())?
+        let graph = FileGraph { pipe, source, root: source, layout: .Some(move tiff.layout), metadata: move tiff.metadata }
+        std.sys.Fs.truncate(fd, 8 + 128 * 129 * 3)?
+        let failed = try {
+            write_tiff_file(mut graph, fd, output, Job { steps: [], strips: .Some(1), encode: raw })?
+            false
+        } catch {
+            heme.core.HemeError.MalformedInput { .. } => true,
+            _ => ?,
+        }
+        assert failed
+        assert std.sys.Fs.read(output)? == b"previous"
+        assert std.sys.Fs.list(temp.path())?.len() == 2
+    }
+}
+
+test "byte raster reuse rejects overlapping reads and preserves downscale pixels" {
+    provide { std.tasks.PoolTasks } {
+        let pipe = heme.core.Pipeline.new()
+        let src = pipe.add_raster(pattern(241)?)?
+        let config = heme.core.RenderConfig.tiles(39, 5)
+        let blur = heme.ops.blur_linear(mut pipe, src, 1.0f32, .ClampEdge)?
+        assert !can_reuse_raster(pipe, src, blur, config)?
+        let flip = pipe.add_flip(src)?
+        assert !can_reuse_raster(pipe, src, flip, config)?
+        let crop = pipe.add_crop(src, heme.core.TileRect { x: 10, y: 16, w: 219, h: 220 })?
+        let resize = heme.ops.resize_linear(mut pipe, crop, 199, 197, .Lanczos3)?
+        let root = heme.ops.add_sharpen(mut pipe, resize, 1.0f32, 0.8f32, 0.0f32)?
+        assert can_reuse_raster(pipe, src, root, config)?
+        let expected = heme.core.render_full(heme.ops.FullBackend.new(), pipe, root, config)?
+        let image = render_reusing_raster(mut pipe, root, config)?
+        assert image == expected.0
+    }
+}
+
+test "TIFF stream covers gray, alpha, 16-bit fallback and single-strip output" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let path = temp.join("colors.tif")?
+        let raw = heme.codecs.EncodeOptions { compression_level: 0 }
+        let options = heme.codecs.DecodeOptions {}
+        let md = heme.codecs.ImageMetadata { orientation: .FlipH, icc: [1, 2, 3], exif: [] }
+        for layout in [heme.core.ChannelLayout.Gray, .GrayAlpha, .Rgba] {
+            for format in [heme.core.PixelFormat.U8, .U16] {
+                let space = if layout == .Rgba { heme.core.ColorSpace.Srgb } else { heme.core.ColorSpace.GraySrgb }
+                let m = heme.core.ImageMeta.new(13, 11, format, space, layout)?
+                if layout.has_alpha() { m.alpha = .Premultiplied }
+                let image = heme.core.RasterImage.zeros(m)?
+                for i in 0..image.tile.sample_len() {
+                    if format == .U8 { image.tile.u8_data[i] = (73 * i).to_u8() }
+                    else { image.tile.u16_data[i] = (1193 * i).to_u16() }
+                }
+                let bytes = heme.codecs.encode_tiff(image, md, raw)?
+                std.sys.Fs.write(path, bytes)?
+                let expected = heme.codecs.decode_tiff(bytes, options)?
+                for height in [3u32, 42u32] {
+                    write_image(path, path, Job { steps: [], strips: .Some(height), encode: raw })?
+                    assert heme.codecs.decode_tiff(std.sys.Fs.read(path)?, options)? == expected
+                }
+            }
+        }
+    }
+}

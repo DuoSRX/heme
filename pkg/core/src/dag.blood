@@ -114,13 +114,14 @@ pub struct DemandRect {
 @derive(Eq, Show)
 pub enum ImageSource {
     Raster(RasterImage),
+    Windowed { meta: ImageMeta, tile: TileBuffer },
     Solid { meta: ImageMeta, rgba: [f32; 4] },
 }
 
 pub fn ImageSource.meta(s: ImageSource) -> ImageMeta {
     match s {
         .Raster(img) => img.meta,
-        .Solid { meta, .. } => meta,
+        .Solid { meta, .. } | .Windowed { meta, .. } => meta,
     }
 }
 
@@ -309,6 +310,70 @@ pub fn Pipeline.add_raster(mut p: Pipeline, move img: RasterImage) -> NodeId fai
     let sid = SourceId { id: p.sources.len().to_u32() }
     p.sources.push(.Raster(move img))
     push_node(mut p, meta, .Source { source: sid })?
+}
+
+/// A source with full image geometry but only the current demand resident.
+pub fn Pipeline.add_windowed_source(mut p: Pipeline, meta: ImageMeta) -> NodeId fails { HemeError } {
+    meta.validate()?
+    let tile = TileBuffer.zeros(TileRect.empty(), meta.format, meta.channels())?
+    let source = SourceId { id: p.sources.len().to_u32() }
+    p.sources.push(.Windowed { meta, tile: move tile })
+    push_node(mut p, meta, .Source { source })?
+}
+
+priv fn window_slot(p: Pipeline, id: NodeId) -> (u64, ImageMeta) fails { HemeError } {
+    let node = p.get_node(id)?
+    let meta = node.meta
+    let .Source { source } = node.op else { fail .InvalidNode { id: id.id } }
+    let at = source.id.to_u64()
+    if at >= p.sources.len() || !(p.sources[at] is .Windowed { .. }) {
+        fail .InvalidSource { id: source.id }
+    }
+    (at, meta)
+}
+
+/// Replace the resident pixels between parallel pulls. Coordinates remain
+/// relative to the original image, even for crops, rotations and halos.
+pub fn Pipeline.set_window(mut p: Pipeline, id: NodeId, move tile: TileBuffer) fails { HemeError } {
+    let (at, meta) = window_slot(p, id)?
+    if !meta.bounds().contains_rect(tile.rect) || tile.format != meta.format || tile.channels != meta.channels()
+        || tile.stride_elems != tile.rect.w.to_u64() * meta.channels().to_u64()
+        || tile.sample_len() < tile.stride_elems * tile.rect.h.to_u64() {
+        fail .InvalidParameter { detail: "invalid source window" }
+    }
+    p.sources[at] = .Windowed { meta, tile: move tile }
+}
+
+/// Release the current window before loading the next one. The caller can
+/// recycle its storage, and an intervening pull cannot see stale pixels.
+pub fn Pipeline.take_window(mut p: Pipeline, id: NodeId) -> TileBuffer fails { HemeError } {
+    let (at, meta) = window_slot(p, id)?
+    let empty = TileBuffer.zeros(TileRect.empty(), meta.format, meta.channels())?
+    let old = std.mem.replace(mut p.sources[at], ImageSource.Windowed { meta, tile: move empty })
+    let .Windowed { tile, .. } = move old else { fail .InvalidNode { id: id.id } }
+    move tile
+}
+
+/// Fold demands in reverse topological order so each shared subgraph is
+/// visited once, including both arms of a sharpen or blend.
+pub fn Pipeline.source_demand(p: Pipeline, root: NodeId, source: NodeId, rect: TileRect) -> TileRect fails { HemeError } {
+    if !p.meta_of(root)?.bounds().contains_rect(rect) {
+        fail .InvalidRect { x: rect.x, y: rect.y, w: rect.w, h: rect.h }
+    }
+    if !(p.get_node(source)?.op is .Source { .. }) { fail .InvalidNode { id: source.id } }
+    if source.id > root.id { return TileRect.empty() }
+    let end = root.id.to_u64()
+    let need = Vec.filled<TileRect>(end + 1, TileRect.empty())
+    need[end] = rect
+    for back in 0..(end - source.id.to_u64()) {
+        let at = end - back
+        if need[at].is_empty() { continue }
+        for d in p.input_demands(NodeId { id: at.to_u32() }, need[at])? {
+            let i = d.node.id.to_u64()
+            need[i] = need[i].union_bounds(d.rect)
+        }
+    }
+    need[source.id.to_u64()]
 }
 
 /// Register an O(1)-memory solid-color source node.

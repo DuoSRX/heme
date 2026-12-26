@@ -123,6 +123,7 @@ pub fn eval_default_into(
             }
             match pipe.sources[sid] {
                 .Raster(img) => dst.blit_from(img.tile, out_rect)?,
+                .Windowed { tile, .. } => dst.blit_from(tile, out_rect)?,
                 .Solid { rgba, .. } => {
                     for y in out_rect.y..out_rect.bottom() {
                         for x in out_rect.x..out_rect.right() {
@@ -646,6 +647,28 @@ priv fn render_band<B: OpBackend>(
     }
 }
 
+priv fn pull_batch<B: OpBackend + std.Shareable>(
+    backend: B, pipe: Pipeline, root: NodeId, uses: [u64], plan: StripPlan,
+    first: u64, count: u64, workers: u64, trace: bool,
+) -> Vec<(TileBuffer, TileTraceEntry)> needs { std.tasks.Tasks } fails { HemeError } {
+    let res = std.tasks.all_n<(TileBuffer, TileTraceEntry), HemeError>(count, workers, { i =>
+        let idx = first + i
+        let r = plan.rect_at(idx.to_u32())
+        let ct0 = if trace { std.perf.now_ns() } else { 0u64 }
+        let cache = Map.new<PullKey, TileBuffer>()
+        let chunk_res = try pull_tile_cached(backend, pipe, root, r, uses, mut cache)
+        let elapsed = if trace { std.perf.now_ns() - ct0 } else { 0u64 }
+        match move chunk_res {
+            .Ok(buf) => .Ok((move buf, TileTraceEntry { rect: r, elapsed_ns: elapsed, chunk_index: idx.to_u32() })),
+            .Err(e) => .Err(move e),
+        }
+    })
+    match move res {
+        .Ok(v) => move v,
+        .Err(e) => fail e,
+    }
+}
+
 /// Parallel demand-driven strip/tile pull renderer.
 /// Falls back cleanly to single-threaded execution when `workers == 1` (e.g. `wasm32`)
 /// or when there is only a single chunk.
@@ -741,22 +764,7 @@ pub fn render_rect<B: OpBackend + std.Shareable>(
     let first = 0u64
     while first < total {
         let count = std.num.min(total - first, workers)
-        let res = std.tasks.all_n<(TileBuffer, TileTraceEntry), HemeError>(count, workers, { i =>
-            let idx = first + i
-            let r = plan.rect_at(idx.to_u32())
-            let ct0 = if config.trace_tiles { std.perf.now_ns() } else { 0u64 }
-            let cache = Map.new<PullKey, TileBuffer>()
-            let chunk_res = try pull_tile_cached(backend, pipe, root, r, uses.view_of(), mut cache)
-            let elapsed = if config.trace_tiles { std.perf.now_ns() - ct0 } else { 0u64 }
-            match move chunk_res {
-                .Ok(buf) => .Ok((move buf, TileTraceEntry { rect: r, elapsed_ns: elapsed, chunk_index: idx.to_u32() })),
-                .Err(e) => .Err(move e),
-            }
-        })
-        let items = match move res {
-            .Ok(v) => move v,
-            .Err(e) => fail e,
-        }
+        let items = pull_batch(backend, pipe, root, uses.view_of(), plan, first, count, workers, config.trace_tiles)?
         for item in move items {
             dst.blit_from(item.0, item.1.rect)?
             if config.trace_tiles { trace.push(item.1) }
@@ -780,4 +788,93 @@ pub fn render_full<B: OpBackend + std.Shareable>(
     let meta = pipe.meta_of(root)?
     let out = render_rect(backend, pipe, root, meta.bounds(), config)?
     (RasterImage { meta, tile: move out.0 }, move out.1)
+}
+
+/// Bounded parallel pull iterator. Before each pull the caller can load
+/// source pixels for window(), and afterwards drain the strips in order.
+/// No I/O services or file handles enter the worker graph.
+pub struct StripStream {
+    priv root: NodeId,
+    priv plan: StripPlan,
+    priv trace: bool,
+    priv strips: StripPlan,
+    priv workers: u64,
+    priv first: u64,
+    pub stats: RenderStats,
+}
+
+pub fn StripStream.new(pipe: Pipeline, root: NodeId, config: RenderConfig)
+    -> StripStream needs { std.tasks.Tasks } fails { HemeError } {
+    let meta = pipe.meta_of(root)?
+    let plan = StripPlan.new(meta.bounds(), config.partition)?
+    let strips = StripPlan.strips(meta.bounds(), plan.rect_at(0).h)?
+    let workers = std.num.max(std.tasks.Tasks.width(), 1u64)
+    if config.max_concurrency > 0 { workers = std.num.min(workers, config.max_concurrency) }
+    StripStream {
+        root, plan, trace: config.trace_tiles, strips, workers, first: 0,
+        stats: RenderStats { chunks_rendered: 0, total_pixels: 0, elapsed_ns: 0, peak_chunk_bytes: 0, trace: [] },
+    }
+}
+
+pub fn StripStream.strip_height(s: StripStream) -> u32 {
+    s.strips.rect_at(0).h
+}
+
+pub fn StripStream.window(s: StripStream) -> Option<TileRect> {
+    if s.first >= s.strips.rows.to_u64() { return .None }
+    let end = std.num.min(s.strips.rows.to_u64(), s.first + s.workers)
+    .Some(s.strips.rect_at(s.first.to_u32()).union_bounds(s.strips.rect_at((end - 1).to_u32())))
+}
+
+/// Return at most one full-width strip per worker. Horizontal tiling inside
+/// each strip limits scratch space for multi-pass filters on wide images.
+pub fn StripStream.pull<B: OpBackend + std.Shareable>(
+    mut s: StripStream, backend: B, pipe: Pipeline,
+) -> Vec<TileBuffer> needs { std.tasks.Tasks } fails { HemeError } {
+    let start = std.perf.now_ns()
+    let meta = pipe.meta_of(s.root)?
+    if meta.bounds() != s.plan.bounds { fail .InvalidNode { id: s.root.id } }
+    let uses = consumer_counts(pipe, s.root)
+    let count = std.num.min(s.strips.rows.to_u64() - s.first, s.workers)
+    let cols = s.plan.cols.to_u64()
+    // Distribute individual tiles across the pool so a slow worker need
+    // not hold up an entire window. all_n returns them in image order.
+    let items = pull_batch(backend, pipe, s.root, uses.view_of(), s.plan, s.first * cols,
+        count * cols, s.workers, s.trace)?
+    let output = Vec.with_capacity<TileBuffer>(count)
+    for item in move items {
+        let r = item.1.rect
+        if cols == 1 {
+            output.push(move item.0)
+        } else {
+            if r.x == 0 {
+                let strip = TileRect { w: meta.width, ..r }
+                output.push(TileBuffer.zeros(strip, meta.format, meta.channels())?)
+            }
+            let last = output.len() - 1
+            output[last].blit_from(item.0, r)?
+        }
+        if s.trace { s.stats.trace.push(item.1) }
+        s.stats.total_pixels += r.area()
+        s.stats.chunks_rendered += 1
+        s.stats.peak_chunk_bytes = std.num.max(s.stats.peak_chunk_bytes, r.area() * meta.bytes_per_pixel())
+    }
+    s.stats.elapsed_ns += std.perf.now_ns() - start
+    s.first += count
+    output
+}
+
+/// Convenience sink for sources already in memory. File-backed sources can
+/// use StripStream directly to prepare each input window before pull().
+@inline
+pub fn render_strips_streaming<B: OpBackend + std.Shareable, S>(
+    backend: B, pipe: Pipeline, root: NodeId, strip_height: u32, mut sink: S,
+    emit: |mut S, move TileBuffer| -> () fails E,
+) -> RenderStats needs { std.tasks.Tasks } fails { HemeError, E } {
+    let stream = StripStream.new(pipe, root, RenderConfig.strips(strip_height))?
+    while stream.window() is .Some {
+        let strips = stream.pull(backend, pipe)?
+        for strip in move strips { emit(mut sink, move strip)? }
+    }
+    move stream.stats
 }
