@@ -53,25 +53,28 @@ python3 -m http.server 8000
 
 ---
 
-## Apple M4 Baseline Benchmarks (`vips-bench`)
+## Fair Competitor Benchmarks (Apple M4 Mac Mini)
 
-Measured on Apple M4 Mac Mini (10 workers, 64-row strips, `--opt 3`, `BLOOD_CPU=native`), running the full `vips-bench` pipeline (**Decode → Crop 100px each edge → Linear-light Lanczos3 0.9× Resize → Unsharp Mask → Encode**):
+Measured via [`bench/compare.py`](bench/compare.py) against Homebrew **`libvips 8.19.0`** (compiled native C streaming driver `bench/vips_driver.c` with `VIPS_ACCESS_SEQUENTIAL` + `vipsthumbnail`), **`ImageMagick 7.1.2-38`** (`magick` with fair `-define jpeg:size=...` shrink-on-load), and Apple **`sips`**. Every workload uses identical high-entropy on-disk fixtures, 1 warmup + 5 interleaved round-robin runs, external wall-clock timing, and OS `/usr/bin/time -l` Peak RSS:
 
-| Workload | Baseline | Post-SIMD & Direct-Strip | Speedup | Throughput |
-|---|---:|---:|---:|---:|
-| 2048² TIFF | 446.14 ms | **66.12 ms** | **6.75×** | **41.83 MP/s** |
-| 5000² TIFF (25 MP) | 3108.25 ms | **505.16 ms** | **6.15×** | **36.94 MP/s** |
-| 2048² JPEG | 805.97 ms | **386.97 ms** | **2.08×** | **7.15 MP/s** |
-| 5000² JPEG (25 MP) | 4973.65 ms | **2340.52 ms** | **2.13×** | **7.97 MP/s** |
-| 5000² Peak RSS | 928.72 MiB | **520.05 MiB** | **-44% (-409 MiB)** | — |
-| JPEG 1/8 DCT Shrink-on-Load (2048²) | — | **8.38× faster** than full decode + resize | **8.38×** | — |
+| Workload | `heme` (Before) | **`heme` (Current)** | `libvips 8.19` (C) | `ImageMagick 7.1` | Apple `sips` |
+|---|---:|---:|---:|---:|---:|
+| **vips-bench TIFF 5000²** (crop→0.9× Lanczos3→sharpen) | 521.6 ms · 422 MiB | **163.9 ms** · 155.5 MiB | 270.3 ms · **65.1 MiB** | 1576.3 ms · 798.6 MiB | — |
+| **vips-bench JPEG 5000²** (crop→0.9× Lanczos3→sharpen, q90) | 1445.7 ms · 381 MiB | **437.4 ms** · 216.4 MiB | **344.4 ms** · **72.2 MiB** | 1839.7 ms · 903.5 MiB | — |
+| **CDN JPEG Thumb 4000×3000→400×300** (shrink-on-load, q85) | 130.2 ms · 13.5 MiB | **40.4 ms · 12.3 MiB** | 80.2 ms · 34.5 MiB | 44.9 ms · 23.0 MiB | 53.1 ms · 18.3 MiB |
+| **PNG Resize 2048²→1024²** (Lanczos3, level 6) | 117.9 ms · 126 MiB | **112.5 ms** · 83.8 MiB | 116.1 ms · **36.4 MiB** | 235.7 ms · 105.5 MiB | **96.5 ms** · 46.3 MiB |
+| **PNG→WebP Lossy Resize 2048²→1024²** (q85) | 125.3 ms · 126 MiB | **119.1 ms** · 76.8 MiB | 142.6 ms · **40.1 MiB** | 151.9 ms · 101.3 MiB | — |
+| **Pure Compute TIFF 2048²** (Rotate90→GaussBlur σ=2.0) | 92.6 ms · 110 MiB | **27.0 ms · 33.0 MiB** | 61.5 ms · 41.3 MiB | 1817.8 ms · 107.3 MiB | — |
 
-Run benchmarks yourself via:
+**Honest notes:**
+- `libvips` still wins on **5000² Peak RSS** (`65–72 MiB` vs `155–216 MiB`) because `libvips` streams TIFF/JPEG scanlines directly from disk without buffering full input/output rasters in RAM, and wins on **5000² JPEG latency** (`344 ms` vs `437 ms`) via hand-written ARM64 NEON assembly in `libjpeg-turbo`.
+- `heme`'s PNG output is 43% smaller than `libvips` (`1584 KiB` vs `2769 KiB`), while `libwebp`'s full RD mode search yields smaller lossy WebP files (`116 KiB` vs `229 KiB`).
+
+Reproduce on your own machine:
 ```sh
-BLOOD_CPU=native blood build heme.bench.main --opt 3 -o ./heme-bench
-./heme-bench --quick
-./heme-bench --vips-bench
-blood bench
+BLOOD_CPU=native blood build heme.cli.main --opt 3 -o /tmp/heme
+clang -O3 bench/vips_driver.c $(pkg-config --cflags --libs vips) -o /tmp/vips-driver
+python3 bench/compare.py --heme /tmp/heme --vips-driver /tmp/vips-driver --runs 5
 ```
 
 ---
