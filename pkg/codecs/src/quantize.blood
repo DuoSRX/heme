@@ -1,0 +1,617 @@
+namespace heme.codecs
+
+/// Quality (0..100) and speed (1..10) trade Lloyd refinement passes for
+/// time. Dither scales the error fed to neighboring pixels from 0 to 1.
+@derive(Copy, Eq, Show)
+pub struct PaletteOptions {
+    pub max_colors: u16 = 256u16,
+    pub dither: f32 = 0.8f32,
+    pub quality: u8 = 85u8,
+    pub speed: u8 = 4u8,
+}
+
+/// Straight RGBA bytes, non-opaque entries first, and one index per pixel.
+@derive(Eq, Show)
+pub struct QuantizedImage {
+    pub width: u32,
+    pub height: u32,
+    pub palette_rgba: Vec<u8>,
+    pub color_count: u16,
+    pub has_alpha: bool,
+    pub indices: Vec<u8>,
+}
+
+// Work with packed ARGB until the final palette export. Read the source
+// in place, respecting row padding even on the high-precision paths.
+@inline(always)
+@overflow(wrap)
+priv fn palette_pixel(tile: heme.core.TileBuffer, associated: bool, x: u64, y: u64) -> u32 {
+    let n = tile.channels.to_u64()
+    let pos = y * tile.stride_elems + x * n
+    if tile.format == .U8 && !associated {
+        let bytes = tile.u8_data.view_of()
+        if n == 3 { return 0xff000000 | bytes.load_u24_be(pos) }
+        if n == 4 {
+            let p = bytes.load_u32_be(pos)
+            return (p >> 8) | (p << 24)
+        }
+        let a = if n == 2 { bytes[pos + 1].to_u32() } else { 255u32 }
+        return (a << 24) | (bytes[pos].to_u32() * 0x010101)
+    }
+    if associated && n % 2 == 0 {
+        if tile.format == .U8 {
+            let rgba = raster_rgba(tile, x, y)
+            let a = rgba[3]
+            if a == 0 { return 0 }
+            return (a.to_u32() << 24) | (unpremul_u8(rgba[0], a).to_u32() << 16)
+                | (unpremul_u8(rgba[1], a).to_u32() << 8) | unpremul_u8(rgba[2], a).to_u32()
+        }
+        // Divide before reducing to bytes, especially for low alpha.
+        let a = tile.sample_f32(x.to_i64(), y.to_i64(), tile.channels - 1)
+        if !(a > 0.0f32) { return 0 }
+        let p = heme.core.f32_to_u8_round(a).to_u32()
+        for c in 0..3u8 {
+            let raw = tile.sample_f32(x.to_i64(), y.to_i64(), if n == 2 { 0u8 } else { c })
+            p = (p << 8) | heme.core.f32_to_u8_round(raw / a).to_u32()
+        }
+        return p
+    }
+    let rgba = raster_rgba(tile, x, y)
+    (rgba[3].to_u32() << 24) | std.bytes.load_u24_be(rgba, 0)
+}
+
+// Preserve every byte (including hidden RGB) when the input already fits.
+@overflow(wrap)
+priv fn palette_exact(img: heme.core.RasterImage, limit: u64, mut table: Vec<u32>, mut indices: Vec<u8>) -> bool {
+    let slots = [0u16; 512]
+    for y in 0..img.meta.height.to_u64() {
+        for x in 0..img.meta.width.to_u64() {
+            let p = palette_pixel(img.tile, img.meta.alpha == .Premultiplied, x, y)
+            let slot = ((p * 2654435761) >> 23).to_u64()
+            while slots[slot] != 0 && table[slots[slot].to_u64() - 1] != p {
+                slot = (slot + 1) & 511
+            }
+            if slots[slot] == 0 {
+                if table.len() == limit { return false }
+                table.push(p)
+                slots[slot] = table.len().to_u16()
+            }
+            indices.push((slots[slot] - 1).to_u8())
+        }
+    }
+    true
+}
+
+// Premultiply about middle gray. Squared RGB differences in this space
+// plus an alpha term model compositing on both light and dark backgrounds.
+@inline(always)
+@overflow(wrap)
+priv fn palette_point(p: u32) -> u32 {
+    let a = p >> 24
+    if a == 255 { return p }
+    let bg = (255 - a) * 128 + 127
+    let r = (((p >> 16) & 255) * a + bg) / 255
+    let g = (((p >> 8) & 255) * a + bg) / 255
+    let b = ((p & 255) * a + bg) / 255
+    (a << 24) | (r << 16) | (g << 8) | b
+}
+
+// Favor luma on neutral photos. Saturated artwork needs more weight
+// on chroma, estimated by the mean channel range of the occupied bins.
+priv fn palette_rgb_weight(samples: [GifSample]) -> i32 {
+    let total = 0u64
+    let count = 0u64
+    for sample in samples {
+        let p = palette_point(sample.rgb)
+        let r = (p >> 16) & 255
+        let g = (p >> 8) & 255
+        let b = p & 255
+        let span = std.num.max(r, std.num.max(g, b)) - std.num.min(r, std.num.min(g, b))
+        total += span.to_u64() * sample.weight.to_u64()
+        count += sample.weight.to_u64()
+    }
+    std.num.clamp(4 * total / std.num.max(count, 1u64), 184u64, 352u64).to_i32()
+}
+
+priv const PALETTE_ALPHA_WEIGHT: i32 = 1280
+
+// The GIF search accepts affine costs. Drop the source-only term of
+// weight * RGB² + (7R + 23G + 2B)², then add the alpha cost separately.
+priv fn palette_plane(p: u32, weight: i32) -> GifPlane {
+    let r = ((p >> 16) & 255).to_i32()
+    let g = ((p >> 8) & 255).to_i32()
+    let b = (p & 255).to_i32()
+    let y = 7 * r + 23 * g + 2 * b
+    let cr = weight * r + 7 * y
+    let cg = weight * g + 23 * y
+    let cb = weight * b + 2 * y
+    GifPlane { r: cr, g: cg, b: cb, bias: cr * r + cg * g + cb * b }
+}
+
+@derive(Copy)
+priv struct PaletteSum {
+    n: u64 = 0,
+    a: u64 = 0,
+    r: u64 = 0,
+    g: u64 = 0,
+    b: u64 = 0,
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn palette_add(mut sum: PaletteSum, p: u32, n: u64) {
+    let w = (p >> 24).to_u64() * n
+    sum.n += n
+    sum.a += w
+    sum.r += ((p >> 16) & 255).to_u64() * w
+    sum.g += ((p >> 8) & 255).to_u64() * w
+    sum.b += (p & 255).to_u64() * w
+}
+
+// Keep all precision until unpremultiplying the final centroid.
+priv fn palette_mean(s: PaletteSum) -> u32 {
+    let half = s.a / 2
+    let a = (s.a + s.n / 2) / s.n
+    ((a << 24) | (((s.r + half) / s.a) << 16) | (((s.g + half) / s.a) << 8) | ((s.b + half) / s.a)).to_u32()
+}
+
+// Six bits per channel keeps quantization noise below the palette error
+// on photos. Fall back to the adaptive RGB grid for very sparse graphics
+// or more occupied bins than a 16-bit directory can represent.
+@overflow(wrap)
+priv fn palette_rgb_samples(src: GifSource) -> Vec<GifSample> {
+    let bins = Vec.filled<u16>(262144, 0)
+    let sums = Vec.with_capacity<GifSum>(1024)
+    let ignored = 256u64
+    for y in 0..src.h {
+        let row = y * src.stride
+        for x in 0..src.w {
+            let p = gif_pixel(src, row, x)
+            let key = (((p >> 6) & 0x3f000) | ((p >> 4) & 0xfc0) | ((p >> 2) & 63)).to_u64()
+            if bins[key] == 0 {
+                if sums.len() == 65535 { return gif_histogram(src, mut ignored) }
+                sums.push(GifSum {})
+                bins[key] = sums.len().to_u16()
+            }
+            gif_accumulate(mut sums[bins[key].to_u64() - 1], p, 1)
+        }
+    }
+    if sums.len() < 1024 { return gif_histogram(src, mut ignored) }
+    let samples = Vec.with_capacity<GifSample>(sums.len())
+    for s in sums { samples.push(GifSample { rgb: gif_mean(s), weight: s.count.to_u32() }) }
+    samples
+}
+
+// A redundant opaque channel should not change the histogram resolution
+// or the palette. Stop at the first non-opaque pixel on actual RGBA.
+priv fn palette_opaque_u8(img: heme.core.RasterImage) -> bool {
+    if img.meta.format != .U8 { return false }
+    if !img.meta.layout.has_alpha() { return true }
+    let channels = img.meta.channels().to_u64()
+    for y in 0..img.meta.height.to_u64() {
+        let at = y * img.tile.stride_elems + channels - 1
+        for x in 0..img.meta.width.to_u64() {
+            if img.tile.u8_data[at + x * channels] != 255 { return false }
+        }
+    }
+    true
+}
+
+// Start with full precision for small RGBA graphics. On complex images
+// coarsen the grid to bound storage. The final 4:4:4:4 grid has at most
+// 65536 entries plus 4096 opaque bins. Transparent pixels get a dedicated slot.
+@overflow(wrap)
+priv fn palette_histogram(img: heme.core.RasterImage, mut clear: bool) -> Vec<GifSample> {
+    if palette_opaque_u8(img) {
+        let src = GifSource {
+            data: img.tile.u8_data.view_of(), packed: [], channels: img.meta.channels().to_u64(),
+            stride: img.tile.stride_elems, w: img.meta.width.to_u64(), h: img.meta.height.to_u64(),
+        }
+        return palette_rgb_samples(src)
+    }
+    let sums = Vec.with_capacity<PaletteSum>(512)
+    let slots = Vec.filled<u32>(131072, 0)
+    let keys = Vec.with_capacity<u32>(512)
+    for mask in [0xffffffffu32, 0xf8f8f8f8u32, 0xf0f0f0f0u32] {
+        if !sums.is_empty() {
+            sums.clear()
+            keys.clear()
+            for slot in mut slots { slot = 0 }
+        }
+        let full = false
+        for y in 0..img.meta.height.to_u64() {
+            for x in 0..img.meta.width.to_u64() {
+                let p = palette_pixel(img.tile, img.meta.alpha == .Premultiplied, x, y)
+                if p < 0x01000000 {
+                    clear = true
+                    continue
+                }
+                let key = if p >= 0xff000000 { p & (mask | 0xff000000) } else { palette_point(p) & mask }
+                let slot = ((key * 2654435761) >> 15).to_u64()
+                while slots[slot] != 0 && keys[slots[slot].to_u64() - 1] != key {
+                    slot = (slot + 1) & 131071
+                }
+                if slots[slot] == 0 {
+                    if (mask == 0xf8f8f8f8 && sums.len() == 65536) || (mask == 0xffffffff && sums.len() == 8192) {
+                        full = true
+                        break
+                    }
+                    sums.push(PaletteSum {})
+                    keys.push(key)
+                    slots[slot] = sums.len().to_u32()
+                }
+                palette_add(mut sums[slots[slot].to_u64() - 1], p, 1)
+            }
+            if full { break }
+        }
+        if !full { break }
+    }
+    let samples = Vec.with_capacity<GifSample>(sums.len())
+    for s in sums { samples.push(GifSample { rgb: palette_mean(s), weight: s.n.to_u32() }) }
+    samples
+}
+
+@derive(Copy)
+priv struct PaletteBox {
+    start: u64,
+    end: u64,
+    score: f64,
+    sum: PaletteSum,
+}
+
+@inline(always)
+priv fn palette_energy(s: PaletteSum, weight: i32) -> f64 {
+    let n = s.n.to_f64()
+    let a = s.a.to_f64()
+    let bg = (255.0 * n - a) * 128.0
+    let r = (s.r.to_f64() + bg) / 255.0
+    let g = (s.g.to_f64() + bg) / 255.0
+    let b = (s.b.to_f64() + bg) / 255.0
+    let y = 7.0 * r + 23.0 * g + 2.0 * b
+    (weight.to_f64() * (r * r + g * g + b * b) + y * y + PALETTE_ALPHA_WEIGHT.to_f64() * a * a) / n
+}
+
+@overflow(wrap)
+priv fn palette_box(samples: [GifSample], start: u64, end: u64, weight: i32) -> PaletteBox {
+    let sum = PaletteSum {}
+    let energy = 0.0
+    for i in start..end {
+        let p = samples[i].rgb
+        let n = samples[i].weight.to_u64()
+        palette_add(mut sum, p, n)
+        let one = PaletteSum {}
+        palette_add(mut one, p, 1)
+        energy += n.to_f64() * palette_energy(one, weight)
+    }
+    let score = if end - start <= 1 { 0.0 } else { energy - palette_energy(sum, weight) }
+    PaletteBox { start, end, score, sum }
+}
+
+// Split the highest-variance box at the cut yielding the greatest
+// reduction in squared error. Only occupied coordinates need evaluation.
+@overflow(wrap)
+priv fn palette_cut(mut samples: [GifSample], box: PaletteBox, weight: i32) -> u64 {
+    let best = 0.0
+    let axis = 0u32
+    let pivot = 0u32
+    for shift in [0u32, 8, 16, 24] {
+        if shift == 24 && box.sum.a == box.sum.n * 255 { break }
+        let hist = [PaletteSum {}; 256]
+        for i in box.start..box.end {
+            let p = samples[i].rgb
+            let bin = ((palette_point(p) >> shift) & 255).to_u64()
+            palette_add(mut hist[bin], p, samples[i].weight.to_u64())
+        }
+        let left = PaletteSum {}
+        for i in 0..256u64 {
+            let h = hist[i]
+            if h.n == 0 { continue }
+            left.n += h.n
+            if left.n == box.sum.n { break }
+            left.a += h.a
+            left.r += h.r
+            left.g += h.g
+            left.b += h.b
+            let right = PaletteSum {
+                n: box.sum.n - left.n, a: box.sum.a - left.a, r: box.sum.r - left.r,
+                g: box.sum.g - left.g, b: box.sum.b - left.b,
+            }
+            let score = palette_energy(left, weight) + palette_energy(right, weight)
+            if score > best {
+                best = score
+                axis = shift
+                pivot = i.to_u32()
+            }
+        }
+    }
+    let mid = box.start
+    for i in box.start..box.end {
+        if ((palette_point(samples[i].rgb) >> axis) & 255) <= pivot {
+            let tmp = samples[mid]
+            samples[mid] = samples[i]
+            samples[i] = tmp
+            mid += 1
+        }
+    }
+    mid
+}
+
+// Keep opaque and translucent representatives separate when both can
+// fit. The opaque subset can use the existing two-level RGB search.
+priv struct PaletteSearch {
+    opaque: GifSearch,
+    split: u64,
+    points: Vec<u32>,
+    planes: Vec<GifPlane>,
+    cells: Vec<u32>,
+    ids: Vec<u8>,
+}
+
+priv fn palette_search(table: [u32], fine: bool, weight: i32) -> PaletteSearch {
+    let split = 0u64
+    while split < table.len() && table[split] < 0xff000000 { split += 1 }
+    let opaque = if split < table.len() { gif_search(table[split..], fine) }
+        else { GifSearch { planes: [], cells: [], ids: [], root: 0 } }
+    for i in split..table.len() { opaque.planes[i - split] = palette_plane(table[i], weight) }
+    let points = Vec.with_capacity<u32>(table.len())
+    let planes = Vec.with_capacity<GifPlane>(split)
+    for p in table {
+        let q = palette_point(p)
+        points.push(q)
+        if p < 0xff000000 {
+            let plane = palette_plane(q, weight)
+            let a = (p >> 24).to_i32()
+            plane.bias += PALETTE_ALPHA_WEIGHT * a * a
+            planes.push(plane)
+        }
+    }
+    let cells = Vec.filled<u32>(if split > 0 { 65536u64 } else { 0u64 }, 0)
+    PaletteSearch { opaque, split, points, planes, cells, ids: [0] }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn palette_cost(s: PaletteSearch, i: u64, r: i32, g: i32, b: i32, a: i32) -> i32 {
+    gif_cost(s.planes[i], r, g, b) - PALETTE_ALPHA_WEIGHT * (s.points[i] >> 24).to_i32() * a
+}
+
+// The difference of two squared distances is affine. Bound it over a
+// 16^4 cell by its value at the center and the L1 norm of its gradient.
+// The resulting short candidate list is exact throughout the cell.
+@overflow(wrap)
+priv fn palette_cell(mut s: PaletteSearch, key: u64, r: i32, g: i32, b: i32, a: i32) -> u32 {
+    let cr = 2 * (r & 240) + 15
+    let cg = 2 * (g & 240) + 15
+    let cb = 2 * (b & 240) + 15
+    let ca = 2 * (a & 240) + 15
+    let best = 0u64
+    let cost = palette_cost(s, 0, cr, cg, cb, ca)
+    for j in 1..s.split {
+        let d = palette_cost(s, j, cr, cg, cb, ca)
+        if d < cost {
+            best = j
+            cost = d
+        }
+    }
+    let q = s.planes[best]
+    let start = s.ids.len()
+    s.ids.push(best.to_u8())
+    for j in 0..s.split {
+        if j == best { continue }
+        let p = s.planes[j]
+        let da = (s.points[j] >> 24).to_i32() - (s.points[best] >> 24).to_i32()
+        let reach = gif_abs(p.r - q.r) + gif_abs(p.g - q.g) + gif_abs(p.b - q.b) + PALETTE_ALPHA_WEIGHT * gif_abs(da)
+        if palette_cost(s, j, cr, cg, cb, ca) - cost <= 15 * reach { s.ids.push(j.to_u8()) }
+    }
+    // Reserve offset zero for a cache miss. Even if every cell kept all
+    // 256 candidates, the final starting offset would fit in 24 bits.
+    let range = (start.to_u32() << 8) | (s.ids.len() - start - 1).to_u32()
+    s.cells[key] = range
+    range
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn palette_nearest(mut s: PaletteSearch, r: i32, g: i32, b: i32, a: i32, fine: bool) -> u64 {
+    if s.split == 0 || (a == 255 && s.split < s.points.len()) {
+        return s.split + gif_nearest(mut s.opaque, r, g, b, fine)
+    }
+    let key = (((a >> 4) << 12) | ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4)).to_u64()
+    let range = s.cells[key]
+    if range == 0 { range = palette_cell(mut s, key, r, g, b, a) }
+    let start = (range >> 8).to_u64()
+    let count = (range & 255).to_u64()
+    let best = s.ids[start].to_u64()
+    if count == 0 { return best }
+    let cost = palette_cost(s, best, 2 * r, 2 * g, 2 * b, 2 * a)
+    for k in start + 1..start + count + 1 {
+        let j = s.ids[k].to_u64()
+        let d = palette_cost(s, j, 2 * r, 2 * g, 2 * b, 2 * a)
+        if d < cost {
+            best = j
+            cost = d
+        }
+    }
+    best
+}
+
+priv fn palette_centers(mut samples: [GifSample], limit: u64, options: PaletteOptions, weight: i32) -> Vec<u32> {
+    if samples.len() == 0 { return [] }
+    let boxes = Vec.with_capacity<PaletteBox>(limit)
+    let split = 0u64
+    if limit > 1 {
+        for i in 0..samples.len() {
+            if samples[i].rgb < 0xff000000 {
+                let tmp = samples[i]
+                samples[i] = samples[split]
+                samples[split] = tmp
+                split += 1
+            }
+        }
+    }
+    if split != 0 { boxes.push(palette_box(samples, 0, split, weight)) }
+    if split < samples.len() { boxes.push(palette_box(samples, split, samples.len(), weight)) }
+    while boxes.len() < limit {
+        let best = 0u64
+        for i in 1..boxes.len() { if boxes[i].score > boxes[best].score { best = i } }
+        let box = boxes[best]
+        if box.score <= 0.0 { break }
+        let mid = palette_cut(mut samples, box, weight)
+        if mid == box.start || mid == box.end {
+            boxes[best].score = 0.0
+            continue
+        }
+        boxes[best] = palette_box(samples, box.start, mid, weight)
+        boxes.push(palette_box(samples, mid, box.end, weight))
+    }
+    let table = Vec.with_capacity<u32>(boxes.len())
+    for translucent in [true, false] {
+        for box in boxes {
+            let p = palette_mean(box.sum)
+            if (p < 0xff000000) == translucent { table.push(p) }
+        }
+    }
+    // Reassign histogram bins to their Voronoi cells, then recompute
+    // coverage-weighted means. Stop once all rounded entries stabilize.
+    let passes = 1 + (options.quality.to_u64() * (11 - options.speed.to_u64())) / 180
+    for _ in 0..passes {
+        let sums = [PaletteSum {}; 256]
+        let search = palette_search(table.view_of(), false, weight)
+        for s in samples {
+            let p = palette_point(s.rgb)
+            let j = palette_nearest(mut search, ((p >> 16) & 255).to_i32(), ((p >> 8) & 255).to_i32(),
+                (p & 255).to_i32(), (p >> 24).to_i32(), false)
+            palette_add(mut sums[j], s.rgb, s.weight.to_u64())
+        }
+        let changed = false
+        for i in 0..table.len() {
+            if sums[i].n == 0 { continue }
+            let q = palette_mean(sums[i])
+            if q != table[i] {
+                changed = true
+                table[i] = q
+            }
+        }
+        if !changed { break }
+    }
+    table
+}
+
+// Floyd-Steinberg with a single row of signed RGBA errors. The 7/16
+// contribution comes from the left, and advancing x completes the 3/16,
+// 5/16 and 1/16 contributions needed by the next row.
+@inline(always)
+@overflow(wrap)
+priv fn palette_map(img: heme.core.RasterImage, table: [u32], clear: bool, strength: f32,
+    weight: i32, direct_rgb: bool, mut out: Vec<u8>) {
+    let w = img.meta.width.to_u64()
+    let h = img.meta.height.to_u64()
+    if table.is_empty() {
+        out.resize_u8(w * h, 0)
+        return
+    }
+    let search = palette_search(table, true, weight)
+    let offset = if clear { 1u64 } else { 0u64 }
+    let zero = std.simd.i32x4.splat(0)
+    let dither = strength > 0.0f32
+    let amount = (strength * 80.0f32 + 0.5f32).to_i32()
+    let errors = Vec.filled<simd<i32, 4>>(if dither { w + 1 } else { 0u64 }, zero)
+    for y in 0..h {
+        let left = zero
+        let last = 0u32
+        if dither { errors[0] = zero }
+        for x in 0..w {
+            let p = if direct_rgb {
+                img.tile.u8_data.view_of().load_u24_be(y * img.tile.stride_elems + 3 * x) | 0xff000000
+            } else {
+                palette_point(palette_pixel(img.tile, img.meta.alpha == .Premultiplied, x, y))
+            }
+            let error = zero
+            let a = (p >> 24).to_i32()
+            if a == 0 {
+                out.push(0)
+            } else {
+                let r = ((p >> 16) & 255).to_i32()
+                let g = ((p >> 8) & 255).to_i32()
+                let b = (p & 255).to_i32()
+                if dither {
+                    let delta = std.simd.i32x4.to_array(errors[x + 1] + left * std.simd.i32x4.splat(7))
+                    let step = gif_abs(r - ((last >> 16) & 255).to_i32())
+                        + gif_abs(g - ((last >> 8) & 255).to_i32()) + gif_abs(b - (last & 255).to_i32())
+                        + gif_abs(a - (last >> 24).to_i32())
+                    // Attenuate across edges and texture. Truncation cuts
+                    // sub-byte noise and the clamp bounds outlier streaks.
+                    let scale = if step < 12 { amount } else { amount / 3 }
+                    r = gif_clip(r + delta[0] * scale / 2048)
+                    g = gif_clip(g + delta[1] * scale / 2048)
+                    b = gif_clip(b + delta[2] * scale / 2048)
+                    if a != 255 { a = std.num.clamp(a + delta[3] * scale / 2048, 1i32, 254i32) }
+                }
+                let best = if direct_rgb { gif_nearest(mut search.opaque, r, g, b, true) }
+                    else { palette_nearest(mut search, r, g, b, a, true) }
+                out.push((best + offset).to_u8())
+                if dither {
+                    let q = search.points[best]
+                    error = std.simd.i32x4.clamp(std.simd.i32x4.from_array([
+                        r - ((q >> 16) & 255).to_i32(), g - ((q >> 8) & 255).to_i32(),
+                        b - (q & 255).to_i32(), a - (q >> 24).to_i32(),
+                    ]), -16, 16)
+                }
+            }
+            if dither {
+                last = p
+                errors[x] = errors[x] + error * std.simd.i32x4.splat(3)
+                errors[x + 1] = left + error * std.simd.i32x4.splat(5)
+                left = error
+            }
+        }
+    }
+}
+
+pub fn quantize_rgba_palette(img: heme.core.RasterImage, options: PaletteOptions) -> QuantizedImage fails { heme.core.HemeError } {
+    check_raster(img)?
+    if options.max_colors < 2 || options.max_colors > 256 || !(options.dither >= 0.0f32 && options.dither <= 1.0f32)
+        || options.quality > 100 || options.speed < 1 || options.speed > 10 {
+        fail .InvalidParameter { detail: "invalid palette size, dither, quality or speed" }
+    }
+    let limit = options.max_colors.to_u64()
+    let width = img.meta.width
+    let height = img.meta.height
+    let indices = Vec.with_capacity<u8>(width.to_u64() * height.to_u64())
+    let table = Vec.with_capacity<u32>(limit)
+    if !palette_exact(img, limit, mut table, mut indices) {
+        table.clear()
+        indices.clear()
+        let clear = false
+        let samples = palette_histogram(img, mut clear)
+        if clear { table.push(0) }
+        let weight = palette_rgb_weight(samples)
+        let colors = palette_centers(mut samples.view_of_mut(), limit - table.len(), options, weight)
+        // Specialize the hot loop for three-byte input outside the pixel loop.
+        if img.meta.format == .U8 && img.meta.layout == .Rgb {
+            palette_map(img, colors.view_of(), false, options.dither, weight, true, mut indices)
+        } else {
+            palette_map(img, colors.view_of(), clear, options.dither, weight, false, mut indices)
+        }
+        for p in colors { table.push(p) }
+    }
+    let palette_rgba = Vec.with_capacity<u8>(table.len() * 4)
+    let remap = [0u8; 256]
+    let reorder = false
+    let has_alpha = false
+    for translucent in [true, false] {
+        for i in 0..table.len() {
+            let p = table[i]
+            if (p < 0xff000000) != translucent { continue }
+            if translucent { has_alpha = true }
+            remap[i] = (palette_rgba.len() / 4).to_u8()
+            if remap[i] != i.to_u8() { reorder = true }
+            palette_rgba.push_u24_be(p & 0xffffff)
+            palette_rgba.push((p >> 24).to_u8())
+        }
+    }
+    if reorder {
+        for idx in mut indices { idx = remap[idx.to_u64()] }
+    }
+    QuantizedImage { width, height, palette_rgba, color_count: table.len().to_u16(), has_alpha, indices }
+}
