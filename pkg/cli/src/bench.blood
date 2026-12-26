@@ -1,0 +1,66 @@
+namespace heme.cli
+
+@derive(std.Json)
+priv struct Metrics {
+    size: u32, iters: u64, format: str, latency_ms: f64, throughput_mps: f64, peak_rss_bytes: Option<u64>,
+}
+
+priv fn pattern(size: u32) -> heme.core.RasterImage fails { heme.core.HemeError } {
+    let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(size, size)?)?
+    let side = size.to_u64()
+    for y in 0..side {
+        for x in 0..side {
+            let i = 3 * (y * side + x)
+            image.tile.u8_data[i] = (x * 37 + y * 11).to_u8()
+            image.tile.u8_data[i + 1] = ((x ^ y) * 17).to_u8()
+            image.tile.u8_data[i + 2] = (x * y).to_u8()
+        }
+    }
+    image
+}
+
+priv fn bench_command(args: Vec<str>) -> str needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let size = 1024u32
+    let iters = 5u64
+    let format = heme.codecs.CodecFormat.Jpeg
+    let json = false
+    let i = 1u64
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        match flag {
+            "--size" => size = number(argument(args, mut i)?, 2, 8192)?.to_u32(),
+            "--iters" => iters = number(argument(args, mut i)?, 1, 1000000)?,
+            "--format" => format = format_name(argument(args, mut i)?)?,
+            "--json" => json = true,
+            _ => fail .InvalidParameter { detail: "invalid bench option '$flag'" },
+        }
+    }
+    if format != .Jpeg && format != .Png && format != .Tiff {
+        fail .InvalidParameter { detail: "bench supports jpg, tiff or png" }
+    }
+    let src = pattern(size)?
+    let crop = size * 9 / 10
+    let offset = (size - crop) / 2
+    let out = std.num.max(1u32, crop * 9 / 10)
+    let job = Job {
+        steps: parse_ops("crop:$offset,$offset,$crop,$crop,resize:${out}x$out,sharpen:1:0.8")?,
+        format: .Some(format),
+    }
+    let start = std.perf.now_ns()
+    for iteration in 0..iters {
+        let encoded = heme.codecs.encode_image(src, format, heme.codecs.ImageMetadata.empty(), job.encode)?
+        let _ = transform(encoded, job)?
+    }
+    let elapsed = std.num.max(1u64, std.perf.now_ns() - start)
+    let ms = elapsed.to_f64() / (iters.to_f64() * 1000000.0f64)
+    let rate = size.to_f64() * size.to_f64() / (ms * 1000.0f64)
+    let rss = std.perf.peak_rss_bytes()
+    if json {
+        return std.json.encode(Metrics {
+            size, iters, format: format.extension(), latency_ms: ms, throughput_mps: rate, peak_rss_bytes: rss,
+        })
+    }
+    let peak = match rss { .Some(n) => "$n bytes", .None => "unavailable" }
+    "${format.extension()} ${size}x$size ($iters iterations)  $ms ms  $rate MP/s  peak RSS $peak"
+}

@@ -1,0 +1,140 @@
+namespace heme.cli
+
+priv fn sample_jpeg() -> Vec<u8> fails { heme.core.HemeError } {
+    heme.codecs.encode_jpeg(pattern(96)?, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
+}
+
+test "CLI pipeline grammar, fixed arity comma arguments and JPEG DCT planning" {
+    let jpeg = sample_jpeg()?
+    let list = parse_ops("crop:1,2,40,36,extend:3,4,5,6:mirror,modulate:1,0.9,-4,levels:0,1,rotate:90,flip,flop")?
+    assert list.len() == 7
+    assert shrink_plan(jpeg, parse_ops("orient,resize:12x12,sharpen:1.0:0.8")?).0 == 8
+    assert shrink_plan(jpeg, parse_ops("rs:25x20:fit:lanczos2")?).0 == 4
+    assert shrink_plan(jpeg, parse_ops("rs:fill:25:20")?).0 == 2
+    assert shrink_plan(jpeg, parse_ops("resize:49x20:force")?).0 == 1
+    assert shrink_plan(jpeg, parse_ops("crop:0,0,20,20,rs:10x10")?).0 == 1
+    assert shrink_plan(jpeg, parse_ops("resize:80x80,resize:10x10")?).0 == 1
+    for bad in ["", "crop:1,2,3", "levels:1", "flip:1", "resize:0x0", "rs:3x4:wrong", "blur:nan"] {
+        let result = try parse_ops(bad)
+        assert result is .Err
+    }
+}
+
+priv fn file_meta(path: str) -> heme.core.ImageMeta needs { std.sys.Fs } fails { std.sys.IoError, heme.core.HemeError } {
+    heme.codecs.decode_image(std.sys.Fs.read(path)?, heme.codecs.DecodeOptions {})?.image.meta
+}
+
+test "CLI file commands, batch processing and benchmark" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture,
+    } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let dir = temp.join("images")?
+        std.sys.Fs.create_dir(dir)?
+        let src = "$dir/sample.jpg"
+        let png = "$dir/sample2.png"
+        let out = temp.join("out.qoi")?
+        let batch = temp.join("batch")?
+        std.sys.Fs.write(src, sample_jpeg()?)?
+        assert execute(["info", src.clone(), "--json"]) == 0
+        let report = std.json.decode<Info>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert report.format == "jpg" && report.width == 96 && report.channels == 3
+        assert execute(["convert", src.clone(), png.clone(), "--strip"]) == 0
+        assert file_meta(png)?.height == 96
+        assert execute(["resize", src.clone(), out.clone(), "--width", "24", "--kernel", "mitchell"]) == 0
+        assert file_meta(out)?.width == 24 && file_meta(out)?.height == 24
+        assert execute(["resize", src.clone(), out.clone(), "--width", "27", "--height", "16", "--fit", "cover"]) == 0
+        assert file_meta(out)?.width == 27 && file_meta(out)?.height == 16
+        let ops = "orient,crop:0,0,80,60,rotate:90,resize:30x40,sharpen:1:0.8,gamma:1"
+        assert execute(["pipeline", src.clone(), out.clone(), "--ops", ops, "--strips", "7"]) == 0
+        assert file_meta(out)?.width == 30 && file_meta(out)?.height == 40
+        assert execute(["pipeline", "--batch", dir.clone(), batch.clone(), "--ops", "rs:16x16", "--format", "bmp"]) == 0
+        assert file_meta("$batch/sample.bmp")?.width == 16
+        assert file_meta("$batch/sample2.bmp")?.height == 16
+        std.sys.Fs.write("$dir/sample.png", std.sys.Fs.read(png)?)?
+        assert execute(["pipeline", "--batch", dir, batch.clone(), "--ops", "flip", "--format", "qoi"]) != 0
+        assert !std.sys.Fs.exists("$batch/sample.qoi")?
+        assert execute(["convert", src, out, "--quality", "101"]) != 0
+        assert execute(["bench", "--iters", "0"]) != 0
+        std.sys.Stdio.Capture.clear_stdout()
+        assert execute(["bench", "--size", "32", "--iters", "1", "--format", "png", "--json"]) == 0
+        let metrics = std.json.decode<Metrics>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert metrics.latency_ms > 0.0f64 && metrics.throughput_mps > 0.0f64
+    }
+}
+
+test "CLI HTTP health, image representations, caching and path confinement" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let root = temp.join("public")?
+        std.sys.Fs.create_dir(root)?
+        std.sys.Fs.write("$root/sample.jpg", sample_jpeg()?)?
+        std.sys.Fs.write("$root/bad.jpg", b"invalid")?
+        std.sys.Fs.symlink(temp.path(), "$root/outside")?
+        let config = Server { root, pixels: 10000, age: 600 }
+        provide { Images(move config) } {
+            let health = http.call(.Get, "/health")
+            assert health.status == 200 && health.content_type == "application/json"
+            let path = "/rs:fit:32:24/blur:1.0/q:85/f:png/plain/sample.jpg"
+            let r = http.call(.Get, path)
+            assert r.status == 200 && r.content_type == "image/png"
+            assert r.header("X-Heme-Dims") == .Some("24x24")
+            assert r.header("X-Heme-Elapsed-Us") is .Some
+            assert r.header("Cache-Control") == .Some("public, max-age=600")
+            if r.body is .Bytes(bytes) {
+                assert heme.codecs.decode_png(bytes, heme.codecs.DecodeOptions {})?.image.meta.width == 24
+            } else { assert false }
+            if r.header("ETag") is .Some(tag) {
+                let cached = http.call(.Get, path, "If-None-Match: $tag")
+                assert cached.status == 304 && cached.body is .Empty
+            } else { assert false }
+            let auto = "/img/sample.jpg?w=16&h=12&q=85&f=auto"
+            let webp = http.call(.Get, auto, "Accept: image/webp")
+            assert webp.content_type == "image/webp" && webp.header("X-Heme-Dims") == .Some("12x12")
+            assert http.call(.Get, auto, "Accept: image/webp;q=0").content_type == "image/jpeg"
+            for url in ["/plain/../etc/passwd", "/img/%2e%2e/etc/passwd", "/img//etc/passwd",
+                "/img/%5Cetc", "/img/a%00.jpg", "/img/outside/secret.jpg"] {
+                let status = http.call(.Get, url).status
+                assert status == 400 || status == 403
+            }
+            assert http.call(.Get, "/img/missing.jpg").status == 404
+            assert http.call(.Get, "/img/bad.jpg").status == 415
+            assert http.call(.Get, "/img/sample.jpg?w=200").status == 413
+            assert http.call(.Get, "/img/sample.jpg?q=0").status == 400
+        }
+    }
+}
+
+test "CLI odd JPEG dimensions survive orientation and DCT rounding" {
+    provide { std.tasks.PoolTasks } {
+        let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(101, 61)?)?
+        let metadata = heme.codecs.ImageMetadata.empty()
+        metadata.orientation = .Rotate90
+        let jpeg = heme.codecs.encode_jpeg(image, metadata, heme.codecs.EncodeOptions { progressive: true })?
+        let job = Job { steps: parse_ops("orient,resize:10x20:fit:mitchell")? }
+        assert shrink_plan(jpeg, job.steps).0 == 4
+        let product = transform(jpeg, job)?
+        // 61x101 fits at 10x17. Recomputing from a 16x26 IDCT would give 10x16.
+        assert product.width == 10 && product.height == 17
+        let decoded = heme.codecs.decode_jpeg(product.bytes, heme.codecs.DecodeOptions {})?
+        assert decoded.metadata.orientation == .Normal
+    }
+}
+
+test "CLI composite transforms and all resize kernels produce decodable images" {
+    provide { std.tasks.PoolTasks } {
+        let src = sample_jpeg()?
+        for name in ["lanczos3", "lanczos2", "mitchell", "bicubic", "bilinear", "nearest", "box"] {
+            let job = Job { steps: parse_ops("resize:17x13:force:$name")?, format: .Some(.Png) }
+            let product = transform(src, job)?
+            let decoded = heme.codecs.decode_png(product.bytes, heme.codecs.DecodeOptions {})?
+            assert decoded.image.meta.width == 17 && decoded.image.meta.height == 13
+        }
+        let ops = "rs:20x20,flip,flop,rotate:12,extend:1,2,3,4:wrap,blur:1,modulate:1,0.9,30,grayscale,negate,normalize,levels:0,1,threshold:0.5,trim:0.1"
+        let result = transform(src, Job { steps: parse_ops(ops)?, format: .Some(.Png), strips: 5 })?
+        assert heme.codecs.decode_png(result.bytes, heme.codecs.DecodeOptions {})?.image.meta.channels() == 1
+    }
+}
