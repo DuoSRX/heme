@@ -159,6 +159,41 @@ pub enum OpKind {
     Trim { input: NodeId, computed_rect: TileRect },
 }
 
+/// Direct upstream nodes: `(primary, secondary)`, where only two-input ops have a secondary.
+pub fn OpKind.inputs(op: OpKind) -> (Option<NodeId>, Option<NodeId>) {
+    match op {
+        .Source { .. } => (.None, .None),
+        .CastFormat { input, .. }
+        | .ConvertColor { input, .. }
+        | .Premultiply { input }
+        | .Unpremultiply { input }
+        | .Crop { input, .. }
+        | .Extend { input, .. }
+        | .Flip { input }
+        | .Flop { input }
+        | .Rotate90 { input, .. }
+        | .AutoOrient { input }
+        | .BoxShrink { input, .. }
+        | .ResizeH { input, .. }
+        | .ResizeV { input, .. }
+        | .Affine { input, .. }
+        | .ConvH { input, .. }
+        | .ConvV { input, .. }
+        | .GainOffset { input, .. }
+        | .Gamma { input, .. }
+        | .Modulate { input, .. }
+        | .Grayscale { input }
+        | .Threshold { input, .. }
+        | .Negate { input, .. }
+        | .Normalize { input, .. }
+        | .ApplyLut1D { input, .. }
+        | .ColorMatrix3x3 { input, .. }
+        | .Trim { input, .. } => (.Some(input), .None),
+        .UnsharpMask { input, blurred, .. } => (.Some(input), .Some(blurred)),
+        .Blend { base, overlay, .. } => (.Some(base), .Some(overlay)),
+    }
+}
+
 /// A single lazy node in the arena-indexed DAG.
 @derive(Show)
 pub struct ImageNode {
@@ -252,8 +287,13 @@ pub fn Pipeline.get_affine(p: Pipeline, id: AffineId) -> AffineParams fails { He
     p.affines[idx]
 }
 
+// Every node enters here, so rejecting forward and self references keeps the arena acyclic and
+// guarantees that the recursive tile pull terminates.
 priv fn push_node(mut p: Pipeline, meta: ImageMeta, op: OpKind) -> NodeId fails { HemeError } {
     meta.validate()?
+    let inputs = op.inputs()
+    if inputs.0 is .Some(id) { let _ = p.get_node(id)? }
+    if inputs.1 is .Some(id) { let _ = p.get_node(id)? }
     let id = NodeId { id: p.nodes.len().to_u32() }
     p.nodes.push(ImageNode { id, meta, op })
     id
@@ -365,6 +405,8 @@ pub fn Pipeline.add_rotate90(mut p: Pipeline, input: NodeId, angle: RotateAngle)
     }
 }
 
+/// Average `factor_x` by `factor_y` cells. Trailing pixels that do not fill a cell are cropped,
+/// like `vips_shrink`; an axis shorter than its factor collapses to one full average.
 pub fn Pipeline.add_box_shrink(mut p: Pipeline, input: NodeId, factor_x: u32, factor_y: u32) -> NodeId fails { HemeError } {
     if factor_x == 0u32 || factor_y == 0u32 {
         fail .InvalidParameter { detail: "box shrink factors must be >= 1" }
@@ -377,6 +419,16 @@ pub fn Pipeline.add_box_shrink(mut p: Pipeline, input: NodeId, factor_x: u32, fa
     let out_h = std.num.max(in_meta.height / factor_y, 1u32)
     let out_meta = in_meta.with_size(out_w, out_h)?
     push_node(mut p, out_meta, .BoxShrink { input, factor_x, factor_y })?
+}
+
+// Largest exact divisor of `size` that leaves at least a 2x residual downscale to `target`.
+// A non-divisor would crop the trailing `size % factor` source pixels and skew the image scale.
+priv fn box_prefactor(size: u32, target: u32) -> u32 {
+    let factor = std.num.max(size / (target * 2u32), 1u32)
+    while size % factor != 0u32 {
+        factor -= 1u32
+    }
+    factor
 }
 
 /// Add a separable resize subgraph (optional integer BoxShrink pre-stage + ResizeH + ResizeV).
@@ -395,11 +447,7 @@ pub fn Pipeline.add_resize(
     // For high-ratio downscales (>2x) with non-Nearest kernels, insert integer BoxShrink pre-stage
     // just like libvips vips_resize to avoid massive convolution tap counts.
     if !(kernel is .Nearest) {
-        let fx: u32 = if cur_meta.width >= out_w * 2u32 { cur_meta.width / (out_w * 2u32) } else { 1u32 }
-        let fy: u32 = if cur_meta.height >= out_h * 2u32 { cur_meta.height / (out_h * 2u32) } else { 1u32 }
-        if fx > 1u32 || fy > 1u32 {
-            cur = p.add_box_shrink(cur, fx, fy)?
-        }
+        cur = p.add_box_shrink(cur, box_prefactor(cur_meta.width, out_w), box_prefactor(cur_meta.height, out_h))?
     }
     let m1 = p.meta_of(cur)?
     if m1.width != out_w {
@@ -440,29 +488,27 @@ pub fn Pipeline.add_conv_v(
     push_node(mut p, in_meta, .ConvV { input, kernel, radius, border, bg })?
 }
 
+/// Largest supported Gaussian sigma, matching the documented `sharp` limit.
+pub const MAX_GAUSSIAN_SIGMA: f32 = 1000.0f32
+
 /// Build a normalized 1D Gaussian kernel (`radius = ceil(3 * sigma)`, minimum 1).
+/// Evaluated in f64 so that a tiny sigma degenerates to the identity instead of `0 / 0`.
 pub fn build_gaussian_kernel_1d(sigma: f32) -> Vec<f32> fails { HemeError } {
     if !std.f32.is_finite(sigma) || sigma <= 0.0f32 {
         fail .InvalidParameter { detail: "gaussian sigma must be finite and > 0" }
     }
-    let rad_f = std.f32.floor(sigma * 3.0f32 + 0.9999f32)
-    let radius = std.num.clamp(rad_f.to_u32(), 1u32, 256u32)
-    let len = (radius.to_u64() * 2u64) + 1u64
-    let weights = Vec.filled<f32>(len, 0.0f32)
-    let denom = 2.0f32 * sigma * sigma
-    let sum: f32 = 0.0f32
-    for i in 0..len {
-        let d = i.to_i64() - radius.to_i64()
-        let df = d.to_f32()
-        let w = std.f32.exp(-(df * df) / denom)
-        weights[i] = w
-        sum = sum + w
+    if sigma > MAX_GAUSSIAN_SIGMA {
+        fail .LimitExceeded { detail: "gaussian sigma exceeds MAX_GAUSSIAN_SIGMA" }
     }
-    let inv = 1.0f32 / sum
-    for i in 0..len {
-        weights[i] = weights[i] * inv
+    let s = sigma.to_f64()
+    let radius = std.num.max(std.f64.ceil(s * 3.0f64).to_i64(), 1i64)
+    let denom = 2.0f64 * s * s
+    let weights = [std.f64.exp(-(d * d).to_f64() / denom) for d in -radius..=radius]
+    let sum: f64 = 0.0f64
+    for w in weights {
+        sum += w
     }
-    weights
+    [(w / sum).to_f32() for w in weights]
 }
 
 /// Add a separable Gaussian blur (`ConvH` followed by `ConvV`).
@@ -505,6 +551,9 @@ pub fn Pipeline.add_gain_offset(
     push_node(mut p, in_meta, .GainOffset { input, gain, offset })?
 }
 
+/// Composite `overlay` at `(dx, dy)` onto `base`. Canvas pixels the overlay does not cover see a
+/// transparent source, so `Clear`, `Source`, `In`, `Out`, `DestIn`, and `DestAtop` clear them
+/// (matching `sharp` and libvips) while every other mode leaves them untouched.
 pub fn Pipeline.add_blend(
     mut p: Pipeline,
     base: NodeId,
@@ -595,51 +644,12 @@ pub fn Pipeline.input_demands(p: Pipeline, node_id: NodeId, out_rect: TileRect) 
             out
         },
         .Extend { input, pad, border, .. } => {
-            let in_bounds = p.meta_of(input)?.bounds()
-            match border {
-                .Wrap | .Mirror => {
-                    // For general wrap/mirror padding where pad can exceed tile size, pull the
-                    // full row/col span needed, or conservatively the full input when out_rect
-                    // crosses out-of-bounds edges.
-                    let shifted = TileRect {
-                        x: out_rect.x - pad.left.to_i64(),
-                        y: out_rect.y - pad.top.to_i64(),
-                        w: out_rect.w,
-                        h: out_rect.h,
-                    }
-                    if in_bounds.contains_rect(shifted) {
-                        out.push(DemandRect { node: input, rect: shifted })
-                    } else {
-                        out.push(DemandRect { node: input, rect: in_bounds })
-                    }
-                },
-                .ClampEdge | .Constant => {
-                    let shifted = TileRect {
-                        x: out_rect.x - pad.left.to_i64(),
-                        y: out_rect.y - pad.top.to_i64(),
-                        w: out_rect.w,
-                        h: out_rect.h,
-                    }
-                    let clamped = shifted.intersect(in_bounds)
-                    if !clamped.is_empty() {
-                        out.push(DemandRect { node: input, rect: clamped })
-                    } else if border is .ClampEdge {
-                        // Need the nearest edge pixel(s) of input
-                        let cx = std.num.clamp(shifted.x, in_bounds.x, in_bounds.right() - 1i64)
-                        let cy = std.num.clamp(shifted.y, in_bounds.y, in_bounds.bottom() - 1i64)
-                        let cx1 = std.num.clamp(shifted.right() - 1i64, in_bounds.x, in_bounds.right() - 1i64)
-                        let cy1 = std.num.clamp(shifted.bottom() - 1i64, in_bounds.y, in_bounds.bottom() - 1i64)
-                        out.push(DemandRect {
-                            node: input,
-                            rect: TileRect {
-                                x: cx,
-                                y: cy,
-                                w: (cx1 - cx + 1i64).to_u32(),
-                                h: (cy1 - cy + 1i64).to_u32(),
-                            },
-                        })
-                    }
-                },
+            let in_meta = p.meta_of(input)?
+            let xs = border.map_span(out_rect.x - pad.left.to_i64(), out_rect.w.to_u64(), in_meta.width)
+            let ys = border.map_span(out_rect.y - pad.top.to_i64(), out_rect.h.to_u64(), in_meta.height)
+            // Only a constant border can need no input at all.
+            if xs.1 > 0u32 && ys.1 > 0u32 {
+                out.push(DemandRect { node: input, rect: TileRect { x: xs.0, y: ys.0, w: xs.1, h: ys.1 } })
             }
             out
         },
@@ -749,82 +759,27 @@ pub fn Pipeline.input_demands(p: Pipeline, node_id: NodeId, out_rect: TileRect) 
             out
         },
         .ConvH { input, radius, border, .. } => {
-            let in_bounds = p.meta_of(input)?.bounds()
-            let req = match border {
-                .Wrap => {
-                    if out_rect.x - radius.to_i64() < in_bounds.x || out_rect.right() + radius.to_i64() > in_bounds.right() {
-                        TileRect { x: in_bounds.x, y: out_rect.y, w: in_bounds.w, h: out_rect.h }
-                    } else {
-                        out_rect.expand_clamped(Halo.separable(radius, 0u32), in_bounds)
-                    }
-                },
-                .Mirror => {
-                    // Mirroring near an edge reflects inward up to `radius` pixels; clamp-expand
-                    // covers all reflected coordinates unless `radius >= in_bounds.w`, in which case pull full row.
-                    if radius >= in_bounds.w {
-                        TileRect { x: in_bounds.x, y: out_rect.y, w: in_bounds.w, h: out_rect.h }
-                    } else {
-                        // Also include mirror reflection on left/right edges when out_rect touches border
-                        let raw_x0 = out_rect.x - radius.to_i64()
-                        let raw_x1 = out_rect.right() + radius.to_i64()
-                        let need_x0 = std.num.max(raw_x0, in_bounds.x)
-                        let need_x1 = std.num.min(raw_x1, in_bounds.right())
-                        let left_reflect_max = if raw_x0 < in_bounds.x {
-                            std.num.min(in_bounds.x + (in_bounds.x - raw_x0) + 1i64, in_bounds.right())
-                        } else {
-                            need_x1
-                        }
-                        let right_reflect_min = if raw_x1 > in_bounds.right() {
-                            std.num.max(in_bounds.right() - (raw_x1 - in_bounds.right()) - 1i64, in_bounds.x)
-                        } else {
-                            need_x0
-                        }
-                        let fx0 = std.num.min(need_x0, right_reflect_min)
-                        let fx1 = std.num.max(need_x1, left_reflect_max)
-                        TileRect { x: fx0, y: out_rect.y, w: (fx1 - fx0).to_u32(), h: out_rect.h }
-                    }
-                },
-                .ClampEdge | .Constant => out_rect.expand_clamped(Halo.separable(radius, 0u32), in_bounds),
-            }
-            out.push(DemandRect { node: input, rect: req })
+            let span = border.map_span(
+                out_rect.x - radius.to_i64(),
+                out_rect.w.to_u64() + 2u64 * radius.to_u64(),
+                p.meta_of(input)?.width,
+            )
+            out.push(DemandRect {
+                node: input,
+                rect: TileRect { x: span.0, y: out_rect.y, w: span.1, h: out_rect.h },
+            })
             out
         },
         .ConvV { input, radius, border, .. } => {
-            let in_bounds = p.meta_of(input)?.bounds()
-            let req = match border {
-                .Wrap => {
-                    if out_rect.y - radius.to_i64() < in_bounds.y || out_rect.bottom() + radius.to_i64() > in_bounds.bottom() {
-                        TileRect { x: out_rect.x, y: in_bounds.y, w: out_rect.w, h: in_bounds.h }
-                    } else {
-                        out_rect.expand_clamped(Halo.separable(0u32, radius), in_bounds)
-                    }
-                },
-                .Mirror => {
-                    if radius >= in_bounds.h {
-                        TileRect { x: out_rect.x, y: in_bounds.y, w: out_rect.w, h: in_bounds.h }
-                    } else {
-                        let raw_y0 = out_rect.y - radius.to_i64()
-                        let raw_y1 = out_rect.bottom() + radius.to_i64()
-                        let need_y0 = std.num.max(raw_y0, in_bounds.y)
-                        let need_y1 = std.num.min(raw_y1, in_bounds.bottom())
-                        let top_reflect_max = if raw_y0 < in_bounds.y {
-                            std.num.min(in_bounds.y + (in_bounds.y - raw_y0) + 1i64, in_bounds.bottom())
-                        } else {
-                            need_y1
-                        }
-                        let bot_reflect_min = if raw_y1 > in_bounds.bottom() {
-                            std.num.max(in_bounds.bottom() - (raw_y1 - in_bounds.bottom()) - 1i64, in_bounds.y)
-                        } else {
-                            need_y0
-                        }
-                        let fy0 = std.num.min(need_y0, bot_reflect_min)
-                        let fy1 = std.num.max(need_y1, top_reflect_max)
-                        TileRect { x: out_rect.x, y: fy0, w: out_rect.w, h: (fy1 - fy0).to_u32() }
-                    }
-                },
-                .ClampEdge | .Constant => out_rect.expand_clamped(Halo.separable(0u32, radius), in_bounds),
-            }
-            out.push(DemandRect { node: input, rect: req })
+            let span = border.map_span(
+                out_rect.y - radius.to_i64(),
+                out_rect.h.to_u64() + 2u64 * radius.to_u64(),
+                p.meta_of(input)?.height,
+            )
+            out.push(DemandRect {
+                node: input,
+                rect: TileRect { x: out_rect.x, y: span.0, w: out_rect.w, h: span.1 },
+            })
             out
         },
         .Affine { input, params } => {
@@ -872,8 +827,8 @@ pub fn Pipeline.input_demands(p: Pipeline, node_id: NodeId, out_rect: TileRect) 
             out.push(DemandRect { node: base, rect: out_rect })
             let ov_bounds = p.meta_of(overlay)?.bounds()
             let ov_req = TileRect {
-                x: out_rect.x - dx,
-                y: out_rect.y - dy,
+                x: std.i64.saturating_sub(out_rect.x, dx),
+                y: std.i64.saturating_sub(out_rect.y, dy),
                 w: out_rect.w,
                 h: out_rect.h,
             }.intersect(ov_bounds)
@@ -885,22 +840,65 @@ pub fn Pipeline.input_demands(p: Pipeline, node_id: NodeId, out_rect: TileRect) 
     }
 }
 
-/// Inspect the pipeline downstream of a source node to recommend a JPEG DCT shrink-on-load
-/// factor (`1`, `2`, `4`, or `8`) when the pipeline immediately downscales the source.
+/// Recommend a JPEG DCT shrink-on-load factor (`1`, `2`, `4`, or `8`) for `source_node`.
+///
+/// The factor exceeds 1 only when every path from the source to `root` downscales it before
+/// anything reads it at full resolution: format, color, and alpha conversions and exact flips
+/// and rotations are transparent, while a crop, blur, or blend of undownscaled pixels is not.
 pub fn Pipeline.shrink_hint_for(p: Pipeline, root: NodeId, source_node: NodeId) -> u32 {
-    let src_idx = source_node.id.to_u64()
-    let root_idx = root.id.to_u64()
-    if src_idx >= p.nodes.len() || root_idx >= p.nodes.len() {
+    let first = source_node.id.to_u64()
+    let end = root.id.to_u64()
+    if first >= p.nodes.len() || end >= p.nodes.len() || first >= end {
         return 1u32
     }
-    let src_meta = p.nodes[src_idx].meta
-    let root_meta = p.nodes[root_idx].meta
-    if root_meta.width == 0u32 || root_meta.height == 0u32 {
+    // Nodes that contribute to `root`, relative to the source. Inputs always precede consumers.
+    let live = Vec.filled<bool>(end - first + 1u64, false)
+    live[end - first] = true
+    for back in 0..end - first {
+        let at = end - back
+        if live[at - first] {
+            let inputs = p.nodes[at].op.inputs()
+            if inputs.0 is .Some(id) && id.id.to_u64() >= first { live[id.id.to_u64() - first] = true }
+            if inputs.1 is .Some(id) && id.id.to_u64() >= first { live[id.id.to_u64() - first] = true }
+        }
+    }
+    if !live[0u64] {
         return 1u32
     }
-    let rx = src_meta.width / root_meta.width
-    let ry = src_meta.height / root_meta.height
-    let ratio = std.num.min(rx, ry)
+    // For every node on an uninterrupted downscale chain, the full-resolution size it started from.
+    let chain = Vec.filled<Option<(u32, u32)>>(end - first + 1u64, .None)
+    let full = p.nodes[first].meta
+    chain[0u64] = .Some((full.width, full.height))
+    let ratio = 8u32
+    for at in (first + 1u64)..=end {
+        if !live[at - first] {
+            continue
+        }
+        let node = p.nodes[at]
+        let inputs = node.op.inputs()
+        for input in [inputs.0, inputs.1] {
+            let .Some(id) = input else { continue }
+            let from = id.id.to_u64()
+            if from < first {
+                continue
+            }
+            let .Some(base) = chain[from - first] else { continue }
+            let meta = p.nodes[from].meta
+            let untouched = meta.width == base.0 && meta.height == base.1
+            match node.op {
+                .ResizeH { .. } | .ResizeV { .. } | .BoxShrink { .. } => chain[at - first] = .Some(base),
+                .CastFormat { .. } | .ConvertColor { .. } | .Premultiply { .. } | .Unpremultiply { .. }
+                | .Flip { .. } | .Flop { .. } | .Rotate90 { .. } | .AutoOrient { .. } if untouched => {
+                    chain[at - first] = .Some((node.meta.width, node.meta.height))
+                },
+                _ => ratio = std.num.min(ratio, std.num.min(base.0 / meta.width, base.1 / meta.height)),
+            }
+        }
+    }
+    if chain[end - first] is .Some(base) {
+        let meta = p.nodes[end].meta
+        ratio = std.num.min(ratio, std.num.min(base.0 / meta.width, base.1 / meta.height))
+    }
     if ratio >= 8u32 {
         8u32
     } else if ratio >= 4u32 {

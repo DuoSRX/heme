@@ -133,7 +133,7 @@ test "trim and extrema span multiple independent strips" {
     assert add_trim(mut pipe, flat, 0.0f32)? == flat
 }
 
-test "all blend modes match reference premultiplied color and coverage on the overlap" {
+test "all blend modes match reference premultiplied color and coverage" {
     let modes: [heme.core.BlendMode; 20] = [
         .Clear, .Source, .Over, .In, .Out, .Atop, .Dest, .DestOver, .DestIn, .DestOut,
         .DestAtop, .Xor, .Add, .Saturate, .Multiply, .Screen, .Overlay, .Darken, .Lighten, .Difference,
@@ -157,8 +157,10 @@ test "all blend modes match reference premultiplied color and coverage on the ov
         let a = tile.sample_f32(0i64, 6i64, 3u8)
         near(a, coverage[i])
         near(tile.sample_f32(0i64, 6i64, 0u8) * a, red[i])
-        assert tile.sample_f32(13i64, 6i64, 0u8) == 0.2f32
-        assert tile.sample_f32(0i64, 5i64, 3u8) == 0.5f32
+        // Clear, Source, In, Out, DestIn, and DestAtop clear what the overlay does not cover.
+        let clears = affects_uncovered(modes[i])
+        assert tile.sample_f32(13i64, 6i64, 0u8) == if clears { 0.0f32 } else { 0.2f32 }
+        assert tile.sample_f32(0i64, 5i64, 3u8) == if clears { 0.0f32 } else { 0.5f32 }
     }
     let opaque = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
     let half = [0.0f32, 0.0f32, 0.0f32, 0.5f32]
