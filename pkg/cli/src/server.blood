@@ -167,6 +167,24 @@ priv fn read_source(root: str, rel: str) -> std.bytes.Bytes needs { std.sys.Fs }
     std.sys.Fs.read_regular_bounded_fd(fd, cap)?
 }
 
+priv fn compute_etag(data: [u8], prefix: str, query: str, target_fmt: Option<heme.codecs.CodecFormat>, quality: u8) -> str {
+    let fmt_tag: str = match target_fmt {
+        .Some(f) => f.extension(),
+        .None => "src",
+    }
+    let key = "$VERSION|$prefix|$query|$fmt_tag|$quality|${data.len()}"
+    let c1 = std.hash.crc32_from(std.hash.crc32(data), key)
+    let c2 = std.hash.crc32c_from(std.hash.crc32c(data), key)
+    let buf = std.bytes.Bytes.with_capacity(24u64)
+    buf.push_byte(34u8)
+    buf.push_u32_be(c1)
+    buf.push_u32_be(c2)
+    let hex = "\""
+    std.enc.push_hex(mut hex, buf.view_of()[1u64..9u64], 8u64)
+    hex.push("\"")
+    hex
+}
+
 priv fn respond(config: Server, req: http.Request) -> http.Response needs { std.sys.Fs, std.tasks.Tasks }
     fails { std.sys.IoError, heme.core.HemeError } {
     let start = std.perf.now_ns()
@@ -187,18 +205,24 @@ priv fn respond(config: Server, req: http.Request) -> http.Response needs { std.
     }
     url_options(mut job, prefix, query, req)?
     let data = read_source(config.root, rel)?
-    let product = transform(data.view_of(), job)?
-    let digest = std.crypto.sha256(product.bytes)
-    let tag = "\""
-    std.enc.push_hex(mut tag, digest, 32)
-    tag.push("\"")
-    let response = match http.check_conditions(req.wire(), req.rx.view_of(), .None, .Some(tag.clone())) {
-        .NotModified => http.Response.empty(304),
+    let tag = compute_etag(data.view_of(), prefix, query, job.format, job.encode.quality)
+    match http.check_conditions(req.wire(), req.rx.view_of(), .None, .Some(tag.clone())) {
+        .NotModified => {
+            let us = (std.perf.now_ns() - start) / 1000
+            return http.Response.empty(304)
+                .with_header("ETag", tag)
+                .with_header("Cache-Control", "public, max-age=${config.age}")
+                .with_header("Vary", "Accept")
+                .with_header("X-Heme-Elapsed-Us", "$us")
+        },
         .PreconditionFailed => return http.Response.status_json(412),
-        .Proceed => http.Response.bytes(200, move product.bytes).with_content_type(product.format.mime_type()),
+        .Proceed => {},
     }
+    let product = transform(data.view_of(), job)?
     let us = (std.perf.now_ns() - start) / 1000
-    response.with_header("ETag", tag)
+    http.Response.bytes(200, move product.bytes)
+        .with_content_type(product.format.mime_type())
+        .with_header("ETag", tag)
         .with_header("Cache-Control", "public, max-age=${config.age}")
         .with_header("Vary", "Accept")
         .with_header("X-Heme-Elapsed-Us", "$us")
