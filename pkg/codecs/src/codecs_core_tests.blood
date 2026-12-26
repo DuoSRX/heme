@@ -670,5 +670,299 @@ test "JPEG parallel rendering honors an Adobe RGB marker after the scan" {
         let expected = decode_jpeg(bytes, DecodeOptions {})?
         assert expected.image.tile.u8_data[1] == 128
         assert decode_jpeg_parallel(bytes, DecodeOptions {})? == expected
+        assert JpegStreamReader.open(move bytes, DecodeOptions {})? is .Err
+    }
+}
+
+priv fn jpeg_stream_pattern(width: u32, height: u32, layout: heme.core.ChannelLayout)
+    -> heme.core.RasterImage fails { heme.core.HemeError } {
+    let meta = heme.core.ImageMeta.new(width, height, .U8, if layout == .Gray { .GraySrgb } else { .Srgb }, layout)?
+    let image = heme.core.RasterImage.zeros(meta)?
+    for i in 0..meta.total_samples() {
+        image.tile.u8_data[i] = (i * 37 + i / 13 + i / meta.row_elems() * 31).to_u8()
+    }
+    image
+}
+
+priv fn check_jpeg_windows(bytes: Vec<u8>) needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    for shrink_factor in [1u32, 2, 4, 8] {
+        let options = DecodeOptions { shrink_factor }
+        let expected = decode_jpeg_parallel(bytes, options)?
+        let .Ok(reader) = JpegStreamReader.open(bytes.clone(), options)? else {
+            fail .InvalidParameter { detail: "unexpected JPEG reader fallback" }
+        }
+        let m = reader.meta()
+        assert m == expected.image.meta && reader.metadata() == expected.metadata
+        let reuse: Vec<u8> = []
+        let top = 0u32
+        while top < m.height {
+            let h = std.num.min(m.height - top, std.num.max(3u32, 70 / shrink_factor))
+            let rect = heme.core.TileRect { x: 0, y: top.to_i64(), w: m.width, h }
+            let tile = reader.read_window(rect, move reuse)?
+            let want = heme.core.TileBuffer.zeros(rect, .U8, m.channels())?
+            want.blit_from(expected.image.tile, rect)?
+            assert tile == want
+            reuse = move tile.u8_data
+            // A narrower horizontal request may share all rows with the
+            // previous window and must preserve the rest for later pulls.
+            if rect.w > 2 {
+                let sub = heme.core.TileRect { x: 1, y: rect.y, w: rect.w - 2, h: 1 }
+                let crop = reader.read_window(sub, move reuse)?
+                let narrow = heme.core.TileBuffer.zeros(sub, .U8, m.channels())?
+                narrow.blit_from(expected.image.tile, sub)?
+                assert crop == narrow
+                reuse = move crop.u8_data
+            }
+            if top + h == m.height { break }
+            top += std.num.max(1u32, 50 / shrink_factor)
+        }
+        JpegStreamReader.finish(move reader)?
+    }
+}
+
+test "JPEG streaming overlapping windows match all scales and sampling layouts" {
+    provide { std.tasks.PoolTasks } {
+        let md = ImageMetadata { exif: build_exif_orientation(.Rotate270), icc: [14, 9, 3] }
+        for size in [(101u32, 61u32), (257, 193), (513, 517)] {
+            for quality in [90u8, 97, 80] {
+                let image = jpeg_stream_pattern(size.0, size.1, if quality == 80 { .Gray } else { .Rgb })?
+                let options = EncodeOptions { quality }
+                check_jpeg_windows(encode_jpeg(image, md, options)?)?
+                if size.0 == 513 { check_jpeg_windows(encode_jpeg_parallel(image, md, options)?)? }
+            }
+            // Odd visible edges with padded 4:2:2 MCUs.
+            let data = audit_flat_jpeg(0x21, ((size.0 + 15) / 16).to_u16(), ((size.1 + 7) / 8).to_u16())
+            let sof = std.bytes.find(data, 0, data.len(), b"\xff\xc0")
+            data.put_u16_be(sof + 5, size.1.to_u16())
+            data.put_u16_be(sof + 7, size.0.to_u16())
+            check_jpeg_windows(data)?
+        }
+        // Exercise the parallel SIMD path inside one 70-line window.
+        check_jpeg_windows(encode_jpeg(jpeg_stream_pattern(2049, 193, .Rgb)?, md, EncodeOptions {})?)?
+        check_jpeg_windows(audit_flat_jpeg(0x13, 5, 19))?
+        let rgb = audit_flat_jpeg(0x11, 13, 25)
+        let adobe: Vec<u8> = [255, 216]
+        jpeg_segment(mut adobe, 0xee, b"Adobe\x00\x64\x00\x00\x00\x00\x00")
+        adobe.push_bytes(rgb.view_of()[2..])
+        check_jpeg_windows(adobe)?
+        let restart = audit_dc_jpeg(Vec.filled<i32>(43 * 31, 1), 7)
+        let sof = std.bytes.find(restart, 0, restart.len(), b"\xff\xc0")
+        restart.put_u16_be(sof + 5, 31 * 8)
+        restart.put_u16_be(sof + 7, 43 * 8)
+        check_jpeg_windows(restart)?
+    }
+}
+
+test "JPEG streaming skips distant rows, bounds scratch and rejects backward seeks" {
+    provide { std.tasks.PoolTasks } {
+        let image = jpeg_stream_pattern(257, 1025, .Rgb)?
+        for quality in [90u8, 97] {
+            let bytes = encode_jpeg(image, ImageMetadata.empty(), EncodeOptions { quality })?
+            let expected = decode_jpeg_parallel(bytes, DecodeOptions {})?
+            let .Ok(reader) = JpegStreamReader.open(move bytes, DecodeOptions {})? else {
+                fail heme.core.HemeError.InvalidSource { id: 0 }
+            }
+            for y in [0i64, 1, 2, 3, 18, 503, 845, 1018] {
+                let rect = heme.core.TileRect { x: 5, y, w: 131, h: 7 }
+                let tile = reader.read_window(rect)?
+                let want = heme.core.TileBuffer.zeros(rect, .U8, 3)?
+                want.blit_from(expected.image.tile, rect)?
+                assert tile == want
+                assert reader.decoded <= jpeg_ceil(rect.bottom().to_u64(), reader.mcu_h) + 1
+                assert reader.window.len() <= 80 * reader.meta().row_bytes()
+                for plane in reader.hdr.frame.planes {
+                    assert plane.pixels.len() <= 18 * plane.cols * plane.nx * plane.v * plane.ny
+                }
+            }
+            let back = try reader.read_window(heme.core.TileRect { x: 0, y: 1017, w: 1, h: 1 })
+            assert back is .Err(.InvalidParameter { .. })
+            let invalid = try reader.read_window(heme.core.TileRect { x: 257, y: 1024, w: 1, h: 1 })
+            assert invalid is .Err(.InvalidRect { .. })
+        }
+    }
+}
+
+priv fn jpeg_stream_decode_all(move data: Vec<u8>) needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let .Ok(reader) = JpegStreamReader.open(move data, DecodeOptions {})? else {
+        fail .UnsupportedFormat { detail: "unexpected JPEG reader fallback" }
+    }
+    let bounds = reader.meta().bounds()
+    let _ = reader.read_window(bounds)?
+}
+
+test "JPEG streaming returns fallback bytes and rejects malformed or truncated input" {
+    provide { std.tasks.PoolTasks } {
+        let wide = audit_dc_jpeg([0i32], 0)
+        let sof = std.bytes.find(wide, 0, wide.len(), b"\xff\xc0")
+        wide[sof + 1] = 0xc1
+        wide[sof + 4] = 12
+        let separate = synthetic_frame(0xc0, 8, 8, b"\x11\x11\x11")
+        synthetic_tables(mut separate)
+        for i in 1u8..=3u8 {
+            jpeg_segment(mut separate, 0xda, [1, i, 0, 0, 63, 0])
+            separate.push(0xb7)
+        }
+        separate.push_u16_be(0xffd9)
+        for bytes in [progressive_fixture(), adobe_fixture(0), wide, separate] {
+            let .Err(data) = JpegStreamReader.open(bytes.clone(), DecodeOptions {})? else {
+                fail heme.core.HemeError.InvalidSource { id: 0 }
+            }
+            assert data == bytes
+            let _ = decode_jpeg_parallel(data, DecodeOptions {})?
+        }
+        let bad = audit_flat_jpeg(0x22, 1, 1)
+        let sos = std.bytes.find(bad, 0, bad.len(), b"\xff\xda")
+        bad[sos + 5] = 4
+        assert (try JpegStreamReader.open(move bad, DecodeOptions {})) is .Err(.MalformedInput { .. })
+        let good = audit_dc_jpeg([1i32, 1, 1, 1, 1], 2)
+        jpeg_stream_decode_all(good.clone())?
+        for i in 0..good.len() {
+            assert (try jpeg_stream_decode_all(good.slice(0, i))).is_err()
+        }
+        let rst = std.bytes.find(good, 0, good.len(), b"\xff\xd0")
+        good[rst + 1] = 0xd3
+        assert (try jpeg_stream_decode_all(move good)) is .Err(.MalformedInput { .. })
+        let late = encode_jpeg(jpeg_stream_pattern(101, 193, .Rgb)?, ImageMetadata.empty(), EncodeOptions {})?
+        late.truncate(late.len() - 2)
+        let .Ok(crop) = JpegStreamReader.open(late.clone(), DecodeOptions {})? else {
+            fail heme.core.HemeError.InvalidSource { id: 0 }
+        }
+        let _ = crop.read_window(heme.core.TileRect { x: 1, y: 2, w: 10, h: 10 })?
+        assert (try JpegStreamReader.finish(move crop)) is .Err(.MalformedInput { .. })
+        let .Ok(reader) = JpegStreamReader.open(move late, DecodeOptions {})? else {
+            fail heme.core.HemeError.InvalidSource { id: 0 }
+        }
+        let _ = reader.read_window(heme.core.TileRect { x: 0, y: 0, w: 101, h: 1 })?
+        let last = heme.core.TileRect { x: 0, y: 192, w: 101, h: 1 }
+        assert (try reader.read_window(last)) is .Err(.MalformedInput { .. })
+        assert (try reader.read_window(last)).is_err()
+    }
+}
+
+priv fn jpeg_stream_encode_strips(image: heme.core.RasterImage, metadata: ImageMetadata, options: EncodeOptions, band_rows: u32)
+    -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, heme.core.HemeError } {
+    let fd = std.sys.Fs.open("strip.jpg", .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let writer = JpegStreamWriter.start(fd, image.meta, metadata, options, band_rows)?
+    let heights = [7u32, 33, 64, 160]
+    let y = 0u32
+    let i = 0u64
+    while y < image.meta.height {
+        let h = std.num.min(heights[i % heights.len()], image.meta.height - y)
+        let rect = heme.core.TileRect { x: 0, y: y.to_i64(), w: image.meta.width, h }
+        let tile = heme.core.TileBuffer.zeros(rect, .U8, image.meta.channels())?
+        if i % 2 == 1 {
+            tile.stride_elems += 5
+            tile.u8_data.resize_u8(h.to_u64() * tile.stride_elems, 73)
+        }
+        tile.blit_from(image.tile, rect)?
+        writer.write_strip(fd, tile)?
+        assert writer.pixels.len() < image.meta.row_bytes() * std.num.max(band_rows, 16u32).to_u64()
+        y += h
+        i += 1
+    }
+    JpegStreamWriter.finish(move writer, fd)?
+    std.sys.Fs.read("strip.jpg")?
+}
+
+test "JPEG streaming writer restarts across unaligned strips and matches the parallel encoder" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.tasks.PoolTasks } {
+        let md = ImageMetadata { exif: build_exif_orientation(.Rotate90), orientation: .Rotate90, icc: [11, 23, 91] }
+        for layout in [heme.core.ChannelLayout.Rgb, .Gray, .Rgba] {
+            let image = jpeg_stream_pattern(513, 299, layout)?
+            for quality in [90u8, 97] {
+                let options = EncodeOptions { quality, strip_metadata: quality == 97 }
+                let reference = encode_jpeg_parallel(image, md, options)?
+                let data = jpeg_stream_encode_strips(image, md, options, 131)?
+                let dri = std.bytes.find(data, 0, data.len(), b"\xff\xdd")
+                assert dri + 6 < data.len()
+                let mcu = if layout != .Gray && quality == 90 { 16u64 } else { 8u64 }
+                assert data.view_of().load_u16_be(dri + 4).to_u64() == jpeg_ceil(513, mcu)
+                let expected = decode_jpeg_parallel(reference, DecodeOptions {})?
+                assert decode_jpeg(data, DecodeOptions {})? == expected
+                assert decode_jpeg_parallel(data, DecodeOptions {})? == expected
+                assert jpeg_stream_encode_strips(image, md, options, 7)? == data
+            }
+        }
+        let tiny = jpeg_stream_pattern(1, 1, .Rgb)?
+        check_jpeg_windows(jpeg_stream_encode_strips(tiny, md, EncodeOptions {}, 160)?)?
+    }
+}
+
+priv fn rejected_jpeg_strip(mut writer: JpegStreamWriter, fd: std.os.Fd, tile: heme.core.TileBuffer)
+    -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, heme.core.HemeError } {
+    try {
+        writer.write_strip(fd, tile)?
+        false
+    } catch {
+        heme.core.HemeError.InvalidParameter { .. } => true,
+        _ => ?,
+    }
+}
+
+test "JPEG streaming writer validates descriptors and refuses incomplete images" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.tasks.PoolTasks } {
+        let fd = std.sys.Fs.open("bad.jpg", .Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let md = ImageMetadata.empty()
+        let opts = EncodeOptions {}
+        let meta = heme.core.ImageMeta.rgb_u8(17, 19)?
+        let zero: Option<JpegStreamWriter> = try JpegStreamWriter.start(fd, meta, md, opts, 0)
+        assert zero is .None
+        let wrong = meta
+        wrong.format = .U16
+        let format: Option<JpegStreamWriter> = try JpegStreamWriter.start(fd, wrong, md, opts, 16)
+        assert format is .None
+        wrong = meta
+        wrong.width = 65536
+        let size: Option<JpegStreamWriter> = try JpegStreamWriter.start(fd, wrong, md, opts, 16)
+        assert size is .None
+        let writer = JpegStreamWriter.start(fd, meta, md, opts, 16)?
+        let tile = heme.core.TileBuffer.zeros(heme.core.TileRect { x: 0, y: 1, w: 17, h: 3 }, .U8, 3)?
+        assert rejected_jpeg_strip(mut writer, fd, tile)?
+        tile.rect.y = 0
+        tile.stride_elems = std.u64.MAX
+        assert rejected_jpeg_strip(mut writer, fd, tile)?
+        tile.stride_elems = meta.row_elems()
+        writer.write_strip(fd, tile)?
+        assert rejected_jpeg_strip(mut writer, fd, tile)?
+        tile.rect.y = 3
+        tile.u8_data.clear()
+        assert rejected_jpeg_strip(mut writer, fd, tile)?
+        let incomplete = try {
+            JpegStreamWriter.finish(move writer, fd)?
+            false
+        } catch {
+            heme.core.HemeError.InvalidParameter { .. } => true,
+            _ => ?,
+        }
+        assert incomplete
+    }
+}
+
+test "JPEG streaming writer cannot finalize a partially written band" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.tasks.PoolTasks } {
+        let fd = std.sys.Fs.open("short.jpg", .Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let image = jpeg_stream_pattern(257, 32, .Rgb)?
+        let writer = JpegStreamWriter.start(fd, image.meta, ImageMetadata.empty(), EncodeOptions {}, 32)?
+        // The header was write #1. Fail midway through the first interval.
+        std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0, space: 0, short_write_at: 2 })
+        let failed = try {
+            writer.write_strip(fd, image.tile)?
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+            _ => ?,
+        }
+        assert failed
+        let closed = try {
+            JpegStreamWriter.finish(move writer, fd)?
+            true
+        } catch {
+            heme.core.HemeError.InvalidParameter { .. } => false,
+            _ => ?,
+        }
+        assert !closed
     }
 }
