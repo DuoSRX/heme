@@ -451,7 +451,17 @@ pub fn encode_webp(image: heme.core.RasterImage, metadata: ImageMetadata, option
     let lossless = options.lossless || options.quality >= 100
     let limit = if lossless { 16384u64 } else { 16383u64 }
     if w > limit || h > limit { fail .LimitExceeded { detail: "WebP dimensions" } }
-    let pixels = ext_pixels(image)?
+    // RGB8 needs neither alpha conversion nor a float round trip.
+    let pixels: Vec<u32> = []
+    if image.meta.layout == .Rgb && image.meta.format == .U8 {
+        check_raster(image)?
+        pixels.reserve(w * h)
+        let data = image.tile.u8_data.view_of()
+        for y in 0..h {
+            let start = y * image.tile.stride_elems
+            for x in 0..w { pixels.push(0xff000000 | data.load_u24_be(start + 3 * x)) }
+        }
+    } else { pixels = ext_pixels(image)? }
     let alpha = image.meta.layout.has_alpha() && (lossless || vp_has_alpha(pixels.view_of()))
     let icc = !options.strip_metadata && metadata.icc.len() != 0
     // The chunk holds a bare TIFF block, without the JPEG APP1 signature.
@@ -769,6 +779,8 @@ priv struct VpCoder {
     value: u64 = 0,
     pos: u64 = 0,
     bad: bool = false,
+    // Only the encoder's analysis partition counts token decisions.
+    counts: Vec<u32> = [],
 }
 
 priv fn vp_reader(d: [u8]) -> VpCoder {
@@ -789,28 +801,42 @@ priv fn VpCoder.bit(mut r: VpCoder, probability: u8, send: bool) -> bool {
         r.range -= split
         if r.writing { r.value += split } else { r.value -= split }
     } else { r.range = split }
-    while r.range < 128 {
-        r.range *= 2
-        if r.writing {
-            if r.value >= 256 {
-                let j = r.pos
+    if r.writing {
+        // Normalise in one shift. Keep the low eight interval bits and
+        // up to seven pending bits, flushing whole bytes with carry.
+        let shift = std.u64.leading_zeros(r.range) - 56
+        r.range <<= shift
+        r.value <<= shift
+        r.pos += shift
+        if r.pos >= 8 {
+            let byte = r.value >> r.pos
+            r.value &= (1u64 << r.pos) - 1
+            r.pos -= 8
+            if byte > 255 {
+                let j = r.bytes.len()
                 while j > 0 {
                     j -= 1
-                    let mask = 128u8 >> (j % 8).to_u8()
-                    r.bytes[j / 8] ^= mask
-                    if r.bytes[j / 8] & mask != 0 { break }
+                    r.bytes[j] += 1
+                    if r.bytes[j] != 0 { break }
                 }
             }
-            if r.pos % 8 == 0 { r.bytes.push(0) }
-            if r.value & 128 != 0 { r.bytes[r.pos / 8] |= 128u8 >> (r.pos % 8).to_u8() }
-            r.value = (r.value & 127) * 2
-        } else {
+            r.bytes.push(byte.to_u8())
+        }
+    } else {
+        while r.range < 128 {
+            r.range *= 2
             r.value *= 2
             if r.pos / 8 < r.bytes.len() { r.value |= (r.bytes[r.pos / 8].to_u64() >> (7 - r.pos % 8)) & 1 }
+            r.pos += 1
         }
-        r.pos += 1
     }
     one
+}
+
+priv fn vp_finish(mut r: VpCoder) {
+    // Termination shifts out the interval and leaves only zero padding.
+    let _ = r.uint(32, 0)
+    if r.pos != 0 { r.bytes.push(0) }
 }
 
 priv fn VpCoder.uint(mut r: VpCoder, n: u64, send: u64) -> u64 {
@@ -844,7 +870,24 @@ priv struct VpHeader {
     skip: bool = false,
 }
 
-priv fn vp_header(mut r: VpCoder, quant: u64) -> VpHeader fails { heme.core.HemeError } {
+// RFC 6386 section 13.4. Compare expected coding costs in bits, including
+// the relative cost of signaling an update instead of keeping the default.
+priv fn vp_probability(counts: [u32], i: u64) -> u8 {
+    let zeros = counts[2 * i].to_u64()
+    let ones = counts[2 * i + 1].to_u64()
+    let total = zeros + ones
+    let old = VP_PROBS[i].to_u64()
+    if total == 0 { return old.to_u8() }
+    let p = std.num.clamp((zeros * 256 + total / 2) / total, 1, 255)
+    if p == old { return old.to_u8() }
+    let gain = zeros.to_f64() * std.f64.log2(p.to_f64() / old.to_f64())
+        + ones.to_f64() * std.f64.log2((256 - p).to_f64() / (256 - old).to_f64())
+    let update = VP_UPDATES[i].to_f64()
+    let cost = 8.0 + std.f64.log2(update / (256.0 - update))
+    if gain > cost { p.to_u8() } else { old.to_u8() }
+}
+
+priv fn vp_header(mut r: VpCoder, quant: u64, counts: [u32]) -> VpHeader fails { heme.core.HemeError } {
     let header = VpHeader { probs: Vec.with_capacity<u8>(1056) }
     if r.bit(128, false) { fail .UnsupportedFormat { detail: "VP8 color space" } }
     let _ = r.bit(128, false)
@@ -863,7 +906,7 @@ priv fn vp_header(mut r: VpCoder, quant: u64) -> VpHeader fails { heme.core.Heme
         }
     }
     header.simple = r.bit(128, false)
-    let level = r.uint(6, 0).to_i32()
+    let level = r.uint(6, quant / 2).to_i32()
     header.sharpness = r.uint(3, 0).to_i32()
     if r.bit(128, false) && r.bit(128, false) {
         for i in 0..8u64 {
@@ -883,7 +926,8 @@ priv fn vp_header(mut r: VpCoder, quant: u64) -> VpHeader fails { heme.core.Heme
     for i in 0..5u64 { header.changes[i] = r.delta(4) }
     let _ = r.bit(128, false)
     for i in 0..1056u64 {
-        let p = if r.bit(VP_UPDATES[i], false) { r.uint(8, 0).to_u8() } else { VP_PROBS[i] }
+        let next = if r.writing { vp_probability(counts, i) } else { VP_PROBS[i] }
+        let p = if r.bit(VP_UPDATES[i], next != VP_PROBS[i]) { r.uint(8, next.to_u64()).to_u8() } else { VP_PROBS[i] }
         header.probs.push(p)
     }
     // A zero frame level switches the loop filter off for the whole frame,
@@ -960,18 +1004,27 @@ priv const VP_BAND: [u64; 16] = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7]
 priv const VP_SCAN: [u64; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15]
 priv const VP_CAT: [u8; 26] = [159, 165, 145, 173, 148, 140, 176, 155, 140, 135, 180, 157, 141, 134, 130, 254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129]
 
+@inline
+priv fn VpCoder.token(mut r: VpCoder, probs: [u8], index: u64, send: bool) -> bool {
+    if r.counts.len() == 0 { return r.bit(probs[index], send) }
+    let side = if send { 1u64 } else { 0u64 }
+    r.counts[2 * index + side] += 1
+    send
+}
+
 priv fn vp_magnitude(mut r: VpCoder, p: [u8], i: u64, value: i32) -> i32 {
-    if !r.bit(p[i + 1], value != 0) { return 0 }
-    if !r.bit(p[i + 2], value > 1) { return 1 }
-    if !r.bit(p[i + 3], value > 4) {
-        if !r.bit(p[i + 4], value > 2) { return 2 }
-        return if r.bit(p[i + 5], value == 4) { 4i32 } else { 3i32 }
+    if !r.token(p, i + 1, value != 0) { return 0 }
+    if !r.token(p, i + 2, value > 1) { return 1 }
+    if !r.token(p, i + 3, value > 4) {
+        if !r.token(p, i + 4, value > 2) { return 2 }
+        return if r.token(p, i + 5, value == 4) { 4i32 } else { 3i32 }
     }
-    let cat = if !r.bit(p[i + 6], value >= 11) {
-        if r.bit(p[i + 7], value >= 7) { 1u64 } else { 0u64 }
-    } else if !r.bit(p[i + 8], value >= 35) {
-        if r.bit(p[i + 9], value >= 19) { 3u64 } else { 2u64 }
-    } else if r.bit(p[i + 10], value >= 67) { 5u64 } else { 4u64 }
+    let cat = if !r.token(p, i + 6, value >= 11) {
+        if r.token(p, i + 7, value >= 7) { 1u64 } else { 0u64 }
+    } else if !r.token(p, i + 8, value >= 35) {
+        if r.token(p, i + 9, value >= 19) { 3u64 } else { 2u64 }
+    } else if r.token(p, i + 10, value >= 67) { 5u64 } else { 4u64 }
+    if r.counts.len() != 0 { return value }
     let start = cat * (cat + 1) / 2
     let bits = if cat == 5 { 11u64 } else { cat + 1 }
     let base = 3 + (2i32 << cat.to_i32())
@@ -1003,7 +1056,12 @@ priv fn vp_coefficients(mut r: VpCoder, probs: [u8], mut block: [i32; 16], kind:
         for i in start..16u64 {
             let j = VP_SCAN[i]
             let q = if i == 0 { dc } else { ac }
-            let mag = std.num.min(2047i32, (vp_abs(block[j]) + q / 2) / q)
+            // Keep DC and the centres of nonzero bins. Widen the zero bin
+            // more above the first two AC diagonals to suppress noisy tails.
+            let v = vp_abs(block[j])
+            let threshold = if i < 6 { 9i32 } else { 11i32 }
+            let mag = if i != 0 && v * 16 < q * threshold { 0i32 }
+                else { std.num.min(2047i32, (v + q / 2) / q) }
             block[j] = if block[j] < 0 { -mag } else { mag }
             if mag != 0 { last = i + 1 }
         }
@@ -1013,11 +1071,11 @@ priv fn vp_coefficients(mut r: VpCoder, probs: [u8], mut block: [i32; 16], kind:
     for i in start..16u64 {
         let j = VP_SCAN[i]
         let idx = ((kind * 8 + VP_BAND[i]) * 3 + ctx) * 11
-        if (i == start || ctx != 0) && !r.bit(probs[idx], i < last) { break }
+        if (i == start || ctx != 0) && !r.token(probs, idx, i < last) { break }
         let magnitude = vp_magnitude(mut r, probs, idx, vp_abs(block[j]))
         ctx = std.num.min(2u64, magnitude.to_u64())
         if magnitude != 0 {
-            let neg = r.bit(128, block[j] < 0)
+            let neg = if r.counts.len() != 0 { block[j] < 0 } else { r.bit(128, block[j] < 0) }
             let value = magnitude * (if i == 0 { dc } else { ac })
             block[j] = if neg { -value } else { value }
         } else { block[j] = 0 }
@@ -1027,32 +1085,31 @@ priv fn vp_coefficients(mut r: VpCoder, probs: [u8], mut block: [i32; 16], kind:
     nonzero
 }
 
-// Both transforms have orthogonal rows of norm 2. The forward passes
-// use Q12 basis vectors and the inverse uses VP8's specified rounding.
-priv const VP_DCT: [i64; 16] = [
-    4096, 4096, 4096, 4096, 5352, 2217, -2217, -5352,
-    4096, -4096, -4096, 4096, 2217, -5352, 5352, -2217,
-]
-priv const VP_WHT: [i64; 16] = [
-    4096, 4096, 4096, 4096, 4096, 4096, -4096, -4096,
-    4096, -4096, -4096, 4096, 4096, -4096, 4096, -4096,
-]
+// The even rows of the DCT and Walsh bases coincide. Factor the odd
+// rows into two differences, keeping the Q12 products until both passes
+// finish so the forward transform rounds only once.
+@inline(always)
+@overflow(wrap)
+priv fn vp_forward_row(a: i64, b: i64, c: i64, d: i64, walsh: bool) -> [i64; 4] {
+    let x = a - d
+    let y = b - c
+    let odd1 = if walsh { (x + y) * 4096 } else { x * 5352 + y * 2217 }
+    let odd3 = if walsh { (x - y) * 4096 } else { x * 2217 - y * 5352 }
+    [(a + d + b + c) * 4096, odd1, (a + d - b - c) * 4096, odd3]
+}
 
 @overflow(wrap)
 priv fn vp_forward(mut b: [i32; 16], walsh: bool) {
     let temp: [i64; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-    for pass in 0..2u64 {
-        for j in 0..16u64 {
-            let sum = 0i64
-            for k in 0..4u64 {
-                let idx = (j % 4) * 4 + k
-                let sample = if pass == 0 { b[(j / 4) * 4 + k].to_i64() } else { temp[(j / 4) * 4 + k] }
-                sum += sample * (if walsh { VP_WHT[idx] } else { VP_DCT[idx] })
-            }
-            let dst = (j % 4) * 4 + j / 4
-            if pass == 0 { temp[dst] = sum }
-            else { b[dst] = ((sum + 16777216) >> 25).to_i32() }
-        }
+    for j in 0..4u64 {
+        let i = 4 * j
+        let row = vp_forward_row(b[i].to_i64(), b[i + 1].to_i64(), b[i + 2].to_i64(), b[i + 3].to_i64(), walsh)
+        for k in 0..4u64 { temp[4 * k + j] = row[k] }
+    }
+    for j in 0..4u64 {
+        let i = 4 * j
+        let col = vp_forward_row(temp[i], temp[i + 1], temp[i + 2], temp[i + 3], walsh)
+        for k in 0..4u64 { b[4 * k + j] = ((col[k] + 16777216) >> 25).to_i32() }
     }
 }
 
@@ -1122,7 +1179,14 @@ priv fn vp_direction(edge: [i32; 14], x: i32, y: i32, mode: u8) -> i32 {
     vp_avg3(edge[if i == 0 { 0u64 } else { i - 1 }], edge[i], edge[i + 1])
 }
 
-priv fn vp_predict(mut plane: Vec<u8>, stride: u64, x: u64, y: u64, n: u64, mode: u8) {
+priv struct VpEdges {
+    top: [i32; 16],
+    left: [i32; 16],
+    corner: i32,
+    dc: i32,
+}
+
+priv fn vp_edges(plane: [u8], stride: u64, x: u64, y: u64, n: u64) -> VpEdges {
     let origin = y * stride + x
     let top: [i32; 16] = [127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127]
     let left: [i32; 16] = [129, 129, 129, 129, 129, 129, 129, 129, 129, 129, 129, 129, 129, 129, 129, 129]
@@ -1142,12 +1206,18 @@ priv fn vp_predict(mut plane: Vec<u8>, stride: u64, x: u64, y: u64, n: u64, mode
         }
     }
     let dc = if count == 0 { 128i32 } else { (sum + count / 2) / count }
+    VpEdges { top, left, corner, dc }
+}
+
+priv fn vp_predict(mut plane: Vec<u8>, stride: u64, x: u64, y: u64, n: u64, mode: u8) {
+    let origin = y * stride + x
+    let e = vp_edges(plane.view_of(), stride, x, y, n)
     let edge: [i32; 14] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     if n == 4 {
-        edge[4] = corner
+        edge[4] = e.corner
         for i in 0..4u64 {
-            edge[3 - i] = left[i]
-            edge[5 + i] = top[i]
+            edge[3 - i] = e.left[i]
+            edge[5 + i] = e.top[i]
             let above = if x % 16 == 12 { y - y % 16 } else { y }
             edge[9 + i] = if above == 0 { 127i32 } else {
                 plane[(above - 1) * stride + std.num.min(x + 4 + i, stride - 1)].to_i32()
@@ -1157,10 +1227,10 @@ priv fn vp_predict(mut plane: Vec<u8>, stride: u64, x: u64, y: u64, n: u64, mode
     }
     for j in 0..n {
         for i in 0..n {
-            let v = if mode == 0 { dc }
-                else if (n == 4 && mode == 1) || (n != 4 && mode == 3) { top[i] + left[j] - corner }
+            let v = if mode == 0 { e.dc }
+                else if (n == 4 && mode == 1) || (n != 4 && mode == 3) { e.top[i] + e.left[j] - e.corner }
                 else if n == 4 { vp_direction(edge, i.to_i32(), j.to_i32(), mode) }
-                else if mode == 1 { top[i] } else { left[j] }
+                else if mode == 1 { e.top[i] } else { e.left[j] }
             plane[origin + j * stride + i] = vp_clip(v)
         }
     }
@@ -1177,24 +1247,33 @@ priv fn vp_plane(w: u64, h: u64, writing: bool) -> VpPlane {
     VpPlane { stride: w, samples: Vec.filled<u8>(w * h, 0), source: Vec.filled<u8>(n, 0) }
 }
 
-priv fn vp_choose(mut plane: VpPlane, x: u64, y: u64, n: u64) -> u8 {
-    let best = 0u8
-    let minimum = 65536i32
-    for mode in 0..4u8 {
-        vp_predict(mut plane.samples, plane.stride, x, y, n, mode)
-        let cost = 0i32
-        for j in 0..n {
-            for i in 0..n {
-                let k = (j + y) * plane.stride + i + x
-                cost += vp_abs(plane.samples[k].to_i32() - plane.source[k].to_i32())
-            }
-        }
-        if cost < minimum {
-            minimum = cost
-            best = mode
+// Accumulate all four SADs in one read of the source. Both chroma
+// planes contribute to the single mode signalled for U and V.
+@overflow(wrap)
+priv fn vp_sad(plane: VpPlane, x: u64, y: u64, n: u64, mut cost: [i32; 4]) {
+    let e = vp_edges(plane.samples.view_of(), plane.stride, x, y, n)
+    let src = plane.source.view_of()
+    for j in 0..n {
+        let start = (y + j) * plane.stride + x
+        let row = src[start..start + n]
+        let left = e.left[j]
+        for i in 0..n {
+            let v = row[i].to_i32()
+            let top = e.top[i]
+            cost[0] += std.i32.abs(v - e.dc)
+            cost[1] += std.i32.abs(v - top)
+            cost[2] += std.i32.abs(v - left)
+            cost[3] += std.i32.abs(v - std.num.clamp(top + left - e.corner, 0, 255))
         }
     }
-    best
+}
+
+priv fn vp_choose(cost: [i32; 4], x: u64, y: u64) -> u8 {
+    let best = 0u64
+    if y != 0 && cost[1] < cost[best] { best = 1 }
+    if x != 0 && cost[2] < cost[best] { best = 2 }
+    if x != 0 && y != 0 && cost[3] < cost[best] { best = 3 }
+    best.to_u8()
 }
 
 priv const VP_ZERO: [i32; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
@@ -1261,6 +1340,9 @@ priv fn vp_channel(mut plane: VpPlane, mut tokens: VpCoder, hdr: VpHeader, mb: V
         above[a] = nz
         left[l] = nz
         if nz != 0 { any = true }
+        // Large intra predictors for subsequent macroblocks only read
+        // the right and bottom edges. Interior reconstruction is decode-only.
+        if tokens.writing && mode != 4 && j % step + 1 < step && j / step + 1 < step { continue }
         if kind == 0 { b[0] = walsh[j] }
         vp_inverse(mut b, false)
         for k in 0..16u64 {
@@ -1371,10 +1453,17 @@ priv fn vp_run(mut f: VpFrame, mut control: VpCoder, hdr: VpHeader, mut parts: V
         for col in 0..cols {
             let mb = VpMacro {}
             if control.writing {
-                mb.y = vp_choose(mut f.y, col * 16, row * 16, 16)
-                mb.uv = vp_choose(mut f.u, col * 8, row * 8, 8)
+                let luma: [i32; 4] = [0, 0, 0, 0]
+                let chroma: [i32; 4] = [0, 0, 0, 0]
+                vp_sad(f.y, col * 16, row * 16, 16, mut luma)
+                vp_sad(f.u, col * 8, row * 8, 8, mut chroma)
+                vp_sad(f.v, col * 8, row * 8, 8, mut chroma)
+                mb.y = vp_choose(luma, col, row)
+                mb.uv = vp_choose(chroma, col, row)
             }
-            vp_modes(mut control, hdr, mut mb, mut modes, mut left_modes, col)
+            if parts[p].counts.len() == 0 {
+                vp_modes(mut control, hdr, mut mb, mut modes, mut left_modes, col)
+            }
             let y = vp_channel(mut f.y, mut parts[p], hdr, mb, mut above, mut left, col, row, 0)
             let u = vp_channel(mut f.u, mut parts[p], hdr, mb, mut above, mut left, col, row, 1)
             let v = vp_channel(mut f.v, mut parts[p], hdr, mb, mut above, mut left, col, row, 2)
@@ -1411,7 +1500,7 @@ priv fn vp_decode(data: [u8], w: u64, h: u64) -> Vec<u32> fails { heme.core.Heme
     let end = 10 + (std.bytes.load_u24_le(data, 0).to_u64() >> 5)
     if end > data.len() || end <= 10 { fail .MalformedInput { detail: "invalid VP8 control size" } }
     let control = vp_reader(data[10..end])
-    let hdr = vp_header(mut control, 0)?
+    let hdr = vp_header(mut control, 0, [])?
     let pos = end + (hdr.parts - 1) * 3
     if pos > data.len() { fail .MalformedInput { detail: "short VP8 partition table" } }
     let parts: Vec<VpCoder> = []
@@ -1440,11 +1529,14 @@ priv fn vp_decode(data: [u8], w: u64, h: u64) -> Vec<u32> fails { heme.core.Heme
 
 priv fn vp_encode(pixels: [u32], w: u64, h: u64, quality: u8) -> Vec<u8> fails { heme.core.HemeError } {
     let control = VpCoder { bytes: [], writing: true }
-    let parts: Vec<VpCoder> = [VpCoder { bytes: [], writing: true }]
-    let q = (100 - quality.to_u64()) * 3 / 4
-    let hdr = vp_header(mut control, q)?
+    let parts: Vec<VpCoder> = [VpCoder { bytes: [], writing: true, counts: Vec.filled<u32>(2 * VP_PROBS.len(), 0) }]
+    // Keep finer steps near the high-quality end (85 maps to index 12)
+    // and use the rest of the VP8 range progressively at lower qualities.
+    let loss = 100 - quality.to_u64()
+    let q = (loss * (75 + loss / 2) + 50) / 100
     let frame = vp_frame(w, h, true)
     let stride = frame.y.stride
+    // Limited-range BT.601 in Q16. Round chroma once per 2x2 footprint.
     for y in 0..frame.u.source.len() / frame.u.stride {
         for x in 0..frame.u.stride {
             let usum = 0i32
@@ -1456,18 +1548,25 @@ priv fn vp_encode(pixels: [u32], w: u64, h: u64, quality: u8) -> Vec<u8> fails {
                 let r = ((p >> 16) & 255).to_i32()
                 let g = ((p >> 8) & 255).to_i32()
                 let b = (p & 255).to_i32()
-                frame.y.source[py * stride + px] = vp_clip(16 + ((66 * r + 129 * g + 25 * b + 128) >> 8))
-                usum += -38 * r - 74 * g + 112 * b
-                vsum += 112 * r - 94 * g - 18 * b
+                frame.y.source[py * stride + px] = vp_clip(16 + ((16839 * r + 33059 * g + 6420 * b + 32768) >> 16))
+                usum += -9719 * r - 19081 * g + 28800 * b
+                vsum += 28800 * r - 24116 * g - 4684 * b
             }
             let at = y * frame.u.stride + x
-            frame.u.source[at] = vp_clip(128 + ((usum + 512) >> 10))
-            frame.v.source[at] = vp_clip(128 + ((vsum + 512) >> 10))
+            frame.u.source[at] = vp_clip(128 + ((usum + 131072) >> 18))
+            frame.v.source[at] = vp_clip(128 + ((vsum + 131072) >> 18))
         }
     }
+    // Count on reconstructed neighbours just as the final pass will.
+    // Replaying in raster order reuses the planes and avoids a full-frame
+    // token buffer. Each predictor reads only previously written edges.
+    let analysis = VpHeader { probs: [], q: [q.to_i32(), 0, 0, 0] }
+    vp_run(mut frame, mut control, analysis, mut parts)?
+    let hdr = vp_header(mut control, q, parts[0].counts.view_of())?
+    parts[0].counts.clear()
     vp_run(mut frame, mut control, hdr, mut parts)?
-    let _ = control.uint(32, 0)
-    let _ = parts[0].uint(32, 0)
+    vp_finish(mut control)
+    vp_finish(mut parts[0])
     if control.bytes.len() >= 524288 { fail .LimitExceeded { detail: "VP8 mode partition exceeds 19 bits" } }
     let out: Vec<u8> = []
     out.push_u24_le((control.bytes.len().to_u32() << 5) | 16)

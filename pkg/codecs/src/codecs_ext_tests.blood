@@ -431,3 +431,109 @@ test "extended GIF transparent threshold and palette accuracy" {
         assert got.image.tile.u8_data == expected
     }
 }
+
+test "extended PNG RGB and RGBA filters match scalar SAD and Paeth ties" {
+    let rng = std.rand.seeded(2026)
+    for bpp in [3u64, 4u64] {
+        for width in [1u64, 5u64, 17u64, 43u64, 129u64, 1024u64] {
+            let n = bpp * width
+            let row = Vec.filled<u8>(n, 0)
+            let prev = Vec.filled<u8>(n, 0)
+            let scratch = Vec.filled<u8>(n, 0)
+            for i in 0..n {
+                row[i] = rng.next().to_u8()
+                prev[i] = rng.next().to_u8()
+            }
+            let best: Vec<u8> = []
+            let minimum = std.u64.MAX
+            for filter in 0u8..=4u8 {
+                let reference: Vec<u8> = []
+                audit_filter(mut reference, row, prev, bpp, filter)
+                let sad = 0u64
+                for i in 1..reference.len() {
+                    let v = reference[i].to_u64()
+                    sad += std.num.min(v, 256 - v)
+                }
+                assert png_candidate(row, prev, bpp, filter, std.u64.MAX, mut scratch.view_of_mut()) == sad
+                assert scratch == reference.slice(1, n + 1)
+                png_unfilter(mut scratch.view_of_mut(), prev, bpp, filter)
+                assert scratch == row
+                if sad < minimum {
+                    minimum = sad
+                    best = move reference
+                }
+            }
+            let selected: Vec<u8> = []
+            png_filter(mut selected, row, prev, bpp, mut scratch.view_of_mut())
+            assert selected == best
+        }
+    }
+    // Equal distances to the corner and an endpoint favour the endpoint.
+    assert png_predict(4, 30, 90, 50) == 90
+    assert png_predict(4, 30, 90, 70) == 30
+}
+
+test "extended VP8 joint chroma SAD and available neighbours" {
+    let u = vp_plane(16, 16, true)
+    let v = vp_plane(16, 16, true)
+    for i in 0..8u64 {
+        u.samples[7 * 16 + 8 + i] = 110
+        u.samples[(8 + i) * 16 + 7] = 120
+        v.samples[7 * 16 + 8 + i] = 200
+        v.samples[(8 + i) * 16 + 7] = 30
+    }
+    for i in 0..256u64 {
+        u.source[i] = 110
+        v.source[i] = 30
+    }
+    let cost: [i32; 4] = [0, 0, 0, 0]
+    vp_sad(u, 8, 8, 8, mut cost)
+    assert vp_choose(cost, 1, 1) == 1
+    vp_sad(v, 8, 8, 8, mut cost)
+    assert vp_choose(cost, 1, 1) == 2
+    assert vp_choose([4, 3, 2, 1], 0, 0) == 0
+    assert vp_choose([4, 3, 2, 1], 0, 1) == 1
+    assert vp_choose([4, 3, 2, 1], 1, 0) == 2
+    assert vp_choose([4, 3, 2, 1], 1, 1) == 3
+}
+
+test "extended VP8 probability updates repay their header cost" {
+    let counts = Vec.filled<u32>(2 * VP_PROBS.len(), 0)
+    counts[0] = 1
+    assert vp_probability(counts, 0) == VP_PROBS[0]
+    counts[0] = 750
+    counts[1] = 250
+    assert vp_probability(counts, 0) == 192
+    let image = ext_gradient(129, 127, false)?
+    let file = encode_webp(image, ImageMetadata.empty(), EncodeOptions { quality: 85 })?
+    let frame = file.view_of()[20..]
+    let control = vp_reader(frame[10..10 + (frame.load_u24_le(0) >> 5).to_u64()])
+    let header = vp_header(mut control, 0, [])?
+    let updates = 0u64
+    for i in 0..1056u64 {
+        if header.probs[i] != VP_PROBS[i] { updates += 1 }
+    }
+    assert updates > 0
+    let result = decode_webp(file, DecodeOptions {})?
+    let error = 0i64
+    for i in 0..image.meta.total_samples() {
+        let d = image.tile.u8_data[i].to_i64() - result.image.tile.u8_data[i].to_i64()
+        error += d * d
+    }
+    assert error < 20 * image.meta.total_samples().to_i64() // PSNR > 35 dB
+}
+
+test "extended VP8 byte writer carries and terminates across probability extremes" {
+    let writer = VpCoder { bytes: [], writing: true }
+    let probs = Vec.filled<u8>(267, 0)
+    for i in 0..probs.len() { probs[i] = i.to_u8() }
+    for i in 0..2048u64 {
+        assert vp_magnitude(mut writer, probs, i % 256, i.to_i32()) == i.to_i32()
+    }
+    vp_finish(mut writer)
+    let reader = vp_reader(writer.bytes.view_of())
+    for i in 0..2048u64 {
+        assert vp_magnitude(mut reader, probs, i % 256, 0) == i.to_i32()
+    }
+    assert !reader.bad
+}
