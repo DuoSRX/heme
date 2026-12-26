@@ -1,0 +1,470 @@
+namespace heme.core
+
+priv const STREAM_BLOCK: u64 = 8192
+
+/// The buffer holds unread bytes in [start, end). Only consuming them
+/// advances the logical position, so sniffing doesn't affect bytes_read.
+@derive(Default)
+priv struct InputBuffer {
+    data: Vec<u8>,
+    start: u64 = 0,
+    end: u64 = 0,
+    consumed: u64 = 0,
+    limit: u64,
+    done: bool = false,
+    overflow: bool = false,
+}
+
+@derive(Copy)
+priv enum ReaderKind<S> {
+    Slice([u8]),
+    Chunks([Vec<u8>]),
+    Callback(fn(mut S, mut [u8]) -> Result<u64, HemeError>),
+}
+
+/// Forward-only, buffered input. The limit includes skipped bytes and
+/// lookahead. Exact reads either advance by the full count or leave the
+/// logical position unchanged. EOF checks may read from the producer.
+pub struct BufferedByteSource<S> {
+    priv kind: ReaderKind<S>,
+    priv state: S,
+    priv index: u64 = 0,
+    priv offset: u64 = 0,
+    priv buffer: InputBuffer,
+}
+
+priv fn input_buffer(max_bytes: u64) -> InputBuffer {
+    InputBuffer { data: [], limit: max_bytes }
+}
+
+/// Borrows the input without materializing the whole stream.
+pub fn BufferedByteSource.from_slice(data: [u8], max_bytes: u64) -> BufferedByteSource<()> {
+    BufferedByteSource { kind: .Slice(data), state: (), buffer: input_buffer(max_bytes) }
+}
+
+/// Borrows each chunk in order. Empty chunks are skipped.
+pub fn BufferedByteSource.from_chunks(chunks: [Vec<u8>], max_bytes: u64) -> BufferedByteSource<()> {
+    BufferedByteSource { kind: .Chunks(chunks), state: (), buffer: input_buffer(max_bytes) }
+}
+
+/// Blood stores non-capturing callbacks. Put the producer's mutable state in S.
+/// Return the number of initialized bytes in dst, zero only at EOF.
+pub fn BufferedByteSource.from_reader_fn<S: std.Storable>(
+    move state: S, max_bytes: u64, read: fn(mut S, mut [u8]) -> Result<u64, HemeError>,
+) -> BufferedByteSource<S> {
+    BufferedByteSource { kind: .Callback(read), state: move state, buffer: input_buffer(max_bytes) }
+}
+
+priv fn pull_input<S: std.Storable>(mut s: BufferedByteSource<S>, mut dst: [u8]) -> Result<u64, HemeError> {
+    let data = match s.kind {
+        .Slice(bytes) => bytes,
+        .Chunks(chunks) => {
+            while s.index < chunks.len() && s.offset == chunks[s.index].len() {
+                s.index += 1
+                s.offset = 0
+            }
+            if s.index == chunks.len() { return .Ok(0) }
+            chunks[s.index].view_of()
+        },
+        .Callback(read) => return read(mut s.state, mut dst).clone(),
+    }
+    let n = std.num.min(dst.len(), data.len() - s.offset)
+    let _ = std.slice.copy_from(mut dst[..n], data[s.offset..s.offset + n])
+    s.offset += n
+    .Ok(n)
+}
+
+priv fn stream_limit() -> HemeError {
+    .LimitExceeded { detail: "stream byte limit exceeded" }
+}
+
+priv fn available(b: InputBuffer) -> u64 {
+    b.end - b.start
+}
+
+priv fn consume_input(mut b: InputBuffer, n: u64) {
+    b.consumed += n
+    b.start += n
+    if b.start == b.end {
+        b.start = 0
+        b.end = 0
+    }
+}
+
+// Only a one-byte probe can distinguish exact-limit EOF from excess input.
+// Latch overflow so repeated calls never pull additional over-limit bytes.
+priv fn refill(
+    mut b: InputBuffer, read: (mut [u8]) -> Result<u64, HemeError>, max_pull: u64 = STREAM_BLOCK,
+) fails { HemeError } {
+    if b.overflow { fail stream_limit() }
+    if b.done { return }
+    let remaining = b.limit - b.consumed - available(b)
+    let want = std.num.max(1u64, std.num.min(remaining, max_pull))
+    if b.start > 0 && b.start >= available(b) {
+        let n = available(b)
+        b.data.copy_within(0, b.start, n)
+        b.start = 0
+        b.end = n
+    }
+    if b.data.len() == b.end { b.data.resize_u8(b.end + want, 0) }
+    let room = std.num.min(want, b.data.len() - b.end)
+    let n = read(mut b.data[b.end..b.end + room])?
+    if n > room { fail .InvalidParameter { detail: "reader returned more than requested" } }
+    if n > remaining {
+        b.overflow = true
+        fail stream_limit()
+    }
+    b.end += n
+    b.done = n == 0
+}
+
+priv fn fill_input(
+    mut b: InputBuffer, n: u64, exact: bool, read: (mut [u8]) -> Result<u64, HemeError>,
+) fails { HemeError } {
+    if n > b.limit - b.consumed { fail stream_limit() }
+    while available(b) < n && !b.done { refill(mut b, read)? }
+    if exact && available(b) < n { fail .BufferTooSmall { needed: n, actual: available(b) } }
+}
+
+priv fn read_some_input(
+    mut b: InputBuffer, mut dst: [u8], read: (mut [u8]) -> Result<u64, HemeError>,
+) -> u64 fails { HemeError } {
+    if dst.len() == 0 { return 0 }
+    if available(b) == 0 { refill(mut b, read)? }
+    let n = std.num.min(available(b), dst.len())
+    let _ = std.slice.copy_from(mut dst[..n], b.data.view_of()[b.start..b.start + n])
+    consume_input(mut b, n)
+    n
+}
+
+priv fn take_input(
+    mut b: InputBuffer, n: u64, read: (mut [u8]) -> Result<u64, HemeError>,
+) -> Vec<u8> fails { HemeError } {
+    fill_input(mut b, n, true, read)?
+    let bytes = b.data.slice(b.start, b.start + n)
+    consume_input(mut b, n)
+    bytes
+}
+
+priv fn skip_input(
+    mut b: InputBuffer, n: u64, read: (mut [u8]) -> Result<u64, HemeError>,
+) fails { HemeError } {
+    if n > b.limit - b.consumed { fail stream_limit() }
+    let left = n
+    while left > 0 {
+        if available(b) == 0 { refill(mut b, read)? }
+        let count = std.num.min(available(b), left)
+        if count == 0 { fail .BufferTooSmall { needed: n, actual: n - left } }
+        consume_input(mut b, count)
+        left -= count
+    }
+}
+
+priv fn drain_input(
+    mut b: InputBuffer, max_bytes: u64, read: (mut [u8]) -> Result<u64, HemeError>,
+) -> Vec<u8> fails { HemeError } {
+    let out = std.bytes.Bytes.with_capacity(0)
+    loop {
+        // Apply the local bound to the producer, too. At the boundary
+        // allow one byte to determine whether there is more to read.
+        if available(b) == 0 { refill(mut b, read, std.num.min(STREAM_BLOCK, max_bytes - out.len()))? }
+        let n = available(b)
+        if n == 0 { break }
+        if n > max_bytes - out.len() { fail stream_limit() }
+        out.push_bytes(b.data.view_of()[b.start..b.end])
+        consume_input(mut b, n)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// Take and restore just the buffer around a callback. This isolates the
+// producer's mutable state and restores the buffer even on a failed read.
+
+/// Peek at up to n bytes. The borrowed view expires on the next mutation.
+pub fn BufferedByteSource.peek<S: std.Storable>(mut s: BufferedByteSource<S>, n: u64) -> [u8] fails { HemeError } {
+    {
+        let b = std.mem.take(mut s.buffer)
+        defer s.buffer = move b
+        fill_input(mut b, n, false, { mut dst => pull_input(mut s, mut dst) })?
+    }
+    let len = std.num.min(available(s.buffer), n)
+    s.buffer.data.view_of()[s.buffer.start..s.buffer.start + len]
+}
+
+pub fn BufferedByteSource.peek_exact<S: std.Storable>(mut s: BufferedByteSource<S>, n: u64) -> [u8] fails { HemeError } {
+    {
+        let b = std.mem.take(mut s.buffer)
+        defer s.buffer = move b
+        fill_input(mut b, n, true, { mut dst => pull_input(mut s, mut dst) })?
+    }
+    s.buffer.data.view_of()[s.buffer.start..s.buffer.start + n]
+}
+
+/// Returns one possibly short read. Zero means EOF or an empty destination.
+pub fn BufferedByteSource.read_into<S: std.Storable>(mut s: BufferedByteSource<S>, mut dst: [u8]) -> u64 fails { HemeError } {
+    let b = std.mem.take(mut s.buffer)
+    defer s.buffer = move b
+    read_some_input(mut b, mut dst, { mut buf => pull_input(mut s, mut buf) })?
+}
+
+pub fn BufferedByteSource.read_exact<S: std.Storable>(mut s: BufferedByteSource<S>, n: u64) -> Vec<u8> fails { HemeError } {
+    let b = std.mem.take(mut s.buffer)
+    defer s.buffer = move b
+    take_input(mut b, n, { mut dst => pull_input(mut s, mut dst) })?
+}
+
+/// Skip incrementally. On premature EOF the skipped prefix stays consumed.
+pub fn BufferedByteSource.skip<S: std.Storable>(mut s: BufferedByteSource<S>, n: u64) fails { HemeError } {
+    let b = std.mem.take(mut s.buffer)
+    defer s.buffer = move b
+    skip_input(mut b, n, { mut dst => pull_input(mut s, mut dst) })?
+}
+
+/// The per-call bound is in addition to the lifetime limit.
+pub fn BufferedByteSource.read_to_end<S: std.Storable>(mut s: BufferedByteSource<S>, max_bytes: u64) -> Vec<u8> fails { HemeError } {
+    let b = std.mem.take(mut s.buffer)
+    defer s.buffer = move b
+    drain_input(mut b, max_bytes, { mut dst => pull_input(mut s, mut dst) })?
+}
+
+pub fn BufferedByteSource.eof<S: std.Storable>(mut s: BufferedByteSource<S>) -> bool fails { HemeError } {
+    let b = std.mem.take(mut s.buffer)
+    defer s.buffer = move b
+    if available(b) == 0 { refill(mut b, { mut dst => pull_input(mut s, mut dst) })? }
+    available(b) == 0
+}
+
+pub fn BufferedByteSource.bytes_read<S>(s: BufferedByteSource<S>) -> u64 {
+    s.buffer.consumed
+}
+
+@derive(Default)
+priv struct OutputBuffer {
+    data: std.bytes.Bytes,
+    accepted: u64 = 0,
+    limit: u64,
+}
+
+priv fn output_buffer(limit: u64) -> OutputBuffer {
+    OutputBuffer { data: std.bytes.Bytes.with_capacity(std.num.min(STREAM_BLOCK, limit)), limit }
+}
+
+// Retire each acknowledged prefix exactly once, including on a later error.
+priv fn flush_output(mut b: OutputBuffer, write: [u8] -> Result<u64, HemeError>) fails { HemeError } {
+    let sent = 0u64
+    defer b.data.consume(sent)
+    while sent < b.data.len() {
+        let n = write(b.data.view_of()[sent..])?
+        if n == 0 || n > b.data.len() - sent {
+            fail .InvalidParameter { detail: "writer returned an invalid byte count" }
+        }
+        sent += n
+    }
+}
+
+priv fn write_output(mut b: OutputBuffer, src: [u8], write: [u8] -> Result<u64, HemeError>) fails { HemeError } {
+    if src.len() > b.limit - b.accepted { fail stream_limit() }
+    let offset = 0u64
+    while offset < src.len() {
+        let count = std.num.min(STREAM_BLOCK - b.data.len(), src.len() - offset)
+        b.data.push_bytes(src[offset..offset + count])
+        offset += count
+        b.accepted += count
+        if b.data.len() == STREAM_BLOCK { flush_output(mut b, write)? }
+    }
+}
+
+/// Buffered sequential output. Flush explicitly or use finish. Integer writes
+/// are big-endian and bytes_written counts accepted bytes, including pending data.
+pub struct BufferedByteSink<S> {
+    priv state: S,
+    priv write: fn(mut S, [u8]) -> Result<u64, HemeError>,
+    priv buffer: OutputBuffer,
+}
+
+/// A callback may acknowledge a prefix. It must make progress or return an
+/// error without consuming any of the offered bytes.
+pub fn BufferedByteSink.to_writer_fn<S: std.Storable>(
+    move state: S, max_bytes: u64, write: fn(mut S, [u8]) -> Result<u64, HemeError>,
+) -> BufferedByteSink<S> {
+    BufferedByteSink { state: move state, write, buffer: output_buffer(max_bytes) }
+}
+
+pub fn BufferedByteSink.to_vec(max_bytes: u64) -> BufferedByteSink<Vec<u8>> {
+    BufferedByteSink.to_writer_fn(Vec.new<u8>(), max_bytes, { mut out, bytes =>
+        out.push_bytes(bytes)
+        Result<u64, HemeError>.Ok(bytes.len())
+    })
+}
+
+pub fn BufferedByteSink.write_bytes<S: std.Storable>(mut sink: BufferedByteSink<S>, src: [u8]) fails { HemeError } {
+    let write = sink.write
+    let state = move sink.state
+    defer sink.state = move state
+    write_output(mut sink.buffer, src, { bytes => write(mut state, bytes).clone() })?
+}
+
+pub fn BufferedByteSink.write_u8<S: std.Storable>(mut sink: BufferedByteSink<S>, x: u8) fails { HemeError } {
+    sink.write_bytes([x])?
+}
+
+pub fn BufferedByteSink.write_u16<S: std.Storable>(mut sink: BufferedByteSink<S>, x: u16) fails { HemeError } {
+    sink.write_bytes([(x >> 8).to_u8(), x.to_u8()])?
+}
+
+pub fn BufferedByteSink.write_u32<S: std.Storable>(mut sink: BufferedByteSink<S>, x: u32) fails { HemeError } {
+    sink.write_bytes([(x >> 24).to_u8(), (x >> 16).to_u8(), (x >> 8).to_u8(), x.to_u8()])?
+}
+
+pub fn BufferedByteSink.bytes_written<S>(sink: BufferedByteSink<S>) -> u64 {
+    sink.buffer.accepted
+}
+
+pub fn BufferedByteSink.flush<S: std.Storable>(mut sink: BufferedByteSink<S>) fails { HemeError } {
+    let write = sink.write
+    let state = move sink.state
+    defer sink.state = move state
+    flush_output(mut sink.buffer, { bytes => write(mut state, bytes).clone() })?
+}
+
+/// Flushes and returns the writer state (the encoded bytes for to_vec).
+pub fn BufferedByteSink.finish<S: std.Storable>(move sink: BufferedByteSink<S>) -> S fails { HemeError } {
+    sink.flush()?
+    move sink.state
+}
+
+// Descriptor adapters borrow the caller's descriptor. Only these operations
+// require Fs, so in-memory streams don't pull host services into Wasm.
+priv struct FdReader {
+    fd: view std.os.Fd,
+    scratch: std.bytes.Bytes,
+}
+
+pub struct FdByteSource {
+    priv reader: FdReader,
+    priv buffer: InputBuffer,
+}
+
+pub fn BufferedByteSource.from_fd(fd: view std.os.Fd, max_bytes: u64) -> FdByteSource {
+    FdByteSource {
+        reader: FdReader { fd, scratch: std.bytes.Bytes.with_capacity(STREAM_BLOCK) },
+        buffer: input_buffer(max_bytes),
+    }
+}
+
+priv fn pull_fd(mut r: FdReader, mut dst: [u8]) -> Result<u64, HemeError> needs { std.sys.Fs } {
+    r.scratch.clear()
+    match try std.sys.Fs.read_some_max(r.fd, mut r.scratch, dst.len()) {
+        .Ok(n) => {
+            let _ = std.slice.copy_from(mut dst[..n], r.scratch.view_of())
+            .Ok(n)
+        },
+        .Err(e) => .Err(.CodecError { format: "stream", detail: std.text.show(e) }),
+    }
+}
+
+pub fn FdByteSource.peek(mut s: FdByteSource, n: u64) -> [u8] needs { std.sys.Fs } fails { HemeError } {
+    {
+        let b = std.mem.take(mut s.buffer)
+        defer s.buffer = move b
+        fill_input(mut b, n, false, { mut dst => pull_fd(mut s.reader, mut dst) })?
+    }
+    let len = std.num.min(available(s.buffer), n)
+    s.buffer.data.view_of()[s.buffer.start..s.buffer.start + len]
+}
+
+pub fn FdByteSource.peek_exact(mut s: FdByteSource, n: u64) -> [u8] needs { std.sys.Fs } fails { HemeError } {
+    {
+        let b = std.mem.take(mut s.buffer)
+        defer s.buffer = move b
+        fill_input(mut b, n, true, { mut dst => pull_fd(mut s.reader, mut dst) })?
+    }
+    s.buffer.data.view_of()[s.buffer.start..s.buffer.start + n]
+}
+
+pub fn FdByteSource.read_into(mut s: FdByteSource, mut dst: [u8]) -> u64 needs { std.sys.Fs } fails { HemeError } {
+    let b = std.mem.take(mut s.buffer)
+    defer s.buffer = move b
+    read_some_input(mut b, mut dst, { mut buf => pull_fd(mut s.reader, mut buf) })?
+}
+
+pub fn FdByteSource.read_exact(mut s: FdByteSource, n: u64) -> Vec<u8> needs { std.sys.Fs } fails { HemeError } {
+    let b = std.mem.take(mut s.buffer)
+    defer s.buffer = move b
+    take_input(mut b, n, { mut dst => pull_fd(mut s.reader, mut dst) })?
+}
+
+pub fn FdByteSource.skip(mut s: FdByteSource, n: u64) needs { std.sys.Fs } fails { HemeError } {
+    let b = std.mem.take(mut s.buffer)
+    defer s.buffer = move b
+    skip_input(mut b, n, { mut dst => pull_fd(mut s.reader, mut dst) })?
+}
+
+pub fn FdByteSource.read_to_end(mut s: FdByteSource, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } fails { HemeError } {
+    let b = std.mem.take(mut s.buffer)
+    defer s.buffer = move b
+    drain_input(mut b, max_bytes, { mut dst => pull_fd(mut s.reader, mut dst) })?
+}
+
+pub fn FdByteSource.eof(mut s: FdByteSource) -> bool needs { std.sys.Fs } fails { HemeError } {
+    let b = std.mem.take(mut s.buffer)
+    defer s.buffer = move b
+    if available(b) == 0 { refill(mut b, { mut dst => pull_fd(mut s.reader, mut dst) })? }
+    available(b) == 0
+}
+
+pub fn FdByteSource.bytes_read(s: FdByteSource) -> u64 {
+    s.buffer.consumed
+}
+
+pub struct FdByteSink {
+    priv fd: view std.os.Fd,
+    priv buffer: OutputBuffer,
+    priv failed: bool = false,
+}
+
+pub fn BufferedByteSink.to_fd(fd: view std.os.Fd, max_bytes: u64) -> FdByteSink {
+    FdByteSink { fd, buffer: output_buffer(max_bytes) }
+}
+
+// write_all cannot report how much was committed before an I/O error.
+// Refuse further output on that descriptor rather than replay a prefix.
+priv fn push_fd(fd: std.os.Fd, mut failed: bool, src: [u8]) -> Result<u64, HemeError> needs { std.sys.Fs } {
+    match try std.sys.Fs.write_all(fd, src) {
+        .Ok(_) => .Ok(src.len()),
+        .Err(e) => {
+            failed = true
+            .Err(.CodecError { format: "stream", detail: std.text.show(e) })
+        },
+    }
+}
+
+pub fn FdByteSink.write_bytes(mut sink: FdByteSink, src: [u8]) needs { std.sys.Fs } fails { HemeError } {
+    if sink.failed { fail .CodecError { format: "stream", detail: "previous write failed" } }
+    let b = std.mem.take(mut sink.buffer)
+    defer sink.buffer = move b
+    write_output(mut b, src, { bytes => push_fd(sink.fd, mut sink.failed, bytes) })?
+}
+
+pub fn FdByteSink.write_u8(mut sink: FdByteSink, x: u8) needs { std.sys.Fs } fails { HemeError } {
+    sink.write_bytes([x])?
+}
+
+pub fn FdByteSink.write_u16(mut sink: FdByteSink, x: u16) needs { std.sys.Fs } fails { HemeError } {
+    sink.write_bytes([(x >> 8).to_u8(), x.to_u8()])?
+}
+
+pub fn FdByteSink.write_u32(mut sink: FdByteSink, x: u32) needs { std.sys.Fs } fails { HemeError } {
+    sink.write_bytes([(x >> 24).to_u8(), (x >> 16).to_u8(), (x >> 8).to_u8(), x.to_u8()])?
+}
+
+pub fn FdByteSink.flush(mut sink: FdByteSink) needs { std.sys.Fs } fails { HemeError } {
+    if sink.failed { fail .CodecError { format: "stream", detail: "previous write failed" } }
+    let b = std.mem.take(mut sink.buffer)
+    defer sink.buffer = move b
+    flush_output(mut b, { bytes => push_fd(sink.fd, mut sink.failed, bytes) })?
+}
+
+pub fn FdByteSink.bytes_written(sink: FdByteSink) -> u64 {
+    sink.buffer.accepted
+}

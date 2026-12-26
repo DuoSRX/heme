@@ -1,0 +1,206 @@
+namespace heme.core
+
+test "stream sniffing across empty chunks preserves the logical cursor" {
+    let chunks: Vec<Vec<u8>> = [[], [137,80], [], [78], [71,13,10], [26,10,0,1,2], [], [3], []]
+    let s = BufferedByteSource.from_chunks(chunks, 32)
+    assert !s.eof()?
+    assert s.peek(4)? == [137u8,80,78,71]
+    assert s.peek_exact(8)? == [137u8,80,78,71,13,10,26,10]
+    assert s.bytes_read() == 0
+    let dst = [0u8; 3]
+    assert s.read_into(mut dst)? == 3 && dst == [137u8,80,78]
+    assert s.read_exact(5)? == [71u8,13,10,26,10]
+    s.skip(2)?
+    assert s.bytes_read() == 10
+    assert s.peek(10)? == [2u8,3]
+    let short = try s.peek_exact(3)
+    assert short is .Err(.BufferTooSmall { needed: 3, actual: 2 })
+    assert !s.eof()? && s.bytes_read() == 10
+    assert s.read_to_end(2)? == [2u8,3]
+    assert s.eof()? && s.bytes_read() == 12
+    assert s.read_into(mut dst)? == 0 && s.read_exact(0)?.len() == 0
+}
+
+test "stream partial callbacks, non-consuming short reads and bounded skips" {
+    let s = BufferedByteSource.from_reader_fn(0u64, 50000, { mut pos, mut dst =>
+        let n = std.num.min(3u64, std.num.min(25000u64 - pos, dst.len()))
+        for i in 0..n { dst[i] = (pos + i).to_u8() }
+        pos += n
+        Result<u64, HemeError>.Ok(n)
+    })
+    let dst = [0u8; 16]
+    assert s.read_into(mut dst)? == 3 && dst[2] == 2
+    assert s.peek_exact(5)? == [3u8,4,5,6,7]
+    s.skip(24995)?
+    let short = try s.read_exact(3)
+    assert short is .Err(.BufferTooSmall { actual: 2, .. })
+    assert s.bytes_read() == 24998 && !s.eof()?
+    assert s.read_exact(2)? == [24998u64.to_u8(),24999u64.to_u8()]
+    assert s.eof()?
+    let truncated = BufferedByteSource.from_slice(b"abc", 8)
+    let skipped = try truncated.skip(5)
+    assert skipped is .Err(.BufferTooSmall { needed: 5, actual: 3 })
+    assert truncated.bytes_read() == 3 && truncated.eof()?
+}
+
+test "stream enforces global and local limits even on infinite input" {
+    let s = BufferedByteSource.from_reader_fn(0u64, 16387, { mut count, mut dst =>
+        count += dst.len()
+        Result<u64, HemeError>.Ok(dst.len())
+    })
+    let too_large = try s.peek(std.u64.MAX)
+    assert too_large is .Err(.LimitExceeded { .. })
+    assert s.bytes_read() == 0
+    let huge = try s.read_exact(std.u64.MAX)
+    assert huge is .Err(.LimitExceeded { .. })
+    let skipped = try s.skip(std.u64.MAX)
+    assert skipped is .Err(.LimitExceeded { .. })
+    assert s.state == 0
+    assert s.peek_exact(5)?.len() == 5 && s.bytes_read() == 0
+    let over = try s.read_to_end(std.u64.MAX)
+    assert over is .Err(.LimitExceeded { .. })
+    assert s.bytes_read() == 16387
+    let retry = try s.eof()
+    assert retry is .Err(.LimitExceeded { .. })
+    assert s.state == 16388
+    let exact = BufferedByteSource.from_slice(b"data", 4)
+    assert exact.read_to_end(4)? == b"data" && exact.eof()?
+    let local = BufferedByteSource.from_slice(b"too many", 64)
+    let local_limit = try local.read_to_end(7)
+    assert local_limit is .Err(.LimitExceeded { .. })
+    let capped = BufferedByteSource.from_reader_fn(0u64, 65536, { mut pulled, mut dst =>
+        pulled += dst.len()
+        Result<u64, HemeError>.Ok(dst.len())
+    })
+    let rejected = try capped.read_to_end(12)
+    assert rejected is .Err(.LimitExceeded { .. })
+    assert capped.bytes_read() == 12 && capped.state == 13
+    let empty = BufferedByteSource.from_slice(b"", 0)
+    assert empty.eof()? && empty.read_to_end(0)?.len() == 0
+    let zero = BufferedByteSource.from_slice(b"x", 0)
+    let denied = try zero.read_to_end(1)
+    assert denied is .Err(.LimitExceeded { .. })
+}
+
+test "stream lookahead crosses buffer boundaries without dropping the tail" {
+    let bytes = Vec.zeroed_u8(50000)
+    for i in 0..bytes.len() { bytes[i] = (i * 37).to_u8() }
+    let s = BufferedByteSource.from_slice(bytes, bytes.len())
+    for i in 0u64..10u64 {
+        let offset = 3100 * i
+        assert s.peek_exact(17001)? == bytes.view_of()[offset..offset + 17001]
+        assert s.read_exact(3100)? == bytes.view_of()[offset..offset + 3100]
+    }
+    assert s.read_to_end(19000)? == bytes.view_of()[31000..]
+    assert s.eof()? && s.bytes_read() == bytes.len()
+}
+
+test "stream rejects invalid reader counts and propagates callback errors" {
+    let bad = BufferedByteSource.from_reader_fn(0u64, 1, { mut _state, mut dst =>
+        Result<u64, HemeError>.Ok(dst.len() + 1)
+    })
+    let result = try bad.read_exact(1)
+    assert result is .Err(.InvalidParameter { .. })
+    let broken = BufferedByteSource.from_reader_fn(0u64, 1, { mut _state, mut _dst =>
+        Result<u64, HemeError>.Err(.MalformedInput { detail: "reader failed" })
+    })
+    let failure = try broken.eof()
+    assert failure is .Err(.MalformedInput { .. })
+}
+
+test "stream vector output writes big-endian integers and enforces atomic limits" {
+    let sink = BufferedByteSink.to_vec(9)
+    sink.write_bytes(b"ab")?
+    sink.write_u8(255)?
+    sink.write_u16(0x1234)?
+    sink.flush()?
+    let excess = try sink.write_bytes(b"large")
+    assert excess is .Err(.LimitExceeded { .. }) && sink.bytes_written() == 5
+    sink.write_u32(0x89abcdef)?
+    assert sink.bytes_written() == 9
+    sink.flush()?
+    sink.flush()?
+    assert BufferedByteSink.finish(move sink)? == [97u8,98,255,18,52,137,171,205,239]
+    let zero = BufferedByteSink.to_vec(0)
+    let denied = try zero.write_u8(0)
+    assert denied is .Err(.LimitExceeded { .. })
+    assert BufferedByteSink.finish(move zero)?.len() == 0
+}
+
+test "stream writer loops on partial progress, auto-flushes and resumes after errors" {
+    let data = Vec.zeroed_u8(20000)
+    for i in 0..data.len() { data[i] = i.to_u8() }
+    let sink = BufferedByteSink.to_writer_fn(Vec.new<u8>(), 20000, { mut out, src =>
+        let n = std.num.min(13u64, src.len())
+        out.push_bytes(src[..n])
+        Result<u64, HemeError>.Ok(n)
+    })
+    sink.write_bytes(data)?
+    assert sink.bytes_written() == 20000 && sink.state.len() == 16384
+    assert BufferedByteSink.finish(move sink)? == data
+    let partial = BufferedByteSink.to_writer_fn((Vec.new<u8>(), 0u64), 10, { mut state, src =>
+        state.1 += 1
+        if state.1 == 2 { return Result<u64, HemeError>.Err(.MalformedInput { detail: "retry" }) }
+        state.0.push(src[0])
+        Result<u64, HemeError>.Ok(1)
+    })
+    partial.write_bytes(b"abc")?
+    let retry = try partial.flush()
+    assert retry is .Err(.MalformedInput { .. })
+    assert BufferedByteSink.finish(move partial)?.0 == b"abc"
+    for count in [0u64, 2u64] {
+        let bad = BufferedByteSink.to_writer_fn(count, 1, { mut n, _src => Result<u64, HemeError>.Ok(n) })
+        bad.write_u8(1)?
+        let failed = try bad.flush()
+        assert failed is .Err(.InvalidParameter { .. })
+    }
+}
+
+test "stream descriptor adapters preserve offsets and caller ownership" {
+    provide { std.sys.MemFs } {
+        let payload = Vec.filled<u8>(17000, 42)
+        let out = std.sys.Fs.open("data", .Truncate)?
+        defer std.sys.Fs.close_quiet(move out)
+        std.sys.Fs.write_all(out, b"before")?
+        let sink = BufferedByteSink.to_fd(out, 17007)
+        sink.write_u8(9)?
+        sink.write_u16(0x1234)?
+        sink.write_u32(0x01020304)?
+        sink.write_bytes(payload)?
+        sink.flush()?
+        assert sink.bytes_written() == 17007
+        let large = try sink.write_u8(0)
+        assert large is .Err(.LimitExceeded { .. })
+        std.sys.Fs.write_all(out, b"after")?
+        let fd = std.sys.Fs.open("data", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let prefix = std.bytes.Bytes.with_capacity(6)
+        assert std.sys.Fs.read_some_max(fd, mut prefix, 6)? == 6
+        let s = BufferedByteSource.from_fd(fd, 17012)
+        assert s.peek(2)? == [9u8,18]
+        assert s.peek_exact(3)? == [9u8,18,52]
+        let dst = [0u8; 3]
+        assert s.read_into(mut dst)? == 3 && dst == [9u8,18,52]
+        assert s.read_exact(4)? == [1u8,2,3,4]
+        s.skip(17000)?
+        assert s.read_to_end(5)? == b"after" && s.bytes_read() == 17012
+        assert s.eof()?
+        assert std.sys.Fs.stat_fd(fd)?.len == 17018
+    }
+}
+
+test "stream descriptor limits leave bytes beyond the overflow probe unread" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("input", b"abcdef")?
+        let fd = std.sys.Fs.open("input", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let source = BufferedByteSource.from_fd(fd, 3)
+        assert source.read_exact(3)? == b"abc"
+        let excess = try source.eof()
+        assert excess is .Err(.LimitExceeded { .. })
+        let retry = try source.read_to_end(10)
+        assert retry is .Err(.LimitExceeded { .. })
+        let rest = BufferedByteSource.from_fd(fd, 10)
+        assert rest.read_to_end(10)? == b"ef"
+    }
+}

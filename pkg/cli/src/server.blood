@@ -4,6 +4,7 @@ priv struct Server {
     root: str,
     age: u64 = 31536000,
     pixels: u64 = 67108864,
+    cache_bytes: u64 = 67108864,
 }
 
 priv fn ipv4(host: str) -> u32 fails { heme.core.HemeError } {
@@ -48,7 +49,14 @@ priv fn serve(args: Vec<str>) needs {
     }
 }
 
+priv fn server_cache(config: Server) -> ResponseCache {
+    cache_new(config.cache_bytes)
+}
+
 priv layer Images(move config: Server): http.App needs { std.sys.Fs, std.tasks.Tasks } {
+    let cache: ResponseCache = server_cache(config)
+    defer close_cache(move cache)
+
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/health", 1)?
     }
@@ -58,15 +66,15 @@ priv layer Images(move config: Server): http.App needs { std.sys.Fs, std.tasks.T
         if req.route_id() == 1 {
             return http.Response.text(200, "{\"status\":\"ok\",\"engine\":\"heme\",\"version\":\"$VERSION\"}").with_content_type("application/json")
         }
-        image_response(config, req)
+        image_response(config, cache, req)
     }
 }
 
 // App.handle also receives unmatched routes. Parse the variable-length prefix
 // here and keep everything after the first /plain/ delimiter as the filename.
-priv fn image_response(config: Server, req: http.Request) -> http.Response needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn image_response(config: Server, cache: ResponseCache, req: http.Request) -> http.Response needs { std.sys.Fs, std.tasks.Tasks } {
     try {
-        respond(config, req)?
+        respond(config, cache, req)?
     } catch {
         std.sys.IoError { kind, .. } => {
             match kind {
@@ -145,7 +153,7 @@ priv fn url_decode(raw: [u8]) -> str fails { heme.core.HemeError } {
 
 // The configured root is canonical. Reject links at every component, open
 // without following the leaf, and read only from the verified descriptor.
-priv fn read_source(root: str, rel: str) -> std.bytes.Bytes needs { std.sys.Fs }
+priv fn source_path(root: str, rel: str) -> str needs { std.sys.Fs }
     fails { std.sys.IoError, heme.core.HemeError } {
     let path = root.clone()
     let parts = rel.split("/")
@@ -162,6 +170,56 @@ priv fn read_source(root: str, rel: str) -> std.bytes.Bytes needs { std.sys.Fs }
         path.push(part)
         if std.sys.Fs.lstat(path)?.kind == .Symlink { fail std.sys.io(.Denied, path) }
     }
+    path
+}
+
+// Include both identity and nanosecond timestamps so replacement and edits
+// invalidate the entry. Length framing keeps delimiters in URLs unambiguous.
+priv fn response_key(stat: std.sys.Stat, rel: str, prefix: str, query: str, job: Job) -> CacheKey {
+    let fmt = match job.format {
+        .Some(f) => f.extension(),
+        .None => "src",
+    }
+    let key = "$VERSION|${stat.dev}|${stat.inode_hi}|${stat.inode}|${stat.modified.ns}|${stat.changed.ns}|${stat.len}|"
+    key.push("$fmt|${job.encode.quality}|${rel.len()}:$rel${prefix.len()}:$prefix${query.len()}:$query")
+    CacheKey { digest: std.hash.blake3(key) }
+}
+
+priv fn response_headers(move response: http.Response, config: Server, tag: str, status: str, start: u64) -> http.Response {
+    let us = (std.perf.now_ns() - start) / 1000
+    response.with_header("ETag", tag)
+        .with_header("Cache-Control", "public, max-age=${config.age}")
+        .with_header("Vary", "Accept")
+        .with_header("X-Heme-Cache", status)
+        .with_header("X-Heme-Elapsed-Us", "$us")
+}
+
+priv fn product_response(move product: Product) -> http.Response {
+    http.Response.bytes(200, move product.bytes)
+        .with_content_type(product.format.mime_type())
+        .with_header("X-Heme-Dims", "${product.width}x${product.height}")
+}
+
+priv fn respond(config: Server, cache: ResponseCache, req: http.Request) -> http.Response needs { std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError, heme.core.HemeError } {
+    let start = std.perf.now_ns()
+    let url = url_decode(req.path())?
+    let query = url_decode(req.query())?
+    let job = Job { steps: [], max_pixels: config.pixels }
+    let rel = ""
+    let prefix = ""
+    if url.starts_with("/img/") {
+        rel = url[5..].clone()
+    } else {
+        let parts = url.split_once("/plain/") ?? return http.Response.status_json(404)
+        if parts.before != "" {
+            if !parts.before.starts_with("/") { return http.Response.status_json(400) }
+            prefix = parts.before[1..].clone()
+        }
+        rel = parts.after
+    }
+    url_options(mut job, prefix, query, req)?
+    let path = source_path(config.root, rel)?
     let expected = std.sys.Fs.stat(path)?
     if expected.kind != .File { fail std.sys.io(.NotFound, path) }
     let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
@@ -172,67 +230,35 @@ priv fn read_source(root: str, rel: str) -> std.bytes.Bytes needs { std.sys.Fs }
     }
     let cap = 536870912u64
     if actual.len > cap { fail .LimitExceeded { detail: "input file exceeds 512 MiB" } }
-    std.sys.Fs.read_regular_bounded_fd(fd, cap)?
-}
-
-priv fn compute_etag(data: [u8], prefix: str, query: str, target_fmt: Option<heme.codecs.CodecFormat>, quality: u8) -> str {
-    let fmt_tag: str = match target_fmt {
-        .Some(f) => f.extension(),
-        .None => "src",
-    }
-    let key = "$VERSION|$prefix|$query|$fmt_tag|$quality|${data.len()}"
-    let c1 = std.hash.crc32_from(std.hash.crc32(data), key)
-    let c2 = std.hash.crc32c_from(std.hash.crc32c(data), key)
-    let buf = std.bytes.Bytes.with_capacity(24u64)
-    buf.push_byte(34u8)
-    buf.push_u32_be(c1)
-    buf.push_u32_be(c2)
-    let hex = "\""
-    std.enc.push_hex(mut hex, buf.view_of()[1u64..9u64], 8u64)
-    hex.push("\"")
-    hex
-}
-
-priv fn respond(config: Server, req: http.Request) -> http.Response needs { std.sys.Fs, std.tasks.Tasks }
-    fails { std.sys.IoError, heme.core.HemeError } {
-    let start = std.perf.now_ns()
-    let path = url_decode(req.path())?
-    let query = url_decode(req.query())?
-    let job = Job { steps: [], max_pixels: config.pixels }
-    let rel = ""
-    let prefix = ""
-    if path.starts_with("/img/") {
-        rel = path[5..].clone()
-    } else {
-        let parts = path.split_once("/plain/") ?? return http.Response.status_json(404)
-        if parts.before != "" {
-            if !parts.before.starts_with("/") { return http.Response.status_json(400) }
-            prefix = parts.before[1..].clone()
+    let key = response_key(actual, rel, prefix, query, job)
+    let tag = "\""
+    std.enc.push_hex(mut tag, key.digest, 32)
+    tag.push("\"")
+    let condition = http.check_conditions(req.wire(), req.rx.view_of(), .None, .Some(tag.clone()))
+    if condition is .PreconditionFailed { return http.Response.status_json(412) }
+    let status = if config.cache_bytes == 0 { "BYPASS" } else { "MISS" }
+    if config.cache_bytes > 0 {
+        if cache_lookup(cache, key) is .Some(shared) {
+            defer std.sync.Shared.release(move shared)
+            let response = if condition is .NotModified {
+                http.Response.empty(304)
+            } else {
+                shared.with { product => product_response(product.clone()) }
+            }
+            return response_headers(move response, config, tag, "HIT", start)
         }
-        rel = parts.after
     }
-    url_options(mut job, prefix, query, req)?
-    let data = read_source(config.root, rel)?
-    let tag = compute_etag(data.view_of(), prefix, query, job.format, job.encode.quality)
-    match http.check_conditions(req.wire(), req.rx.view_of(), .None, .Some(tag.clone())) {
-        .NotModified => {
-            let us = (std.perf.now_ns() - start) / 1000
-            return http.Response.empty(304)
-                .with_header("ETag", tag)
-                .with_header("Cache-Control", "public, max-age=${config.age}")
-                .with_header("Vary", "Accept")
-                .with_header("X-Heme-Elapsed-Us", "$us")
-        },
-        .PreconditionFailed => return http.Response.status_json(412),
-        .Proceed => {},
+    if condition is .NotModified {
+        return response_headers(http.Response.empty(304), config, tag, status, start)
+    }
+    let data = std.sys.Fs.read_regular_bounded_fd(fd, cap)?
+    // An in-place writer may race the bounded read. Never publish mixed
+    // content under an earlier validator.
+    let after = std.sys.Fs.stat_fd(fd)?
+    if after.len != actual.len || after.modified != actual.modified || after.changed != actual.changed {
+        return http.Response.status_json(503)
     }
     let product = transform(std.bytes.Bytes.into_vec(move data), job)?
-    let us = (std.perf.now_ns() - start) / 1000
-    http.Response.bytes(200, move product.bytes)
-        .with_content_type(product.format.mime_type())
-        .with_header("ETag", tag)
-        .with_header("Cache-Control", "public, max-age=${config.age}")
-        .with_header("Vary", "Accept")
-        .with_header("X-Heme-Elapsed-Us", "$us")
-        .with_header("X-Heme-Dims", "${product.width}x${product.height}")
+    if !cache_insert(cache, key, product) { status = "BYPASS" }
+    response_headers(product_response(move product), config, tag, status, start)
 }

@@ -1,0 +1,156 @@
+namespace heme.cli
+
+// Fixed-size keys keep both hashing and retained metadata independent of URL length.
+@derive(Copy, Eq, Hash)
+priv struct CacheKey {
+    digest: [u8; 32],
+}
+
+@derive(Copy, Eq, Show)
+priv struct CacheStats {
+    hits: u64 = 0,
+    misses: u64 = 0,
+    evictions: u64 = 0,
+    entries: u64 = 0,
+    // Encoded data plus reserved metadata for the retained arena and map.
+    used_bytes: u64 = 0,
+}
+
+priv const NO_SLOT: u64 = std.u64.MAX
+
+priv struct CacheSlot {
+    key: CacheKey,
+    value: std.sync.Shared<Product>,
+    size: u64,
+    prev: u64 = NO_SLOT,
+    next: u64 = NO_SLOT,
+}
+
+priv struct CacheState {
+    index: Map<CacheKey, u64>,
+    slots: Vec<CacheSlot>,
+    head: u64 = NO_SLOT,
+    tail: u64 = NO_SLOT,
+    reserved_slots: u64 = 0,
+    stats: CacheStats = CacheStats {},
+}
+
+priv struct ResponseCache {
+    max_bytes: u64,
+    state: std.sync.Mutex<CacheState>,
+}
+
+priv fn cache_new(max_bytes: u64) -> ResponseCache {
+    ResponseCache {
+        max_bytes,
+        state: std.sync.Mutex.new(CacheState {
+            index: Map.new<CacheKey, u64>(),
+            slots: Vec.new_linear<CacheSlot>(),
+        }),
+    }
+}
+
+priv fn close_cache(move cache: ResponseCache) {
+    let state = std.sync.Mutex.into_inner(move cache.state)
+    Vec.drain_with(move state.slots) { move slot => std.sync.Shared.release(move slot.value) }
+}
+
+priv fn cache_stats(cache: ResponseCache) -> CacheStats {
+    cache.state.with { mut state => state.stats }
+}
+
+// Splice the neighbors of a slot together, or redirect them to its new index.
+priv fn link_neighbors(mut state: CacheState, prev: u64, next: u64) {
+    if prev == NO_SLOT { state.head = next } else { state.slots[prev].next = next }
+    if next == NO_SLOT { state.tail = prev } else { state.slots[next].prev = prev }
+}
+
+priv fn promote(mut state: CacheState, i: u64) {
+    if i == state.head { return }
+    let prev = state.slots[i].prev
+    let next = state.slots[i].next
+    link_neighbors(mut state, prev, next)
+    let head = state.head
+    link_neighbors(mut state, NO_SLOT, i)
+    link_neighbors(mut state, i, head)
+}
+
+priv fn evict_tail(mut state: CacheState) {
+    let i = state.tail
+    let prev = state.slots[i].prev
+    link_neighbors(mut state, prev, NO_SLOT)
+    // Keep the arena dense. Only the last slot can move into the vacated index.
+    let slot = state.slots.swap_remove(i) ?? return
+    let _ = state.index.remove(slot.key)
+    state.stats.used_bytes -= slot.size
+    state.stats.entries -= 1
+    state.stats.evictions += 1
+    std.sync.Shared.release(move slot.value)
+    if i < state.slots.len() {
+        let key = state.slots[i].key
+        let left = state.slots[i].prev
+        let right = state.slots[i].next
+        state.index.insert(key, i)
+        link_neighbors(mut state, left, i)
+        link_neighbors(mut state, i, right)
+    }
+}
+
+// A hit borrows only long enough to promote and take a reference. Copying to
+// http.Response's owned Vec, filesystem I/O and rendering all run unlocked.
+priv fn cache_lookup(cache: ResponseCache, key: CacheKey) -> Option<std.sync.Shared<Product>> {
+    cache.state.with { mut state =>
+        if state.index.lookup(key) is .Some(i) {
+            promote(mut state, i)
+            state.stats.hits += 1
+            Option.Some(state.slots[i].value.share())
+        } else {
+            state.stats.misses += 1
+            Option<std.sync.Shared<Product>>.None
+        }
+    }
+}
+
+// Reserve a conservative 512 bytes per high-water slot for the fixed-size
+// map rows, arena, shared header and growth slack. Never spend more than half
+// the budget on slots. Evictions keep the backing buffers for subsequent use.
+priv const SLOT_BYTES: u64 = 512
+
+priv fn cache_insert(cache: ResponseCache, key: CacheKey, product: Product) -> bool {
+    let size = product.bytes.len()
+    let budget = cache.max_bytes
+    let max_slots = budget / (2 * SLOT_BYTES)
+    if max_slots < 4 || size > budget / 4 { return false }
+    // Keep only the encoded length, never an encoder's unused scratch capacity.
+    let copy = std.sync.Shared.new(Product {
+        bytes: product.bytes.view_of().to_vec(), format: product.format,
+        width: product.width, height: product.height,
+    })
+    defer std.sync.Shared.release(move copy)
+    cache.state.with { mut state =>
+        if state.index.lookup(key) is .Some(i) {
+            // Another renderer may already have published this exact version.
+            promote(mut state, i)
+        } else {
+            if state.slots.len() == state.reserved_slots {
+                let extra = if state.reserved_slots == 0 { 4u64 } else { 1u64 }
+                if state.reserved_slots == max_slots || state.stats.used_bytes > budget - size - extra * SLOT_BYTES {
+                    evict_tail(mut state)
+                } else {
+                    state.reserved_slots += extra
+                    state.stats.used_bytes += extra * SLOT_BYTES
+                }
+            }
+            while state.stats.used_bytes > budget - size { evict_tail(mut state) }
+            let idx = state.slots.len()
+            state.slots.push_linear(CacheSlot { key, size, value: copy.share() })
+            state.index.insert(key, idx)
+            let head = state.head
+            link_neighbors(mut state, NO_SLOT, idx)
+            link_neighbors(mut state, idx, head)
+            state.stats.entries += 1
+            state.stats.used_bytes += size
+        }
+    }
+    true
+}
