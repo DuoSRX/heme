@@ -3,11 +3,6 @@ namespace heme.codecs
 priv const PNG_FILTER_BAND: u64 = 262144
 priv const PNG_IDAT_SIZE: u64 = 131072
 
-priv struct PngFilterRows {
-    filtered: Vec<u8>,
-    scratch: Vec<u8>,
-}
-
 /// Non-interlaced PNG encoder for a sequence of full-width, top-down
 /// strips. The caller owns the descriptor, including on write failure.
 pub struct PngStreamWriter {
@@ -17,7 +12,7 @@ pub struct PngStreamWriter {
     priv bpp: u64,
     priv last_row: Vec<u8>,
     priv packed: Vec<u8>,
-    priv groups: Vec<PngFilterRows>,
+    priv filtered: Vec<u8>,
     priv zlib: ZlibWriter,
     priv compressed: Vec<u8>,
     priv chunk: Vec<u8>,
@@ -72,7 +67,7 @@ pub fn PngStreamWriter.start(fd: std.os.Fd, meta: heme.core.ImageMeta, metadata:
     std.sys.Fs.write_all(fd, header.view_of())?
     PngStreamWriter {
         meta, bpp, last_row: Vec.filled<u8>(meta.width.to_u64() * bpp, 0),
-        packed: [], groups: [], zlib: ZlibWriter.new(options.compression_level), compressed: [], chunk: [],
+        packed: [], filtered: [], zlib: ZlibWriter.new(options.compression_level), compressed: [], chunk: [],
         strip_metadata: options.strip_metadata, wrote_exif,
     }
 }
@@ -115,29 +110,22 @@ priv fn png_pack_row(mut row: [u8], strip: heme.core.TileBuffer, y: u64, unpremu
     }
 }
 
-priv fn png_filter_rows(mut groups: [PngFilterRows], data: [u8], stride: u64, prev: [u8],
-    bpp: u64, rows: u64, adaptive: bool) needs { std.tasks.Tasks } {
+// Every worker writes full rows of the same reusable band. Reading the
+// unfiltered input for the previous row keeps chunk boundaries invisible.
+priv fn png_filter_rows(mut filtered: [u8], data: [u8], stride: u64, prev: [u8],
+    bpp: u64, rows_per_job: u64, adaptive: bool) needs { std.tasks.Tasks } {
     let width = prev.len()
-    let jobs = groups.len()
-    std.tasks.par_for_chunks_mut(mut groups, 1, { i, mut group =>
-        let lo = rows * i / jobs
-        let hi = rows * (i + 1) / jobs
-        let output = std.mem.take(mut group[0].filtered)
-        output.clear()
-        output.reserve((width + 1) * (hi - lo))
-        if adaptive { group[0].scratch.resize_u8(width, 0) }
-        for y in lo..hi {
+    let step = width + 1
+    std.tasks.par_for_chunks_mut(mut filtered, rows_per_job * step, { i, mut output =>
+        for j in 0..output.len() / step {
+            let y = i * rows_per_job + j
             let p = y * stride
             let row = data[p..p + width]
-            if adaptive {
-                let above = if y == 0 { prev } else { data[p - stride..p - stride + width] }
-                png_filter(mut output, row, above, bpp, mut group[0].scratch.view_of_mut())
-            } else {
-                output.push(0)
-                output.push_bytes(row)
-            }
+            let above = if y == 0 { prev } else { data[p - stride..p - stride + width] }
+            let filter = if adaptive { png_select_filter(row, above, bpp, false) } else { 0u8 }
+            output[j * step] = filter
+            png_emit_filter(row, above, bpp, filter, mut output[j * step + 1..(j + 1) * step])
         }
-        group[0].filtered = move output
     })
 }
 
@@ -183,11 +171,8 @@ pub fn PngStreamWriter.write_strip(mut w: PngStreamWriter, fd: std.os.Fd, strip:
     let y = 0u64
     while y < h {
         let rows = std.num.min(h - y, band)
-        let jobs = std.num.min(rows, workers)
-        if w.groups.len() < jobs {
-            w.groups.reserve(jobs - w.groups.len())
-            while w.groups.len() < jobs { w.groups.push(PngFilterRows { filtered: [], scratch: [] }) }
-        }
+        let rows_per_job = (rows + workers - 1) / workers
+        w.filtered.resize_u8((width + 1) * rows, 0)
         if !direct {
             let first = y
             w.packed.resize_u8(rows * width, 0)
@@ -197,23 +182,26 @@ pub fn PngStreamWriter.write_strip(mut w: PngStreamWriter, fd: std.os.Fd, strip:
         }
         let data = if direct { strip.u8_data.view_of()[y * stride..] } else { w.packed.view_of() }
         let step = if direct { stride } else { width }
-        png_filter_rows(mut w.groups.slice_mut(0, jobs), data, step, w.last_row, w.bpp, rows, w.zlib.level != 0)
+        png_filter_rows(mut w.filtered.view_of_mut(), data, step, w.last_row, w.bpp, rows_per_job, w.zlib.level != 0)
         w.last_row.copy_from_slice(0, data, (rows - 1) * step, width)
-        for i in 0..jobs {
-            let filtered = w.groups[i].filtered.view_of()
-            let p = 0u64
-            while p < filtered.len() {
-                let end = std.num.min(p + PNG_FILTER_BAND, filtered.len())
-                zlib_write_parallel(mut w.zlib, filtered[p..end], mut w.compressed)
-                if w.compressed.len() >= PNG_IDAT_SIZE {
-                    png_flush_idat(fd, mut w.compressed, mut w.chunk, false)?
-                }
-                p = end
+        let p = 0u64
+        while p < w.filtered.len() {
+            let end = std.num.min(p + PNG_FILTER_BAND, w.filtered.len())
+            zlib_write_parallel(mut w.zlib, w.filtered.view_of()[p..end], mut w.compressed)
+            if w.compressed.len() >= PNG_IDAT_SIZE {
+                png_flush_idat(fd, mut w.compressed, mut w.chunk, false)?
             }
+            p = end
         }
         y += rows
     }
     w.next_y += h
+    if w.next_y == m.height.to_u64() {
+        zlib_flush_parallel(mut w.zlib, mut w.compressed)
+        if w.compressed.len() >= PNG_IDAT_SIZE {
+            png_flush_idat(fd, mut w.compressed, mut w.chunk, false)?
+        }
+    }
     w.failed = false
 }
 

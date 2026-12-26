@@ -390,10 +390,20 @@ priv fn zlib_prepare_output(mut z: ZlibStream, want_avail: u64) {
 }
 
 @inline(always)
+@overflow(wrap)
 priv fn zlib_copy_match(mut ring: [u8], out_pos: u64, dist: u64, len: u64) {
     let src = out_pos - dist
-    if dist >= len {
-        for i in 0u64..len { ring[out_pos + i] = ring[src + i] }
+    if dist >= 16 && len >= 16 {
+        let i = 0u64
+        while i + 16 <= len {
+            let word = std.simd.u8x16.load_slice(ring, src + i)
+            std.simd.u8x16.store_slice(word, mut ring, out_pos + i)
+            i += 16
+        }
+        while i < len {
+            ring[out_pos + i] = ring[src + i]
+            i += 1
+        }
         return
     }
     if dist == 1u64 {
@@ -406,6 +416,7 @@ priv fn zlib_copy_match(mut ring: [u8], out_pos: u64, dist: u64, len: u64) {
 
 // Fast hot loop for decoding symbols when at least 8 bytes of input and
 // ZLIB_MATCH_SLACK bytes of output remain. Returns true if EOB was reached.
+@overflow(wrap)
 priv fn zlib_decode_fast(
     input: [u8], mut in_pos: u64, mut bits: u64, mut nbits: u32,
     lit_tbl: [u32], dist_tbl: [u32], max_window: u64, max_out: u64,
@@ -434,6 +445,19 @@ priv fn zlib_decode_fast(
             nbits -= b
             ring[out_pos] = ((entry >> 8u32) & 255u32).to_u8()
             out_pos += 1u64
+            // At least 32 bits were available on entry. Two more
+            // primary literals fit without another refill or table walk.
+            if out_pos + 2 <= lit_limit {
+                for _ in 0..2u64 {
+                    let next = lit_tbl[bits & ZLIB_LIT_MASK]
+                    let count = next & 15
+                    if next & 48 != 0 || count == 0 { break }
+                    ring[out_pos] = (next >> 8).to_u8()
+                    out_pos += 1
+                    bits >>= count.to_u64()
+                    nbits -= count
+                }
+            }
             continue
         }
         if kind == 3u32 {

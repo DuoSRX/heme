@@ -1,0 +1,191 @@
+namespace heme.codecs
+
+test "VP8L opaque RGBA prediction checks padding and the last visible alpha" {
+    let w = 263u64
+    let h = 253u64
+    let stride = 4 * w + 7
+    let raw = Vec.filled<u8>(w * h * 4, 255)
+    let padded = Vec.filled<u8>(stride * h, 0)
+    let tape = std.tape.fresh(621)
+    for y in 0..h {
+        for x in 0..w {
+            let i = 4 * (y * w + x)
+            let v = tape.pick(240).to_u8()
+            raw[i] = v
+            raw[i + 1] = v + tape.pick(4).to_u8()
+            raw[i + 2] = v + tape.pick(4).to_u8()
+        }
+        padded.copy_from_slice(y * stride, raw, y * 4 * w, 4 * w)
+    }
+    assert vl_average_rgb(padded, w, h, stride, 4)
+    assert vl_opaque(padded, w, h, stride)
+    let image = heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgba_u8(w.to_u32(), h.to_u32())?, raw.clone())?
+    image.tile.u8_data = move padded
+    image.tile.stride_elems = stride
+    for at in [0u64, 4 * w - 1, stride * (h - 1) + 4 * w - 1] {
+        if at > 0 {
+            image.tile.u8_data[at] = 0
+            assert !vl_opaque(image.tile.u8_data, w, h, stride)
+            raw[at / stride * w * 4 + at % stride] = 0
+        }
+        let file = encode_webp(image, ImageMetadata.empty(), EncodeOptions { lossless: true })?
+        let out = decode_webp(file, DecodeOptions {})?.image
+        assert out.meta.layout == .Rgba && out.tile.u8_data == raw
+        if at > 0 {
+            image.tile.u8_data[at] = 255
+            raw[at / stride * w * 4 + at % stride] = 255
+        }
+    }
+}
+
+test "VP8L predictor spans and signed colour transforms match scalar pixels" {
+    let t = std.tape.fresh(311)
+    for w in [2u64, 3, 4, 5, 7, 8, 9, 16, 17, 53] {
+        let src = Vec.with_capacity<u32>(w * 2)
+        for _ in 0..2 * w { src.push(t.pick(4294967296).to_u32()) }
+        for mode in 0..14u32 {
+            let expected = src.clone()
+            for i in w + 1..2 * w {
+                let pred = vl_interior(expected, i, w, mode)
+                expected[i] = vl_add(expected[i], pred)
+            }
+            let got = src.clone()
+            vl_restore(mut got.view_of_mut(), w + 1, w * 2, w, mode)
+            assert got == expected
+        }
+        for m in [0u32, 0x807fff, 0xff0080, 0x137f01] {
+            let got = src.clone()
+            vl_restore_color(mut got.view_of_mut(), m)
+            for i in 0..src.len() { assert got[i] == vl_color(src[i], m) }
+            vl_restore_green(mut got.view_of_mut())
+            for i in 0..src.len() {
+                let p = vl_color(src[i], m)
+                assert got[i] == vl_add(p, ((p >> 8) & 255) * 65537)
+            }
+        }
+    }
+}
+
+test "VP8L distance copies repeat in order and truncated codes fail" {
+    for dist in [1u64, 2, 3, 7, 8, 17, 120, 121, 257] {
+        for len in [1u64, 3, 16, 259, 4096] {
+            let dst = Vec.filled<u32>(dist + len, 0)
+            for i in 0..dist { dst[i] = i.to_u32() + 19 }
+            vl_copy(mut dst, dist, dist, len)
+            for i in 0..len { assert dst[dist + i] == (i % dist).to_u32() + 19 }
+        }
+    }
+    let b = LowBits { bytes: [] }
+    low_put(mut b, 0, 3)
+    vl_write_tree(mut b, 280, 8)
+    for _ in 0..2u64 { vl_write_tree(mut b, 256, 8) }
+    low_put(mut b, 5, 3)
+    low_put(mut b, 255, 8)
+    vl_write_tree(mut b, 40, 5)
+    for i in 0..33u64 {
+        vl_write_symbol(mut b, 255 - i, 232, 8)
+        vl_write_symbol(mut b, i, 256, 8)
+        vl_write_symbol(mut b, i * 3, 256, 8)
+    }
+    // Length four and near code two (one pixel back).
+    vl_write_symbol(mut b, 259, 232, 8)
+    vl_write_symbol(mut b, 1, 24, 5)
+    low_finish(mut b)
+    let got = vl_decode(b.bytes, 37, 1)?
+    for i in 33..37u64 { assert got[i] == got[32] }
+    assert (try vl_decode(b.bytes, 36, 1)).is_err()
+    for n in 1..12u64 { assert (try vl_decode(b.bytes.view_of()[0..b.bytes.len() - n], 37, 1)).is_err() }
+}
+
+test "VP8 row pairs match scalar interpolation across odd strips" {
+    let t = std.tape.fresh(653)
+    for w in [1u64, 2, 7, 8, 9, 16, 17, 25, 31, 32, 43] {
+        for h in [1u64, 2, 5, 6] {
+            let f = vp_frame(w, h, false)
+            for v in mut f.y.samples { v = t.pick(256).to_u8() }
+            for v in mut f.u.samples { v = t.pick(256).to_u8() }
+            for v in mut f.v.samples { v = t.pick(256).to_u8() }
+            let expected = Vec.filled<u8>(3 * w * h, 0)
+            for y in 0..h {
+                let a = (y / 2) * f.u.stride
+                let other = if y == 0 { 0u64 } else if y % 2 == 0 { y / 2 - 1 } else { std.num.min(y / 2 + 1, (h - 1) / 2) }
+                let b = other * f.u.stride
+                for x in 0..w {
+                    vp_rgb(mut expected.view_of_mut(), 3 * (y * w + x), f.y.samples[y * f.y.stride + x],
+                        vp_chroma_edge(f.u.samples, a, b, x, w), vp_chroma_edge(f.v.samples, a, b, x, w))
+                }
+            }
+            for first in 0..h {
+                let got = Vec.filled<u8>(3 * w * (h - first), 0)
+                vp_rgb_rows(f, w, h, first, mut got.view_of_mut())
+                assert got.view_of() == expected.view_of()[3 * first * w..]
+            }
+        }
+    }
+}
+
+test "VP8 strided luma and chroma filters preserve both edge orientations" {
+    let t = std.tape.fresh(983)
+    for n in [8u64, 16] {
+        for vertical in [false, true] {
+            let stride = 23u64
+            let step = if vertical { 1u64 } else { stride }
+            let along = if vertical { stride } else { 1u64 }
+            for trial in 0..128u64 {
+                let base = t.pick(256).to_i32()
+                let src = Vec.filled<u8>(stride * n, 0)
+                for p in mut src { p = vp_clip(base + t.pick(25).to_i32() - 12) }
+                let simple = trial % 2 == 0
+                let outer = trial % 4 < 2
+                let inner = 1 + t.pick(63).to_i32()
+                let limit = inner * 3 + (if outer { 4i32 } else { 0i32 })
+                let threshold = (trial % 3).to_i32()
+                let expected = src.clone()
+                for i in 0..n {
+                    vp_filter_line(mut expected, 3 + 4 * step + i * along, step, simple, outer, limit, inner, threshold)
+                }
+                vp_filter_edge(mut src.view_of_mut(), 3, stride, n, vertical, simple, outer, limit, inner, threshold)
+                assert src == expected
+            }
+        }
+    }
+}
+
+test "VP8 interval refill preserves invalid partition detection at maximal shifts" {
+    let probs = Vec.filled<u8>(1056, 0)
+    for i in 0..probs.len() { probs[i] = if i % 2 == 0 { 255u8 } else { 1u8 } }
+    let hdr = VpHeader { lookup: vp_token_table(probs), levels: vp_level_table(probs), probs: move probs }
+    let data = Vec.with_capacity<u8>(64)
+    for i in 0..64u64 { data.push((i * 131 + 127).to_u8()) }
+    for n in 0..=64u64 {
+        let a = vp_reader(data.view_of()[0..n])
+        let b = vp_reader(data.view_of()[0..n])
+        for i in 0..4096u64 {
+            let x = VP_ZERO
+            let y = VP_ZERO
+            let nz = vp_read_block(mut a, hdr.probs, mut x, i % 4, i % 3, 17, 31)
+            assert vp_lookup_block(mut b, hdr, mut y, i % 4, i % 3, 17, 31, false) == nz
+            assert a.bad == b.bad && a.pos == b.pos && a.range == b.range && x == y
+            if a.bad { break }
+        }
+        assert a.bad
+    }
+}
+
+test "VP8L paired ten-bit literals fall back to longer codes and the checked tail" {
+    let pixels = Vec.with_capacity<u32>(4097)
+    let t = std.tape.fresh(1901)
+    for i in 0..4097u64 {
+        let g = t.pick(256).to_u32()
+        let range = if i % 7 == 0 { 256u64 } else { 4u64 }
+        let r = t.pick(range).to_u32()
+        let b = t.pick(range).to_u32()
+        pixels.push(0xff000000 | (r << 16) | (g << 8) | b)
+    }
+    let bits = LowBits { bytes: [] }
+    low_put(mut bits, 0, 1)
+    vl_write_image(mut bits, pixels, 241, true)
+    low_finish(mut bits)
+    assert vl_decode(bits.bytes, 241, 17)? == pixels
+    assert (try vl_decode(bits.bytes.view_of()[0..bits.bytes.len() - 1], 241, 17)).is_err()
+}
