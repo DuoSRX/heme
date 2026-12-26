@@ -1180,6 +1180,10 @@ priv fn SvgScene.begin(mut s: SvgScene, parent: SvgFrame, t: SvgTag) -> SvgFrame
         s.gradients[parent.gradient].stop(t, f.style.color)?
         return f
     }
+    if t.name == "clipPath" || t.name == "use" || t.name == "mask"
+        || t.name == "filter" || t.name == "pattern" || t.name == "image" {
+        fail .UnsupportedFormat { detail: "unsupported SVG element '${t.name}'" }
+    }
     let container = t.name == "g" || t.name == "svg"
     let shape = match t.name {
         "line" | "polyline" | "polygon" | "path" | "rect" | "circle" | "ellipse" => true,
@@ -1188,6 +1192,14 @@ priv fn SvgScene.begin(mut s: SvgScene, parent: SvgFrame, t: SvgTag) -> SvgFrame
     if f.hidden || (!container && !shape) || t.attr("display", "") == "none" {
         f.hidden = true
         return f
+    }
+    let clip_attr = t.attr("clip-path", "")
+    let mask_attr = t.attr("mask", "")
+    let filt_attr = t.attr("filter", "")
+    if (clip_attr != "" && clip_attr != "none")
+        || (mask_attr != "" && mask_attr != "none")
+        || (filt_attr != "" && filt_attr != "none") {
+        fail .UnsupportedFormat { detail: "unsupported SVG clipping, mask or filter attribute" }
     }
     f.matrix = svg_transform(f.matrix, t.attr("transform", ""))?
     f.style.update(t, s.viewport)?

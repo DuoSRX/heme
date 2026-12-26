@@ -15,6 +15,7 @@ Methodology:
 """
 
 import argparse
+import hashlib
 import json
 import math
 import re
@@ -106,8 +107,8 @@ def svg_scene():
 
 
 def ensure_public_source(directory):
-    """Download a real public-domain 6000x3916 DSLR photograph (Yosemite Tunnel View)
-    and Kodak kodim23.png once into `directory`."""
+    """Download Yosemite Tunnel View (6000x3916 DSLR photo by David Iliff,
+    CC BY-SA 3.0 / GFDL via Wikimedia Commons) and Kodak kodim23.png once."""
     photo = directory / "yosemite_source.jpg"
     if not photo.exists():
         subprocess.run([
@@ -125,16 +126,43 @@ def ensure_public_source(directory):
     return photo
 
 
+def file_sha256(path):
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def generate_fixtures(directory, sources, corpus="synthetic"):
-    """Build only selected fixtures and their dependencies."""
+    """Build only selected fixtures and their dependencies, invalidating cached
+    derived files automatically whenever the corpus recipe or source hash changes."""
     directory.mkdir(parents=True, exist_ok=True)
     corpus_photo = None
     if corpus == "public":
         corpus_photo = ensure_public_source(directory)
+        fingerprint = f"public:{file_sha256(corpus_photo)}"
     elif corpus != "synthetic":
         corpus_photo = Path(corpus)
         if not corpus_photo.exists():
             raise RuntimeError(f"corpus source not found: {corpus_photo}")
+        fingerprint = f"file:{file_sha256(corpus_photo)}"
+    else:
+        fingerprint = "synthetic:plasma-seed42"
+
+    manifest_path = directory / ".corpus_manifest.json"
+    prev_fp = None
+    if manifest_path.exists():
+        try:
+            prev_fp = json.loads(manifest_path.read_text()).get("fingerprint")
+        except Exception:
+            prev_fp = None
+    if prev_fp != fingerprint:
+        for name in ("photo_5000.tif", "photo_5000.jpg", "photo_5000.png",
+                     "photo_4000x3000.tif", "photo_4000x3000.jpg",
+                     "photo_2048.tif", "photo_2048.png", "photo_2048.webp", "photo_1024.png"):
+            (directory / name).unlink(missing_ok=True)
+        manifest_path.write_text(json.dumps({"corpus": corpus, "fingerprint": fingerprint}, indent=2))
 
     for source in sorted(sources):
         dest = directory / source
@@ -142,6 +170,9 @@ def generate_fixtures(directory, sources, corpus="synthetic"):
             scene = svg_scene()
             if not dest.exists() or dest.read_bytes() != scene.encode():
                 dest.write_text(scene)
+            continue
+        if source == "kodim23.png":
+            ensure_public_source(directory)
             continue
         if dest.exists():
             continue
@@ -184,7 +215,7 @@ def workloads(args, directory, out_dir):
         im = ["magick"]
         if thumb:
             vips = ["vipsthumbnail", src, "-s", target, "-o", str(v) + "[Q=85]"]
-            im.extend(["-define", "jpeg:size=800x600"])
+            im.extend(["-define", f"jpeg:size={target}"])
         tools = [
             ("heme", [args.heme, heme[0], src, str(h), *heme[1:]], h),
             ("libvips", vips, v),
@@ -206,31 +237,32 @@ def workloads(args, directory, out_dir):
     def lanczos(w, h):
         return ["-filter", "Lanczos", "-resize", f"{w}x{h}!"]
 
-    add("vips_bench_tiff_5000", "vips-bench TIFF 5000² (crop→0.9× Lanczos3→sharpen→TIFF)",
+    add("vips_bench_tiff_5000", "Custom 5000² TIFF pipeline (crop→0.9× Lanczos3→sharpen→TIFF)",
         "photo_5000.tif", (4320, 4320), "tif", "vips-bench-tif",
         pipeline + ["--compression", "0"], sharpen + ["-compress", "None"])
-    add("vips_bench_jpeg_5000", "vips-bench JPEG 5000² (crop→0.9× Lanczos3→sharpen→JPEG q90)",
+    add("vips_bench_jpeg_5000", "Custom 5000² JPEG pipeline (crop→0.9× Lanczos3→sharpen→JPEG q90 4:2:0)",
         "photo_5000.jpg", (4320, 4320), "jpg", "vips-bench-jpg",
-        pipeline + ["--quality", "90"], sharpen + ["-quality", "90"], quality=True)
-    add("cdn_thumb_4000x3000", "CDN JPEG Thumbnail 4000×3000 → 400×300 q85 (shrink-on-load)",
+        pipeline + ["--quality", "90"], sharpen + ["-sampling-factor", "4:2:0", "-quality", "90"], quality=True)
+    add("cdn_thumb_4000x3000", "CDN JPEG Thumbnail 4000×3000 → 400×300 q85 4:2:0 (shrink-on-load)",
         "photo_4000x3000.jpg", (400, 300), "jpg", None, resize(400, 300) + ["--quality", "85"],
-        lanczos(400, 300) + ["-quality", "85"], thumb=True, sips=True)
+        lanczos(400, 300) + ["-sampling-factor", "4:2:0", "-quality", "85"], thumb=True, sips=True)
     add("png_resize_2048", "PNG Resize 2048² → 1024² (Lanczos3, compression=6)",
         "photo_2048.png", (1024, 1024), "png", "png-resize", resize(1024, 1024),
         lanczos(1024, 1024) + png6, sips=True)
     add("webp_resize_2048", "PNG → WebP Lossy Resize 2048² → 1024² q85",
         "photo_2048.png", (1024, 1024), "webp", "webp-resize", resize(1024, 1024) + ["--quality", "85"],
         lanczos(1024, 1024) + ["-quality", "85"], quality=True)
-    add("compute_tif_2048", "Pure Compute TIFF 2048² (Rotate90 → GaussBlur σ=2.0 → TIFF)",
+    add("compute_tif_2048", "TIFF 2048² Rotate90 → GaussBlur σ=2.0 → TIFF",
         "photo_2048.tif", (2048, 2048), "tif", "compute-tif",
         ["pipeline", "--ops", "rotate:90,blur:2.0", "--compression", "0"],
         ["-rotate", "90", "-gaussian-blur", "0x2", "-compress", "None"])
-    add("vips_bench_png_5000", "PNG 5000² → crop → Lanczos3 → sharpen → PNG 4320² level 6",
+    add("vips_bench_png_5000", "Custom 5000² PNG pipeline (crop→0.9× Lanczos3→sharpen→PNG level 6)",
         "photo_5000.png", (4320, 4320), "png", "vips-bench-png",
         pipeline + ["--compression", "6"], sharpen + png6)
-    add("progressive_jpeg_5000", "JPEG 5000² → crop → Lanczos3 → sharpen → progressive JPEG 4320² q90",
+    add("progressive_jpeg_5000", "Custom 5000² Progressive JPEG (crop→0.9× Lanczos3→sharpen→SOF2 q90 4:2:0)",
         "photo_5000.jpg", (4320, 4320), "jpg", "progressive-jpg",
-        pipeline + ["--progressive", "--quality", "90"], sharpen + ["-interlace", "Plane", "-quality", "90"],
+        pipeline + ["--progressive", "--quality", "90"],
+        sharpen + ["-interlace", "Plane", "-sampling-factor", "4:2:0", "-quality", "90"],
         quality=True)
     add("webp_to_webp_2048", "WebP q90 2048² → WebP q85 1024²",
         "photo_2048.webp", (1024, 1024), "webp", "webp-resize", resize(1024, 1024) + ["--quality", "85"],

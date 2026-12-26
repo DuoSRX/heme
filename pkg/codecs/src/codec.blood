@@ -208,6 +208,7 @@ pub fn encode_image_parallel(
     options: EncodeOptions,
 ) -> Vec<u8> needs { std.tasks.Tasks } fails { heme.core.HemeError } {
     match format {
+        .Png => encode_png_parallel(image, metadata, options)?,
         .Jpeg => encode_jpeg_parallel(image, metadata, options)?,
         _ => encode_image(image, format, metadata, options)?,
     }

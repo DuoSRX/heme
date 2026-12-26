@@ -43,8 +43,10 @@ int main(int argc, char **argv) {
             } else if (strcmp(mode, "vips-bench-png") == 0) {
                 if (vips_pngsave(t3, out_path, "compression", 6, NULL)) die("save");
             } else if (strcmp(mode, "progressive-jpg") == 0) {
-                if (vips_jpegsave(t3, out_path, "Q", 90, "interlace", TRUE, "optimize_coding", TRUE, NULL)) die("save");
-            } else if (vips_jpegsave(t3, out_path, "Q", 90, NULL)) die("save");
+                if (vips_jpegsave(t3, out_path, "Q", 90, "interlace", TRUE, "optimize_coding", TRUE,
+                                  "subsample_mode", VIPS_FOREIGN_SUBSAMPLE_ON, NULL)) die("save");
+            } else if (vips_jpegsave(t3, out_path, "Q", 90,
+                                     "subsample_mode", VIPS_FOREIGN_SUBSAMPLE_ON, NULL)) die("save");
         } else {
             if (vips_resize(in, &t1, 0.5, "kernel", VIPS_KERNEL_LANCZOS3, NULL)) die("resize");
             if (strcmp(mode, "png-resize") == 0) {

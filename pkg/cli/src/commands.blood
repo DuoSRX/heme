@@ -222,6 +222,7 @@ priv fn write_image(input: str, output: str, job: Job) needs { std.sys.Fs, std.t
     }
     let image = render_to_raster(mut graph, fd, job)?
     finish_sources(mut graph, fd)?
+    heme.codecs.update_exif_dimensions(mut graph.metadata.exif, image.meta.width, image.meta.height)
     let bytes = heme.codecs.encode_image_parallel(image, format, graph.metadata, job.encode)?
     std.sys.Fs.write_atomic(output, bytes)?
 }

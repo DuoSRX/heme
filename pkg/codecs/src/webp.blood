@@ -2582,6 +2582,7 @@ priv struct VpInput {
 }
 
 @inline
+@overflow(trap)
 priv fn VpInput.alpha_at(src: VpInput, x: u64, y: u64) -> u8 {
     if src.packed.len() != 0 { return (src.packed[y * src.w + x] >> 24).to_u8() }
     src.data[y * src.stride + (x + 1) * src.channels - 1]
@@ -2616,24 +2617,82 @@ priv fn vp_load_row(mut frame: VpFrame, input: VpInput, row: u64, slot: u64) {
         frame.v.samples.copy_within(7 * uv_stride, 15 * uv_stride, uv_stride)
     }
     // Limited-range BT.601 in Q16. Round chroma once per 2x2 footprint.
+    // For inputs with alpha, weight chroma and transparent luma by alpha so
+    // hidden transparent colors cannot bleed into adjacent opaque edges.
+    let has_a = input.packed.len() != 0 || input.channels == 2 || input.channels == 4
     for y in 0..8u64 {
         for x in 0..uv_stride {
+            if !has_a {
+                let red = 0i32
+                let green = 0i32
+                let blue = 0i32
+                for j in 0..4u64 {
+                    let px = 2 * x + j % 2
+                    let py = 2 * y + j / 2
+                    let sx = std.num.min(px, input.w - 1)
+                    let sy = std.num.min(row * 16 + py, input.h - 1)
+                    let p = input.rgb_at(sx, sy)
+                    let r = ((p >> 16) & 255).to_i32()
+                    let g = ((p >> 8) & 255).to_i32()
+                    let b = (p & 255).to_i32()
+                    frame.y.source[(slot * 16 + py) * stride + px] = vp_clip(16 + ((16839 * r + 33059 * g + 6420 * b + 32768) >> 16))
+                    red += r
+                    green += g
+                    blue += b
+                }
+                let at = (slot * 8 + y) * uv_stride + x
+                frame.u.source[at] = vp_clip(128 + ((-9719 * red - 19081 * green + 28800 * blue + 131072) >> 18))
+                frame.v.source[at] = vp_clip(128 + ((28800 * red - 24116 * green - 4684 * blue + 131072) >> 18))
+                continue
+            }
             let red = 0i32
             let green = 0i32
             let blue = 0i32
+            let wsum = 0i32
+            let wr = 0i32
+            let wg = 0i32
+            let wb = 0i32
+            let a_vals: [i32; 4] = [0i32; 4]
+            let y_vals: [u8; 4] = [0u8; 4]
             for j in 0..4u64 {
                 let px = 2 * x + j % 2
                 let py = 2 * y + j / 2
                 let sx = std.num.min(px, input.w - 1)
                 let sy = std.num.min(row * 16 + py, input.h - 1)
                 let p = input.rgb_at(sx, sy)
+                let a = input.alpha_at(sx, sy).to_i32()
                 let r = ((p >> 16) & 255).to_i32()
                 let g = ((p >> 8) & 255).to_i32()
                 let b = (p & 255).to_i32()
-                frame.y.source[(slot * 16 + py) * stride + px] = vp_clip(16 + ((16839 * r + 33059 * g + 6420 * b + 32768) >> 16))
+                a_vals[j] = a
+                y_vals[j] = vp_clip(16 + ((16839 * r + 33059 * g + 6420 * b + 32768) >> 16))
                 red += r
                 green += g
                 blue += b
+                if a > 0 {
+                    wsum += a
+                    wr += r * a
+                    wg += g * a
+                    wb += b * a
+                }
+            }
+            let avg_y = 0u8
+            let fill_trans = wsum > 0 && wsum < 1020
+            if fill_trans {
+                let cr = (wr + wsum / 2) / wsum
+                let cg = (wg + wsum / 2) / wsum
+                let cb = (wb + wsum / 2) / wsum
+                avg_y = vp_clip(16 + ((16839 * cr + 33059 * cg + 6420 * cb + 32768) >> 16))
+            }
+            for j in 0..4u64 {
+                let px = 2 * x + j % 2
+                let py = 2 * y + j / 2
+                frame.y.source[(slot * 16 + py) * stride + px] = if fill_trans && a_vals[j] == 0 { avg_y } else { y_vals[j] }
+            }
+            if wsum > 0 {
+                red = (4 * wr + wsum / 2) / wsum
+                green = (4 * wg + wsum / 2) / wsum
+                blue = (4 * wb + wsum / 2) / wsum
             }
             let at = (slot * 8 + y) * uv_stride + x
             frame.u.source[at] = vp_clip(128 + ((-9719 * red - 19081 * green + 28800 * blue + 131072) >> 18))

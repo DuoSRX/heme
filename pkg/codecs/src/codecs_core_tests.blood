@@ -1217,3 +1217,85 @@ test "PngStreamReader rejects corrupt CRC, trailing bytes and bad tail even afte
         }
     }
 }
+
+test "audit regressions: WebP alpha fringe, EXIF dims, post-IDAT PNG eXIf, and SVG clipPath rejection" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.tasks.PoolTasks } {
+        // 1. Lossy WebP alpha edge: opaque red rectangle on transparent green must not bleed green.
+        let wm = heme.core.ImageMeta.rgba_u8(64u32, 48u32)?
+        let wimg = heme.core.RasterImage.zeros(wm)?
+        for y in 0u64..48u64 {
+            for x in 0u64..64u64 {
+                let p = (y * 64u64 + x) * 4u64
+                if x >= 11u64 && x < 43u64 && y >= 9u64 && y < 37u64 {
+                    wimg.tile.u8_data[p] = 255u8
+                    wimg.tile.u8_data[p + 1u64] = 0u8
+                    wimg.tile.u8_data[p + 2u64] = 0u8
+                    wimg.tile.u8_data[p + 3u64] = 255u8
+                } else {
+                    wimg.tile.u8_data[p] = 0u8
+                    wimg.tile.u8_data[p + 1u64] = 255u8
+                    wimg.tile.u8_data[p + 2u64] = 0u8
+                    wimg.tile.u8_data[p + 3u64] = 0u8
+                }
+            }
+        }
+        let wbytes = encode_webp(wimg, ImageMetadata.empty(), EncodeOptions { quality: 85u8 })?
+        let wdec = decode_webp(wbytes.view_of(), DecodeOptions {})?
+        let corner = (9u64 * 64u64 + 11u64) * 4u64
+        assert wdec.image.tile.u8_data[corner] >= 220u8
+        assert wdec.image.tile.u8_data[corner + 1u64] <= 30u8
+        assert wdec.image.tile.u8_data[corner + 3u64] == 255u8
+
+        // 2. EXIF dimension patching updates ImageWidth/ImageLength in IFD0.
+        let exif: Vec<u8> = b"Exif\x00\x00II"
+        exif.push_u16_le(42u16)
+        exif.push_u32_le(8u32)
+        exif.push_u16_le(2u16)
+        // Tag 0x0100 ImageWidth (LONG=4, count=1, val=5000)
+        exif.push_u16_le(0x0100u16); exif.push_u16_le(4u16); exif.push_u32_le(1u32); exif.push_u32_le(5000u32)
+        // Tag 0x0101 ImageLength (LONG=4, count=1, val=5000)
+        exif.push_u16_le(0x0101u16); exif.push_u16_le(4u16); exif.push_u32_le(1u32); exif.push_u32_le(5000u32)
+        exif.push_u32_le(0u32)
+        update_exif_dimensions(mut exif, 4320u32, 3240u32)
+        assert exif.view_of().load_u32_le(6u64 + 8u64 + 2u64 + 8u64) == 4320u32
+        assert exif.view_of().load_u32_le(6u64 + 8u64 + 2u64 + 12u64 + 8u64) == 3240u32
+
+        // 3. Post-IDAT PNG eXIf orientation survives streaming read -> streaming write.
+        let pimg = jpeg_stream_pattern(32u32, 24u32, .Rgb)?
+        let base_png = encode_png(pimg, ImageMetadata.empty(), EncodeOptions { compression_level: 1u8 })?
+        let late_exif = build_exif_orientation(.Rotate90)
+        let with_late: Vec<u8> = []
+        with_late.push_bytes(base_png.view_of()[0..base_png.len() - 12u64])
+        png_chunk(mut with_late, b"eXIf", late_exif.view_of()[6..])
+        with_late.push_bytes(base_png.view_of()[base_png.len() - 12u64..])
+        std.sys.Fs.write("late_in.png", with_late)?
+        {
+            let rfd = std.sys.Fs.open("late_in.png", .Read)?
+            defer std.sys.Fs.close_quiet(move rfd)
+            let wfd = std.sys.Fs.open("late_out.png", .Truncate)?
+            defer std.sys.Fs.close_quiet(move wfd)
+            let .Some(reader) = PngStreamReader.probe_fd(rfd, DecodeOptions {})? else {
+                fail heme.core.HemeError.InvalidSource { id: 0u32 }
+            }
+            let writer = PngStreamWriter.start(wfd, reader.meta(), reader.metadata(), EncodeOptions { compression_level: 1u8 })?
+            let tile = reader.read_window(rfd, reader.meta().bounds(),
+                heme.core.TileBuffer.zeros(heme.core.TileRect.empty(), .U8, 3u8)?)?
+            writer.write_strip(wfd, tile)?
+            let final_md = PngStreamReader.finish(move reader, rfd)?
+            PngStreamWriter.finish_with_metadata(move writer, wfd, final_md)?
+        }
+        let dec_late = decode_png(std.sys.Fs.read("late_out.png")?, DecodeOptions {})?
+        assert dec_late.metadata.orientation == .Rotate90
+
+        // 4. SVG explicitly rejects unsupported <clipPath> and <use> rather than silently omitting geometry.
+        let clip_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"64\" height=\"64\"><defs><clipPath id=\"c\"><circle cx=\"32\" cy=\"32\" r=\"20\"/></clipPath></defs><rect width=\"64\" height=\"64\" clip-path=\"url(#c)\" fill=\"red\"/></svg>"
+        let clip_rejected = try {
+            let _ = decode_svg(std.bytes.of_str(clip_svg).view_of(), DecodeOptions {})?
+            false
+        } catch {
+            heme.core.HemeError.UnsupportedFormat { .. } => true,
+            _ => ?,
+        }
+        assert clip_rejected
+    }
+}

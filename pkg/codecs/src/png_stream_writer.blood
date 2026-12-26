@@ -21,6 +21,8 @@ pub struct PngStreamWriter {
     priv zlib: ZlibWriter,
     priv compressed: Vec<u8>,
     priv chunk: Vec<u8>,
+    priv strip_metadata: bool = false,
+    priv wrote_exif: bool = false,
 }
 
 pub fn PngStreamWriter.start(fd: std.os.Fd, meta: heme.core.ImageMeta, metadata: ImageMetadata,
@@ -44,6 +46,7 @@ pub fn PngStreamWriter.start(fd: std.os.Fd, meta: heme.core.ImageMeta, metadata:
     info.push(color)
     info.push_u24_be(0)
     png_chunk(mut header, b"IHDR", info)
+    let wrote_exif = false
     if !options.strip_metadata {
         if metadata.icc.len() > PROFILE_LIMIT || metadata.exif.len() > PROFILE_LIMIT {
             fail .LimitExceeded { detail: "PNG metadata exceeds limit" }
@@ -59,15 +62,18 @@ pub fn PngStreamWriter.start(fd: std.os.Fd, meta: heme.core.ImageMeta, metadata:
         }
         if !metadata.exif.is_empty() {
             png_chunk(mut header, b"eXIf", metadata.exif.view_of()[exif_prefix(metadata.exif)..])
+            wrote_exif = true
         } else if metadata.orientation != .Normal {
             let bytes = build_exif_orientation(metadata.orientation)
             png_chunk(mut header, b"eXIf", bytes.view_of()[6..])
+            wrote_exif = true
         }
     }
     std.sys.Fs.write_all(fd, header.view_of())?
     PngStreamWriter {
         meta, bpp, last_row: Vec.filled<u8>(meta.width.to_u64() * bpp, 0),
         packed: [], groups: [], zlib: ZlibWriter.new(options.compression_level), compressed: [], chunk: [],
+        strip_metadata: options.strip_metadata, wrote_exif,
     }
 }
 
@@ -213,12 +219,30 @@ pub fn PngStreamWriter.write_strip(mut w: PngStreamWriter, fd: std.os.Fd, strip:
 
 pub fn PngStreamWriter.finish(move w: PngStreamWriter, fd: std.os.Fd)
     needs { std.sys.Fs } fails { std.sys.IoError, heme.core.HemeError } {
+    PngStreamWriter.finish_with_metadata(move w, fd, ImageMetadata.empty())?
+}
+
+/// Finalize IDAT, emit any post-IDAT eXIf discovered late on streaming inputs,
+/// and write the IEND trailer.
+pub fn PngStreamWriter.finish_with_metadata(move w: PngStreamWriter, fd: std.os.Fd, metadata: ImageMetadata)
+    needs { std.sys.Fs } fails { std.sys.IoError, heme.core.HemeError } {
     if w.failed || w.next_y != w.meta.height.to_u64() {
         fail .InvalidParameter { detail: "incomplete PNG image" }
     }
     ZlibWriter.finish(move w.zlib, mut w.compressed)
     png_flush_idat(fd, mut w.compressed, mut w.chunk, true)?
     w.chunk.clear()
+    if !w.strip_metadata && !w.wrote_exif {
+        if metadata.exif.len() > PROFILE_LIMIT {
+            fail .LimitExceeded { detail: "PNG metadata exceeds limit" }
+        }
+        if !metadata.exif.is_empty() {
+            png_chunk(mut w.chunk, b"eXIf", metadata.exif.view_of()[exif_prefix(metadata.exif)..])
+        } else if metadata.orientation != .Normal {
+            let bytes = build_exif_orientation(metadata.orientation)
+            png_chunk(mut w.chunk, b"eXIf", bytes.view_of()[6..])
+        }
+    }
     png_chunk(mut w.chunk, b"IEND", b"")
     std.sys.Fs.write_all(fd, w.chunk.view_of())?
 }

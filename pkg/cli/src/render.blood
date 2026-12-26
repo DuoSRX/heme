@@ -183,6 +183,7 @@ priv fn transform(move data: Vec<u8>, job: Job) -> Product needs { std.tasks.Tas
     let metadata = move decoded.0.metadata
     let image = render_image(move decoded.0.image, mut metadata, decoded.1, job)?
     let meta = image.meta
+    heme.codecs.update_exif_dimensions(mut metadata.exif, meta.width, meta.height)
     let bytes = heme.codecs.encode_image_parallel(image, format, metadata, job.encode)?
     Product { bytes, format, width: meta.width, height: meta.height }
 }
@@ -359,6 +360,7 @@ priv fn write_tiff_file(
             for strip in strips { writer.write_strip(fd, strip)? }
         }
         finish_sources(mut g, input)?
+        heme.codecs.update_exif_dimensions(mut g.metadata.exif, meta.width, meta.height)
         heme.codecs.TiffStreamWriter.finish(move writer, fd, g.metadata)?
     }
     std.sys.Fs.rename_os(temp, std.path.OsPath.from_str(output))?
@@ -382,6 +384,7 @@ priv fn write_jpeg_file(
     errdefer { let _ = try std.sys.Fs.remove_os(temp) }
     {
         defer std.sys.Fs.close(move fd)?
+        heme.codecs.update_exif_dimensions(mut g.metadata.exif, meta.width, meta.height)
         let writer = heme.codecs.JpegStreamWriter.start(fd, meta, g.metadata, job.encode, 128u32)?
         while stream.window() is .Some(window) {
             let strips = g.pull(input, mut stream, window)?
@@ -404,13 +407,15 @@ priv fn write_png_file(
     errdefer { let _ = try std.sys.Fs.remove_os(temp) }
     {
         defer std.sys.Fs.close(move fd)?
+        heme.codecs.update_exif_dimensions(mut g.metadata.exif, meta.width, meta.height)
         let writer = heme.codecs.PngStreamWriter.start(fd, meta, g.metadata, job.encode)?
         while stream.window() is .Some(window) {
             let strips = g.pull(input, mut stream, window)?
             for strip in strips { writer.write_strip(fd, strip)? }
         }
         finish_sources(mut g, input)?
-        heme.codecs.PngStreamWriter.finish(move writer, fd)?
+        heme.codecs.update_exif_dimensions(mut g.metadata.exif, meta.width, meta.height)
+        heme.codecs.PngStreamWriter.finish_with_metadata(move writer, fd, g.metadata)?
     }
     std.sys.Fs.rename_os(temp, std.path.OsPath.from_str(output))?
 }

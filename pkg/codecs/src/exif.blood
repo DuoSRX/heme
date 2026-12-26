@@ -47,6 +47,76 @@ pub fn build_exif_orientation(o: heme.core.ExifOrientation) -> Vec<u8> {
     d
 }
 
+priv fn exif_put_u16(mut d: [u8], p: u64, little: bool, v: u16) {
+    if little {
+        d[p] = (v & 255u16).to_u8()
+        d[p + 1] = (v >> 8u16).to_u8()
+    } else {
+        d[p] = (v >> 8u16).to_u8()
+        d[p + 1] = (v & 255u16).to_u8()
+    }
+}
+
+priv fn exif_put_u32(mut d: [u8], p: u64, little: bool, v: u32) {
+    if little {
+        d[p] = (v & 255u32).to_u8()
+        d[p + 1] = ((v >> 8u32) & 255u32).to_u8()
+        d[p + 2] = ((v >> 16u32) & 255u32).to_u8()
+        d[p + 3] = (v >> 24u32).to_u8()
+    } else {
+        d[p] = (v >> 24u32).to_u8()
+        d[p + 1] = ((v >> 16u32) & 255u32).to_u8()
+        d[p + 2] = ((v >> 8u32) & 255u32).to_u8()
+        d[p + 3] = (v & 255u32).to_u8()
+    }
+}
+
+priv fn exif_patch_ifd_dims(mut d: [u8], pos: u64, little: bool, width: u32, height: u32) -> Option<u64> {
+    if pos < 8u64 || pos + 2u64 > d.len() { return .None }
+    let count = exif_u16(d, pos, little).to_u64()
+    if pos + 2u64 + count * 12u64 + 4u64 > d.len() { return .None }
+    let exif_sub: Option<u64> = .None
+    for i in 0u64..count {
+        let p = pos + 2u64 + 12u64 * i
+        let tag = exif_u16(d, p, little)
+        let kind = exif_u16(d, p + 2u64, little)
+        let n = exif_u32(d, p + 4u64, little)
+        if tag == 0x8769u16 && kind == 4u16 && n == 1u32 {
+            exif_sub = .Some(exif_u32(d, p + 8u64, little).to_u64())
+        } else if (tag == 0x0100u16 || tag == 0xA002u16) && n == 1u32 {
+            if kind == 3u16 && width <= 65535u32 {
+                exif_put_u16(mut d, p + 8u64, little, width.to_u16())
+            } else if kind == 4u16 {
+                exif_put_u32(mut d, p + 8u64, little, width)
+            }
+        } else if (tag == 0x0101u16 || tag == 0xA003u16) && n == 1u32 {
+            if kind == 3u16 && height <= 65535u32 {
+                exif_put_u16(mut d, p + 8u64, little, height.to_u16())
+            } else if kind == 4u16 {
+                exif_put_u32(mut d, p + 8u64, little, height)
+            }
+        }
+    }
+    exif_sub
+}
+
+/// Update IFD0 and ExifIFD dimension tags (`ImageWidth`, `ImageLength`,
+/// `PixelXDimension`, `PixelYDimension`) in place after a resize or crop.
+pub fn update_exif_dimensions(mut exif_bytes: Vec<u8>, width: u32, height: u32) {
+    let prefix = exif_prefix(exif_bytes.view_of())
+    if exif_bytes.len() < prefix + 8u64 { return }
+    let d = exif_bytes.slice_mut(prefix, exif_bytes.len())
+    let little = d[0] == 73u8 && d[1] == 73u8
+    let big = d[0] == 77u8 && d[1] == 77u8
+    if (!little && !big) || exif_u16(d, 2u64, little) != 42u16 { return }
+    let ifd0 = exif_u32(d, 4u64, little).to_u64()
+    if exif_patch_ifd_dims(mut d, ifd0, little, width, height) is .Some(sub) {
+        if sub != ifd0 {
+            let _ = exif_patch_ifd_dims(mut d, sub, little, width, height)
+        }
+    }
+}
+
 priv const PROFILE_LIMIT: u64 = 16777216
 
 // ICC v2 names are ASCII. Version 4 (every Apple Display P3 profile) uses UTF-16BE.
