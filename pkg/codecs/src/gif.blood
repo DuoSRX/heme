@@ -12,7 +12,7 @@ priv fn unpack_lzw(data: [u8], minimum: u64, tiff: bool, size: u64) -> Vec<u8> f
     let width = minimum + 1
     let prefix = Vec.filled<u16>(4096, 0)
     let suffix = Vec.filled<u8>(4096, 0)
-    let stack = Vec.with_capacity<u8>(4096)
+    let stack = Vec.filled<u8>(4096, 0)
     let out = Vec.with_capacity<u8>(std.num.min(size, 65536u64))
     let previous = 4096u64
     let first = 0u8
@@ -20,6 +20,11 @@ priv fn unpack_lzw(data: [u8], minimum: u64, tiff: bool, size: u64) -> Vec<u8> f
     let bits = 0u64
     let count = 0u64
     loop {
+        if !tiff && count < width && pos + 4 <= data.len() {
+            bits |= data.load_u32_le(pos).to_u64() << count
+            pos += 4
+            count += 32
+        }
         while count < width {
             if pos == data.len() { fail .MalformedInput { detail: "truncated LZW" } }
             let byte = data[pos].to_u64()
@@ -44,25 +49,30 @@ priv fn unpack_lzw(data: [u8], minimum: u64, tiff: bool, size: u64) -> Vec<u8> f
         if code > next || (code == next && previous == 4096) {
             fail .MalformedInput { detail: "undefined LZW code" }
         }
-        stack.clear()
+        let depth = 0u64
         let cur = code
         if code == next {
-            stack.push(first)
+            stack[0] = first
+            depth = 1
             cur = previous
         }
         while cur >= clear {
-            if cur >= next || stack.len() >= 4095 {
+            if cur >= next || depth >= 4095 {
                 fail .MalformedInput { detail: "invalid LZW chain" }
             }
-            stack.push(suffix[cur])
+            stack[depth] = suffix[cur]
+            depth += 1
             cur = prefix[cur].to_u64()
         }
         first = cur.to_u8()
-        if out.len() + stack.len() >= size {
+        if out.len() + depth >= size {
             fail .MalformedInput { detail: "LZW output overflow" }
         }
         out.push(first)
-        for i in 0..stack.len() { out.push(stack[stack.len() - 1 - i]) }
+        while depth != 0 {
+            depth -= 1
+            out.push(stack[depth])
+        }
         // Some encoders omit the end code, so a full output also ends the
         // stream. Zero padding must not be read as further literals.
         if out.len() == size { return move out }
@@ -77,65 +87,119 @@ priv fn unpack_lzw(data: [u8], minimum: u64, tiff: bool, size: u64) -> Vec<u8> f
     }
 }
 
+// Shared with VP8L. GIF sets block_end to the end of the current
+// sub-block, while raw bit streams have no framing boundary.
 priv struct LowBits {
     bytes: Vec<u8>,
     bits: u64 = 0,
     count: u64 = 0,
+    block_end: u64 = std.u64.MAX,
 }
 
+priv fn low_byte(mut b: LowBits) {
+    if b.bytes.len() == b.block_end {
+        b.bytes.push(255)
+        b.block_end += 256
+    }
+    b.bytes.push(b.bits.to_u8())
+    b.bits >>= 8
+}
+
+@inline(always)
 @overflow(wrap)
 priv fn low_put(mut b: LowBits, value: u64, width: u64) {
+    // At most 31 pending bits on entry, all symbols are <= 32 bits.
     b.bits |= value << b.count
     b.count += width
-    while b.count >= 8 {
-        b.bytes.push(b.bits.to_u8())
-        b.bits >>= 8
-        b.count -= 8
+    if b.count >= 32 {
+        if b.bytes.len() + 4 <= b.block_end {
+            b.bytes.push_u32_le(b.bits.to_u32())
+            b.bits >>= 32
+        } else {
+            for _ in 0..4u64 { low_byte(mut b) }
+        }
+        b.count -= 32
     }
 }
 
 priv fn low_finish(mut b: LowBits) {
-    if b.count != 0 { b.bytes.push(b.bits.to_u8()) }
+    for _ in 0..(b.count + 7) / 8 { low_byte(mut b) }
+    if b.block_end != std.u64.MAX {
+        b.bytes[b.block_end - 256] = (b.bytes.len() + 255 - b.block_end).to_u8()
+        b.bytes.push(0)
+    }
 }
 
+// Each slot holds a generation, the 20-bit (prefix, byte) pair and its
+// 12-bit code. No stale slot is reachable after a clear. Even the largest
+// accepted raster cannot exhaust the high 32 bits.
 @overflow(wrap)
-priv fn gif_compress(values: [u8], minimum: u64) -> Vec<u8> {
+priv fn gif_lzw(mut b: LowBits, values: [u8], minimum: u64) {
     let clear = 1u64 << minimum
     let next = clear + 2
     let width = minimum + 1
-    let b = LowBits { bytes: [] }
     low_put(mut b, clear, width)
-    let keys = Vec.filled<u32>(8192, 0)
-    let codes = Vec.filled<u16>(8192, 0)
+    // Avoid a 64 KiB allocation for each small animation frame.
+    let mask = if values.len() <= 256 { 511u64 } else { 8191u64 }
+    let slots = Vec.filled<u64>(mask + 1, 0)
+    let generation = 1u64 << 32
     let cur = values[0].to_u64()
+    let start = 0u64
+    let window = 0u64
+    let min_pixels = 0u64
+    let frozen = 0u64
     for i in 1..values.len() {
-        let key = (cur << 8) + values[i].to_u64() + 1
-        let slot = ((key * 2654435761) >> 19) & 8191
-        while keys[slot] != 0 && keys[slot].to_u64() != key {
-            slot = (slot + 1) & 8191
+        let byte = values[i].to_u64()
+        let pair = (cur << 8) | byte
+        let key = generation | (pair << 12)
+        let slot = ((pair * 2654435761) >> 19) & mask
+        let entry = slots[slot]
+        while entry >= generation && entry >> 12 != key >> 12 {
+            slot = (slot + 1) & mask
+            entry = slots[slot]
         }
-        if keys[slot] != 0 {
-            cur = codes[slot].to_u64()
-        } else {
-            low_put(mut b, cur, width)
-            if next == (1u64 << width) && width < 12 { width += 1 }
-            if next == 4096 {
-                low_put(mut b, clear, width)
-                for k in 0..8192u64 { keys[k] = 0 }
-                width = minimum + 1
-                next = clear + 2
-            } else {
-                keys[slot] = key.to_u32()
-                codes[slot] = next.to_u16()
-                next += 1
+        if entry >= generation {
+            cur = entry & 4095
+            continue
+        }
+        low_put(mut b, cur, width)
+        if next == (1u64 << width) && width < 12 { width += 1 }
+        if next == 4096 {
+            // A full GIF dictionary may remain frozen. Check every
+            // 256 codes against the growth phase (roughly 11 bits
+            // per code). A stale dictionary costs 12 bits per miss.
+            if frozen == 0 {
+                window = i
+                min_pixels = (i - start) * 256 * 12 / ((4094 - clear) * 11)
             }
-            cur = values[i].to_u64()
+            frozen += 1
+            if frozen % 256 != 0 || i - window >= min_pixels {
+                if frozen % 256 == 0 { window = i }
+                cur = byte
+                continue
+            }
+            frozen = 0
+            start = i
+            low_put(mut b, clear, width)
+            generation += 1u64 << 32
+            width = minimum + 1
+            next = clear + 2
+        } else {
+            slots[slot] = key | next
+            next += 1
         }
+        cur = byte
     }
     low_put(mut b, cur, width)
+    // The decoder learned one more pair while reading the final code.
     if next == (1u64 << width) && width < 12 { width += 1 }
     low_put(mut b, clear + 1, width)
     low_finish(mut b)
+}
+
+priv fn gif_compress(values: [u8], minimum: u64) -> Vec<u8> {
+    let b = LowBits { bytes: [] }
+    gif_lzw(mut b, values, minimum)
     b.bytes
 }
 
@@ -238,8 +302,12 @@ priv fn gif_read(data: [u8], options: DecodeOptions, first_only: bool) -> GifSeq
         let indices = unpack_lzw(packed.view_of(), min_code, false, fw * fh)?
         let clear = if transparent < 256 { 0u32 } else { background }
         if canvas.len() == 0 {
-            canvas.reserve(meta.total_samples())
-            for _ in 0..w * h { canvas.push_u32_le(clear) }
+            if clear == 0 {
+                canvas.resize_u8(meta.total_samples(), 0)
+            } else {
+                canvas.reserve(meta.total_samples())
+                for _ in 0..w * h { canvas.push_u32_le(clear) }
+            }
         }
         // Save the pre-frame canvas only for restore-previous. The
         // displayed frame is captured before applying disposal.
@@ -327,133 +395,478 @@ priv fn ext_pixels(image: heme.core.RasterImage) -> Vec<u32> fails { heme.core.H
     pixels
 }
 
+// Read straight U8 rasters without building a frame-sized ARGB copy.
+// Other formats reuse the associated-alpha conversion above.
+@derive(Copy)
+priv struct GifSource {
+    data: [u8],
+    packed: [u32],
+    channels: u64,
+    stride: u64,
+    w: u64,
+    h: u64,
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn gif_pixel(src: GifSource, row: u64, x: u64) -> u32 {
+    if src.packed.len() != 0 {
+        let p = src.packed[row + x]
+        return if p < 0x80000000 { 0u32 } else { p | 0xff000000 }
+    }
+    let at = row + x * src.channels
+    if src.channels % 2 == 0 && src.data[at + src.channels - 1] < 128 { return 0 }
+    let rgb = if src.channels < 3 { src.data[at].to_u32() * 0x010101 } else { src.data.load_u24_be(at) }
+    0xff000000 | rgb
+}
+
+priv struct GifIndexed {
+    table: Vec<u32>,
+    indices: Vec<u8>,
+    transparent: u64 = 256,
+}
+
+// Preserve all 24 bits for graphics, including colors in the same histogram
+// bin. Stop at color 257, usually within the first row of a photograph.
+@overflow(wrap)
+priv fn gif_exact(src: GifSource, mut frame: GifIndexed) -> bool {
+    let slots = [0u16; 512]
+    for y in 0..src.h {
+        let row = y * src.stride
+        for x in 0..src.w {
+            let color = gif_pixel(src, row, x)
+            let slot = ((color * 2654435761) >> 23).to_u64()
+            while slots[slot] != 0 && frame.table[slots[slot].to_u64() - 1] != color {
+                slot = (slot + 1) & 511
+            }
+            if slots[slot] == 0 {
+                if frame.table.len() == 256 { return false }
+                if color == 0 { frame.transparent = frame.table.len() }
+                frame.table.push(color)
+                slots[slot] = frame.table.len().to_u16()
+            }
+            frame.indices.push((slots[slot] - 1).to_u8())
+        }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct GifSum {
+    count: u64 = 0,
+    r: u64 = 0,
+    g: u64 = 0,
+    b: u64 = 0,
+}
+
+@inline
+@overflow(wrap)
+priv fn gif_accumulate(mut sum: GifSum, rgb: u32, n: u64) {
+    sum.count += n
+    sum.r += ((rgb >> 16) & 255).to_u64() * n
+    sum.g += ((rgb >> 8) & 255).to_u64() * n
+    sum.b += (rgb & 255).to_u64() * n
+}
+
+priv fn gif_mean(sum: GifSum) -> u32 {
+    let half = sum.count / 2
+    0xff000000 | (((sum.r + half) / sum.count).to_u32() << 16)
+        | (((sum.g + half) / sum.count).to_u32() << 8) | ((sum.b + half) / sum.count).to_u32()
+}
+
+@derive(Copy)
+priv struct GifSample {
+    rgb: u32,
+    weight: u32,
+}
+
+@inline(always)
+priv fn gif_bin(p: u32) -> u64 {
+    (((p >> 9) & 0x7c00) | ((p >> 6) & 0x3e0) | ((p >> 3) & 31)).to_u64()
+}
+
+// A 5:5:5 directory points to compact, populated bins. With fewer than
+// eight bins per palette entry the grid itself can dominate the error.
+// Subdivide occupied cells to 7 or 8 bits, with at most 128K slots.
+@overflow(wrap)
+priv fn gif_histogram(src: GifSource, mut transparent: u64) -> Vec<GifSample> {
+    let bins = Vec.filled<u32>(32768, 0)
+    let sums = Vec.with_capacity<GifSum>(512)
+    for y in 0..src.h {
+        let row = y * src.stride
+        for x in 0..src.w {
+            let p = gif_pixel(src, row, x)
+            if p == 0 {
+                transparent = 0
+                continue
+            }
+            let key = gif_bin(p)
+            if bins[key] == 0 {
+                sums.push(GifSum {})
+                bins[key] = sums.len().to_u32()
+            }
+            gif_accumulate(mut sums[bins[key].to_u64() - 1], p, 1)
+        }
+    }
+    if sums.len() <= 2048 {
+        let full = sums.len() <= 256
+        let span = if full { 512u64 } else { 64u64 }
+        let fine = Vec.filled<u32>(span * sums.len(), 0)
+        sums.clear()
+        for y in 0..src.h {
+            let row = y * src.stride
+            for x in 0..src.w {
+                let p = gif_pixel(src, row, x)
+                if p == 0 { continue }
+                let low = if full {
+                    ((p >> 10) & 448) | ((p >> 5) & 56) | (p & 7)
+                } else {
+                    ((p >> 13) & 48) | ((p >> 7) & 12) | ((p >> 1) & 3)
+                }
+                let key = (bins[gif_bin(p)].to_u64() - 1) * span + low.to_u64()
+                if fine[key] == 0 {
+                    sums.push(GifSum {})
+                    fine[key] = sums.len().to_u32()
+                }
+                gif_accumulate(mut sums[fine[key].to_u64() - 1], p, 1)
+            }
+        }
+    }
+    let samples = Vec.with_capacity<GifSample>(sums.len())
+    for s in sums { samples.push(GifSample { rgb: gif_mean(s), weight: s.count.to_u32() }) }
+    samples
+}
+
 @derive(Copy)
 priv struct GifBox {
     start: u64,
     end: u64,
-    axis: u32,
-    score: u64,
+    score: f64,
+    sum: GifSum,
 }
 
-priv fn gif_box(colors: [u32], start: u64, end: u64) -> GifBox {
+// n times the squared length of the centroid in the same color metric
+// used for nearest-color search. Convert sums before squaring: individual
+// moments fit u64 but their products need not.
+@inline(always)
+priv fn gif_energy(s: GifSum) -> f64 {
+    let r = s.r.to_f64()
+    let g = s.g.to_f64()
+    let b = s.b.to_f64()
+    let y = 7.0 * r + 23.0 * g + 2.0 * b
+    (320.0 * (r * r + g * g + b * b) + y * y) / s.count.to_f64()
+}
+
+@overflow(wrap)
+priv fn gif_box(samples: [GifSample], start: u64, end: u64) -> GifBox {
+    let sum = GifSum {}
+    let energy = 0u64
+    for i in start..end {
+        let p = samples[i].rgb
+        let n = samples[i].weight.to_u64()
+        gif_accumulate(mut sum, p, n)
+        energy += n * gif_plane(p).bias.to_u64()
+    }
+    let score = if end - start == 1 { 0.0 } else { energy.to_f64() - gif_energy(sum) }
+    GifBox { start, end, score, sum }
+}
+
+// Maximize the reduction in total squared error across all possible
+// axis-aligned cuts. A prefix sum at each occupied coordinate gives
+// both centroids without sorting or splitting runs of equal values.
+@overflow(wrap)
+priv fn gif_cut(mut samples: [GifSample], box: GifBox) -> u64 {
+    let best = 0.0
+    let pivot = 0u32
     let axis = 0u32
-    let span = 0u64
-    for c in 0..3u32 {
-        let lo = 255u32
-        let hi = 0u32
-        for i in start..end {
-            let v = (colors[i] >> (8 * c)) & 255
-            lo = std.num.min(lo, v)
-            hi = std.num.max(hi, v)
+    for shift in [0u32, 8u32, 16u32] {
+        let hist = [GifSum {}; 256]
+        for i in box.start..box.end {
+            let p = samples[i].rgb
+            let v = ((p >> shift) & 255).to_u64()
+            gif_accumulate(mut hist[v], p, samples[i].weight.to_u64())
         }
-        if (hi - lo).to_u64() > span {
-            axis = 8 * c
-            span = (hi - lo).to_u64()
+        let left = GifSum {}
+        for i in 0..256u64 {
+            if hist[i].count == 0 { continue }
+            left.count += hist[i].count
+            if left.count == box.sum.count { break }
+            left.r += hist[i].r
+            left.g += hist[i].g
+            left.b += hist[i].b
+            let right = GifSum {
+                count: box.sum.count - left.count, r: box.sum.r - left.r,
+                g: box.sum.g - left.g, b: box.sum.b - left.b,
+            }
+            let score = gif_energy(left) + gif_energy(right)
+            if score > best {
+                best = score
+                axis = shift
+                pivot = i.to_u32()
+            }
         }
     }
-    GifBox { start, end, axis, score: span * span * (end - start) }
+    let mid = box.start
+    for i in box.start..box.end {
+        if ((samples[i].rgb >> axis) & 255) <= pivot {
+            let tmp = samples[mid]
+            samples[mid] = samples[i]
+            samples[i] = tmp
+            mid += 1
+        }
+    }
+    mid
 }
 
-// Split on the widest channel, moving a median cut to the nearest
-// boundary between distinct values so repeated colors remain together.
-priv fn gif_palette(pixels: [u32]) -> Vec<u32> {
-    let colors: Vec<u32> = []
-    for p in pixels { if p >= 0x80000000u32 { colors.push(p & 0xffffff) } }
-    let palette: Vec<u32> = []
-    if colors.len() < pixels.len() { palette.push(0) }
-    if colors.len() == 0 { return move palette }
-    let boxes: Vec<GifBox> = [gif_box(colors.view_of(), 0, colors.len())]
-    while boxes.len() + palette.len() < 256 {
+// Balance total RGB error against roughly three times squared Rec. 709
+// luma error, using (7R + 23G + 2B)/32 for the projection. Dropping
+// the common quadratic term leaves one affine cost per palette entry.
+// Coordinates passed to gif_cost are doubled for half-integer centers.
+@derive(Copy)
+priv struct GifPlane {
+    r: i32,
+    g: i32,
+    b: i32,
+    bias: i32,
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn gif_plane(p: u32) -> GifPlane {
+    let r = ((p >> 16) & 255).to_i32()
+    let g = ((p >> 8) & 255).to_i32()
+    let b = (p & 255).to_i32()
+    gif_rgb_plane(r, g, b)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn gif_rgb_plane(r: i32, g: i32, b: i32) -> GifPlane {
+    let y = 7 * r + 23 * g + 2 * b
+    let a = 320 * r + 7 * y
+    let c = 320 * g + 23 * y
+    let d = 320 * b + 2 * y
+    GifPlane { r: a, g: c, b: d, bias: a * r + c * g + d * b }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn gif_cost(p: GifPlane, r: i32, g: i32, b: i32) -> i32 {
+    p.bias - p.r * r - p.g * g - p.b * b
+}
+
+priv struct GifSearch {
+    planes: Vec<GifPlane>,
+    cells: Vec<u32>,
+    ids: Vec<u8>,
+    root: u32,
+}
+
+priv fn gif_search(table: [u32], fine: bool) -> GifSearch {
+    let planes = Vec.with_capacity<GifPlane>(table.len())
+    let ids = Vec.with_capacity<u8>(8192)
+    let first = if table[0] == 0 { 1u64 } else { 0u64 }
+    for i in 0..table.len() {
+        planes.push(gif_plane(table[i]))
+        if i >= first { ids.push(i.to_u8()) }
+    }
+    let root = (ids.len() - 1).to_u32()
+    let cells = Vec.filled<u32>(if fine { 36864u64 } else { 4096u64 }, 0)
+    GifSearch { planes, cells, ids, root }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn gif_best(search: GifSearch, range: u32, r: i32, g: i32, b: i32) -> u64 {
+    let start = (range >> 8).to_u64()
+    let count = (range & 255).to_u64()
+    let best = search.ids[start].to_u64()
+    if count == 0 { return best }
+    let cost = gif_cost(search.planes[best], r, g, b)
+    for i in start + 1..start + 1 + count {
+        let j = search.ids[i].to_u64()
+        let d = gif_cost(search.planes[j], r, g, b)
+        if d < cost {
+            best = j
+            cost = d
+        }
+    }
+    best
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn gif_abs(v: i32) -> i32 {
+    if v < 0 { -v } else { v }
+}
+
+@inline(always)
+priv fn gif_clip(v: i32) -> i32 {
+    if v < 0 { 0 } else if v > 255 { 255 } else { v }
+}
+
+// A difference of two affine costs reaches its minimum at a corner.
+// Retain every entry which can beat the center winner anywhere in this
+// cell. Thus hits still return the exact nearest color, even near edges.
+// A range packs its starting offset and (count - 1) in 24 + 8 bits.
+@overflow(wrap)
+priv fn gif_cell(mut search: GifSearch, parent: u32, key: u64, r: i32, g: i32, b: i32, mask: i32) -> u32 {
+    let cr = 2 * (r & (255 - mask)) + mask
+    let cg = 2 * (g & (255 - mask)) + mask
+    let cb = 2 * (b & (255 - mask)) + mask
+    let best = gif_best(search, parent, cr, cg, cb)
+    let q = search.planes[best]
+    let cost = gif_cost(q, cr, cg, cb)
+    let offset = search.ids.len()
+    search.ids.push(best.to_u8())
+    let start = (parent >> 8).to_u64()
+    for i in start..start + 1 + (parent & 255).to_u64() {
+        let j = search.ids[i].to_u64()
+        if j == best { continue }
+        let p = search.planes[j]
+        let reach = gif_abs(p.r - q.r) + gif_abs(p.g - q.g) + gif_abs(p.b - q.b)
+        if gif_cost(p, cr, cg, cb) - cost <= mask * reach { search.ids.push(j.to_u8()) }
+    }
+    let range = (offset.to_u32() << 8) | (search.ids.len() - offset - 1).to_u32()
+    search.cells[key] = range
+    range
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn gif_nearest(mut search: GifSearch, r: i32, g: i32, b: i32, fine: bool) -> u64 {
+    let key = 4096 + (((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)).to_u64()
+    let range = if fine { search.cells[key] } else { 0u32 }
+    if range == 0 {
+        let coarse = (((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4)).to_u64()
+        range = search.cells[coarse]
+        if range == 0 {
+            let root = search.root
+            range = gif_cell(mut search, root, coarse, r, g, b, 15)
+        }
+        if fine { range = gif_cell(mut search, range, key, r, g, b, 7) }
+    }
+    gif_best(search, range, 2 * r, 2 * g, 2 * b)
+}
+
+priv fn gif_palette(src: GifSource, mut transparent: u64) -> Vec<u32> {
+    let samples = gif_histogram(src, mut transparent)
+    let table = Vec.with_capacity<u32>(256)
+    if transparent == 0 { table.push(0) }
+    let boxes = Vec.with_capacity<GifBox>(256)
+    boxes.push(gif_box(samples.view_of(), 0, samples.len()))
+    while boxes.len() + table.len() < 256 {
         let best = 0u64
         for i in 1..boxes.len() { if boxes[i].score > boxes[best].score { best = i } }
-        let b = boxes[best]
-        if b.score == 0 { break }
-        let histogram = Vec.filled<u64>(256, 0)
-        for i in b.start..b.end {
-            let v = ((colors[i] >> b.axis) & 255).to_u64()
-            histogram[v] += 1
-        }
-        let n = b.end - b.start
-        let count = 0u64
-        let delta = n
-        let pivot = 0u32
-        for i in 0..256u64 {
-            count += histogram[i]
-            let d = std.num.max(count, n - count) - std.num.min(count, n - count)
-            if d < delta {
-                pivot = i.to_u32()
-                delta = d
-            }
-        }
-        let mid = b.start
-        for i in b.start..b.end {
-            if ((colors[i] >> b.axis) & 255) <= pivot {
-                let tmp = colors[mid]
-                colors[mid] = colors[i]
-                colors[i] = tmp
-                mid += 1
-            }
-        }
-        boxes[best] = gif_box(colors.view_of(), b.start, mid)
-        boxes.push(gif_box(colors.view_of(), mid, b.end))
+        let box = boxes[best]
+        if box.score <= 0.0 { break }
+        let mid = gif_cut(mut samples.view_of_mut(), box)
+        boxes[best] = gif_box(samples.view_of(), box.start, mid)
+        boxes.push(gif_box(samples.view_of(), mid, box.end))
     }
-    for b in boxes {
-        let color = 0xff000000u32
-        for c in 0..3u32 {
-            let sum = (b.end - b.start) / 2
-            for i in b.start..b.end { sum += ((colors[i] >> (8 * c)) & 255).to_u64() }
-            color |= (sum / (b.end - b.start)).to_u32() << (8 * c)
+    for box in boxes { table.push(gif_mean(box.sum)) }
+    // Two weighted Lloyd updates on occupied bins.
+    for _ in 0..2u64 {
+        let sums = [GifSum {}; 256]
+        let search = gif_search(table.view_of(), false)
+        for s in samples {
+            let j = gif_nearest(mut search, ((s.rgb >> 16) & 255).to_i32(),
+                ((s.rgb >> 8) & 255).to_i32(), (s.rgb & 255).to_i32(), false)
+            gif_accumulate(mut sums[j], s.rgb, s.weight.to_u64())
         }
-        palette.push(color)
+        for i in 0..table.len() {
+            if sums[i].count != 0 { table[i] = gif_mean(sums[i]) }
+        }
     }
-    palette
+    table
 }
 
-priv fn gif_indices(pixels: [u32], w: u64, palette: [u32], dither: bool) -> Vec<u8> {
-    let out = Vec.with_capacity<u8>(pixels.len())
-    let first = if palette[0] == 0 { 1u64 } else { 0u64 }
-    let stride = (w + 2) * 3
-    let errors = Vec.filled<i32>(stride * 2, 0)
-    for i in 0..pixels.len() {
-        let row = (i / w) % 2
-        let base = row * stride + 3 + (i % w) * 3
-        let below = (1 - row) * stride + 3 + (i % w) * 3
-        let rgb: [i32; 3] = [0, 0, 0]
-        for c in 0..3u64 {
-            let v = ((pixels[i] >> (8 * c).to_u32()) & 255).to_i32()
-            rgb[c] = std.num.clamp(v + errors[base + c] / 16, 0, 255)
-            errors[base + c] = 0
-        }
-        if pixels[i] < 0x80000000 {
-            out.push(0)
-            continue
-        }
-        let best = first
-        let distance = 200000i32
-        for j in first..palette.len() {
-            let d = 0i32
-            for c in 0..3u64 {
-                let e = rgb[c] - ((palette[j] >> (8 * c).to_u32()) & 255).to_i32()
-                d += e * e
+// One error row suffices: after consuming x, its down-left contribution
+// completes x-1, and the current and previous errors seed the next row.
+// Limit and attenuate diffusion to avoid amplifying noise and outliers.
+@overflow(wrap)
+priv fn gif_indices(src: GifSource, table: [u32], dither: bool, mut out: Vec<u8>) {
+    let search = gif_search(table, true)
+    let zero = std.simd.i32x4.splat(0)
+    let errors = Vec.filled<simd<i32, 4>>(if dither { src.w + 1 } else { 0u64 }, zero)
+    for y in 0..src.h {
+        let row = y * src.stride
+        let left = zero
+        let prev = 256u64
+        let last = 0u32
+        if dither { errors[0] = zero }
+        for x in 0..src.w {
+            let p = gif_pixel(src, row, x)
+            let error = zero
+            if p == 0 {
+                out.push(0)
+                prev = 256
+                last = 0
+            } else {
+                let r = ((p >> 16) & 255).to_i32()
+                let g = ((p >> 8) & 255).to_i32()
+                let b = (p & 255).to_i32()
+                if dither {
+                    let delta = std.simd.i32x4.to_array(errors[x + 1] + left * std.simd.i32x4.splat(7))
+                    let step = gif_abs(r - ((last >> 16) & 255).to_i32())
+                        + gif_abs(g - ((last >> 8) & 255).to_i32()) + gif_abs(b - (last & 255).to_i32())
+                    // Half-strength Floyd-Steinberg on smooth ramps, a
+                    // quarter across texture. Truncate sub-byte noise.
+                    let scale = if step < 8 { 2i32 } else { 1i32 }
+                    r = gif_clip(r + delta[0] * scale / 64)
+                    g = gif_clip(g + delta[1] * scale / 64)
+                    b = gif_clip(b + delta[2] * scale / 64)
+                }
+                let best = gif_nearest(mut search, r, g, b, true)
+                // Prefer a run when the previous index increases weighted
+                // squared error by at most half. Diffuse the actual error
+                // of that choice. With dithering off, always use nearest.
+                if dither && prev < 256 && best != prev {
+                    let cost = gif_cost(search.planes[best], 2 * r, 2 * g, 2 * b)
+                    let alt = gif_cost(search.planes[prev], 2 * r, 2 * g, 2 * b)
+                    let bias = gif_rgb_plane(r, g, b).bias
+                    if (alt - cost) * 2 <= bias + cost { best = prev }
+                }
+                prev = best
+                last = p
+                out.push(best.to_u8())
+                if dither {
+                    let q = table[best]
+                    error = std.simd.i32x4.clamp(std.simd.i32x4.from_array([
+                        r - ((q >> 16) & 255).to_i32(), g - ((q >> 8) & 255).to_i32(), b - (q & 255).to_i32(), 0,
+                    ]), -16, 16)
+                }
             }
-            if d < distance {
-                best = j
-                distance = d
-                if d == 0 { break }
-            }
-        }
-        out.push(best.to_u8())
-        if dither {
-            for c in 0..3u64 {
-                let e = rgb[c] - ((palette[best] >> (8 * c).to_u32()) & 255).to_i32()
-                errors[base + c + 3] += 7 * e
-                errors[below + c - 3] += 3 * e
-                errors[below + c] += 5 * e
-                errors[below + c + 3] += e
+            if dither {
+                errors[x] = errors[x] + error * std.simd.i32x4.splat(3)
+                errors[x + 1] = left + error * std.simd.i32x4.splat(5)
+                left = error
             }
         }
     }
-    out
+}
+
+priv fn gif_indexed(image: heme.core.RasterImage, dither: bool) -> GifIndexed fails { heme.core.HemeError } {
+    let m = image.meta
+    let packed: Vec<u32> = []
+    if m.format == .U8 && m.alpha != .Premultiplied {
+        check_raster(image)?
+    } else {
+        packed = ext_pixels(image)?
+    }
+    let w = m.width.to_u64()
+    let h = m.height.to_u64()
+    let src = GifSource {
+        data: image.tile.u8_data.view_of(), packed: packed.view_of(), channels: m.channels().to_u64(),
+        stride: if packed.len() == 0 { image.tile.stride_elems } else { w }, w, h,
+    }
+    let frame = GifIndexed { table: [], indices: Vec.with_capacity<u8>(w * h) }
+    if !gif_exact(src, mut frame) {
+        frame.indices.clear()
+        frame.table = gif_palette(src, mut frame.transparent)
+        gif_indices(src, frame.table.view_of(), dither, mut frame.indices)
+    }
+    frame
 }
 
 priv fn gif_header(w: u64, h: u64) -> Vec<u8> fails { heme.core.HemeError } {
@@ -470,15 +883,15 @@ priv fn gif_header(w: u64, h: u64) -> Vec<u8> fails { heme.core.HemeError } {
 }
 
 priv fn gif_write_frame(mut out: Vec<u8>, image: heme.core.RasterImage, x: u32, y: u32, delay: u32, dither: bool) fails { heme.core.HemeError } {
-    let pixels = ext_pixels(image)?
-    let table = gif_palette(pixels.view_of())
-    let indices = gif_indices(pixels.view_of(), image.meta.width.to_u64(), table.view_of(), dither)
-    let bits = 2u64
+    let frame = gif_indexed(image, dither)?
+    let table = frame.table.view_of()
+    let bits = 1u64
     while (1u64 << bits) < table.len() { bits += 1 }
     out.push_u24_le(0x04f921)
-    out.push(if table[0] == 0 { 9u8 } else { 8u8 })
+    out.push(if frame.transparent < 256 { 9u8 } else { 8u8 })
     out.push_u16_le(std.num.min((delay.to_u64() + 5) / 10, 65535u64).to_u16())
-    out.push_u16_le(0)
+    out.push(frame.transparent.to_u8())
+    out.push(0)
     out.push(44)
     out.push_u16_le(x.to_u16())
     out.push_u16_le(y.to_u16())
@@ -488,19 +901,16 @@ priv fn gif_write_frame(mut out: Vec<u8>, image: heme.core.RasterImage, x: u32, 
     for i in 0..(1u64 << bits) {
         if i < table.len() { out.push_u24_be(table[i] & 0xffffff) } else { out.push_u24_be(0) }
     }
+    bits = std.num.max(bits, 2u64)
     out.push(bits.to_u8())
-    let compressed = gif_compress(indices.view_of(), bits)
-    let pos = 0u64
-    while pos < compressed.len() {
-        let end = std.num.min(pos + 255, compressed.len())
-        out.push((end - pos).to_u8())
-        out.push_bytes(compressed.view_of()[pos..end])
-        pos = end
-    }
-    out.push(0)
+    out.push(255)
+    let block_end = out.len() + 255
+    let writer = LowBits { bytes: std.mem.take(mut out), block_end }
+    gif_lzw(mut writer, frame.indices.view_of(), bits)
+    out = writer.bytes
 }
 
-/// Select Floyd-Steinberg error diffusion explicitly. Alpha below 128
+/// Select adaptive Floyd-Steinberg error diffusion. Alpha below 128
 /// reserves one transparent palette entry.
 pub fn encode_gif_with_dither(image: heme.core.RasterImage, dither: bool) -> Vec<u8> fails { heme.core.HemeError } {
     let out = gif_header(image.meta.width.to_u64(), image.meta.height.to_u64())?
