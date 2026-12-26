@@ -91,10 +91,17 @@ priv fn av_encode(image: heme.core.RasterImage, metadata: ImageMetadata, options
     check_raster(image)?
     if image.meta.width > 65535 || image.meta.height > 65535 { fail .LimitExceeded { detail: "AVIF dimensions" } }
     let mono = image.meta.channels() <= 2
-    // Only an explicit lossless request switches to reversible WHT and
-    // identity-matrix GBR. Lossy coding always retains nonzero quantization.
-    let q = if options.lossless { 0u64 } else { 2 + 7 * (100 - std.num.clamp(options.quality.to_u64(), 1u64, 100u64)) / 5 }
-    let main = av_encode_obus(image, q, mono, false)?
+    let quality = std.num.clamp(options.quality.to_u64(), 1u64, 100u64)
+    // Use 4:2:0 at low rates to reduce the number of coded samples.
+    // At higher qualities CfL predicts full-resolution B and R from G.
+    // Only explicit lossless uses the reversible transform.
+    let rgb = !mono && (options.lossless || quality >= 55)
+    let q = if options.lossless { 0u64 }
+        else if quality >= 85 { 2 + (100 - quality) * 74 / 15 }
+        else if quality >= 55 { 76 + (85 - quality) * 2 }
+        else if quality >= 40 && !mono { 158 - (quality - 40) * 2 }
+        else { 136 + (55 - quality) * 3 / 2 }
+    let main = av_encode_obus(image, q, mono, false, rgb)?
     let alpha: Vec<u8> = []
     if image.meta.layout.has_alpha() {
         let transparent = false
@@ -106,10 +113,10 @@ priv fn av_encode(image: heme.core.RasterImage, metadata: ImageMetadata, options
             }
             if transparent { break }
         }
-        if transparent { alpha = av_encode_obus(image, 0, true, true)? }
+        if transparent { alpha = av_encode_obus(image, 0, true, true, false)? }
     }
     let a = AvItems { width: image.meta.width, height: image.meta.height, mono, main: move main, alpha: move alpha,
-        matrix: if q == 0 && !mono { 0u64 } else { 6u64 }, metadata: if options.strip_metadata { ImageMetadata.empty() } else { metadata.clone() } }
+        matrix: if rgb { 0u64 } else { 6u64 }, metadata: if options.strip_metadata { ImageMetadata.empty() } else { metadata.clone() } }
     if a.main.len() + a.alpha.len() + a.metadata.icc.len() + a.metadata.exif.len() > 4294966271 {
         fail .LimitExceeded { detail: "AVIF exceeds 32-bit file offsets" }
     }

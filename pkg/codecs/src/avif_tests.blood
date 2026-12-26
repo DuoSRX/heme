@@ -141,14 +141,15 @@ test "AVIF parallel tiles agree with serial reconstruction and omit opaque alpha
 }
 
 // The codecs package has no filesystem or process capabilities. Pin the
-// actual payloads validated by heif-dec 1.23.7 and vips 8.19.0 externally.
+// actual payloads validated by heif-dec 1.23.7, vips 8.19.0 and dav1d 1.5.5.
 // Their RGB(A) output and Heme agreed to within one 8-bit sample value.
 test "AVIF outbound files independently decoded by libheif and libvips" {
-    for sample in [(7u32, 13u32, 4u8, 0u8, 112037405u32), (64, 64, 3, 85, 1450221960),
-        (129, 97, 3, 65, 1905893860), (65, 37, 4, 0, 1513150160), (65, 37, 4, 85, 136883869),
-        (32, 32, 1, 0, 3421941836), (128, 128, 3, 30, 1946256511), (7, 13, 3, 95, 1262222266),
-        (1, 1, 4, 0, 2451350343), (320, 240, 3, 80, 230501463), (11, 26, 2, 0, 3441576925),
-        (44, 33, 2, 85, 1263804461), (63, 145, 3, 1, 992634968), (64, 65, 3, 100, 1431044069)] {
+    for sample in [(7u32, 13u32, 4u8, 0u8, 112037405u32), (64, 64, 3, 85, 2899554988),
+        (129, 97, 3, 65, 1736360949), (65, 37, 4, 0, 1513150160), (65, 37, 4, 85, 3835777969),
+        (32, 32, 1, 0, 3421941836), (128, 128, 3, 30, 1113308361), (7, 13, 3, 95, 127092775),
+        (1, 1, 4, 0, 2451350343), (320, 240, 3, 80, 772258858), (11, 26, 2, 0, 3441576925),
+        (44, 33, 2, 85, 1188514891), (63, 145, 3, 1, 3390882155), (64, 65, 3, 100, 2344594170),
+        (129, 97, 3, 40, 509374557), (257, 259, 4, 80, 2927188276), (321, 123, 1, 65, 1914177403)] {
         let image = webp_pattern(sample.0, sample.1, sample.2)?
         let file = encode_avif(image, ImageMetadata.empty(), EncodeOptions { lossless: sample.3 == 0, quality: sample.3 })?
         assert std.hash.crc32(file.view_of()) == sample.4
@@ -279,5 +280,86 @@ test "AVIF adversarial entropy across partition and transform sizes" (seed: u64)
                 }
             }
         }
+    }
+}
+
+test "AVIF forward butterflies match the cosine basis in bit-reversed order" {
+    let line = Vec.filled<i64>(32, 0)
+    for n in [4u64, 8, 16, 32] {
+        for k in 0..n {
+            for i in 0..n { line[i] = if i == k { 4096i64 } else { 0i64 } }
+            av_fdct(mut line.view_of_mut(), n)
+            for j in 0..n {
+                let angle = ((2 * k + 1) * j * 64 / n) % 256
+                let expected = if j == 0 { 2896i64 } else { AV_COS[if angle > 128 { 256 - angle } else { angle }] }
+                assert av_abs(line[av_reverse(j, av_log(n))] - expected) <= 4
+            }
+        }
+    }
+}
+
+test "AVIF tail cost drops a marginal AC but keeps a strong isolated one" {
+    let f = AvFrame { w: 8, h: 8, tile_w: 8, tile_h: 8, q: 80, mono: true }
+    let t = av_tile(f, 0, true, b"")
+    let tx = AvTx { x: 0, y: 0, w: 8, h: 8, plane: 0, mode: 0, split: false, skip: false }
+    let dc = av_quant(f, 0, true, f.q)
+    let ac = av_quant(f, 0, false, f.q)
+    av_scan(mut t.scan.view_of_mut(), 8, 8, 0)
+    let original = t.ec.cdf.clone()
+    for strength in [9i64, 48] {
+        t.coeff[0] = dc * 16 * 8
+        t.coeff[63] = -ac * strength
+        let last = av_quantize(mut t, tx, dc, ac, AV_TXB_SKIP + 13 * 3)
+        assert last == if strength == 9 { 1u64 } else { 64u64 }
+        assert t.coeff[63] == if strength == 9 { 0i64 } else { -3i64 }
+    }
+    assert t.ec.cdf == original
+}
+
+test "AVIF chooses rectangular partitions at horizontal and vertical color edges" {
+    let f = AvFrame { w: 32, h: 32, tile_w: 32, tile_h: 32, q: 86, sub: 0, matrix: 0 }
+    let t = av_tile(f, 0, true, b"")
+    let image = webp_pattern(32, 32, 3)?
+    for part in [1u64, 2] {
+        for i in 0..1024u64 {
+            let pos = if part == 1 { i / 32 } else { i % 32 }
+            image.tile.u8_data[i * 3] = if pos < 16 { 32u8 } else { 224u8 }
+            image.tile.u8_data[i * 3 + 1] = 96
+            image.tile.u8_data[i * 3 + 2] = 48
+        }
+        av_source(mut t, f, image, false)
+        assert av_partition_choice(t, f, 0, 0, 32) == part
+        let file = encode_avif(image, ImageMetadata.empty(), EncodeOptions { quality: 80 })?
+        let out = decode_avif(file.view_of(), DecodeOptions {})?.image
+        for i in 0..image.meta.total_samples() {
+            assert av_abs(image.tile.u8_data[i].to_i64() - out.tile.u8_data[i].to_i64()) <= 2
+        }
+    }
+}
+
+test "AVIF correlated RGB texture stays inside both rate and squared error budgets" {
+    let image = webp_pattern(192, 128, 3)?
+    for y in 0..128u64 {
+        for x in 0..192u64 {
+            let pos = (192 * y + x) * 3
+            let detail = (x * (y + 17) + y * 37 + x * x * 5) % 43
+            let g = 36 + (3 * x + 2 * y) % 142 + detail
+            image.tile.u8_data[pos] = (g + (x / 8 + y / 4) % 19 - 7).to_u8()
+            image.tile.u8_data[pos + 1] = g.to_u8()
+            image.tile.u8_data[pos + 2] = (g * 3 / 4 + 13 + (x / 4 + y / 8) % 24).to_u8()
+        }
+    }
+    let previous = 0u64
+    for entry in [(40u8, 3100u64, 150i64), (65, 7600, 30), (80, 9900, 13), (85, 10600, 11), (95, 16600, 2)] {
+        let file = encode_avif(image, ImageMetadata.empty(), EncodeOptions { quality: entry.0 })?
+        assert file.len() > previous && file.len() <= entry.1
+        previous = file.len()
+        let out = decode_avif(file.view_of(), DecodeOptions {})?.image
+        let sse = 0i64
+        for i in 0..image.meta.total_samples() {
+            let d = image.tile.u8_data[i].to_i64() - out.tile.u8_data[i].to_i64()
+            sse += d * d
+        }
+        assert sse <= entry.2 * image.meta.total_samples().to_i64()
     }
 }
