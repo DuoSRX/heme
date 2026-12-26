@@ -1,0 +1,591 @@
+namespace heme.codecs
+
+// One stored block can always represent the input of one coding decision.
+// A parallel batch shares its input, including the history before each block.
+priv const DEFLATE_CHUNK: u64 = 65535
+priv const DEFLATE_BATCH: u64 = 4
+
+@derive(Copy)
+priv struct DeflateMatch {
+    at: u16,
+    len: u16,
+    distance: u16,
+    lc: u8,
+    dc: u8,
+}
+
+priv struct DeflateBlock {
+    heads: Vec<u32>,
+    links: Vec<u16>,
+    matches: Vec<DeflateMatch>,
+    bytes: Vec<u8>,
+    bits: u64 = 0,
+    nbits: u64 = 0,
+    cost: u64 = 0,
+}
+
+priv fn DeflateBlock.new(capacity: u64) -> DeflateBlock {
+    DeflateBlock {
+        heads: Vec.filled<u32>(if capacity >= 8 { 32768u64 } else { 0u64 }, 0),
+        links: Vec.filled<u16>(ZLIB_WIN_SIZE + capacity, 0),
+        matches: Vec.with_capacity<DeflateMatch>(capacity / 16),
+        bytes: Vec.with_capacity<u8>(capacity + 8),
+    }
+}
+
+// Both symbol alphabets double their bucket width after each group
+// (four length codes, two distance codes). Length 258 has its own code.
+@inline(always)
+@overflow(wrap)
+priv fn deflate_length_code(n: u64) -> u64 {
+    if n <= 10 { return n - 3 }
+    if n == 258 { return 28 }
+    let extra = 61 - std.u64.leading_zeros(n - 3)
+    extra * 4 + ((n - 3) >> extra)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn deflate_distance_code(d: u64) -> u64 {
+    if d <= 4 { return d - 1 }
+    let extra = 62 - std.u64.leading_zeros(d - 1)
+    extra * 2 + ((d - 1) >> extra)
+}
+
+// Build backward distances in a separate pass. This keeps hash-table
+// updates independent of the variable-length walk, even for lazy matches.
+// A 0 link terminates a chain. A distance of exactly 32768 is legal.
+@overflow(wrap)
+priv fn deflate_index(data: [u8], key: u64, mut heads: [u32], mut links: [u16]) {
+    for h in mut heads { h = 0 }
+    let factor = 0x9e3779b185ebca87u64 << (64 - 8 * key)
+    let i = 0u64
+    while i + 8 <= data.len() {
+        let slot = (data.load_u64_le(i) * factor) >> 49
+        let prev = heads[slot]
+        heads[slot] = (i + 1).to_u32()
+        let delta = i + 1 - prev.to_u64()
+        links[i] = if prev != 0 && delta <= ZLIB_WIN_SIZE { delta.to_u16() } else { 0u16 }
+        i += 1
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn deflate_search(data: [u8], links: [u16], pos: u64, least: u64, depth: u64, nice: u64) -> (u64, u64) {
+    let limit = std.num.min(258u64, data.len() - pos)
+    if least > limit { return (0u64, 0u64) }
+    let first = data.load_u64_le(pos)
+    let best = least - 1
+    let distance = 0u64
+    let candidate = pos
+    for _ in 0..depth {
+        let delta = links[candidate].to_u64()
+        if delta == 0 { break }
+        candidate -= delta
+        if pos - candidate > ZLIB_WIN_SIZE { break }
+        let diff = first ^ data.load_u64_le(candidate)
+        let n = std.u64.trailing_zeros(diff) >> 3
+        if n < 8 && n <= best { continue }
+        if n == 8 {
+            if best >= 8 && data[pos + best] != data[candidate + best] { continue }
+            while n + 8 <= limit {
+                let xor = data.load_u64_le(pos + n) ^ data.load_u64_le(candidate + n)
+                if xor != 0 {
+                    n += std.u64.trailing_zeros(xor) >> 3
+                    break
+                }
+                n += 8
+            }
+            while n < limit && data[pos + n] == data[candidate + n] { n += 1 }
+        }
+        if n > best {
+            best = n
+            distance = pos - candidate
+            if n == limit || n >= nice { break }
+        }
+    }
+    if distance == 0 { (0u64, 0u64) } else { (best, distance) }
+}
+
+// Short, distant matches often cost more than their literals in a low
+// entropy stream. Estimate literal prices from the block histogram and
+// use a longer hash key when the effective alphabet is small.
+@overflow(wrap)
+priv fn deflate_parse(data: [u8], start: u64, level: u8, mut block: DeflateBlock,
+    mut lit: [u32], mut dist: [u32]) {
+    block.matches.clear()
+    let src = data[start..]
+    for b in src { lit[b.to_u64()] += 1 }
+    lit[256] = 1
+    if src.len() < 8 { return }
+    let squares = 0u64
+    let price = [0u64; 256]
+    for i in 0u64..256 {
+        let f = lit[i].to_u64()
+        squares += f * f
+        price[i] = std.u64.leading_zeros(f) - std.u64.leading_zeros(src.len())
+    }
+    let scale = src.len() * src.len()
+    let key = if squares * 48 > scale { 5u64 } else if squares * 128 > scale { 4u64 } else { 3u64 }
+    let depths: [u64; 10] = [0, 1, 2, 4, 8, 16, 32, 64, 128, 512]
+    let stops: [u64; 10] = [0, 8, 12, 16, 24, 32, 64, 96, 128, 258]
+    let depth = depths[level.to_u64()]
+    let nice = stops[level.to_u64()]
+    deflate_index(data, key, mut block.heads.view_of_mut(), mut block.links.view_of_mut())
+    let links = block.links.view_of()
+    let p = start
+    let len = 0u64
+    let d = 0u64
+    while p + 8 <= data.len() {
+        if len == 0 {
+            let found = deflate_search(data, links, p, key, depth, nice)
+            len = found.0
+            d = found.1
+        }
+        if len == 0 {
+            p += 1
+            continue
+        }
+        let dc = deflate_distance_code(d)
+        if len <= 7 {
+            let cost = 0u64
+            for i in p..p + len { cost += price[data[i].to_u64()] }
+            if cost < 8 + ZLIB_DIST_EXTRA[dc].to_u64() {
+                len = 0
+                p += 1
+                continue
+            }
+        }
+        if len < nice && p + 8 < data.len() {
+            let next = deflate_search(data, links, p + 1, len + 1, depth, nice)
+            if next.0 > len {
+                len = next.0
+                d = next.1
+                p += 1
+                continue
+            }
+        }
+        let lc = deflate_length_code(len)
+        block.matches.push(DeflateMatch {
+            at: (p - start).to_u16(), len: len.to_u16(), distance: d.to_u16(), lc: lc.to_u8(), dc: dc.to_u8(),
+        })
+        lit[257 + lc] += 1
+        dist[dc] += 1
+        for i in p..p + len { lit[data[i].to_u64()] -= 1 }
+        p += len
+        len = 0
+    }
+}
+
+// Two sorted queues, leaves then internal nodes. If a depth exceeds
+// the RFC bound, round the weights up after halving and rebuild. This
+// converges to equal weights and always produces a complete prefix tree.
+priv fn deflate_tree(freq: [u32], limit: u8, mut lengths: [u8]) -> u64 {
+    let leaves = [0u32; 288]
+    let n = 0u64
+    let used = 0u64
+    for s in 0..freq.len() {
+        if freq[s] == 0 { continue }
+        leaves[n] = (freq[s] << 9) | s.to_u32()
+        n += 1
+        used = s + 1
+    }
+    // Supply dummy leaves for unused or single-symbol alphabets so
+    // even a literal-only block has a complete distance tree.
+    if n < 2 {
+        lengths[0] = 1
+        lengths[std.num.max(used, 2u64) - 1] = 1
+        return std.num.max(used, 2u64)
+    }
+    std.slice.sort_u32(mut leaves[0..n])
+    let weights = [0u32; 576]
+    let parents = [0u16; 576]
+    let depths = [0u8; 576]
+    for i in 0..n { weights[i] = leaves[i] >> 9 }
+    let root = 2 * n - 2
+    loop {
+        let leaf = 0u64
+        let branch = n
+        for k in n..=root {
+            let total = 0u32
+            for _ in 0u64..2 {
+                let child = if leaf < n && (branch == k || weights[leaf] <= weights[branch]) {
+                    leaf += 1
+                    leaf - 1
+                } else {
+                    branch += 1
+                    branch - 1
+                }
+                parents[child] = k.to_u16()
+                total += weights[child]
+            }
+            weights[k] = total
+        }
+        let longest = 0u8
+        let i = root
+        while i > 0 {
+            i -= 1
+            depths[i] = depths[parents[i].to_u64()] + 1
+            longest = std.num.max(longest, depths[i])
+        }
+        if longest <= limit { break }
+        for j in 0..n { weights[j] = (weights[j] + 1) / 2 }
+    }
+    for i in 0..n { lengths[(leaves[i] & 511).to_u64()] = depths[i] }
+    used
+}
+
+// Pack the reversed canonical code above its four-bit length.
+priv fn deflate_codes(lengths: [u8], mut codes: [u32]) {
+    let count = [0u32; 16]
+    for n in lengths { if n != 0 { count[n.to_u64()] += 1 } }
+    let next = [0u32; 16]
+    for n in 1u64..16 { next[n] = (next[n - 1] + count[n - 1]) << 1 }
+    for i in 0..lengths.len() {
+        let n = lengths[i].to_u64()
+        if n == 0 { continue }
+        codes[i] = (std.compress.deflate.reverse_bits(next[n], n) << 4) | n.to_u32()
+        next[n] += 1
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn deflate_put(mut b: DeflateBlock, value: u64, count: u64) {
+    b.bits |= value << b.nbits
+    b.nbits += count
+    if b.nbits >= 32 {
+        b.bytes.push_u32_le(b.bits.to_u32())
+        b.bits >>= 32
+        b.nbits -= 32
+    }
+}
+
+@inline(always)
+priv fn deflate_symbol(mut b: DeflateBlock, code: u32) {
+    deflate_put(mut b, (code >> 4).to_u64(), (code & 15).to_u64())
+}
+
+// Encode the concatenated literal and distance code lengths. Each entry
+// stores a code-length symbol and the value of its optional extra bits.
+priv fn deflate_header(mut b: DeflateBlock, lengths: [u8], nl: u64, nd: u64) {
+    let runs = [0u16; 316]
+    let freq = [0u32; 19]
+    let nr = 0u64
+    let i = 0u64
+    while i < lengths.len() {
+        let value = lengths[i]
+        let end = i + 1
+        while end < lengths.len() && lengths[end] == value { end += 1 }
+        while i < end {
+            let left = end - i
+            let sym = value.to_u64()
+            let take = 1u64
+            let extra = 0u64
+            if value == 0 && left >= 11 {
+                sym = 18
+                take = std.num.min(left, 138u64)
+                extra = take - 11
+            } else if value == 0 && left >= 3 {
+                sym = 17
+                take = std.num.min(left, 10u64)
+                extra = take - 3
+            } else if left >= 3 && i > 0 && lengths[i - 1] == value {
+                sym = 16
+                take = std.num.min(left, 6u64)
+                extra = take - 3
+            }
+            runs[nr] = (sym | (extra << 5)).to_u16()
+            freq[sym] += 1
+            nr += 1
+            i += take
+        }
+    }
+    let lens = [0u8; 19]
+    let codes = [0u32; 19]
+    let _ = deflate_tree(freq, 7, mut lens)
+    deflate_codes(lens, mut codes)
+    let nc = 19u64
+    while nc > 4 && lens[ZLIB_CL_ORDER[nc - 1]] == 0 { nc -= 1 }
+    deflate_put(mut b, nl - 257, 5)
+    deflate_put(mut b, nd - 1, 5)
+    deflate_put(mut b, nc - 4, 4)
+    for k in 0..nc { deflate_put(mut b, lens[ZLIB_CL_ORDER[k]].to_u64(), 3) }
+    for k in 0..nr {
+        let sym = (runs[k] & 31).to_u64()
+        deflate_symbol(mut b, codes[sym])
+        if sym >= 16 {
+            let bits = if sym == 16 { 2u64 } else if sym == 17 { 3u64 } else { 7u64 }
+            deflate_put(mut b, (runs[k] >> 5).to_u64(), bits)
+        }
+    }
+}
+
+// Literal spans reference the original input, so incompressible blocks
+// need no per-byte token storage. Two 15-bit codes fit in one put.
+@inline(always)
+@overflow(wrap)
+priv fn deflate_literals(mut b: DeflateBlock, src: [u8], codes: [u32]) {
+    let i = 0u64
+    while i + 2 <= src.len() {
+        let a = codes[src[i].to_u64()]
+        let c = codes[src[i + 1].to_u64()]
+        let na = a & 15
+        deflate_put(mut b, ((a >> 4) | ((c >> 4) << na)).to_u64(), (na + (c & 15)).to_u64())
+        i += 2
+    }
+    if i < src.len() { deflate_symbol(mut b, codes[src[i].to_u64()]) }
+}
+
+priv fn deflate_payload(mut b: DeflateBlock, src: [u8], lengths: [u8], nl: u64) {
+    let lit = [0u32; 288]
+    let dist = [0u32; 32]
+    deflate_codes(lengths[0..nl], mut lit)
+    deflate_codes(lengths[nl..], mut dist)
+    let p = 0u64
+    // Borrow the match list separately from the output bit accumulator.
+    let matches = std.mem.take(mut b.matches)
+    for m in matches {
+        let at = m.at.to_u64()
+        deflate_literals(mut b, src[p..at], lit)
+        let lc = m.lc.to_u64()
+        let dc = m.dc.to_u64()
+        deflate_symbol(mut b, lit[257 + lc])
+        deflate_put(mut b, m.len.to_u64() - ZLIB_LEN_BASE[lc].to_u64(), ZLIB_LEN_EXTRA[lc].to_u64())
+        deflate_symbol(mut b, dist[dc])
+        deflate_put(mut b, m.distance.to_u64() - ZLIB_DIST_BASE[dc].to_u64(), ZLIB_DIST_EXTRA[dc].to_u64())
+        p = at + m.len.to_u64()
+    }
+    b.matches = move matches
+    deflate_literals(mut b, src[p..], lit)
+    deflate_symbol(mut b, lit[256])
+    while b.nbits >= 8 {
+        b.bytes.push(b.bits.to_u8())
+        b.bits >>= 8
+        b.nbits -= 8
+    }
+}
+
+priv fn deflate_reset(mut b: DeflateBlock) {
+    b.bytes.clear()
+    b.bits = 0
+    b.nbits = 0
+}
+
+// Huffman blocks have no alignment requirement. Their bit cost and
+// contents can therefore be computed before the prior block finishes.
+// Defer the final stored-block comparison until the alignment is known.
+priv fn deflate_block(mut b: DeflateBlock, data: [u8], start: u64, level: u8, last: bool) {
+    let lit = [0u32; 286]
+    let dist = [0u32; 30]
+    deflate_parse(data, start, level, mut b, mut lit, mut dist)
+    let lengths = [0u8; 320]
+    let nl = deflate_tree(lit, 15, mut lengths[0..286])
+    let nd = deflate_tree(dist, 15, mut lengths[nl..nl + 30])
+    deflate_reset(mut b)
+    deflate_put(mut b, if last { 5u64 } else { 4u64 }, 3)
+    deflate_header(mut b, lengths[0..nl + nd], nl, nd)
+    let dynamic = b.bytes.len() * 8 + b.nbits
+    let fixed = 3u64
+    let extra = 0u64
+    for i in 0u64..286 {
+        let count = lit[i].to_u64()
+        if count == 0 { continue }
+        let bits = if i < 144 { 8u64 } else if i < 256 { 9u64 } else if i < 280 { 7u64 } else { 8u64 }
+        fixed += count * bits
+        dynamic += count * lengths[i].to_u64()
+        if i >= 257 { extra += count * ZLIB_LEN_EXTRA[i - 257].to_u64() }
+    }
+    for i in 0u64..30 {
+        let count = dist[i].to_u64()
+        fixed += count * 5
+        dynamic += count * lengths[nl + i].to_u64()
+        extra += count * ZLIB_DIST_EXTRA[i].to_u64()
+    }
+    b.cost = std.num.min(dynamic, fixed) + extra
+    // A stored block needs three header bits, up to seven alignment
+    // bits and two 16-bit length fields. Skip a guaranteed losing payload.
+    if b.cost > 8 * (data.len() - start) + 42 { return }
+    if fixed <= dynamic {
+        deflate_reset(mut b)
+        deflate_put(mut b, if last { 3u64 } else { 2u64 }, 3)
+        for i in 0u64..288 {
+            lengths[i] = if i < 144 { 8u8 } else if i < 256 { 9u8 } else if i < 280 { 7u8 } else { 8u8 }
+        }
+        for i in 288u64..320 { lengths[i] = 5 }
+        deflate_payload(mut b, data[start..], lengths, 288)
+    } else {
+        deflate_payload(mut b, data[start..], lengths[0..nl + nd], nl)
+    }
+}
+
+/// Incremental RFC 1950 stream. Drain or clear the destination Vec between
+/// calls as needed. Only the unfinished byte and a bounded input window are
+/// retained by the writer. Levels above 9 clamp like deflate_zlib_level.
+pub struct ZlibWriter {
+    priv level: u8,
+    priv input: Vec<u8>,
+    priv history: u64 = 0,
+    priv blocks: Vec<DeflateBlock>,
+    priv adler: u32 = 1,
+    priv started: bool = false,
+    priv pending: u64 = 0,
+    priv nbits: u64 = 0,
+}
+
+pub fn ZlibWriter.new(level: u8) -> ZlibWriter {
+    ZlibWriter { level: std.num.min(level, 9u8), input: [], blocks: [] }
+}
+
+priv fn zlib_writer_header(mut w: ZlibWriter, mut out: Vec<u8>) {
+    if w.started { return }
+    w.started = true
+    out.push(0x78)
+    out.push(if w.level <= 1 { 0x01u8 } else if w.level <= 5 { 0x5eu8 } else if w.level == 6 { 0x9cu8 } else { 0xdau8 })
+}
+
+priv fn deflate_stored(mut out: Vec<u8>, src: [u8], last: bool, pending: u64, nbits: u64) {
+    let header = if last { pending | (1u64 << nbits) } else { pending }
+    out.push(header.to_u8())
+    if nbits + 3 > 8 { out.push(0) }
+    out.push_u16_le(src.len().to_u16())
+    out.push_u16_le(65535u16 - src.len().to_u16())
+    out.push_bytes(src)
+}
+
+// Concatenate two LSB-first bit strings without padding between blocks.
+@overflow(wrap)
+priv fn deflate_join(mut out: Vec<u8>, mut pending: u64, mut nbits: u64,
+    b: DeflateBlock, src: [u8], last: bool) {
+    let stored = (src.len() + (if nbits > 5 { 6u64 } else { 5u64 })) * 8 - nbits
+    if stored < b.cost {
+        deflate_stored(mut out, src, last, pending, nbits)
+        pending = 0
+        nbits = 0
+        return
+    }
+    let bytes = b.bytes.view_of()
+    if nbits == 0 {
+        out.push_bytes(bytes)
+    } else {
+        let i = 0u64
+        let carry = pending
+        while i + 8 <= bytes.len() {
+            let word = bytes.load_u64_le(i)
+            out.push_u64_le(carry | (word << nbits))
+            carry = word >> (64 - nbits)
+            i += 8
+        }
+        while i < bytes.len() {
+            let word = carry | (bytes[i].to_u64() << nbits)
+            out.push(word.to_u8())
+            carry = word >> 8
+            i += 1
+        }
+        pending = carry
+    }
+    pending |= b.bits << nbits
+    nbits += b.nbits
+    if nbits >= 8 {
+        out.push(pending.to_u8())
+        pending >>= 8
+        nbits -= 8
+    }
+}
+
+priv fn zlib_retain_window(mut w: ZlibWriter) {
+    if w.level == 0 {
+        w.input.clear()
+        return
+    }
+    // The first single-block flush overlaps by one byte. copy_within
+    // handles that case as well as the disjoint multi-block copies.
+    w.history = ZLIB_WIN_SIZE
+    let off = w.input.len() - ZLIB_WIN_SIZE
+    w.input.copy_within(0, off, ZLIB_WIN_SIZE)
+    w.input.resize_u8(ZLIB_WIN_SIZE, 0)
+}
+
+priv fn zlib_emit_one(mut w: ZlibWriter, mut out: Vec<u8>, at: u64, end: u64, last: bool) {
+    let input = w.input.view_of()
+    if w.level == 0 {
+        deflate_stored(mut out, input[at..end], last, 0, 0)
+        return
+    }
+    // Only the last block may be short, so reusable storage always
+    // covers a complete block whenever there is more input to come.
+    if w.blocks.is_empty() { w.blocks.push(DeflateBlock.new(end - at)) }
+    let prefix = std.num.min(at, ZLIB_WIN_SIZE)
+    deflate_block(mut w.blocks[0], input[at - prefix..end], prefix, w.level, last)
+    deflate_join(mut out, mut w.pending, mut w.nbits, w.blocks[0], input[at..end], last)
+}
+
+/// Append every completed block immediately, retaining at most one
+/// incomplete block plus the preceding 32 KiB between write calls.
+pub fn ZlibWriter.write(mut w: ZlibWriter, data: [u8], mut out: Vec<u8>) {
+    zlib_writer_header(mut w, mut out)
+    w.adler = std.compress.deflate.adler32_from(w.adler, data)
+    let p = 0u64
+    while p < data.len() {
+        let size = w.history + DEFLATE_CHUNK
+        let take = std.num.min(data.len() - p, size - w.input.len())
+        w.input.push_bytes(data[p..p + take])
+        p += take
+        if w.input.len() == size {
+            zlib_emit_one(mut w, mut out, w.history, size, false)
+            zlib_retain_window(mut w)
+        }
+    }
+}
+
+priv fn deflate_batch(mut blocks: [DeflateBlock], input: [u8], history: u64, level: u8)
+    needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut blocks, 1, { i, mut batch =>
+        let at = history + i * DEFLATE_CHUNK
+        let prefix = std.num.min(at, ZLIB_WIN_SIZE)
+        deflate_block(mut batch[0], input[at - prefix..at + DEFLATE_CHUNK], prefix, level, false)
+    })
+}
+
+// PNG feeds a fixed number of blocks to the worker pool at once. A
+// worker reads the same prefix it would have in the serial encoder.
+priv fn zlib_write_parallel(mut w: ZlibWriter, data: [u8], mut out: Vec<u8>) needs { std.tasks.Tasks } {
+    if w.level == 0 {
+        w.write(data, mut out)
+        return
+    }
+    zlib_writer_header(mut w, mut out)
+    w.adler = std.compress.deflate.adler32_from(w.adler, data)
+    let p = 0u64
+    while p < data.len() {
+        let size = w.history + DEFLATE_BATCH * DEFLATE_CHUNK
+        let take = std.num.min(data.len() - p, size - w.input.len())
+        w.input.push_bytes(data[p..p + take])
+        p += take
+        if w.input.len() == size {
+            while w.blocks.len() < DEFLATE_BATCH { w.blocks.push(DeflateBlock.new(DEFLATE_CHUNK)) }
+            deflate_batch(mut w.blocks.view_of_mut(), w.input, w.history, w.level)
+            for i in 0..DEFLATE_BATCH {
+                let at = w.history + i * DEFLATE_CHUNK
+                deflate_join(mut out, mut w.pending, mut w.nbits, w.blocks[i],
+                    w.input.view_of()[at..at + DEFLATE_CHUNK], false)
+            }
+            zlib_retain_window(mut w)
+        }
+    }
+}
+
+/// Complete the final block (possibly empty), align once and append Adler-32.
+pub fn ZlibWriter.finish(move w: ZlibWriter, mut out: Vec<u8>) {
+    zlib_writer_header(mut w, mut out)
+    let at = w.history
+    let end = w.input.len()
+    while end - at > DEFLATE_CHUNK {
+        zlib_emit_one(mut w, mut out, at, at + DEFLATE_CHUNK, false)
+        at += DEFLATE_CHUNK
+    }
+    zlib_emit_one(mut w, mut out, at, end, true)
+    if w.nbits != 0 { out.push(w.pending.to_u8()) }
+    out.push_u32_be(w.adler)
+}
