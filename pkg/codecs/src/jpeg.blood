@@ -52,6 +52,8 @@ priv struct JpegFrame {
     progressive: bool = false,
     wide: bool = false,
     visited: u64 = 0,
+    adobe: u8 = 255,
+    rendered: Vec<u8> = [],
     planes: Vec<JpegPlane>,
 }
 
@@ -151,6 +153,31 @@ priv fn jpeg_inverse(a: [f32; 8], n: u64) -> [f32; 8] {
     [e0 + o0, e1 + o1, e2 + o2, e3 + o3, e3 - o3, e2 - o2, e1 - o1, e0 - o0]
 }
 
+// Second pass on four columns at once. Use the same operation order as
+// jpeg_inverse so scalar, SIMD and reduced-resolution output agree.
+@inline(always)
+priv fn jpeg_inverse4(a: [simd<f32, 4>; 8]) -> [simd<f32, 4>; 8] {
+    let d17 = a[1] - a[7]
+    let d53 = a[5] - a[3]
+    let rot = std.simd.f32x4.splat(1.847759065f32) * (d17 + d53)
+    let outer = rot - std.simd.f32x4.splat(2.613125930f32) * d53
+    let inner = rot - std.simd.f32x4.splat(1.082392200f32) * d17
+    let root2 = std.simd.f32x4.splat(1.414213562f32)
+    let even = root2 * (a[2] - a[6])
+    let s26 = a[2] + a[6]
+    let e0 = (a[0] + a[4]) + s26
+    let e3 = (a[0] + a[4]) - s26
+    let e1 = (a[0] - a[4]) + (even - s26)
+    let e2 = (a[0] - a[4]) - (even - s26)
+    let s17 = a[1] + a[7]
+    let s53 = a[5] + a[3]
+    let o0 = s17 + s53
+    let o1 = outer - o0
+    let o2 = root2 * (s17 - s53) - o1
+    let o3 = inner - o2
+    [e0 + o0, e1 + o1, e2 + o2, e3 + o3, e3 - o3, e2 - o2, e1 - o1, e0 - o0]
+}
+
 priv fn jpeg_idct(mut samples: [u8], mut wide: [u16], stride: u64, dest: u64, coef: [i16],
     q: [f32], nx: u64, ny: u64) {
     // Constant bounds let the compiler unroll both passes on square blocks.
@@ -178,18 +205,31 @@ priv fn jpeg_idct_block(mut samples: [u8], mut wide: [u16], stride: u64, dest: u
         let any = 0i16
         for u in 1..8u64 { any |= coef[row + u] }
         if any == 0 {
-            for x in 0..nx { tmp[x * 8 + v] = dc }
+            for x in 0..nx { tmp[row + x] = dc }
         } else {
             let input = [0.0f32; 8]
             input[0] = dc
             for u in 1..8u64 { input[u] = coef[row + u].to_f32() * q[row + u] }
             let values = jpeg_inverse(input, nx)
-            for x in 0..nx { tmp[x * 8 + v] = values[x] }
+            for x in 0..nx { tmp[row + x] = values[x] }
         }
+    }
+    if nx == 8 && ny == 8 && wide.len() == 0 {
+        for half in 0..2u64 {
+            let input = [std.simd.f32x4.splat(0.0f32); 8]
+            for v in 0..8u64 { input[v] = std.simd.f32x4.load_slice(tmp, v * 8 + half * 4) }
+            let values = jpeg_inverse4(input)
+            for y in 0..8u64 {
+                let row = std.simd.f32x4.to_array(values[y] + std.simd.f32x4.splat(128.5f32))
+                let at = dest + y * stride + half * 4
+                for k in 0..4u64 { samples[at + k] = row[k].to_u8() }
+            }
+        }
+        return
     }
     for x in 0..nx {
         let input = [0.0f32; 8]
-        for v in 0..8u64 { input[v] = tmp[x * 8 + v] }
+        for v in 0..8u64 { input[v] = tmp[v * 8 + x] }
         let values = jpeg_inverse(input, ny)
         for y in 0..ny {
             let pos = dest + y * stride + x
@@ -200,7 +240,9 @@ priv fn jpeg_idct_block(mut samples: [u8], mut wide: [u16], stride: u64, dest: u
 }
 
 priv struct JpegHuffman {
-    fast: [u16; 1024] = [0u16; 1024],
+    // Low 12 bits hold the symbol and code length. When the magnitude
+    // fits too, also cache the total length and sign-extended value.
+    fast: [u32; 1024] = [0u32; 1024],
     first: [u32; 16] = [0u32; 16],
     offsets: [u64; 17] = [0u64; 17],
     symbols: Vec<u8>,
@@ -226,8 +268,18 @@ priv fn jpeg_huffman(counts: [u8], symbols: [u8]) -> JpegHuffman fails { heme.co
         let span = 512u64 >> i
         let start = table.first[i].to_u64() * span
         for j in table.offsets[i]..table.offsets[i + 1] {
-            let entry = ((i + 1).to_u16() << 8) | symbols[j].to_u16()
-            for k in start..start + span { table.fast[k] = entry }
+            let entry = ((i + 1).to_u32() << 8) | symbols[j].to_u32()
+            let size = (symbols[j] & 15).to_u64()
+            let total = i + 1 + size
+            for k in start..start + span {
+                table.fast[k] = entry
+                if total <= 10 && (size != 0 || symbols[j] == 0) {
+                    let limit = 1u64 << size
+                    let raw = ((k >> (10 - total)) & (limit - 1)).to_i32()
+                    let value = if raw < limit.to_i32() / 2 { raw + 1 - limit.to_i32() } else { raw }
+                    table.fast[k] |= (total.to_u32() << 12) | (value.to_u16().to_u32() << 16)
+                }
+            }
             start += span
         }
     }
@@ -351,7 +403,7 @@ priv fn jpeg_symbol(d: [u8], mut bits: JpegBits, table: JpegHuffman) -> u8 fails
     if entry == 0 { return jpeg_long_symbol(d, mut bits, table)? }
     // A short final code can be looked up with zero padding, but none of
     // those implicit zeros may be used to complete a truncated code.
-    let len = (entry >> 8).to_u32()
+    let len = (entry >> 8) & 15
     if len > bits.left { jpeg_short(d, bits)? }
     jpeg_consume(mut bits, len)
     entry.to_u8()
@@ -448,6 +500,14 @@ priv fn jpeg_ac(d: [u8], mut bits: JpegBits, table: JpegHuffman, band: JpegBand,
 @inline
 priv fn jpeg_dc(d: [u8], mut bits: JpegBits, table: JpegHuffman, band: JpegBand,
     mut predictor: i32) -> i16 fails { heme.core.HemeError } {
+    if bits.left < 10 { jpeg_refill(d, mut bits) }
+    let entry = table.fast[bits.word >> 54]
+    let total = (entry >> 12) & 15
+    if total != 0 && total <= bits.left && entry.to_u8() <= band.max_ac + 1 {
+        jpeg_consume(mut bits, total)
+        predictor += (entry >> 16).to_i16().to_i32()
+        return jpeg_coefficient(predictor * (1i32 << band.low.to_i32()))?
+    }
     let category = jpeg_symbol(d, mut bits, table)?
     if category > band.max_ac + 1 { fail .MalformedInput { detail: "invalid JPEG DC category" } }
     predictor += jpeg_extend(d, mut bits, category)?
@@ -462,6 +522,19 @@ priv fn jpeg_sequential_ac(d: [u8], mut bits: JpegBits, table: JpegHuffman, max_
     mut block: [i16], skip: bool) fails { heme.core.HemeError } {
     let k = 1u64
     while k < 64 {
+        if bits.left < 10 { jpeg_refill(d, mut bits) }
+        let entry = table.fast[bits.word >> 54]
+        let total = (entry >> 12) & 15
+        // A combined lookup holds at most nine magnitude bits, valid
+        // for both precisions. Never consume zero-padded lookahead.
+        if total != 0 && total <= bits.left {
+            jpeg_consume(mut bits, total)
+            if entry.to_u8() == 0 { break }
+            k += ((entry >> 4) & 15).to_u64() + 1
+            if k > 64 { fail .MalformedInput { detail: "JPEG AC run exceeds band" } }
+            if !skip { block[JPEG_ZIG[k - 1].to_u64()] = (entry >> 16).to_i16() }
+            continue
+        }
         let symbol = jpeg_symbol(d, mut bits, table)?
         if symbol == 0 { break }
         let size = symbol & 15
@@ -550,8 +623,6 @@ priv fn jpeg_prepare(mut f: JpegFrame, s: [u8], band: JpegBand, q: Vec<Vec<u16>>
                 f.planes[index].coeff = Vec.filled<i16>(blocks * 64, 0)
             } else if f.wide {
                 f.planes[index].pixels12 = Vec.filled<u16>(size, 0)
-            } else {
-                f.planes[index].pixels = Vec.filled<u8>(size, 0)
             }
         }
     }
@@ -570,7 +641,7 @@ priv fn jpeg_budget(mut f: JpegFrame, selectors: Vec<JpegSelector>, mcus: u64) f
 }
 
 priv fn jpeg_scan(data: [u8], pos: u64, s: [u8], mut f: JpegFrame,
-    tables: Vec<JpegHuffman>, q: Vec<Vec<u16>>, restart: u64) -> u64 fails { heme.core.HemeError } {
+    tables: Vec<JpegHuffman>, q: Vec<Vec<u16>>, restart: u64) -> u64 needs { JpegExecution } fails { heme.core.HemeError } {
     let band = jpeg_band(s, f.progressive, f.wide)?
     let cols = jpeg_ceil(f.w, f.max_h * 8)
     let rows = jpeg_ceil(f.h, f.max_v * 8)
@@ -588,12 +659,40 @@ priv fn jpeg_scan(data: [u8], pos: u64, s: [u8], mut f: JpegFrame,
     }
     let selectors = jpeg_prepare(mut f, s, band, q)?
     jpeg_budget(mut f, selectors, cols * rows)?
+    let scan = JpegScan { cols, mcus: cols * rows, band, selectors, restart }
+    JpegExecution.scan(data, pos, mut f, tables, scan)?
+}
+
+priv struct JpegScan {
+    cols: u64,
+    mcus: u64,
+    band: JpegBand,
+    selectors: Vec<JpegSelector>,
+    restart: u64,
+}
+
+priv fn jpeg_allocate_planes(mut f: JpegFrame, scan: JpegScan) {
+    if !f.progressive && !f.wide {
+        for sel in scan.selectors {
+            let i = sel.index
+            let size = f.planes[i].cols * f.planes[i].nx * f.planes[i].rows * f.planes[i].ny
+            f.planes[i].pixels = Vec.filled<u8>(size, 0)
+        }
+    }
+}
+
+priv fn jpeg_decode_mcus(data: [u8], pos: u64, mut f: JpegFrame, tables: Vec<JpegHuffman>,
+    scan: JpegScan, count: u64, first_rst: u8) -> u64 fails { heme.core.HemeError } {
+    jpeg_allocate_planes(mut f, scan)
+    let cols = scan.cols
+    let restart = scan.restart
+    let band = scan.band
     let bits = JpegBits { pos }
     let predictors: [i32; 4] = [0, 0, 0, 0]
     let eob = 0u64
-    let rst = 0u8
+    let rst = first_rst
     let block = [0i16; 64]
-    for m in 0..cols * rows {
+    for m in 0..count {
         if restart != 0 && m != 0 && m % restart == 0 {
             if bits.left >= 8 || eob != 0 || jpeg_marker(data, mut bits.pos)? != 0xd0 + rst {
                 fail .MalformedInput { detail: "JPEG restart marker mismatch" }
@@ -602,7 +701,7 @@ priv fn jpeg_scan(data: [u8], pos: u64, s: [u8], mut f: JpegFrame,
             rst = (rst + 1) & 7
             predictors = [0, 0, 0, 0]
         }
-        for sel in selectors {
+        for sel in scan.selectors {
             let i = sel.index
             let nx = f.planes[i].nx
             let stride = f.planes[i].cols * nx
@@ -690,45 +789,72 @@ priv fn jpeg_rgb(mut dst: [u8], at: u64, luma: u8, blue: f32, red: f32) {
     dst[at + 2] = (y + 1.772f32 * cb + 0.5f32).to_u8()
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn jpeg_load4(src: [u8], at: u64) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([src[at].to_f32(), src[at + 1].to_f32(), src[at + 2].to_f32(), src[at + 3].to_f32()])
+}
+
+// Four adjacent outputs of centered 4:2:0 use just three vertical blends.
+// Keep the exact 3:1 weights on both axes until the final RGB rounding.
+@inline(always)
+@overflow(wrap)
+priv fn jpeg_chroma4(src: [u8], near: u64, far: u64) -> simd<f32, 4> {
+    let a = 3.0f32 * src[near].to_f32() + src[far].to_f32()
+    let b = 3.0f32 * src[near + 1].to_f32() + src[far + 1].to_f32()
+    let c = 3.0f32 * src[near + 2].to_f32() + src[far + 2].to_f32()
+    let center = std.simd.f32x4.from_array([a, b, b, c])
+    let side = std.simd.f32x4.from_array([b, a, c, b])
+    (center * std.simd.f32x4.splat(3.0f32) + side) * std.simd.f32x4.splat(0.0625f32)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn jpeg_rgb4(mut dst: [u8], at: u64, y: simd<f32, 4>, blue: simd<f32, 4>, red: simd<f32, 4>) {
+    let cb = blue - std.simd.f32x4.splat(128.0f32)
+    let cr = red - std.simd.f32x4.splat(128.0f32)
+    let bias = std.simd.f32x4.splat(0.5f32)
+    let r = std.simd.f32x4.to_array(y + std.simd.f32x4.splat(1.402f32) * cr + bias)
+    let g = std.simd.f32x4.to_array(y - std.simd.f32x4.splat(0.344136f32) * cb - std.simd.f32x4.splat(0.714136f32) * cr + bias)
+    let b = std.simd.f32x4.to_array(y + std.simd.f32x4.splat(1.772f32) * cb + bias)
+    for i in 0..4u64 {
+        dst[at + 3 * i] = r[i].to_u8()
+        dst[at + 3 * i + 1] = g[i].to_u8()
+        dst[at + 3 * i + 2] = b[i].to_u8()
+    }
+}
+
 @overflow(wrap)
 priv fn jpeg_render_ycc(mut dst: [u8], luma: JpegPlane, blue: JpegPlane, red: JpegPlane,
-    width: u64, height: u64, n: u64, full: bool) {
+    width: u64, first: u64, n: u64, full: bool) {
     let ys = luma.pixels.view_of()
     let cb = blue.pixels.view_of()
     let cr = red.pixels.view_of()
     let stride = luma.cols * luma.nx
     let chroma = blue.cols * blue.nx
-    for y in 0..height {
+    for j in 0..dst.len() / (width * 3) {
+        let y = first + j
         let row = y * stride
-        let out = y * width * 3
+        let out = j * width * 3
+        let x = 0u64
         if full {
             let c = y * chroma
-            for x in 0..width {
-                jpeg_rgb(mut dst, out + x * 3, ys[row + x], cb[c + x].to_f32(), cr[c + x].to_f32())
+            while x + 4 <= width {
+                jpeg_rgb4(mut dst, out + x * 3, jpeg_load4(ys, row + x), jpeg_load4(cb, c + x), jpeg_load4(cr, c + x))
+                x += 4
             }
-            continue
-        }
-        // Centered 4:2:0 has exact 3:1 weights on each axis. Carry the
-        // right vertical blend forward to the next pair without rounding.
-        let x = 0u64
-        if y > 0 && y + 1 < height && width >= 3 {
+        } else {
             let near = (y / 2) * chroma
-            let far = (if y % 2 == 0 { y / 2 - 1 } else { y / 2 + 1 }) * chroma
-            let b = 3.0f32 * cb[near].to_f32() + cb[far].to_f32()
-            let r = 3.0f32 * cr[near].to_f32() + cr[far].to_f32()
-            jpeg_rgb(mut dst, out, ys[row], b * 0.25f32, r * 0.25f32)
+            let other = if y == 0 { 0u64 } else if y % 2 == 0 { y / 2 - 1 } else { std.num.min(y / 2 + 1, blue.height - 1) }
+            let far = other * chroma
+            jpeg_rgb(mut dst, out, ys[row], (3.0f32 * cb[near].to_f32() + cb[far].to_f32()) * 0.25f32,
+                (3.0f32 * cr[near].to_f32() + cr[far].to_f32()) * 0.25f32)
             x = 1
-            while x + 1 < width {
-                let i = x / 2 + 1
-                let b1 = 3.0f32 * cb[near + i].to_f32() + cb[far + i].to_f32()
-                let r1 = 3.0f32 * cr[near + i].to_f32() + cr[far + i].to_f32()
-                jpeg_rgb(mut dst, out + x * 3, ys[row + x],
-                    (3.0f32 * b + b1) * 0.0625f32, (3.0f32 * r + r1) * 0.0625f32)
-                jpeg_rgb(mut dst, out + x * 3 + 3, ys[row + x + 1],
-                    (b + 3.0f32 * b1) * 0.0625f32, (r + 3.0f32 * r1) * 0.0625f32)
-                b = b1
-                r = r1
-                x += 2
+            while x + 4 <= width {
+                let i = x / 2
+                jpeg_rgb4(mut dst, out + x * 3, jpeg_load4(ys, row + x),
+                    jpeg_chroma4(cb, near + i, far + i), jpeg_chroma4(cr, near + i, far + i))
+                x += 4
             }
         }
         while x < width {
@@ -739,7 +865,12 @@ priv fn jpeg_render_ycc(mut dst: [u8], luma: JpegPlane, blue: JpegPlane, red: Jp
     }
 }
 
-priv fn jpeg_render(mut f: JpegFrame, n: u64, adobe: u8, move metadata: ImageMetadata) -> DecodedImage fails { heme.core.HemeError } {
+priv fn jpeg_is_rgb(f: JpegFrame) -> bool {
+    f.planes.len() == 3 && (f.adobe == 0 || (f.adobe == 255 && f.planes[0].id == 82 && f.planes[1].id == 71 && f.planes[2].id == 66))
+}
+
+priv fn jpeg_render(mut f: JpegFrame, n: u64, move metadata: ImageMetadata) -> DecodedImage
+    needs { JpegExecution } fails { heme.core.HemeError } {
     let count = f.planes.len()
     if count == 0 { fail .MalformedInput { detail: "missing JPEG frame" } }
     for plane in mut f.planes { jpeg_finish_plane(mut plane, f.wide)? }
@@ -752,8 +883,13 @@ priv fn jpeg_render(mut f: JpegFrame, n: u64, adobe: u8, move metadata: ImageMet
     let max_value = 2.0f32 * center - 1.0f32
     let meta = heme.core.ImageMeta.new(width.to_u32(), height.to_u32(), format, cs, layout)?
     attach_profile(mut meta, mut metadata)
+    if f.rendered.len() != 0 {
+        let image = heme.core.RasterImage.from_u8(meta, std.mem.take(mut f.rendered))?
+        return DecodedImage { image, metadata, format: .Jpeg }
+    }
     let image = heme.core.RasterImage.zeros(meta)?
-    let rgb = count == 3 && (adobe == 0 || (adobe == 255 && f.planes[0].id == 82 && f.planes[1].id == 71 && f.planes[2].id == 66))
+    let adobe = f.adobe
+    let rgb = jpeg_is_rgb(f)
     let convert = (count == 3 && !rgb) || (count == 4 && adobe == 2)
     if count == 3 && convert && !f.wide && f.planes[0].h == f.max_h && f.planes[0].v == f.max_v
         && f.planes[1].h == f.planes[2].h && f.planes[1].v == f.planes[2].v {
@@ -761,8 +897,7 @@ priv fn jpeg_render(mut f: JpegFrame, n: u64, adobe: u8, move metadata: ImageMet
         let ry = f.planes[1].v * f.planes[1].ny
         let full = rx == f.max_h * n && ry == f.max_v * n
         if full || (2 * rx == f.max_h * n && 2 * ry == f.max_v * n) {
-            jpeg_render_ycc(mut image.tile.u8_data.view_of_mut(), f.planes[0], f.planes[1], f.planes[2],
-                width, height, n, full)
+            JpegExecution.ycc(mut image.tile.u8_data.view_of_mut(), f.planes, width, height, n, full)
             return DecodedImage { image, metadata, format: .Jpeg }
         }
     }
@@ -806,7 +941,300 @@ priv fn jpeg_icc_part(mut parts: Vec<Vec<u8>>, d: [u8]) fails { heme.core.HemeEr
     parts[index].push_bytes(d[14..])
 }
 
+// In an interleaved 4:4:4 scan the three transformed blocks cover
+// exactly the same pixels. Convert them while hot and skip frame-sized
+// intermediate planes. A later Adobe marker can redefine the transform.
+priv fn jpeg_direct_rgb(f: JpegFrame, scan: JpegScan, data: [u8], pos: u64) -> bool {
+    if f.max_h != 1 || f.max_v != 1 || scan.selectors.len() != 3 || f.planes.len() != 3 || jpeg_is_rgb(f) {
+        return false
+    }
+    for i in 0..3u64 {
+        if scan.selectors[i].index != i { return false }
+    }
+    std.bytes.find(data, pos, data.len(), b"\xff\xee") == data.len()
+}
+
+@overflow(wrap)
+priv fn jpeg_rgb_blocks(mut dst: [u8], coeff: [i16], planes: [JpegPlane], width: u64) {
+    let blocks = [0u8; 192]
+    let wide: Vec<u16> = []
+    let rows = dst.len() / (width * 3)
+    for m in 0..jpeg_ceil(width, 8) {
+        for i in 0..3u64 {
+            let offset = m * 192 + i * 64
+            jpeg_idct(mut blocks, mut wide.view_of_mut(), 8, i * 64, coeff[offset..offset + 64], planes[i].fquant, 8, 8)
+        }
+        let cols = std.num.min(8u64, width - m * 8)
+        for y in 0..rows {
+            let at = (y * width + m * 8) * 3
+            let x = 0u64
+            while x + 4 <= cols {
+                let k = y * 8 + x
+                jpeg_rgb4(mut dst, at + x * 3, jpeg_load4(blocks, k), jpeg_load4(blocks, k + 64), jpeg_load4(blocks, k + 128))
+                x += 4
+            }
+            while x < cols {
+                let k = y * 8 + x
+                jpeg_rgb(mut dst, at + x * 3, blocks[k], blocks[k + 64].to_f32(), blocks[k + 128].to_f32())
+                x += 1
+            }
+        }
+    }
+}
+
+// Keep entropy in wire order and reuse a small coefficient buffer. Only
+// transform complete MCU rows so each worker owns disjoint output rows.
+priv fn jpeg_buffered_scan(data: [u8], pos: u64, mut f: JpegFrame, tables: Vec<JpegHuffman>,
+    scan: JpegScan) -> u64 needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let bits = JpegBits { pos }
+    let predictors = [0i32; 4]
+    let per_mcu = 0u64
+    for sel in scan.selectors { per_mcu += sel.across * sel.down * 64 }
+    let rows = scan.mcus / scan.cols
+    let direct = jpeg_direct_rgb(f, scan, data, pos)
+    let width = f.w
+    if direct { f.rendered = Vec.filled<u8>(width * f.h * 3, 0) }
+    else { jpeg_allocate_planes(mut f, scan) }
+    // Target at most 4 MiB of scratch, or one MCU row on very wide images.
+    let capacity = std.num.max(1u64, 2097152 / (scan.cols * per_mcu))
+    let batch = std.num.min(std.num.min(rows, 16u64), capacity)
+    let scratch = Vec.filled<i16>(batch * scan.cols * per_mcu, 0)
+    let first = 0u64
+    while first < rows {
+        let height = std.num.min(batch, rows - first)
+        let cursor = 0u64
+        if first != 0 { std.slice.fill(mut scratch.slice_mut(0, height * scan.cols * per_mcu), 0i16) }
+        for _ in 0..height * scan.cols {
+            for sel in scan.selectors {
+                for _ in 0..sel.across * sel.down {
+                    let block = scratch.slice_mut(cursor, cursor + 64)
+                    block[0] = jpeg_dc(data, mut bits, tables[sel.dc], scan.band, mut predictors[sel.index])?
+                    jpeg_sequential_ac(data, mut bits, tables[sel.ac], scan.band.max_ac, mut block, false)?
+                    cursor += 64
+                }
+            }
+        }
+        if direct {
+            let row = width * 8 * 3
+            let hi = std.num.min((first + height) * row, f.rendered.len())
+            let planes = f.planes.view_of()
+            let coeff = scratch.view_of()
+            std.tasks.par_for_chunks_mut(mut f.rendered.slice_mut(first * row, hi), row, { by, mut dst =>
+                jpeg_rgb_blocks(mut dst, coeff[by * scan.cols * 192..], planes, width)
+            })
+            first += height
+            continue
+        }
+        let base = 0u64
+        for sel in scan.selectors {
+            let i = sel.index
+            let q = f.planes[i].fquant
+            let stride = f.planes[i].cols * 8
+            let row = stride * 8
+            let lo = first * row * sel.down
+            let hi = lo + height * row * sel.down
+            let coeff = scratch.view_of()
+            std.tasks.par_for_chunks_mut(mut f.planes[i].pixels.slice_mut(lo, hi), row, { by, mut dst =>
+                let wide: Vec<u16> = []
+                let start = base + (by / sel.down) * scan.cols * per_mcu + (by % sel.down) * sel.across * 64
+                for x in 0..scan.cols {
+                    for bx in 0..sel.across {
+                        let offset = start + x * per_mcu + bx * 64
+                        jpeg_idct(mut dst, mut wide.view_of_mut(), stride, (x * sel.across + bx) * 8,
+                            coeff[offset..offset + 64], q, 8, 8)
+                    }
+                }
+            })
+            base += sel.across * sel.down * 64
+        }
+        first += height
+    }
+    if bits.left >= 8 { fail .MalformedInput { detail: "expected JPEG marker" } }
+    bits.pos
+}
+
+@derive(Copy)
+priv struct JpegInterval {
+    start: u64,
+    end: u64,
+    first: u64,
+    count: u64,
+    rst: u8,
+}
+
+// Group tiny intervals so the index never needs one entry per MCU.
+// Cap each group at roughly 256 KiB of decoded samples or a single DRI.
+priv fn jpeg_intervals(data: [u8], pos: u64, scan: JpegScan, workers: u64, samples: u64) -> Vec<JpegInterval>
+    fails { heme.core.HemeError } {
+    let intervals = jpeg_ceil(scan.mcus, scan.restart)
+    let capacity = std.num.max(1u64, 262144 / (samples * scan.restart))
+    let group = std.num.min(jpeg_ceil(intervals, 4 * workers), capacity)
+    let jobs: Vec<JpegInterval> = []
+    let start = pos
+    let p = pos
+    let first = 0u64
+    for i in 0..intervals {
+        loop {
+            p = std.bytes.find_byte(data, p, data.len(), 255)
+            if p + 1 >= data.len() { fail .MalformedInput { detail: "truncated JPEG entropy" } }
+            if data[p + 1] != 0 { break }
+            p += 2
+        }
+        let end = p
+        let marker = jpeg_marker(data, mut p)?
+        let last = i + 1 == intervals
+        if (!last && marker != 0xd0 + (i % 8).to_u8()) || (last && marker >= 0xd0 && marker <= 0xd7) {
+            fail .MalformedInput { detail: "JPEG restart marker mismatch" }
+        }
+        if last || (i + 1) % group == 0 {
+            let next = std.num.min((i + 1) * scan.restart, scan.mcus)
+            jobs.push(JpegInterval { start, end, first, count: next - first, rst: ((first / scan.restart) % 8).to_u8() })
+            first = next
+            start = p
+        }
+    }
+    jobs
+}
+
+priv fn jpeg_decode_interval(data: [u8], planes: [JpegPlane], tables: Vec<JpegHuffman>,
+    scan: JpegScan, job: JpegInterval) -> JpegFrame fails { heme.core.HemeError } {
+    // Copy descriptors only. The first MCU in each job is at (0,0) in
+    // the local planes, regardless of its column in the original scan.
+    let local = JpegFrame { planes: [] }
+    for p in planes {
+        local.planes.push(JpegPlane {
+            id: p.id, h: p.h, v: p.v, tq: p.tq, cols: 0, rows: 0, width: 0, height: 0,
+            nx: p.nx, ny: p.ny, fquant: p.fquant, levels: [], coeff: [], pixels: [], pixels12: [],
+        })
+    }
+    for sel in scan.selectors {
+        let i = sel.index
+        let cols = std.num.min(scan.cols, job.count) * sel.across
+        let rows = jpeg_ceil(job.count, scan.cols) * sel.down
+        local.planes[i].cols = cols
+        local.planes[i].rows = rows
+    }
+    let end = jpeg_decode_mcus(data, job.start, mut local, tables, scan, job.count, job.rst)?
+    if end != job.end { fail .MalformedInput { detail: "extra JPEG entropy before restart" } }
+    local
+}
+
+// DRI is measured in MCUs, not rows. Split copies at either row boundary
+// when a third-party encoder restarts in the middle of an MCU row.
+priv fn jpeg_copy_interval(mut dst: JpegPlane, src: JpegPlane, sel: JpegSelector, cols: u64, job: JpegInterval) {
+    let w = sel.across * dst.nx
+    let h = sel.down * dst.ny
+    let stride = dst.cols * dst.nx
+    let local = src.cols * src.nx
+    if job.first % cols == 0 && job.count % cols == 0 && stride == local {
+        dst.pixels.copy_from_slice(job.first * w * h, src.pixels, 0, src.pixels.len())
+        return
+    }
+    let m = 0u64
+    while m < job.count {
+        let at = job.first + m
+        let span = std.num.min(job.count - m, std.num.min(cols - at % cols, cols - m % cols))
+        let from = (m / cols) * h * local + (m % cols) * w
+        let to = (at / cols) * h * stride + (at % cols) * w
+        for row in 0..h {
+            dst.pixels.copy_from_slice(to + row * stride, src.pixels, from + row * local, span * w)
+        }
+        m += span
+    }
+}
+
+priv fn jpeg_restart_scan(data: [u8], pos: u64, mut f: JpegFrame, tables: Vec<JpegHuffman>,
+    scan: JpegScan, workers: u64) -> u64 needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let samples = 0u64
+    for sel in scan.selectors {
+        samples += sel.across * sel.down * f.planes[sel.index].nx * f.planes[sel.index].ny
+    }
+    let jobs = jpeg_intervals(data, pos, scan, workers, samples)?
+    jpeg_allocate_planes(mut f, scan)
+    // Retire completed groups before scheduling more. Even restart=1
+    // must not require a second full set of sample planes for the join.
+    let first = 0u64
+    while first < jobs.len() {
+        let batch = std.num.min(jobs.len() - first, workers * 2)
+        let planes = f.planes.view_of()
+        let results = std.tasks.all_n(batch, workers, { i =>
+            try jpeg_decode_interval(data, planes, tables, scan, jobs[first + i])
+        })?
+        for i in 0..batch {
+            for sel in scan.selectors {
+                jpeg_copy_interval(mut f.planes[sel.index], results[i].planes[sel.index], sel, scan.cols, jobs[first + i])
+            }
+        }
+        first += batch
+    }
+    jobs[jobs.len() - 1].end
+}
+
+// Keep task services out of the pure and Wasm entry point. Both paths
+// share the marker parser, scan validation and color conversion kernels.
+priv service JpegExecution {
+    fn scan(data: [u8], pos: u64, mut f: JpegFrame, tables: Vec<JpegHuffman>, scan: JpegScan) -> u64
+        fails { heme.core.HemeError }
+    fn ycc(mut pixels: [u8], planes: [JpegPlane], width: u64, height: u64, n: u64, full: bool)
+}
+
+priv layer SerialJpeg: JpegExecution {
+    fn scan(data: [u8], pos: u64, mut f: JpegFrame, tables: Vec<JpegHuffman>, scan: JpegScan) -> u64
+        fails { heme.core.HemeError } {
+        jpeg_decode_mcus(data, pos, mut f, tables, scan, scan.mcus, 0)?
+    }
+
+    fn ycc(mut pixels: [u8], planes: [JpegPlane], width: u64, height: u64, n: u64, full: bool) {
+        jpeg_render_ycc(mut pixels, planes[0], planes[1], planes[2], width, 0, n, full)
+    }
+}
+
+priv layer ParallelJpeg: JpegExecution needs { std.tasks.Tasks } {
+    fn scan(data: [u8], pos: u64, mut f: JpegFrame, tables: Vec<JpegHuffman>, scan: JpegScan) -> u64
+        fails { heme.core.HemeError } {
+        let workers = std.tasks.Tasks.width()
+        if workers > 1 && !f.progressive && !f.wide && scan.restart != 0 && scan.restart < scan.mcus {
+            return jpeg_restart_scan(data, pos, mut f, tables, scan, workers)?
+        }
+        if workers > 1 && !f.progressive && !f.wide && scan.restart == 0 && f.w * f.h >= JPEG_PARALLEL_PIXELS {
+            let full = true
+            for sel in scan.selectors {
+                if f.planes[sel.index].nx != 8 || f.planes[sel.index].ny != 8 { full = false }
+            }
+            if full { return jpeg_buffered_scan(data, pos, mut f, tables, scan)? }
+        }
+        jpeg_decode_mcus(data, pos, mut f, tables, scan, scan.mcus, 0)?
+    }
+
+    fn ycc(mut pixels: [u8], planes: [JpegPlane], width: u64, height: u64, n: u64, full: bool) {
+        let workers = std.tasks.Tasks.width()
+        if workers > 1 && width * height >= JPEG_PARALLEL_PIXELS {
+            // Start chunks on even rows for 4:2:0. Interpolation always
+            // reads the global planes, including neighbors across bands.
+            let step = if full { 1u64 } else { 2u64 }
+            let rows = step * jpeg_ceil(height, 4 * workers * step)
+            std.tasks.par_for_chunks_mut(mut pixels, rows * width * 3, { i, mut dst =>
+                jpeg_render_ycc(mut dst, planes[0], planes[1], planes[2], width, i * rows, n, full)
+            })
+        } else {
+            jpeg_render_ycc(mut pixels, planes[0], planes[1], planes[2], width, 0, n, full)
+        }
+    }
+}
+
 pub fn decode_jpeg(data: [u8], options: DecodeOptions) -> DecodedImage fails { heme.core.HemeError } {
+    provide { SerialJpeg } { jpeg_decode(data, options)? }
+}
+
+/// Decode baseline restart intervals independently. Without restarts the
+/// entropy reader stays serial and workers transform bounded batches of rows.
+pub fn decode_jpeg_parallel(data: [u8], options: DecodeOptions) -> DecodedImage
+    needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    provide { ParallelJpeg } { jpeg_decode(data, options)? }
+}
+
+priv fn jpeg_decode(data: [u8], options: DecodeOptions) -> DecodedImage
+    needs { JpegExecution } fails { heme.core.HemeError } {
     if sniff_format(data) != .Some(.Jpeg) { fail .MalformedInput { detail: "JPEG SOI marker" } }
     let scale = options.shrink_factor.to_u64()
     if scale != 1 && scale != 2 && scale != 4 && scale != 8 { fail .InvalidParameter { detail: "JPEG shrink factor must be 1, 2, 4 or 8" } }
@@ -816,7 +1244,6 @@ pub fn decode_jpeg(data: [u8], options: DecodeOptions) -> DecodedImage fails { h
     let q = Vec.filled<Vec<u16>>(4, [])
     let metadata = ImageMetadata.empty()
     let parts: Vec<Vec<u8>> = []
-    let adobe = 255u8
     let restart = 0u64
     let p = 2u64
     while p < data.len() {
@@ -826,7 +1253,7 @@ pub fn decode_jpeg(data: [u8], options: DecodeOptions) -> DecodedImage fails { h
                 if part.len() == 0 { fail .MalformedInput { detail: "missing JPEG ICC part" } }
                 metadata.icc.append_copy(part)
             }
-            return jpeg_render(mut frame, n, adobe, move metadata)?
+            return jpeg_render(mut frame, n, move metadata)?
         }
         if p + 2 > data.len() { fail .MalformedInput { detail: "missing JPEG segment length" } }
         let len = data.load_u16_be(p).to_u64()
@@ -851,7 +1278,7 @@ pub fn decode_jpeg(data: [u8], options: DecodeOptions) -> DecodedImage fails { h
                 if options.preserve_metadata && d.starts_with(b"ICC_PROFILE\x00") { jpeg_icc_part(mut parts, d)? }
             },
             0xee => {
-                if d.len() >= 12 && d.starts_with(b"Adobe") { adobe = d[11] }
+                if d.len() >= 12 && d.starts_with(b"Adobe") { frame.adobe = d[11] }
             },
             _ => {
                 if marker != 0xfe && (marker < 0xe0 || marker > 0xef) {
@@ -1135,7 +1562,30 @@ priv fn jpeg_mcu(image: heme.core.RasterImage, left: u64, top: u64, size: u64,
     }
 }
 
-pub fn encode_jpeg(image: heme.core.RasterImage, metadata: ImageMetadata, options: EncodeOptions) -> Vec<u8> fails { heme.core.HemeError } {
+priv const JPEG_PARALLEL_PIXELS: u64 = 131072
+
+priv struct JpegEncoder {
+    sampling: u64,
+    cols: u64,
+    rows: u64,
+    band_rows: u64,
+    qy: [f32; 64],
+    qc: [f32; 64],
+    dy: Vec<JpegCode>,
+    ay: Vec<JpegCode>,
+    dc: Vec<JpegCode>,
+    ac: Vec<JpegCode>,
+}
+
+// A baseline frame is at most 65535 pixels wide, so even a row of
+// 8-pixel MCUs always fits in the 16-bit restart interval.
+priv fn jpeg_band_rows(cols: u64, rows: u64, workers: u64) -> u64 {
+    if workers == 1 { return rows }
+    std.num.min(jpeg_ceil(rows, workers), 65535 / cols)
+}
+
+priv fn jpeg_header(mut out: Vec<u8>, image: heme.core.RasterImage, metadata: ImageMetadata,
+    options: EncodeOptions, workers: u64) -> JpegEncoder fails { heme.core.HemeError } {
     check_raster(image)?
     let width = image.meta.width
     let height = image.meta.height
@@ -1143,7 +1593,10 @@ pub fn encode_jpeg(image: heme.core.RasterImage, metadata: ImageMetadata, option
     let color = image.meta.channels() >= 3
     let count = if color { 3u64 } else { 1u64 }
     let sampling = if color && options.quality < 95 { 2u64 } else { 1u64 }
-    let out = Vec.with_capacity<u8>(width.to_u64() * height.to_u64() / 4 + 4096)
+    let cols = jpeg_ceil(width.to_u64(), 8 * sampling)
+    let rows = jpeg_ceil(height.to_u64(), 8 * sampling)
+    let band_rows = jpeg_band_rows(cols, rows, workers)
+    if workers == 1 { out.reserve(width.to_u64() * height.to_u64() / 4 + 4096) }
     out.push_u16_be(0xffd8)
     let jfif: [u8; 14] = [74, 70, 73, 70, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0]
     jpeg_segment(mut out, 0xe0, jfif)
@@ -1177,7 +1630,18 @@ pub fn encode_jpeg(image: heme.core.RasterImage, metadata: ImageMetadata, option
         ac = jpeg_codes(mut dht, 17, JPEG_AC_C, JPEG_VALUES_C)
     }
     jpeg_segment(mut out, 0xc4, dht)
+    // The 16-bit DRI counts MCUs, including the partial MCU at the right edge.
+    if workers > 1 {
+        out.push_u16_be(0xffdd)
+        out.push_u16_be(4)
+        out.push_u16_be((cols * band_rows).to_u16())
+    }
     jpeg_segment(mut out, 0xda, sos)
+    JpegEncoder { sampling, cols, rows, band_rows, qy, qc, dy, ay, dc, ac }
+}
+
+priv fn jpeg_encode_rows(mut out: Vec<u8>, image: heme.core.RasterImage, enc: JpegEncoder, first: u64, end: u64) {
+    let sampling = enc.sampling
     let predictors: [i32; 3] = [0, 0, 0]
     let pending = JpegCode { word: 0, len: 0 }
     let block = [0i32; 64]
@@ -1185,26 +1649,62 @@ pub fn encode_jpeg(image: heme.core.RasterImage, metadata: ImageMetadata, option
     let cb = [0.0f32; 64]
     let cr = [0.0f32; 64]
     let mcu = 8 * sampling
-    for my in 0..jpeg_ceil(height.to_u64(), mcu) {
-        for mx in 0..jpeg_ceil(width.to_u64(), mcu) {
+    for my in first..end {
+        for mx in 0..enc.cols {
             if mcu == 16 { jpeg_mcu(image, mx * 16, my * 16, 16, mut ys, mut cb, mut cr) }
             else { jpeg_mcu(image, mx * 8, my * 8, 8, mut ys, mut cb, mut cr) }
             for by in 0..sampling {
                 for bx in 0..sampling {
-                    jpeg_fdct(ys, by * 8 * mcu + bx * 8, mcu, qy, mut block)
-                    jpeg_write_block(mut out, mut pending, block, dy, ay, mut predictors[0])
+                    jpeg_fdct(ys, by * 8 * mcu + bx * 8, mcu, enc.qy, mut block)
+                    jpeg_write_block(mut out, mut pending, block, enc.dy, enc.ay, mut predictors[0])
                 }
             }
-            if color {
-                jpeg_fdct(cb, 0, 8, qc, mut block)
-                jpeg_write_block(mut out, mut pending, block, dc, ac, mut predictors[1])
-                jpeg_fdct(cr, 0, 8, qc, mut block)
-                jpeg_write_block(mut out, mut pending, block, dc, ac, mut predictors[2])
+            if enc.dc.len() != 0 {
+                jpeg_fdct(cb, 0, 8, enc.qc, mut block)
+                jpeg_write_block(mut out, mut pending, block, enc.dc, enc.ac, mut predictors[1])
+                jpeg_fdct(cr, 0, 8, enc.qc, mut block)
+                jpeg_write_block(mut out, mut pending, block, enc.dc, enc.ac, mut predictors[2])
             }
         }
     }
     let padding = (8u32 - pending.len) % 8
     jpeg_emit(mut out, mut pending, JpegCode { word: (1u32 << padding) - 1, len: padding })
+}
+
+pub fn encode_jpeg(image: heme.core.RasterImage, metadata: ImageMetadata, options: EncodeOptions) -> Vec<u8> fails { heme.core.HemeError } {
+    let out: Vec<u8> = []
+    let enc = jpeg_header(mut out, image, metadata, options, 1)?
+    jpeg_encode_rows(mut out, image, enc, 0, enc.rows)
+    out.push_u16_be(0xffd9)
+    out
+}
+
+/// Each restart interval starts on an MCU row with fresh DC predictors.
+/// The ordered join keeps entropy and marker order independent of scheduling.
+pub fn encode_jpeg_parallel(image: heme.core.RasterImage, metadata: ImageMetadata, options: EncodeOptions) -> Vec<u8>
+    needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let workers = std.tasks.Tasks.width()
+    let width = image.meta.width.to_u64()
+    if workers <= 1 || width * image.meta.height.to_u64() < JPEG_PARALLEL_PIXELS {
+        return encode_jpeg(image, metadata, options)?
+    }
+    let out: Vec<u8> = []
+    let enc = jpeg_header(mut out, image, metadata, options, workers)?
+    let count = jpeg_ceil(enc.rows, enc.band_rows)
+    let bands = std.tasks.for_n_bounded(count, workers, { i =>
+        let first = i * enc.band_rows
+        let end = std.num.min(first + enc.band_rows, enc.rows)
+        let bytes = Vec.with_capacity<u8>((end - first) * 8 * enc.sampling * width / 4 + 1024)
+        jpeg_encode_rows(mut bytes, image, enc, first, end)
+        bytes
+    })
+    let size = 2 * count
+    for band in bands { size += band.len() }
+    out.reserve(size)
+    for i in 0..count {
+        if i != 0 { out.push_u16_be(0xffd0 + ((i - 1) % 8).to_u16()) }
+        out.append_copy(bands[i])
+    }
     out.push_u16_be(0xffd9)
     out
 }
