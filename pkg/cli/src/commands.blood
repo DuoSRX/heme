@@ -59,6 +59,7 @@ priv fn run(args: Vec<str>) -> str needs {
         match flag {
             "--format" => job.format = .Some(format_name(argument(args, mut i)?)?),
             "--quality" => job.encode.quality = quality(argument(args, mut i)?)?,
+            "--compression" => job.encode.compression_level = number(argument(args, mut i)?, 0, 9)?.to_u8(),
             "--strip" => job.encode.strip_metadata = true,
             "--lossless" => job.encode.lossless = true,
             "--progressive" => job.encode.progressive = true,
