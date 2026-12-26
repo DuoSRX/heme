@@ -436,47 +436,57 @@ priv fn vl_write_symbol(mut b: LowBits, sym: u64, short_count: u64, n: u64) {
     for i in 0..width { low_put(mut b, (code >> (width - 1 - i)) & 1, 1) }
 }
 
+@overflow(wrap)
+priv fn vl_sift(mut heap: [u64], index: u64, end: u64, entry: u64) {
+    let i = index
+    while i * 2 + 1 < end {
+        let child = i * 2 + 1
+        if child + 1 < end && heap[child + 1] < heap[child] { child += 1 }
+        if entry <= heap[child] { break }
+        heap[i] = heap[child]
+        i = child
+    }
+    heap[i] = entry
+}
+
 // Build a length-limited Huffman tree. Raising the minimum weight
 // flattens only pathological histograms. The final codes are canonical.
+@overflow(wrap)
 priv fn vl_lengths(freq: [u32], limit: u8) -> Vec<u8> {
     let n = freq.len()
-    let weight = Vec.filled<u64>(2 * n, 0)
+    let heap = Vec.filled<u64>(n, 0)
     let parent = Vec.filled<u64>(2 * n, 0)
     let lengths = Vec.filled<u8>(2 * n, 0)
     let floor = 1u64
+    // Pack the node number below the weight to break ties consistently.
+    // Even the largest VP8L alphabet has fewer than 2^16 tree nodes.
     loop {
         let used = 0u64
         for i in 0..n {
             if freq[i] != 0 {
-                weight[i] = std.num.max(floor, freq[i].to_u64())
+                heap[used] = (std.num.max(floor, freq[i].to_u64()) << 16) | i
                 used += 1
             }
         }
         if used <= 1 {
-            for i in 0..n {
-                if used == 0 || freq[i] != 0 {
-                    lengths[i] = 1
-                    break
-                }
-            }
+            lengths[heap[0] & 65535] = 1
             break
+        }
+        for j in 0..used / 2 {
+            let i = used / 2 - 1 - j
+            let entry = heap[i]
+            vl_sift(mut heap.view_of_mut(), i, used, entry)
         }
         let end = n + used - 1
         for k in n..end {
-            let a = k
-            let b = k
-            for i in 0..k {
-                if weight[i] == 0 { continue }
-                if a == k || weight[i] < weight[a] {
-                    b = a
-                    a = i
-                } else if b == k || weight[i] < weight[b] { b = i }
-            }
-            weight[k] = weight[a] + weight[b]
-            weight[a] = 0
-            weight[b] = 0
-            parent[a] = k
-            parent[b] = k
+            let a = heap[0]
+            used -= 1
+            let tail = heap[used]
+            vl_sift(mut heap.view_of_mut(), 0, used, tail)
+            let b = heap[0]
+            parent[a & 65535] = k
+            parent[b & 65535] = k
+            vl_sift(mut heap.view_of_mut(), 0, used, (((a >> 16) + (b >> 16)) << 16) | k)
         }
         let max_depth = 0u8
         for j in 1..end {
@@ -585,6 +595,125 @@ priv struct VlMatch {
     dist: u32,
 }
 
+priv fn vl_alphabets(mut b: LowBits, freq: [u32], mut codes: [u32]) {
+    let start = 0u64
+    for end in [280u64, 536, 792, 1048, 1088] {
+        vl_write_codes(mut b, freq[start..end], mut codes, start)
+        start = end
+    }
+}
+
+// A single unaligned store emits an opaque pixel. Keep only the partial
+// byte between pixels. Even three 15-bit codes leave 12 spare bits.
+@inline(always)
+@overflow(wrap)
+priv fn vl_emit_rgb(mut dst: [u8], mut bit: u64, mut carry: u64, codes: [u32], p: u32) {
+    let g = codes[((p >> 8) & 255).to_u64()].to_u64()
+    let r = codes[280 + ((p >> 16) & 255).to_u64()].to_u64()
+    let b = codes[536 + (p & 255).to_u64()].to_u64()
+    let gr = (g & 15) + (r & 15)
+    let word = (g >> 4) | ((r >> 4) << (g & 15)) | ((b >> 4) << gr)
+    let v = carry | (word << (bit & 7))
+    std.bytes.store_u64_le_slice(mut dst, bit >> 3, v)
+    let next = bit + gr + (b & 15)
+    carry = v >> ((next & ~7u64) - (bit & ~7u64))
+    bit = next
+}
+
+// Sample short stretches rather than every pair. Repeated motifs and
+// solid fills benefit from LZ77 even when the repeated row is far away.
+@overflow(wrap)
+priv fn vl_sparse_matches(pixels: [u32]) -> bool {
+    let seen = [0u32; 4096]
+    let step = 1 + pixels.len() / 8192
+    let hits = 0u64
+    let i = 0u64
+    while i + 6 <= pixels.len() {
+        let key = vl_hash(pixels[i] + 31 * pixels[i + 2] + 997 * pixels[i + 5], 12)
+        let prev = seen[key].to_u64()
+        if prev != 0 && pixels[i..i + 6] == pixels[prev - 1..prev + 5] { hits += 1 }
+        seen[key] = (i + 1).to_u32()
+        i += step
+    }
+    hits * step * 8 < pixels.len()
+}
+
+// Separate smooth and textured regions by sampled residual magnitude.
+// Each group has its own canonical trees, shared across the entire image.
+@overflow(wrap)
+priv fn vl_literals(mut b: LowBits, pixels: [u32], w: u64, h: u64) {
+    let cols = (w + 31) / 32
+    let rows = (h + 31) / 32
+    let map = Vec.with_capacity<u32>(cols * rows)
+    let groups = 1u64
+    let freq = Vec.filled<u32>(4 * 1088, 0)
+    for ty in 0..rows {
+        for tx in 0..cols {
+            let x1 = std.num.min(w, tx * 32 + 32)
+            let y1 = std.num.min(h, ty * 32 + 32)
+            let cost = 0i32
+            let count = 0i32
+            let y = ty * 32
+            while y < y1 {
+                let x = tx * 32
+                while x < x1 {
+                    cost += vl_score(pixels[y * w + x])
+                    count += 1
+                    x += 4
+                }
+                y += 4
+            }
+            let id = if cost < count * 5 { 0u64 } else if cost < count * 10 { 1u64 }
+                else if cost < count * 20 { 2u64 } else { 3u64 }
+            groups = std.num.max(groups, id + 1)
+            map.push((id << 8).to_u32())
+            let base = id * 1088
+            for j in ty * 32..y1 {
+                for p in pixels[j * w + tx * 32..j * w + x1] {
+                    freq[base + ((p >> 8) & 255).to_u64()] += 1
+                    freq[base + 280 + ((p >> 16) & 255).to_u64()] += 1
+                    freq[base + 536 + (p & 255).to_u64()] += 1
+                }
+            }
+        }
+    }
+    low_put(mut b, 2, 2)
+    low_put(mut b, 3, 3)
+    vl_write_image(mut b, map.view_of(), cols, false)
+    let codes = Vec.filled<u32>(groups * 1088, 0)
+    let bits = 0u64
+    for i in 0..groups {
+        let start = i * 1088
+        let end = start + 1088
+        vl_alphabets(mut b, freq.view_of()[start..end], mut codes[start..end])
+        for k in start..end { bits += (codes[k] & 15).to_u64() * freq[k].to_u64() }
+    }
+    let bit = b.bytes.len() * 8 + b.count
+    // Flush whole header bytes. The first RGB store completes its last
+    // partial byte. Eight scratch bytes cover the final overlapping store.
+    let carry = b.bits
+    while b.count >= 8 {
+        b.bytes.push(carry.to_u8())
+        carry >>= 8
+        b.count -= 8
+    }
+    let end = (bit + bits + 7) / 8
+    b.bytes.resize_u8(end + 8, 0)
+    for y in 0..h {
+        for tx in 0..cols {
+            let base = (map[(y / 32) * cols + tx] >> 8).to_u64() * 1088
+            let table = codes.view_of()[base..base + 1088]
+            let first = y * w + tx * 32
+            for p in pixels[first..std.num.min(first + 32, (y + 1) * w)] {
+                vl_emit_rgb(mut b.bytes.view_of_mut(), mut bit, mut carry, table, p)
+            }
+        }
+    }
+    b.bytes.truncate(end)
+    b.count = 0
+    b.bits = 0
+}
+
 // Pack the five alphabets into one histogram, then replay only the
 // matches. Literal pixels stay in the original transform buffer.
 @overflow(wrap)
@@ -623,20 +752,18 @@ priv fn vl_write_image(mut b: LowBits, pixels: [u32], w: u64, main: bool) {
         i += 1
     }
     let codes = Vec.filled<u32>(1088, 0)
-    let start = 0u64
-    for end in [280u64, 536, 792, 1048, 1088] {
-        vl_write_codes(mut b, freq.view_of()[start..end], mut codes.view_of_mut(), start)
-        start = end
-    }
+    vl_alphabets(mut b, freq.view_of(), mut codes.view_of_mut())
     matches.push(VlMatch { pos: pixels.len().to_u32(), len: 0, dist: 0 })
     i = 0
     for m in matches.view_of() {
         while i < m.pos.to_u64() {
             let p = pixels[i]
-            vl_put_code(mut b, codes[((p >> 8) & 255).to_u64()])
-            vl_put_code(mut b, codes[280 + ((p >> 16) & 255).to_u64()])
-            vl_put_code(mut b, codes[536 + (p & 255).to_u64()])
-            vl_put_code(mut b, codes[792 + (p >> 24).to_u64()])
+            let g = codes[((p >> 8) & 255).to_u64()].to_u64()
+            let r = codes[280 + ((p >> 16) & 255).to_u64()].to_u64()
+            let blue = codes[536 + (p & 255).to_u64()].to_u64()
+            let alpha = codes[792 + (p >> 24).to_u64()].to_u64()
+            low_put(mut b, (g >> 4) | ((r >> 4) << (g & 15)), (g & 15) + (r & 15))
+            low_put(mut b, (blue >> 4) | ((alpha >> 4) << (blue & 15)), (blue & 15) + (alpha & 15))
             i += 1
         }
         if m.len == 0 { break }
@@ -665,11 +792,80 @@ priv fn vl_use_green(pixels: [u32]) -> bool {
     gain > 0
 }
 
-priv fn vl_encode(move pixels: Vec<u32>, w: u64, h: u64, alpha: bool) -> Vec<u8> {
+// Screen for correlated RGB with few repeated pixels. Directional and
+// palette-like images benefit from the adaptive map and match finder.
+@overflow(wrap)
+priv fn vl_average_rgb(src: [u8], w: u64, h: u64, stride: u64) -> bool {
+    if w < 32 || h < 2 || w * h < 65536 { return false }
+    let repeats = 0u64
+    let gain = 0i64
+    let i = 1u64
+    while i < w * h {
+        let at = (i / w) * stride + (i % w) * 3
+        if i % w != 0 {
+            let p = vl_sub(src.load_u24_be(at), src.load_u24_be(at - 3))
+            if p == 0 || (i % w > 1 && p == vl_sub(src.load_u24_be(at - 3), src.load_u24_be(at - 6))) { repeats += 1 }
+            gain += (vl_score(p) - vl_score(vl_sub(p, ((p >> 8) & 255) * 65537))).to_i64()
+        }
+        i += 97
+    }
+    repeats * 97 * 2 < w * h && gain > 0
+}
+
+// Subtract green *after* predicting. Averaging signed colour differences
+// stored modulo 256 would introduce large errors at each zero crossing.
+@overflow(wrap)
+priv fn vl_rgb_residuals(src: [u8], w: u64, h: u64, stride: u64) -> Vec<u32> {
+    let pixels = Vec.filled<u32>(w * h, 0)
+    let order = std.simd.u8x16.from_array([2,1,0,255, 5,4,3,255, 8,7,6,255, 11,10,9,255])
+    let greens = std.simd.u8x16.from_array([1,255,1,255, 4,255,4,255, 7,255,7,255, 10,255,10,255])
+    for y in 0..h {
+        let row = y * stride
+        let x = 0u64
+        while x < w {
+            let at = row + x * 3
+            if y != 0 && x != 0 && x + 6 <= w {
+                let left = std.simd.u8x16.load_slice(src, at - 3)
+                let top = std.simd.u8x16.load_slice(src, at - stride)
+                let avg = (left & top) + ((left ^ top) >> std.simd.u8x16.splat(1))
+                let diff = std.simd.u8x16.load_slice(src, at) - avg
+                let rgb = std.simd.u8x16.swizzle(diff, order) - std.simd.u8x16.swizzle(diff, greens)
+                let bytes = [0u8; 16]
+                std.simd.u8x16.store_slice(rgb, mut bytes, 0)
+                std.simd.u32x4.store_slice(std.simd.u32x4.load(bytes, 0), mut pixels[0..pixels.len()], y * w + x)
+                x += 4
+            } else {
+                let pred = if x == 0 { if y == 0 { 0u32 } else { src.load_u24_be(at - stride) } }
+                    else if y == 0 { src.load_u24_be(at - 3) }
+                    else { vl_avg(src.load_u24_be(at - 3), src.load_u24_be(at - stride)) }
+                let diff = vl_sub(src.load_u24_be(at), pred)
+                pixels[y * w + x] = vl_sub(diff, ((diff >> 8) & 255) * 65537)
+                x += 1
+            }
+        }
+    }
+    pixels
+}
+
+priv fn vl_encode(move pixels: Vec<u32>, w: u64, h: u64, alpha: bool, average: bool) -> Vec<u8> {
     let b = LowBits { bytes: [47] }
     low_put(mut b, w - 1, 14)
     low_put(mut b, h - 1, 14)
     low_put(mut b, if alpha { 1u64 } else { 0u64 }, 4)
+    if average {
+        // A singleton predictor tree covers the whole grid, even when
+        // more than one 512x512 tile is required.
+        low_put(mut b, 1, 3)
+        low_put(mut b, 7, 3)
+        vl_write_image(mut b, [7u32 << 8], 1, false)
+        low_put(mut b, 5, 3)
+        low_put(mut b, 0, 1)
+        if vl_sparse_matches(pixels.view_of()) {
+            vl_literals(mut b, pixels.view_of(), w, h)
+        } else { vl_write_image(mut b, pixels.view_of(), w, true) }
+        low_finish(mut b)
+        return b.bytes
+    }
     if vl_use_green(pixels.view_of()) {
         low_put(mut b, 5, 3)
         for p in mut pixels { p = vl_sub(p, ((p >> 8) & 255) * 65537) }
@@ -772,21 +968,42 @@ pub fn encode_webp(image: heme.core.RasterImage, metadata: ImageMetadata, option
     // Feed straight U8 rows directly to the lossy 4:2:0 converter.
     // VP8L mutates packed ARGB. Other formats need ext_pixels conversion.
     let pixels: Vec<u32> = []
-    if image.meta.format == .U8 && (image.meta.layout == .Rgb || (!lossless && image.meta.alpha != .Premultiplied)) {
+    let average = false
+    if image.meta.format == .U8 && image.meta.alpha != .Premultiplied {
         check_raster(image)?
-        if lossless {
+        if lossless && image.meta.layout == .Rgb {
+            average = vl_average_rgb(image.tile.u8_data.view_of(), w, h, image.tile.stride_elems)
+        }
+        if average {
+            pixels = vl_rgb_residuals(image.tile.u8_data.view_of(), w, h, image.tile.stride_elems)
+        } else if lossless {
             pixels.reserve(w * h)
             let data = image.tile.u8_data.view_of()
             for y in 0..h {
                 let start = y * image.tile.stride_elems
-                for x in 0..w { pixels.push(0xff000000 | data.load_u24_be(start + 3 * x)) }
+                match image.meta.channels() {
+                    1 => { for x in 0..w { pixels.push(0xff000000 | data[start + x].to_u32() * 65793) } },
+                    2 => {
+                        for x in 0..w {
+                            let i = start + x * 2
+                            pixels.push((data[i + 1].to_u32() << 24) | data[i].to_u32() * 65793)
+                        }
+                    },
+                    3 => { for x in 0..w { pixels.push(0xff000000 | data.load_u24_be(start + 3 * x)) } },
+                    _ => {
+                        for x in 0..w {
+                            let rgba = data.load_u32_be(start + 4 * x)
+                            pixels.push((rgba >> 8) | (rgba << 24))
+                        }
+                    },
+                }
             }
         }
     } else { pixels = ext_pixels(image)? }
     let alpha = image.meta.layout.has_alpha()
     let control: Vec<u8> = []
     let payload: Vec<u8> = []
-    if lossless { payload = vl_encode(std.mem.take(mut pixels), w, h, alpha) }
+    if lossless { payload = vl_encode(std.mem.take(mut pixels), w, h, alpha, average) }
     let input = VpInput {
         w, h, data: image.tile.u8_data.view_of(), stride: image.tile.stride_elems,
         channels: image.meta.channels().to_u64(), packed: pixels.view_of(),
@@ -861,7 +1078,8 @@ pub fn decode_webp(data: [u8], options: DecodeOptions) -> DecodedImage fails { h
     provide { VpSerial } { vp_read_image(data, options)? }
 }
 
-/// Decode with independent RGB row bands after prediction and filtering.
+/// Decode large VP8 frames with overlapping mode, coefficient and
+/// reconstruction passes, followed by independent RGB row bands.
 pub fn decode_webp_parallel(data: [u8], options: DecodeOptions) -> DecodedImage
     needs { std.tasks.Tasks } fails { heme.core.HemeError } {
     provide { VpParallel } { vp_read_image(data, options)? }
@@ -927,7 +1145,7 @@ priv fn vp_read_image(data: [u8], options: DecodeOptions) -> DecodedImage needs 
                 if w * h * 4 > heme.core.MAX_BUFFER_SAMPLES { fail .LimitExceeded { detail: "WebP image too large" } }
                 if lossless { pixels = vl_decode(chunk[5..size], w, h)? }
                 else if alpha {
-                    pixels = vp_decode(chunk, w, h)?
+                    pixels = vp_decode_argb(chunk, w, h)?
                     vp_alpha(data[a0..a1], w, h, mut pixels)?
                 } else { raw = vp_decode_rgb(chunk, w, h)? }
             },
@@ -1254,6 +1472,8 @@ priv fn VpCoder.delta(mut r: VpCoder, n: u64, send: i32) -> i32 {
 }
 
 priv struct VpHeader {
+    lookup: Vec<VpToken> = [],
+    levels: Vec<VpLevels> = [],
     probs: Vec<u8>,
     parts: u64 = 1,
     segments: bool = false,
@@ -1458,6 +1678,236 @@ priv fn vp_quant(hdr: VpHeader, segment: u64) -> [i32; 6] {
     let udc = VP_DC[std.num.clamp(q + hdr.changes[3], 0, 127).to_u64()]
     let uac = VP_AC[std.num.clamp(q + hdr.changes[4], 0, 127).to_u64()]
     [ydc, yac, wdc, std.num.max(8i32, wac * 155 / 100), std.num.min(132i32, udc), uac]
+}
+
+// Local state for the coefficient reader. pos counts bits demanded by
+// normalization, including the eight bits at the head of the interval.
+// The last decision may normalize beyond EOF without needing those bits.
+@derive(Copy)
+priv struct VpWindow {
+    value: u64,
+    range: u64,
+    pos: u64,
+    end: u64,
+    last: u64 = 0,
+}
+
+@cold
+@overflow(wrap)
+priv fn vp_tail(data: [u8], at: u64) -> u64 {
+    let word = 0u64
+    for i in 0..8u64 {
+        word <<= 8
+        if at + i < data.len() { word |= data[at + i].to_u64() }
+    }
+    word
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn vp_ensure(mut s: VpWindow, data: [u8], need: u64) {
+    if s.pos + need > s.end {
+        let at = s.pos >> 3
+        let word = if at + 8 <= data.len() { data.load_u64_be(at) } else { vp_tail(data, at) }
+        // The top byte contains the arithmetic residual. Below it the
+        // existing bits are an identical prefix of the new lookahead.
+        s.value |= (word << (s.pos & 7)) >> 8
+        s.end = at * 8 + 56
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn vp_take(mut s: VpWindow, p: u8) -> bool {
+    let split = 1 + (((s.range - 1) * p.to_u64()) >> 8)
+    let high = s.value >= (split << 56)
+    let width = if high { s.range - split } else { split }
+    let shift = std.u64.leading_zeros(width) - 56
+    s.range = width << shift
+    s.value = (s.value - (if high { split << 56 } else { 0u64 })) << shift
+    s.last = s.pos
+    s.pos += shift
+    high
+}
+
+@derive(Copy)
+priv struct VpLevels {
+    two: u64,
+    three: u64,
+    four: u64,
+    cat: u64,
+}
+
+@overflow(wrap)
+priv fn vp_level_table(p: [u8]) -> Vec<VpLevels> {
+    let table = Vec.with_capacity<VpLevels>(96 * 128)
+    for group in 0..96u64 {
+        let idx = group * 11
+        for width in 128..256u64 {
+            let small = 1 + (((width - 1) * p[idx + 3].to_u64()) >> 8)
+            let cat = vp_interval(small << 56, width - small, 0)
+            let a = std.u64.leading_zeros(small) - 56
+            let r = small << a
+            let first = 1 + (((r - 1) * p[idx + 4].to_u64()) >> 8)
+            let two = vp_interval(0, first, a)
+            let b = std.u64.leading_zeros(r - first) - 56
+            r = (r - first) << b
+            let second = 1 + (((r - 1) * p[idx + 5].to_u64()) >> 8)
+            let low = first << (56 - a)
+            let three = vp_interval(low, second, a + b)
+            let four = vp_interval(low + (second << (56 - a - b)), r - second, a + b)
+            table.push(VpLevels { two, three, four, cat })
+        }
+    }
+    table
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn vp_read_level(mut s: VpWindow, data: [u8], hdr: VpHeader, group: u64) -> i32 {
+    let levels = hdr.levels[group * 128 + s.range - 128]
+    vp_ensure(mut s, data, 35)
+    let key = s.value | 0xffffffff
+    if key < levels.cat {
+        let first = key < levels.three
+        let second = key < levels.four
+        vp_select(mut s, if first { levels.two } else if second { levels.three } else { levels.four })
+        return if first { 2i32 } else if second { 3i32 } else { 4i32 }
+    }
+    vp_select(mut s, levels.cat)
+    let p = hdr.probs.view_of()
+    let idx = group * 11
+    let cat = if !vp_take(mut s, p[idx + 6]) {
+        if vp_take(mut s, p[idx + 7]) { 1u64 } else { 0u64 }
+    } else {
+        let big = vp_take(mut s, p[idx + 8])
+        let low = vp_take(mut s, p[idx + (if big { 10u64 } else { 9u64 })])
+        (if big { 4u64 } else { 2u64 }) + (if low { 1u64 } else { 0u64 })
+    }
+    let start = cat * (cat + 1) / 2
+    let bits = if cat == 5 { 11u64 } else { cat + 1 }
+    let extra = 0i32
+    for j in 0..bits {
+        vp_ensure(mut s, data, 7)
+        extra = extra * 2 + (if vp_take(mut s, VP_CAT[start + j]) { 1i32 } else { 0i32 })
+    }
+    vp_ensure(mut s, data, 7)
+    3 + (2i32 << cat.to_i32()) + extra
+}
+
+// Precompute the intervals for the first three branches of the VP8
+// coefficient tree and the sign of a unit coefficient. In a large frame
+// these are reused for every occurrence of a band and neighbour context.
+// After a zero the next coefficient omits the EOB decision (context 3).
+@derive(Copy)
+priv struct VpToken {
+    eob: u64,
+    zero: u64,
+    plus: u64,
+    minus: u64,
+    more: u64,
+}
+
+// At most 21 shifts precede a sign. The low 32 bits are therefore free
+// for the normalized width, shift count and position of the final read.
+@inline(always)
+@overflow(wrap)
+priv fn vp_interval(low: u64, range: u64, before: u64) -> u64 {
+    let shift = std.u64.leading_zeros(range) - 56
+    low | (range << shift) | ((before + shift) << 8) | (before << 16)
+}
+
+@overflow(wrap)
+priv fn vp_token_table(probs: [u8]) -> Vec<VpToken> {
+    let table = Vec.with_capacity<VpToken>(128 * 128)
+    for group in 0..128u64 {
+        let skip = group % 4 == 3
+        let idx = (group / 4 * 3 + (if skip { 0u64 } else { group % 4 })) * 11
+        for width in 128..256u64 {
+            let end = if skip { 0u64 } else { 1 + (((width - 1) * probs[idx].to_u64()) >> 8) }
+            let eob = if skip { 0u64 } else { vp_interval(0, end, 0) }
+            let a = std.u64.leading_zeros(width - end) - 56
+            let r = (width - end) << a
+            let z = 1 + (((r - 1) * probs[idx + 1].to_u64()) >> 8)
+            let zero = vp_interval(end << 56, z, a)
+            let b = std.u64.leading_zeros(r - z) - 56
+            r = (r - z) << b
+            let unit = 1 + (((r - 1) * probs[idx + 2].to_u64()) >> 8)
+            let low = (end << 56) + (z << (56 - a))
+            let more = vp_interval(low + (unit << (56 - a - b)), r - unit, a + b)
+            let c = std.u64.leading_zeros(unit) - 56
+            let n = a + b + c
+            r = unit << c
+            let split = (r + 1) / 2
+            let plus = vp_interval(low, split, n)
+            let minus = vp_interval(low + (split << (56 - n)), r - split, n)
+            table.push(VpToken { eob, zero, plus, minus, more })
+        }
+    }
+    table
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn vp_select(mut s: VpWindow, entry: u64) {
+    let shift = (entry >> 8) & 255
+    s.last = s.pos + ((entry >> 16) & 255)
+    s.pos += shift
+    s.range = entry & 255
+    s.value = (s.value - (entry & 0xffffffff00000000)) << shift
+}
+
+@overflow(wrap)
+priv fn vp_lookup_block(mut r: VpCoder, hdr: VpHeader, mut block: [i32; 16], kind: u64,
+    context: u64, dc: i32, ac: i32, skip: bool) -> u8 {
+    if skip { return 0 }
+    if hdr.lookup.len() == 0 {
+        return vp_read_block(mut r, hdr.probs.view_of(), mut block, kind, context, dc, ac)
+    }
+    let s = VpWindow { value: r.value, range: r.range, pos: r.pos, end: r.pos + r.buffered }
+    let data = r.bytes.view_of()
+    let start = if kind == 0 { 1u64 } else { 0u64 }
+    let ctx = context
+    let i = start
+    while i < 16 {
+        let band = kind * 8 + VP_BAND[i]
+        let item = hdr.lookup[(band * 4 + ctx) * 128 + s.range - 128]
+        vp_ensure(mut s, data, 22)
+        // Compare only interval boundaries. Setting the low bits lets an
+        // exact tie choose the upper interval despite its packed metadata.
+        let key = s.value | 0xffffffff
+        if key < item.zero {
+            vp_select(mut s, item.eob)
+            break
+        }
+        if key < item.plus {
+            vp_select(mut s, item.zero)
+            ctx = 3
+        } else {
+            let q = if i == 0 { dc } else { ac }
+            let v = q
+            if key < item.more {
+                let neg = key >= item.minus
+                vp_select(mut s, if neg { item.minus } else { item.plus })
+                if neg { v = -q }
+                ctx = 1
+            } else {
+                vp_select(mut s, item.more)
+                let idx = band * 3 + (if ctx == 3 { 0u64 } else { ctx })
+                let mag = vp_read_level(mut s, data, hdr, idx) * q
+                v = if vp_take(mut s, 128) { -mag } else { mag }
+                ctx = 2
+            }
+            block[VP_SCAN[i]] = v
+        }
+        i += 1
+    }
+    if s.last > data.len() * 8 { r.bad = true }
+    r.value = s.value
+    r.range = s.range
+    r.pos = s.pos
+    r.buffered = s.end - s.pos
+    if i == start { 0 } else { 1 }
 }
 
 // Specialize the overwhelmingly common EOB, zero and unit tokens.
@@ -1895,7 +2345,9 @@ priv fn vp_channel(mut plane: VpPlane, mut tokens: VpCoder, hdr: VpHeader, mut m
             vp_forward(mut walsh, true, false)
         }
         let context = above[mx * 9 + 8] + left[8]
-        let nz = vp_coefficients(mut tokens, hdr.probs.view_of(), mut walsh, 1, context.to_u64(), q[2], q[3], mb.skip)
+        let nz = if tokens.writing {
+            vp_coefficients(mut tokens, hdr.probs.view_of(), mut walsh, 1, context.to_u64(), q[2], q[3], false)
+        } else { vp_lookup_block(mut tokens, hdr, mut walsh, 1, context.to_u64(), q[2], q[3], mb.skip) }
         above[mx * 9 + 8] = nz
         left[8] = nz
         any = nz != 0
@@ -1916,7 +2368,9 @@ priv fn vp_channel(mut plane: VpPlane, mut tokens: VpCoder, hdr: VpHeader, mut m
         let a = mx * 9 + offset + j % step
         let l = offset + j / step
         let context = above[a] + left[l]
-        let nz = vp_coefficients(mut tokens, hdr.probs.view_of(), mut b, kind, context.to_u64(), q[quant], q[quant + 1], mb.skip)
+        let nz = if tokens.writing {
+            vp_coefficients(mut tokens, hdr.probs.view_of(), mut b, kind, context.to_u64(), q[quant], q[quant + 1], false)
+        } else { vp_lookup_block(mut tokens, hdr, mut b, kind, context.to_u64(), q[quant], q[quant + 1], mb.skip) }
         above[a] = nz
         left[l] = nz
         if nz != 0 { any = true }
@@ -1924,22 +2378,28 @@ priv fn vp_channel(mut plane: VpPlane, mut tokens: VpCoder, hdr: VpHeader, mut m
         // the right and bottom edges. Interior reconstruction is decode-only.
         if tokens.writing && mode != 4 && j % step + 1 < step && j / step + 1 < step { continue }
         if kind == 0 { b[0] = walsh[j] }
-        if nz == 0 || b == [b[0], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] {
-            let delta = (b[0] + 4) >> 3
-            if delta == 0 { continue }
-            for k in 0..16u64 {
-                let i = pos + (k / 4) * plane.stride + k % 4
-                plane.samples[i] = vp_clip(plane.samples[i].to_i32() + delta)
-            }
-            continue
-        }
-        vp_inverse(mut b, false)
-        for k in 0..16u64 {
-            let i = pos + (k / 4) * plane.stride + k % 4
-            plane.samples[i] = vp_clip(plane.samples[i].to_i32() + b[k])
-        }
+        vp_add_block(mut plane, pos, mut b, nz)
     }
     any
+}
+
+@inline
+@overflow(wrap)
+priv fn vp_add_block(mut plane: VpPlane, pos: u64, mut b: [i32; 16], nz: u8) {
+    if nz == 0 || b == [b[0], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] {
+        let delta = (b[0] + 4) >> 3
+        if delta == 0 { return }
+        for k in 0..16u64 {
+            let i = pos + (k / 4) * plane.stride + k % 4
+            plane.samples[i] = vp_clip(plane.samples[i].to_i32() + delta)
+        }
+        return
+    }
+    vp_inverse(mut b, false)
+    for k in 0..16u64 {
+        let i = pos + (k / 4) * plane.stride + k % 4
+        plane.samples[i] = vp_clip(plane.samples[i].to_i32() + b[k])
+    }
 }
 
 @derive(Copy)
@@ -1989,8 +2449,78 @@ priv fn vp_filter_line(mut plane: Vec<u8>, index: u64, step: u64, simple: bool,
     }
 }
 
+@inline(always)
 @overflow(wrap)
-priv fn vp_filter(mut plane: VpPlane, header: VpHeader, filters: [VpFilter], n: u64) {
+priv fn vp_diff(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    std.simd.u8x16.max(a, b) - std.simd.u8x16.min(a, b)
+}
+
+@inline(always)
+priv fn vp_signed(v: simd<i16, 16>) -> simd<i16, 16> {
+    std.simd.i16x16.min(std.simd.i16x16.splat(127), std.simd.i16x16.max(std.simd.i16x16.splat(-128), v))
+}
+
+@inline(always)
+priv fn vp_narrow(v: simd<i16, 16>) -> simd<u8, 16> {
+    let a = std.simd.i16x16.to_array(std.simd.i16x16.min(std.simd.i16x16.splat(255),
+        std.simd.i16x16.max(std.simd.i16x16.splat(0), v)))
+    let bytes = [0u8; 16]
+    for i in 0..16u64 { bytes[i] = a[i].to_u8() }
+    std.simd.u8x16.from_array(bytes)
+}
+
+// All decisions are made on the original eight samples. Widen before
+// weighting or rounding so the threshold and signed shifts match VP8.
+@overflow(wrap)
+priv fn vp_filter_vector(mut c: [simd<u8, 16>; 8], simple: bool, outer: bool,
+    limit: i32, inner: i32, threshold: i32) -> bool {
+    let a = vp_diff(c[3], c[4])
+    let b = vp_diff(c[2], c[5]) >> std.simd.u8x16.splat(1)
+    let edge = std.simd.u8x16.sat_add(std.simd.u8x16.sat_add(a, a), b)
+    let ok = edge <= std.simd.u8x16.splat(limit.to_u8())
+    let near = std.simd.u8x16.max(vp_diff(c[2], c[3]), vp_diff(c[4], c[5]))
+    let high = near > std.simd.u8x16.splat(threshold.to_u8())
+    if !simple {
+        let left = std.simd.u8x16.max(vp_diff(c[0], c[1]), vp_diff(c[1], c[2]))
+        let right = std.simd.u8x16.max(vp_diff(c[5], c[6]), vp_diff(c[6], c[7]))
+        let peak = std.simd.u8x16.max(near, std.simd.u8x16.max(left, right))
+        ok = ok & (peak <= std.simd.u8x16.splat(inner.to_u8()))
+    } else { high = ok }
+    if !std.simd.boolx16.any(ok) { return false }
+    let p = std.simd.i16x16.widen_u8(c[3])
+    let q = std.simd.i16x16.widen_u8(c[4])
+    let p1 = std.simd.i16x16.widen_u8(c[2])
+    let q1 = std.simd.i16x16.widen_u8(c[5])
+    let zero = std.simd.i16x16.splat(0)
+    let three = std.simd.i16x16.splat(3)
+    let side = vp_signed(p1 - q1)
+    let f = (q - p) * three + (if outer { side } else { std.simd.i16x16.select(high, side, zero) })
+    f = std.simd.i16x16.select(ok, f, zero)
+    let dq = vp_signed(f + std.simd.i16x16.splat(4)) >> three
+    let dp = vp_signed(f + three) >> three
+    let one = std.simd.i16x16.splat(1)
+    let half = std.simd.i16x16.select(high, zero, (dq + one) >> one)
+    if outer && !simple {
+        let scale = vp_signed(f) * std.simd.i16x16.splat(9)
+        let bias = std.simd.i16x16.splat(63)
+        let shift = std.simd.i16x16.splat(7)
+        let main = (scale * three + bias) >> shift
+        dp = std.simd.i16x16.select(high, dp, main)
+        dq = std.simd.i16x16.select(high, dq, main)
+        half = std.simd.i16x16.select(high, zero, (scale + scale + bias) >> shift)
+        let far = std.simd.i16x16.select(high, zero, (scale + bias) >> shift)
+        c[1] = vp_narrow(std.simd.i16x16.widen_u8(c[1]) + far)
+        c[6] = vp_narrow(std.simd.i16x16.widen_u8(c[6]) - far)
+    }
+    c[3] = vp_narrow(p + dp)
+    c[4] = vp_narrow(q - dq)
+    c[2] = vp_narrow(p1 + half)
+    c[5] = vp_narrow(q1 - half)
+    true
+}
+
+@overflow(wrap)
+priv fn vp_filter(mut plane: VpPlane, header: VpHeader, filters: [VpFilter], n: u64, first: u64) {
     let cols = plane.stride / n
     for k in 0..filters.len() {
         let level = filters[k].level
@@ -2002,7 +2532,7 @@ priv fn vp_filter(mut plane: VpPlane, header: VpHeader, filters: [VpFilter], n: 
         }
         let threshold = if level >= 40 { 2i32 } else if level >= 15 { 1i32 } else { 0i32 }
         let x = k % cols
-        let y = k / cols
+        let y = first + k / cols
         let pos = (y * plane.stride + x) * n
         for axis in 0..2u64 {
             let step = if axis == 0 { 1u64 } else { plane.stride }
@@ -2012,6 +2542,15 @@ priv fn vp_filter(mut plane: VpPlane, header: VpHeader, filters: [VpFilter], n: 
                     if (axis == 0 && x == 0) || (axis == 1 && y == 0) { continue }
                 } else if !filters[k].inside { continue }
                 let limit = 2 * level + inner + (if edge == 0 { 4i32 } else { 0i32 })
+                if axis == 1 && n == 16 {
+                    let from = pos + edge * 4 * step - 4 * step
+                    let c = [std.simd.u8x16.splat(0); 8]
+                    for i in 0..8u64 { c[i] = std.simd.u8x16.load_slice(plane.samples.view_of(), from + i * step) }
+                    if vp_filter_vector(mut c, header.simple, edge == 0, limit, inner, threshold) {
+                        for i in 1..7u64 { std.simd.u8x16.store_slice(c[i], mut plane.samples, from + i * step) }
+                    }
+                    continue
+                }
                 for i in 0..n {
                     vp_filter_line(mut plane.samples, pos + edge * 4 * step + i * along, step, header.simple, edge == 0, limit, inner, threshold)
                 }
@@ -2184,10 +2723,10 @@ priv fn vp_run(mut f: VpFrame, mut control: VpCoder, mut hdr: VpHeader, mut part
         }
     }
     if !control.writing {
-        vp_filter(mut f.y, hdr, filters.view_of(), 16)
+        vp_filter(mut f.y, hdr, filters.view_of(), 16, 0)
         if !hdr.simple {
-            vp_filter(mut f.u, hdr, filters.view_of(), 8)
-            vp_filter(mut f.v, hdr, filters.view_of(), 8)
+            vp_filter(mut f.u, hdr, filters.view_of(), 8, 0)
+            vp_filter(mut f.v, hdr, filters.view_of(), 8, 0)
         }
     }
 }
@@ -2230,17 +2769,193 @@ priv fn vp_rgb_rows(frame: VpFrame, w: u64, h: u64, first: u64, mut out: [u8]) {
     }
 }
 
+// Partition zero, coefficient tokens and pixel reconstruction each have
+// their own raster-order dependencies. Pass complete macroblock rows
+// between them, keeping memory bounded regardless of image height.
+priv struct VpRow {
+    modes: Vec<VpMacro>,
+    blocks: Vec<[i32; 16]>,
+    filters: Vec<VpFilter>,
+}
+
+priv fn vp_row_modes(mut reader: VpCoder, hdr: VpHeader, mut above: Vec<u8>, cols: u64) -> Vec<VpMacro> {
+    let modes = Vec.with_capacity<VpMacro>(cols)
+    let left = [0u8; 4]
+    for col in 0..cols {
+        let mb = VpMacro {}
+        vp_modes(mut reader, hdr, mut mb, mut above, mut left, col)
+        modes.push(mb)
+    }
+    modes
+}
+
+@overflow(wrap)
+priv fn vp_row_coefficients(mut r: VpCoder, hdr: VpHeader, mut above: Vec<u8>, move modes: Vec<VpMacro>) -> VpRow {
+    let blocks = Vec.with_capacity<[i32; 16]>(modes.len() * 24)
+    let filters = Vec.with_capacity<VpFilter>(modes.len())
+    let left = [0u8; 9]
+    for col in 0..modes.len() {
+        let mb = modes[col]
+        let q = vp_quant(hdr, mb.segment)
+        let walsh = VP_ZERO
+        let any = mb.y == 4
+        if mb.y != 4 {
+            let a = col * 9 + 8
+            let context = above[a] + left[8]
+            let nz = vp_lookup_block(mut r, hdr, mut walsh, 1, context.to_u64(), q[2], q[3], mb.skip)
+            above[a] = nz
+            left[8] = nz
+            any = nz != 0
+            if any { vp_inverse(mut walsh, true) }
+        }
+        for j in 0..24u64 {
+            let luma = j < 16
+            let kind = if !luma { 2u64 } else if mb.y == 4 { 3u64 } else { 0u64 }
+            let offset = if luma { 0u64 } else if j < 20 { 4u64 } else { 6u64 }
+            let a = col * 9 + offset + (if luma { j % 4 } else { j % 2 })
+            let l = offset + (if luma { j / 4 } else { (j / 2) % 2 })
+            let context = above[a] + left[l]
+            let block = VP_ZERO
+            let k = if luma { 0u64 } else { 4u64 }
+            let nz = vp_lookup_block(mut r, hdr, mut block, kind, context.to_u64(), q[k], q[k + 1], mb.skip)
+            above[a] = nz
+            left[l] = nz
+            if nz != 0 { any = true }
+            if kind == 0 { block[0] = walsh[j] }
+            blocks.push(block)
+        }
+        let level = hdr.level[mb.segment] + hdr.intra_delta
+        if mb.y == 4 { level += hdr.small_delta }
+        filters.push(VpFilter { level: std.num.clamp(level, 0, 63), inside: any })
+    }
+    VpRow { modes: move modes, blocks: move blocks, filters: move filters }
+}
+
+@overflow(wrap)
+priv fn vp_row_plane(mut plane: VpPlane, row: VpRow, y: u64, channel: u64) {
+    let n = if channel == 0 { 16u64 } else { 8u64 }
+    let offset = if channel == 0 { 0u64 } else { 12 + 4 * channel }
+    let step = n / 4
+    for col in 0..row.modes.len() {
+        let mode = if channel == 0 { row.modes[col].y } else { row.modes[col].uv }
+        if mode != 4 { vp_predict(mut plane.samples, plane.stride, col * n, y * n, n, mode) }
+        for j in 0..step * step {
+            let bx = col * n + 4 * (j % step)
+            let by = y * n + 4 * (j / step)
+            if mode == 4 { vp_predict(mut plane.samples, plane.stride, bx, by, 4, row.modes[col].sub[j]) }
+            let block = row.blocks[col * 24 + offset + j]
+            let pos = by * plane.stride + bx
+            vp_add_block(mut plane, pos, mut block, 1)
+        }
+    }
+}
+
+priv fn vp_filter_row(mut frame: VpFrame, hdr: VpHeader, filters: [VpFilter], row: u64) {
+    vp_filter(mut frame.y, hdr, filters, 16, row)
+    if !hdr.simple {
+        vp_filter(mut frame.u, hdr, filters, 8, row)
+        vp_filter(mut frame.v, hdr, filters, 8, row)
+    }
+}
+
+priv fn vp_read_modes(mut control: VpCoder, hdr: VpHeader, cols: u64, rows: u64,
+    modes: std.sync.Channel<Vec<VpMacro>>) -> bool {
+    defer std.sync.Channel.close(modes)
+    let above = Vec.filled<u8>(cols * 4, 0)
+    for _ in 0..rows {
+        let row = vp_row_modes(mut control, hdr, mut above, cols)
+        if control.bad || modes.send(move row).is_err() { return false }
+    }
+    true
+}
+
+priv fn vp_partitions(data: [u8], offsets: [u64]) -> Vec<VpCoder> {
+    let parts: Vec<VpCoder> = []
+    for i in 1..offsets.len() { parts.push(vp_reader(data[offsets[i - 1]..offsets[i]])) }
+    parts
+}
+
+priv fn vp_read_tokens(data: [u8], offsets: [u64], hdr: VpHeader, cols: u64, rows: u64,
+    modes: std.sync.Channel<Vec<VpMacro>>, decoded: std.sync.Channel<VpRow>) -> bool {
+    defer std.sync.Channel.close(modes)
+    defer std.sync.Channel.close(decoded)
+    let parts = vp_partitions(data, offsets)
+    let above = Vec.filled<u8>(cols * 9, 0)
+    for y in 0..rows {
+        let batch = modes.recv() ?? return false
+        let p = y % hdr.parts
+        let row = vp_row_coefficients(mut parts[p], hdr, mut above, move batch)
+        if parts[p].bad || decoded.send(move row).is_err() { return false }
+    }
+    true
+}
+
+priv fn vp_reconstruct(hdr: VpHeader, w: u64, h: u64, decoded: std.sync.Channel<VpRow>) -> Option<VpFrame> {
+    defer std.sync.Channel.close(decoded)
+    let frame = vp_frame(w, h, false)
+    let filters: Vec<VpFilter> = []
+    let rows = (h + 15) / 16
+    for y in 0..rows {
+        let row = decoded.recv() ?? return .None
+        vp_row_plane(mut frame.y, row, y, 0)
+        vp_row_plane(mut frame.u, row, y, 1)
+        vp_row_plane(mut frame.v, row, y, 2)
+        // The row below must see the unfiltered bottom edge.
+        if y != 0 { vp_filter_row(mut frame, hdr, filters.view_of(), y - 1) }
+        filters = move row.filters
+    }
+    vp_filter_row(mut frame, hdr, filters.view_of(), rows - 1)
+    .Some(move frame)
+}
+
+priv fn vp_pipeline(data: [u8], offsets: [u64], hdr: VpHeader, mut control: VpCoder, w: u64, h: u64)
+    -> Option<VpFrame> needs { std.tasks.Tasks } {
+    let modes = std.sync.Channel.new<Vec<VpMacro>>(4)
+    let decoded = std.sync.Channel.new<VpRow>(4)
+    let cols = (w + 15) / 16
+    let rows = (h + 15) / 16
+    let result: Option<VpFrame> = .None
+    scope {
+        let pixels = fork { vp_reconstruct(hdr, w, h, decoded) }
+        let tokens = fork { vp_read_tokens(data, offsets, hdr, cols, rows, modes, decoded) }
+        let ok = vp_read_modes(mut control, hdr, cols, rows, modes)
+        let complete = std.tasks.Task.join_ok(move tokens)
+        let frame = std.tasks.Task.join_ok(move pixels)
+        if ok && complete { result = move frame }
+    }
+    std.sync.Channel.release(move modes)
+    std.sync.Channel.release(move decoded)
+    result
+}
+
+priv fn vp_serial_frame(data: [u8], offsets: [u64], mut hdr: VpHeader, mut control: VpCoder,
+    w: u64, h: u64) -> Option<VpFrame> {
+    let f = vp_frame(w, h, false)
+    let parts = vp_partitions(data, offsets)
+    if (try vp_run(mut f, mut control, mut hdr, mut parts, .None)).is_err() { return .None }
+    .Some(move f)
+}
+
 priv service VpRender {
+    fn decode(data: [u8], offsets: [u64], mut hdr: VpHeader, mut control: VpCoder, w: u64, h: u64) -> Option<VpFrame>
     fn convert(frame: VpFrame, w: u64, h: u64, mut out: [u8])
 }
 
 priv layer VpSerial: VpRender {
+    fn decode(data: [u8], offsets: [u64], mut hdr: VpHeader, mut control: VpCoder, w: u64, h: u64) -> Option<VpFrame> {
+        vp_serial_frame(data, offsets, mut hdr, mut control, w, h)
+    }
     fn convert(frame: VpFrame, w: u64, h: u64, mut out: [u8]) {
         vp_rgb_rows(frame, w, h, 0, mut out)
     }
 }
 
 priv layer VpParallel: VpRender needs { std.tasks.Tasks } {
+    fn decode(data: [u8], offsets: [u64], mut hdr: VpHeader, mut control: VpCoder, w: u64, h: u64) -> Option<VpFrame> {
+        if w * h >= 262144 && std.tasks.Tasks.width() >= 3 {
+            vp_pipeline(data, offsets, hdr, mut control, w, h)
+        } else { vp_serial_frame(data, offsets, mut hdr, mut control, w, h) }
+    }
     fn convert(frame: VpFrame, w: u64, h: u64, mut out: [u8]) {
         let workers = std.tasks.Tasks.width()
         if workers <= 1 || w * h < 131072 {
@@ -2255,7 +2970,11 @@ priv layer VpParallel: VpRender needs { std.tasks.Tasks } {
 }
 
 priv fn vp_decode(data: [u8], w: u64, h: u64) -> Vec<u32> fails { heme.core.HemeError } {
-    let rgb = provide { VpSerial } { vp_decode_rgb(data, w, h)? }
+    provide { VpSerial } { vp_decode_argb(data, w, h)? }
+}
+
+priv fn vp_decode_argb(data: [u8], w: u64, h: u64) -> Vec<u32> needs { VpRender } fails { heme.core.HemeError } {
+    let rgb = vp_decode_rgb(data, w, h)?
     let pixels = Vec.with_capacity<u32>(w * h)
     for i in 0..w * h { pixels.push(0xff000000 | rgb.view_of().load_u24_be(3 * i)) }
     pixels
@@ -2268,15 +2987,20 @@ priv fn vp_decode_rgb(data: [u8], w: u64, h: u64) -> Vec<u8> needs { VpRender } 
     let hdr = vp_header(mut control, 0, [])?
     let pos = end + (hdr.parts - 1) * 3
     if pos > data.len() { fail .MalformedInput { detail: "short VP8 partition table" } }
-    let parts: Vec<VpCoder> = []
+    let offsets: Vec<u64> = [pos]
     for i in 0..hdr.parts {
         let size = if i + 1 == hdr.parts { data.len() - pos } else { std.bytes.load_u24_le(data, end + i * 3).to_u64() }
         if pos + size > data.len() { fail .MalformedInput { detail: "bad VP8 token partition" } }
-        parts.push(vp_reader(data[pos..pos + size]))
         pos += size
+        offsets.push(pos)
     }
-    let frame = vp_frame(w, h, false)
-    vp_run(mut frame, mut control, mut hdr, mut parts, .None)?
+    if w * h >= 65536 {
+        hdr.lookup = vp_token_table(hdr.probs.view_of())
+        hdr.levels = vp_level_table(hdr.probs.view_of())
+    }
+    let .Some(frame) = VpRender.decode(data, offsets.view_of(), mut hdr, mut control, w, h) else {
+        fail .MalformedInput { detail: "short VP8 partition" }
+    }
     let rgb = Vec.filled<u8>(w * h * 3, 0)
     VpRender.convert(frame, w, h, mut rgb.view_of_mut())
     rgb

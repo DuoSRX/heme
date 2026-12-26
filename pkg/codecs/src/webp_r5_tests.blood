@@ -1,0 +1,143 @@
+namespace heme.codecs
+
+// A small RGB crop from the Yosemite benchmark source. Repeat the patch
+// across prediction, entropy and partial right/bottom tile boundaries.
+test "VP8L photographic RGB preserves odd edges and padded rows" {
+    let patch = std.enc.base64_decode_vec(
+        b"rrzAr77Cv8zSsr/Fs8HHtcHIs7/DtcXLsL7D2d7d293cydDTuMTJwczQtMHHu8fN0tnYqrm/pba9t8XIvMrPrbvDrbrCt8TGs8LKqbW9297fxczUsbi/v8bJtMHHq7rHqLW/ucXHw9DUssHGsb7Er7vCucbNqra+sLzAt8TJrrm+0dfar77FtcHGwMXJusHJoq69nq23u8jKy9XXw83Qtb/Jr7rCtcDGsLvBtsPHyNHUwMjMt8HJpba+usXKwcbKtbzEnqy7mam1v83Qv8fIv8jKrrfBucPLxc/UtsDFucXKw8rLwsjLs8HKt8HMwsjOwMfKr73Dk6SzqrvIssHFtL7Bx9HVxM7QvcbJydPUuMLEvMXHs7y/sLvAwM7VvcXNu8PKsLvEr73Jnq23prjAqr3Hu8TJvMfLv8nLxM7QxM7QusTGydLVu8TIsLq/sbzCv8fNtb7FrbnCnq25o7K8oLK7obS/xM3SvsfMsru/u8TJwcrOs73BvMbLy9bbwMrOvcfKxc7TtcDHqLW+jp+qorG8obK+j6GtvcbLv8nOs7zCtb7EvcbMsrvBtcHJsLzBuMHFxs/RwcvPtcLIprS9nrC6o7K+laa0lai2yNHRxs7PydPUytTWsbq/rba7uMPHrrvCx9LX09jYuMDFpLK6nrC5kZ+vhZajucnRvsjMzNXVx87Nx9HRxM7Pu8TItb3DucLFssDGwc7V0tnawMbMusjQlqm0iJeojJypusnOw8vNydHTytHTt8DFu8TIvcfKx9HUytPWpbK5p7W+xc/TytDTucXPgpWkmay6xNLcusfOzdfeytLUx83Ss7zGsrvCqrS3w83OwMjKnq2zrL3GrbvBwcXIqbK+hZeqm7C8r7vAwszUu8fR", .Standard)?
+    let w = 521u64
+    let h = 259u64
+    let raw = Vec.with_capacity<u8>(w * h * 3)
+    let padded = Vec.with_capacity<u8>((w * 3 + 5) * h)
+    for y in 0..h {
+        for x in 0..w {
+            let p = ((y % 13) * 17 + x % 17) * 3
+            raw.push_bytes(patch.view_of()[p..p + 3])
+        }
+        padded.push_bytes(raw.view_of()[y * w * 3..])
+        if y + 1 < h { padded.push_bytes(b"guard") }
+    }
+    let image = heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgb_u8(w.to_u32(), h.to_u32())?, move raw)?
+    let options = EncodeOptions { lossless: true }
+    let bytes = encode_webp(image, ImageMetadata.empty(), options)?
+    let decoded = decode_webp(bytes, DecodeOptions {})?
+    assert decoded.image.tile == image.tile
+    assert vl_average_rgb(image.tile.u8_data.view_of(), w, h, w * 3)
+    image.tile.stride_elems += 5
+    image.tile.u8_data = move padded
+    assert encode_webp(image, ImageMetadata.empty(), options)? == bytes
+}
+
+test "VP8L flat and gradient samples retain transparent RGB and gray" {
+    for channels in 1..=4u8 {
+        let image = webp_pattern(67, 49, channels)?
+        let n = channels.to_u64()
+        for i in 0..1200u64 {
+            for j in 0..n { image.tile.u8_data[i * n + j] = (37 + 3 * j).to_u8() }
+            if image.meta.layout.has_alpha() { image.tile.u8_data[(i + 1) * n - 1] = 0 }
+        }
+        let file = encode_webp(image, ImageMetadata.empty(), EncodeOptions { lossless: true })?
+        let out = decode_webp(file, DecodeOptions {})?.image
+        let stride = out.meta.channels().to_u64()
+        for i in 0..67u64 * 49 {
+            for c in 0..3u64 {
+                let src = if n < 3 { 0u64 } else { c }
+                assert out.tile.u8_data[stride * i + c] == image.tile.u8_data[n * i + src]
+            }
+            if stride == 4 { assert out.tile.u8_data[stride * i + 3] == image.tile.u8_data[n * i + n - 1] }
+        }
+    }
+}
+
+test "VP8 lookup intervals consume the same bits as the scalar reader" {
+    let probs = Vec.with_capacity<u8>(1056)
+    for i in 0..1056u64 { probs.push((i * 37 + 17).to_u8()) }
+    let hdr = VpHeader { lookup: vp_token_table(probs), levels: vp_level_table(probs), probs: move probs }
+    let tape = std.tape.fresh(157)
+    let data = Vec.with_capacity<u8>(8192)
+    for _ in 0..8192u64 { data.push(tape.pick(256).to_u8()) }
+    for n in [0u64, 1, 3, 7, 12, 65, 8192] {
+        let a = vp_reader(data.view_of()[0..n])
+        let b = vp_reader(data.view_of()[0..n])
+        for i in 0..4096u64 {
+            let x = VP_ZERO
+            let y = VP_ZERO
+            let scalar = vp_coefficients(mut a, hdr.probs.view_of(), mut x, i % 4, i % 3, 11, 15, false)
+            let table = vp_lookup_block(mut b, hdr, mut y, i % 4, i % 3, 11, 15, false)
+            assert scalar == table && x == y
+            assert a.pos == b.pos && a.range == b.range && a.bad == b.bad
+            if a.bad { break }
+        }
+    }
+}
+
+test "VP8 row pipeline matches the serial decoder and dwebp" {
+    let image = webp_pattern(529, 501, 3)?
+    let file = encode_webp(image, ImageMetadata.empty(), EncodeOptions { quality: 85 })?
+    let serial = decode_webp(file, DecodeOptions {})?
+    // CRC of the RGB bytes from dwebp -ppm, also verified with vips and
+    // ImageMagick. This frame spans multiple macroblock rows in flight.
+    assert std.hash.crc32(serial.image.tile.u8_data.view_of()) == 1914232463u32
+    provide { std.tasks.PoolTasks } {
+        let parallel = decode_webp_parallel(file, DecodeOptions {})?
+        assert parallel.image.tile == serial.image.tile
+        // Corrupt the token partition without changing the RIFF framing.
+        // A reader failure must wake both other stages.
+        let data = file.view_of()[20..]
+        let size = 10 + (data.load_u24_le(0) >> 5).to_u64()
+        provide { VpParallel } {
+            assert (try vp_decode_rgb(data[0..size + 1], 529, 501)).is_err()
+        }
+    }
+}
+
+test "VP8L literal groups handle zero width symbols and changing texture" {
+    let w = 271u64
+    let h = 257u64
+    let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(w.to_u32(), h.to_u32())?)?
+    let tape = std.tape.fresh(4097)
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 3
+            let scale = 3u64 << (x / 64)
+            let v = (100 + tape.pick(scale)).to_u8()
+            image.tile.u8_data[i] = v
+            image.tile.u8_data[i + 1] = v
+            image.tile.u8_data[i + 2] = v + tape.pick(3).to_u8()
+        }
+    }
+    let src = image.tile.u8_data.view_of()
+    assert vl_average_rgb(src, w, h, 3 * w)
+    assert vl_sparse_matches(vl_rgb_residuals(src, w, h, 3 * w).view_of())
+    let bytes = encode_webp(image, ImageMetadata.empty(), EncodeOptions { lossless: true })?
+    assert decode_webp(bytes, DecodeOptions {})?.image.tile == image.tile
+}
+
+test "VP8 vector loop filter matches all sixteen independent scalar lanes" {
+    let tape = std.tape.fresh(8431)
+    for trial in 0..512u64 {
+        let pixels = Vec.with_capacity<u8>(128)
+        let level = 1 + tape.pick(63).to_i32()
+        let inner = if trial % 3 == 0 { 1i32 } else { level }
+        let outer = trial % 2 == 1
+        let simple = trial % 4 >= 2
+        let limit = 2 * level + inner + (if outer { 4i32 } else { 0i32 })
+        let threshold = if level >= 40 { 2i32 } else if level >= 15 { 1i32 } else { 0i32 }
+        let base = tape.pick(256).to_i32()
+        let c = [std.simd.u8x16.splat(0); 8]
+        for j in 0..8u64 {
+            for i in 0..16u64 {
+                let shift = if j >= 4 { trial.to_i32() % 39 - 19 } else { 0i32 }
+                let v = base + shift + tape.pick(1 + i * i).to_i32() - (i * i / 2).to_i32()
+                pixels.push(vp_clip(v))
+            }
+            c[j] = std.simd.u8x16.load_slice(pixels.view_of(), j * 16)
+        }
+        let _ = vp_filter_vector(mut c, simple, outer, limit, inner, threshold)
+        for i in 0..16u64 { vp_filter_line(mut pixels, 64 + i, 16, simple, outer, limit, inner, threshold) }
+        for j in 0..8u64 {
+            let expected = std.simd.u8x16.load_slice(pixels.view_of(), j * 16)
+            assert std.simd.u8x16.to_array(c[j]) == std.simd.u8x16.to_array(expected)
+        }
+    }
+}
