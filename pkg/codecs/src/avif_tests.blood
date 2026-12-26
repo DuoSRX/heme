@@ -1,0 +1,283 @@
+namespace heme.codecs
+
+test "AVIF adaptive symbols carry and terminate across quantizer contexts" {
+    for q in [0u64, 20, 21, 60, 61, 120, 121, 255] {
+        let e = av_ec(q, true, true, b"")
+        let initial = e.cdf[AV_SKIP]
+        assert av_sym(mut e, AV_SKIP, 2, 1) == 1
+        assert e.cdf[AV_SKIP] == initial - (initial >> 4)
+        for i in 0..4096u64 {
+            assert av_sym(mut e, AV_INTRA_FRAME_Y_MODE, 13, (i * 17) % 13) == (i * 17) % 13
+            assert av_sym(mut e, AV_COEFF_BASE, 4, i % 4) == i % 4
+            assert av_literal(mut e, 7, i) == (i & 127)
+        }
+        assert e.cdf[AV_INTRA_FRAME_Y_MODE + 13] == 32
+        let expected = e.cdf.clone()
+        let data = av_finish(move e)
+        let r = av_ec(q, false, true, data.view_of())
+        assert av_sym(mut r, AV_SKIP, 2, 0) == 1
+        for i in 0..4096u64 {
+            assert av_sym(mut r, AV_INTRA_FRAME_Y_MODE, 13, 0) == (i * 17) % 13
+            assert av_sym(mut r, AV_COEFF_BASE, 4, 0) == i % 4
+            assert av_literal(mut r, 7, 0) == (i & 127)
+        }
+        assert av_valid(r) && r.cdf == expected
+        r.bad = true
+        assert !av_valid(r)
+    }
+}
+
+test "AVIF brand list, metadata associations and orientation" {
+    assert sniff_avif(b"\x00\x00\x00\x14ftypmif1\x00\x00\x00\x00avif")
+    assert sniff_avif(b"\x00\x00\x00\x10ftypavis\x00\x00\x00\x00")
+    assert !sniff_avif(b"\x00\x00\x00\x10ftypmif1avif")
+    assert !sniff_avif(b"\x00\x00\x00\x0cftypavif")
+    let image = webp_pattern(7, 13, 4)?
+    let md = ImageMetadata { exif: build_exif_orientation(.Normal), icc: b"profile" }
+    let file = encode_avif(image, md, EncodeOptions { lossless: true })?
+    let items = av_parse(file.view_of(), DecodeOptions {})?
+    assert items.metadata == md && items.alpha.len() > 0
+    assert items.nclx && items.matrix == 0 && items.primaries == 1 && items.transfer == 13 && items.full
+    let stripped = av_parse(file.view_of(), DecodeOptions { preserve_metadata: false })?
+    assert stripped.metadata == ImageMetadata.empty()
+    assert (try probe_avif(file.view_of(), DecodeOptions { max_pixels: 90 })).is_err()
+    for rotation in 0..4u64 {
+        for mirror in 0..3u64 {
+            items.rotation = rotation
+            items.mirror = mirror
+            let oriented = av_file(items)
+            let meta = probe_avif(oriented.view_of(), DecodeOptions {})?
+            let result = decode_avif_raw(oriented.view_of(), DecodeOptions {})?
+            assert result.image.meta == meta && result.metadata == md
+            let w = meta.width.to_u64()
+            let h = meta.height.to_u64()
+            assert w == if rotation % 2 == 0 { 7u64 } else { 13u64 }
+            for i in 0..w * h {
+                let x = if mirror == 1 { w - 1 - i % w } else { i % w }
+                let y = if mirror == 2 { h - 1 - i / w } else { i / w }
+                let original = match rotation {
+                    1 => 7 * x + 6 - y,
+                    2 => 90 - y * 7 - x,
+                    3 => (12 - x) * 7 + y,
+                    _ => y * 7 + x,
+                }
+                for c in 0..4u64 { assert result.image.tile.u8_data[4 * i + c] == image.tile.u8_data[4 * original + c] }
+            }
+        }
+    }
+}
+
+test "AVIF iloc versions, file and idat extents, indirect and overflowing offsets" {
+    for v in 0..3u32 {
+        let data: Vec<u8> = b"abcdefghi"
+        data.push_u32_be(v << 24)
+        data.push_u16_be(0x4440)
+        if v == 2 { data.push_u32_be(1)
+            data.push_u32_be(70000)
+        } else { data.push_u16_be(1)
+            data.push_u16_be(1)
+        }
+        let method = data.len()
+        if v != 0 { data.push_u16_be(1) }
+        data.push_u16_be(0)
+        data.push_u32_be(1)
+        data.push_u16_be(2)
+        for i in 0..2u32 {
+            data.push_u32_be(3 * i)
+            data.push_u32_be(2)
+        }
+        let id = if v == 2 { 70000u64 } else { 1u64 }
+        let idat = AvBox { p: 1, end: 9 }
+        let loc = AvBox { p: 9, end: data.len() }
+        let expected: Vec<u8> = if v == 0 { b"bcef" } else { b"cdfg" }
+        assert av_item(data.view_of(), loc, idat, id)? == expected
+        if v > 0 {
+            data[method + 1] = 2
+            assert (try av_item(data.view_of(), loc, idat, id)).is_err()
+            data[method + 1] = 1
+        }
+        data[loc.end - 8] = 255
+        assert (try av_item(data.view_of(), loc, idat, id)).is_err()
+    }
+    let bad: Vec<u8> = b"\x00\x00\x00\x00\x88\x80\x00\x01\x00\x01\x00\x00"
+    bad.push_u64_be(std.u64.MAX)
+    bad.push_u16_be(1)
+    bad.push_u64_be(1)
+    bad.push_u64_be(1)
+    assert (try av_item(bad.view_of(), AvBox { end: bad.len() }, AvBox {}, 1)).is_err()
+}
+
+test "AVIF lossless RGB, gray, alpha and quantized partial superblocks" {
+    for dims in [(1u32, 1u32), (7, 13), (64, 64), (129, 97)] {
+        for ch in 1..=4u8 {
+            let image = webp_pattern(dims.0, dims.1, ch)?
+            for q in [0u8, 30, 65, 85, 95] {
+                let file = encode_avif(image, ImageMetadata.empty(), EncodeOptions { lossless: q == 0, quality: q })?
+                let out = decode_avif_raw(file.view_of(), DecodeOptions {})?.image
+                assert out.meta.width == dims.0 && out.meta.height == dims.1 && out.meta.channels() == ch
+                if q == 0 { assert out.tile.u8_data == image.tile.u8_data }
+                if ch % 2 == 0 {
+                    let n = ch.to_u64()
+                    for i in 0..out.meta.total_samples() / n {
+                        assert out.tile.u8_data[i * n + n - 1] == image.tile.u8_data[i * n + n - 1]
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "AVIF parallel tiles agree with serial reconstruction and omit opaque alpha" {
+    provide { std.tasks.PoolTasks } {
+        let image = webp_pattern(512, 512, 4)?
+        for i in 0..512u64 * 512 { image.tile.u8_data[i * 4 + 3] = 255 }
+        let options = EncodeOptions { quality: 80 }
+        let file = encode_avif_parallel(image, ImageMetadata.empty(), options)?
+        assert encode_avif(image, ImageMetadata.empty(), options)? == file
+        let a = decode_avif_raw(file.view_of(), DecodeOptions {})?
+        let b = decode_avif_parallel(file.view_of(), DecodeOptions {})?
+        assert b.image == a.image && b.image.meta.layout == .Rgb
+    }
+}
+
+// The codecs package has no filesystem or process capabilities. Pin the
+// actual payloads validated by heif-dec 1.23.7 and vips 8.19.0 externally.
+// Their RGB(A) output and Heme agreed to within one 8-bit sample value.
+test "AVIF outbound files independently decoded by libheif and libvips" {
+    for sample in [(7u32, 13u32, 4u8, 0u8, 112037405u32), (64, 64, 3, 85, 1450221960),
+        (129, 97, 3, 65, 1905893860), (65, 37, 4, 0, 1513150160), (65, 37, 4, 85, 136883869),
+        (32, 32, 1, 0, 3421941836), (128, 128, 3, 30, 1946256511), (7, 13, 3, 95, 1262222266),
+        (1, 1, 4, 0, 2451350343), (320, 240, 3, 80, 230501463), (11, 26, 2, 0, 3441576925),
+        (44, 33, 2, 85, 1263804461), (63, 145, 3, 1, 992634968), (64, 65, 3, 100, 1431044069)] {
+        let image = webp_pattern(sample.0, sample.1, sample.2)?
+        let file = encode_avif(image, ImageMetadata.empty(), EncodeOptions { lossless: sample.3 == 0, quality: sample.3 })?
+        assert std.hash.crc32(file.view_of()) == sample.4
+    }
+}
+
+test "AVIF malformed extents, short OBUs and corrupt tile streams" {
+    let image = webp_pattern(17, 13, 4)?
+    let bytes = encode_avif(image, ImageMetadata.empty(), EncodeOptions {})?
+    let options = DecodeOptions { max_pixels: 4096, max_width: 64, max_height: 64 }
+    for i in 0..bytes.len() { assert (try decode_avif(bytes.view_of()[..i], options)).is_err() }
+    let tape = std.tape.fresh(20261226)
+    for _ in 0..600u64 {
+        let copy = bytes.clone()
+        for _ in 0..1 + tape.pick(5) {
+            let p = tape.pick(copy.len())
+            copy[p] ^= (1u8 << tape.pick(8).to_u8())
+        }
+        let _ = try decode_avif(copy.view_of(), options)
+    }
+    let a = av_parse(bytes.view_of(), options)?
+    let old = a.main.clone()
+    for i in 0..old.len() {
+        a.main = old.slice(0, i)
+        let file = av_file(a)
+        assert (try decode_avif_raw(file.view_of(), options)).is_err()
+    }
+    for _ in 0..256u64 {
+        a.main = old.clone()
+        for _ in 0..5u64 { a.main[tape.pick(a.main.len())] = tape.pick(256).to_u8() }
+        let _ = try decode_avif_raw(av_file(a), options)
+    }
+}
+
+// Reference pairs use the generated 7×13 gradient above. The first was
+// encoded by heif-enc -A -q 64, decoded with heif-dec. The others were
+// encoded with vips copy and decoded with vips rawsave.
+test "AVIF libheif and libvips reference images including Main 10 and High" {
+    for entry in [
+        // 4:2:0, heif-enc
+        ("AAAAHGZ0eXBhdmlmAAAAAG1pZjFhdmlmbWlhZgAAASttZXRhAAAAAAAAACFoZGxyAAAAAAAAAABwaWN0AAAAAAAAAAAAAAAAAAAAADRpbG9jAAAAAERAAAIAAQAAAAABTwABAAAAAAAAADQAAgAAAAABgwABAAAAAAAAALgAAAA4aWluZgAAAAAAAgAAABVpbmZlAgAAAAABAABhdjAxAAAAABVpbmZlAgAAAQACAABFeGlmAAAAAA5waXRtAAAAAAABAAAAamlwcnAAAABLaXBjbwAAAAxhdjFDgQAMAAAAABNjb2xybmNseAABAA0ABoAAAAAUaXNwZQAAAAAAAAAHAAAADQAAABBwaXhpAAAAAAMICAgAAAAXaXBtYQAAAAAAAAABAAEEgQIDBAAAABppcmVmAAAAAAAAAA5jZHNjAAIAAQABAAAA9G1kYXQSAAoIGAj2NEBDQaEyJhbHh4YlQ444/lAAAAC+siMU5MC0qGPFlAG7sJUNoObI3GlPwKLAAAAAAElJKgAIAAAABgASAQMAAQAAAAEAAAAaAQUAAQAAAFYAAAAbAQUAAQAAAF4AAAAoAQMAAQAAAAIAAAATAgMAAQAAAAEAAABphwQAAQAAAGYAAAAAAAAAOGMAAOgDAAA4YwAA6AMAAAYAAJAHAAQAAAAwMjEwAZEHAAQAAAABAgMAAKAHAAQAAAAwMTAwAaADAAEAAAD//wAAAqAEAAEAAAAHAAAAA6AEAAEAAAANAAAAAAAAAA==",
+         "AwMFBAQGCQQKCwYMEgcPFAkRGQoRBwcJCAgKDQgODwoQFgsTGA0VHQ4VCg8ICxAJEBEMEhMOGRQRGxYTIBYVDxQNEBUOFRYRFxgTHhkWIBsYJRsaEB0LER4MFR0OGCARHiATISMWJSMXFSIQFiMRGyMUHSUWIyUYJigbKigcFywOGC0PHCwSHy8VJi4XKDAZLTAbGzASHDETIDAWIzMZKjIbLTUeMTQfGjgSGzkTITkVJDwYLT0ZMEAcNj8gHjwWHz0XJT0ZKEAcMUEdNEQgOkMkIEYVIUcWKkcXLUoaNUsdOE4gPk0iJkwbKE4dME0dM1AgO1EjPlQmRFMoJ1IaKFMbLlMdMVYgPFciPlkkRlop"),
+        // 4:2:0 with auxiliary alpha, Q=64
+        ("AAAAHGZ0eXBhdmlmAAAAAG1pZjFhdmlmbWlhZgAAAXBtZXRhAAAAAAAAACFoZGxyAAAAAAAAAABwaWN0AAAAAAAAAAAAAAAAAAAAADRpbG9jAAAAAERAAAIAAQAAAAABlAABAAAAAAAAAC8AAgAAAAABwwABAAAAAAAAAB0AAAA4aWluZgAAAAAAAgAAABVpbmZlAgAAAAABAABhdjAxAAAAABVpbmZlAgAAAAACAABhdjAxAAAAAA5waXRtAAAAAAABAAAAr2lwcnAAAACKaXBjbwAAAAxhdjFDgQAMAAAAABRpc3BlAAAAAAAAAAcAAAANAAAAEHBpeGkAAAAAAwgICAAAAAxhdjFDgQAcAAAAAA5waXhpAAAAAAEIAAAAOGF1eEMAAAAAdXJuOm1wZWc6bXBlZ0I6Y2ljcDpzeXN0ZW1zOmF1eGlsaWFyeTphbHBoYQAAAAAdaXBtYQAAAAAAAAACAAEDgQIDAAIEhAIFhgAAABppcmVmAAAAAAAAAA5hdXhsAAIAAQABAAAAVG1kYXQSAAoIGAj2NEBDQaEyIRbHh4YlQAHlcAAAAE/lm01ZVJozb/bYQArlDWF1o3+voBIACgUYCPYwqDISFcAAAQB35NwSOb2yD8EH36Mw",
+         "AwIAAQQDARMKBAQjDAYGNBUGDUYXCA9YGwcSZgcGBAkJCAYbDggIKxELCz0ZChFOGwwTYB8LFm4JDwEVCxEDJxARCTcTFAxJGxMQWx0VEmsjFRV6DxUHIREXCTMWFw9DGRoSVSEZFmcjGxh4KBoahhAdCSsRHgo9FyANTRkiD18hIhRxIiMVgykiGpEUIQ01FiMPRxskEVceJxRoJSYYeycoGowuJx+bFSoLQBcsDVEdLRFhHy8TcyYuF4UoMBmXLi8dpRswEUsdMhNcIjIWbCU1GX4sNB2QLjYfojM0IrEcOBBXHjoSaSM8FXglPheKLD0dnC4/H640PiO8IT0VYiM/F3QnQBmDKkMclTFCIqczRCS5OEInyCBGFW4iSBeAKEkajypLHKExSiCzM0wixTpLKdMlSxp5J00cjC1OH5svUCGsN1AmvzhRJ9A/UC7fKFMbgilUHJQuVR6jMVghtTlWJsc7WCjZP1ks5w=="),
+        // 4:2:0, 10-bit Q=75
+        ("AAAAHGZ0eXBhdmlmAAAAAG1pZjFhdmlmbWlhZgAAANZtZXRhAAAAAAAAACFoZGxyAAAAAAAAAABwaWN0AAAAAAAAAAAAAAAAAAAAACJpbG9jAAAAAERAAAEAAQAAAAAA+gABAAAAAAAAADEAAAAjaWluZgAAAAAAAQAAABVpbmZlAgAAAAABAABhdjAxAAAAAA5waXRtAAAAAAABAAAAVmlwcnAAAAA4aXBjbwAAAAxhdjFDgQBMAAAAABRpc3BlAAAAAAAAAAcAAAANAAAAEHBpeGkAAAAAAwoKCgAAABZpcG1hAAAAAAAAAAEAAQOBAgMAAAA5bWRhdBIACggYCPY1QENBoTIjFMeHhmUAAeUAAAAAT+c34VlWGQCK/+rGJt9jeq5ltMg5bAg=",
+         "gADAAUAAAAJAA8ABwAjAA0AEwAvABkAHgBQABgAMgBYACAAOQByABgARgATABUAEAAZAB8AFwAzAB0AIwA/ACkALQBjACcAPgBoADAASQCCACgAVAAcAD0ADgAiAEMAEgA4AEcAHQBHAE4AKQBoAE4AOgBxAFcAQgCIAFMATwAzAFAAJAA4AFkAKQBTAFoANABeAGUAQACDAGEAUACLAGkAWQCjAGYAZQA3AHIAHwA5AHgAJQBXAHgAMQBjAIQAPACHAIMASQCMAIwAVACmAIQAYwBFAIQAMQBPAIoANwBlAI4AQwBxAJoATwCWAJYAXwCeAJ4AZgC0AJoAcABNAKUALgBTAKsAMwBpAK8APwB1ALsASgCbALcAWgCjAL8AYQC5ALsAbgBjALsAQABpAMEASQCDAMEAVACOAMwAYwCsAMwAcAC5ANUAewDPAM0AhgBkAOMAPABuAOUARQCEAOgAUACTAPMAWAC0APAAbQC9APkAdQDXAPEAgwB5APQAVQCDAPoAWgCZAP0AZgClAQkAcgDKAQYAggDSAQ4AigDoAQoAlQCCARgAUwCEASIAVAChASIAYwCoAS0AbgDOASkAfwDXATIAhgDuAS4AkwCUATIAZACdATcAagC3ATQAeQDCAUMAgADkAUMAkADsAUsAmAEEAUQAqgCaAUgAZACgAVIAagC6AVAAdgDGAVwAgQDrAVoAkQDzAWIAmAEJAV8Ap"),
+        // 4:4:4, Q=95
+        ("AAAAHGZ0eXBhdmlmAAAAAG1pZjFhdmlmbWlhZgAAANZtZXRhAAAAAAAAACFoZGxyAAAAAAAAAABwaWN0AAAAAAAAAAAAAAAAAAAAACJpbG9jAAAAAERAAAEAAQAAAAAA+gABAAAAAAAAAD8AAAAjaWluZgAAAAAAAQAAABVpbmZlAgAAAAABAABhdjAxAAAAAA5waXRtAAAAAAABAAAAVmlwcnAAAAA4aXBjbwAAAAxhdjFDgSACAAAAABRpc3BlAAAAAAAAAAcAAAANAAAAEHBpeGkAAAAAAwgICAAAABZpcG1hAAAAAAAAAAEAAQOBAgMAAABHbWRhdBIACgg4CPY0gIaDSDIxEQIjUoAA8gAAn0CCcH8YmdxJYmqg4MdHVQWuXzs/PNHtobUNN9Boxj3kub9m1Qe+NA==",
+         "AAAAAwMFCQMHDAYIFQQMFgcOHQUSAwUEBwcHDQcJDwsMGQoRGQ0RIAsUBwwFCREGEA8KExINHBIQHRMSIhQUDBEKDhYLFBUNFxgSIBgVIBsVJRoYDRoGEB0LFh0NGCEOIiATIiMVKSIYEiEOEiQOGyQTHCcWJCYYJigbKykcFCgNFCsOHCwRHy8VJi4XKDAZLTAbFi8RGTIVHzIWIjUZKzMcLDYeMzYjFzcQGjoRITkVJDwYLTwbLz4dND8fHDwVHUAWJj4aKEIdMkEgNEMkOkMmHEcSIUkXJ0kXKkwaNEkeNUwgPUwlJEwaJVAbLU4fMFEiOVAkPFMnQlMpJlMaJlYaLlUeMVghO1ckPVkoRFop"),
+        // Identity matrix, lossless
+        ("AAAAHGZ0eXBhdmlmAAAAAG1pZjFhdmlmbWlhZgAAAOptZXRhAAAAAAAAACFoZGxyAAAAAAAAAABwaWN0AAAAAAAAAAAAAAAAAAAAACJpbG9jAAAAAERAAAEAAQAAAAABDgABAAAAAAAAAKIAAAAjaWluZgAAAAAAAQAAABVpbmZlAgAAAAABAABhdjAxAAAAAA5waXRtAAAAAAABAAAAamlwcnAAAABLaXBjbwAAAAxhdjFDgSACAAAAABNjb2xybmNseAABAA0AAIAAAAAUaXNwZQAAAAAAAAAHAAAADQAAABBwaXhpAAAAAAMICAgAAAAXaXBtYQAAAAAAAAABAAEEgQIDBAAAAKptZGF0EgAKCDgI9jCAhoAQMpMBEAAA/S/nI1Mg2KzCzD8G1rcgSVwblNs/eJozrmynjMTd4wFVkKyVagkbf95Tfj+XICU2BOOASKcRF9GDNLejBeZQrpVHbZFFGk1jxfb+l2p1e4wb5SaUFXdZnuHhlcbLh8/eE221NK7wMbUg3m5cdexTuNH3wj9LKkIZUPc+JcWWib88lKSDfG+E0xxonjN1oWca",
+         "AAAAAwMDCQMFDAYIFAUMFgcOHQgRBQUFCAgIDggKEQsNGQoRGwwTIQwVCA4EChAGEBEJEhMLGxMQHRUSIxUUDRMJDxULFRYOFxgQIBgVIhoXKBoZDRwJEB8MFh8OGSIRHyETISMVJyMYEiEOFSQRGyQTHicWJCYYJigaLCgdEikLFSwOHCwQHy8TJi4XKTEaLjEcFy4QGjETITEVJDQYKzMcLTUeMzYhGDgPGjoRIDoVIz0YKzwaLj8dND8hHT0UHz8WJkAbKEIdMUIgM0QiOUQmHkYSIUkVJ0gZKkscM0oeNk0hPEwlJEwYJk4aLE0eL1AhOE8jO1ImQVEqJlMaKFUcL1YfMVghO1cmPVkoRFor"),
+    ] {
+        let data = std.enc.base64_decode_vec(entry.0, .Standard)?
+        let raw = std.enc.base64_decode_vec(entry.1, .Standard)?
+        let out = decode_avif_raw(data.view_of(), DecodeOptions {})?.image
+        assert out.meta.width == 7 && out.meta.height == 13
+        if out.meta.format == .U16 {
+            assert out.tile.u16_data.len() * 2 == raw.len()
+            for i in 0..out.tile.u16_data.len() {
+                let expected = raw.view_of().load_u16_le(2 * i)
+                assert av_abs(out.tile.u16_data[i].to_i64() - expected.to_i64()) <= 64
+            }
+        } else {
+            assert out.tile.u8_data.len() == raw.len()
+            for i in 0..raw.len() { assert av_abs(out.tile.u8_data[i].to_i64() - raw[i].to_i64()) <= 1 }
+        }
+    }
+}
+
+test "AVIF separate frame header and multiple tile groups" {
+    let image = webp_pattern(320, 16, 1)?
+    let f = AvFrame { w: 320, h: 16, mono: true, matrix: 6 }
+    let seq = AvBits { enc: true, data: [] }
+    let frame = AvBits { enc: true, data: [] }
+    av_seq(mut seq, mut f)?
+    av_header(mut frame, mut f)?
+    if frame.pos % 8 == 0 { frame.data.push(128) }
+    else { frame.data[frame.pos / 8] |= (128u64 >> (frame.pos % 8)).to_u8() }
+    assert f.cols == 2 && f.rows == 1
+    let main: Vec<u8> = []
+    av_obu(mut main, 2, b"")
+    av_obu(mut main, 1, seq.data.view_of())
+    av_obu(mut main, 3, frame.data.view_of())
+    for i in 0..2u64 {
+        let group: Vec<u8> = []
+        group.push(if i == 0 { 128u8 } else { 224u8 })
+        group.append_copy(av_encode_tile(f, i, image, false)?)
+        av_obu(mut main, 4, group.view_of())
+    }
+    let data = av_file(AvItems { width: 320, height: 16, mono: true, matrix: 6, main: move main, alpha: [], metadata: ImageMetadata.empty() })
+    assert decode_avif_raw(data.view_of(), DecodeOptions {})?.image.tile == image.tile
+}
+
+test "AVIF flat 64x64 transform and oversized ftyp box" {
+    let src = webp_pattern(129, 97, 3)?
+    for i in 0..src.tile.u8_data.len() { src.tile.u8_data[i] = if i % 3 == 0 { 30u8 } else { 175u8 } }
+    let file = encode_avif(src, ImageMetadata.empty(), EncodeOptions { quality: 95 })?
+    let out = decode_avif_raw(file.view_of(), DecodeOptions {})?
+    for i in 0..src.tile.u8_data.len() {
+        assert av_abs(out.image.tile.u8_data[i].to_i64() - src.tile.u8_data[i].to_i64()) <= 2
+    }
+    let d: Vec<u8> = b"\x00\x00\x00\x01ftyp\xff\xff\xff\xff\xff\xff\xff\xffavif\x00\x00\x00\x00"
+    assert !sniff_avif(d.view_of())
+}
+
+test "AVIF adversarial entropy across partition and transform sizes" (seed: u64) {
+    let tape = std.tape.fresh(seed)
+    for _ in 0..32u64 {
+        let w = 1 + tape.pick(128)
+        let h = 1 + tape.pick(128)
+        let f = AvFrame { w, h, tile_w: w, tile_h: h, sb: 64u64 << tape.pick(2), filter: true, edge: true,
+            depth: 8 + tape.pick(2) * 2, screen: tape.pick(2), sub: tape.pick(2), mono: tape.pick(4) == 0,
+            q: if tape.pick(4) == 0 { 0u64 } else { tape.pick(256) }, select_tx: true, reduced_tx: false,
+            cdef: true, cdef_bits: tape.pick(4) }
+        let data: Vec<u8> = []
+        let size = tape.pick(600)
+        for _ in 0..size { data.push(tape.pick(256).to_u8()) }
+        let result = try av_decode_tile(f, 0, data.view_of())
+        assert result is .Ok || result is .Err(.MalformedInput { .. })
+        if result is .Ok(t) {
+            assert t.w >= w && t.h >= h && av_valid(t.ec)
+            for plane in t.planes.view_of() {
+                for sample in plane.pixels.view_of() {
+                    assert sample >= 0 && sample.to_u64() < (1u64 << f.depth)
+                }
+            }
+        }
+    }
+}
