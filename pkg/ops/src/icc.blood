@@ -92,3 +92,224 @@ pub fn parse_icc_profile_kind(bytes: [u8]) -> heme.core.IccProfileKind {
     }
     result
 }
+
+@derive(Copy, Eq, Show)
+pub enum RenderingIntent {
+    Perceptual, RelativeColorimetric, Saturation, AbsoluteColorimetric,
+}
+
+@derive(Copy, Eq, Show)
+pub struct IccTransformOptions {
+    pub intent: RenderingIntent = .RelativeColorimetric,
+    pub bpc: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+pub enum IccColorSpace { Rgb, Gray, Cmyk, Lab, Xyz }
+
+priv fn icc_channels(space: IccColorSpace) -> u64 {
+    match space { .Gray => 1, .Cmyk => 4, _ => 3 }
+}
+
+priv const PCS_WHITE: [f32; 3] = [0.9642f32, 1.0f32, 0.8249f32]
+priv const ICC_IDENTITY: [f32; 9] = [
+    1.0f32, 0.0f32, 0.0f32,
+    0.0f32, 1.0f32, 0.0f32,
+    0.0f32, 0.0f32, 1.0f32,
+]
+
+/// Parsed profile. Tags shared by several intents are decoded only once.
+/// Matrix colorants already refer to D50. The optional chad describes the
+/// adaptation from the device illuminant and must not be applied a second time.
+pub struct IccProfile {
+    pub version: u8,
+    pub color_space: IccColorSpace,
+    pub pcs: IccColorSpace,
+    pub intent: RenderingIntent,
+    pub illuminant: [f32; 3],
+    pub white_point: [f32; 3] = PCS_WHITE,
+    pub chad: [f32; 9] = ICC_IDENTITY,
+    pub kind: heme.core.IccProfileKind = .Custom,
+    priv display: bool = false,
+    priv linear: bool = false,
+    priv matrix: [f32; 9] = ICC_IDENTITY,
+    priv trc: Vec<IccCurve> = [],
+    priv luts: Vec<IccLut> = [],
+    priv routes: [u64; 6] = [0u64; 6],
+}
+
+priv fn icc_fixed(bytes: [u8], at: u64) -> f32 {
+    std.bytes.load_u32_be(bytes, at).to_i32().to_f32() / 65536.0f32
+}
+
+priv fn icc_xyz(bytes: [u8], at: u64) -> [f32; 3] {
+    [icc_fixed(bytes, at), icc_fixed(bytes, at + 4), icc_fixed(bytes, at + 8)]
+}
+
+priv fn icc_matrix(bytes: [u8], at: u64) -> [f32; 9] {
+    let m = ICC_IDENTITY
+    for i in 0..9u64 { m[i] = icc_fixed(bytes, at + 4 * i) }
+    m
+}
+
+priv fn icc_space(code: u32) -> IccColorSpace fails { heme.core.HemeError } {
+    match code {
+        0x52474220 => .Rgb,
+        0x47524159 => .Gray,
+        0x434d594b => .Cmyk,
+        0x4c616220 => .Lab,
+        0x58595a20 => .Xyz,
+        _ => fail .UnsupportedFormat { detail: "unsupported ICC color space" },
+    }
+}
+
+@derive(Copy)
+priv struct IccTag {
+    pub key: u32,
+    pub start: u64,
+    pub end: u64,
+}
+
+// Promote all sizes to u64 before arithmetic. The tag cap also bounds the
+// pairwise overlap and duplicate checks. Exact aliases are legal.
+priv fn icc_directory(bytes: [u8]) -> Vec<IccTag> fails { heme.core.HemeError } {
+    let count = std.bytes.load_u32_be(bytes, 128).to_u64()
+    let first = 132u64 + count * 12
+    if first > bytes.len() { fail .MalformedInput { detail: "truncated ICC directory" } }
+    if count > 1024 { fail .LimitExceeded { detail: "too many ICC tags" } }
+    let tags = Vec.with_capacity<IccTag>(count)
+    for i in 0..count {
+        let at = 132 + i * 12
+        let key = std.bytes.load_u32_be(bytes, at)
+        let start = std.bytes.load_u32_be(bytes, at + 4).to_u64()
+        let end = start + std.bytes.load_u32_be(bytes, at + 8).to_u64()
+        if start < first || start % 4 != 0 || end > bytes.len() || end < start + 8 {
+            fail .MalformedInput { detail: "invalid ICC tag bounds" }
+        }
+        for tag in tags {
+            if key == tag.key || (start < tag.end && tag.start < end && (start != tag.start || end != tag.end)) {
+                fail .MalformedInput { detail: "duplicate or overlapping ICC tags" }
+            }
+        }
+        tags.push(IccTag { key, start, end })
+    }
+    move tags
+}
+
+priv fn icc_route(key: u32) -> u64 {
+    if key >= 0x41324230 && key <= 0x41324232 { return (key - 0x41324230).to_u64() }
+    if key >= 0x42324130 && key <= 0x42324132 { return (key - 0x42324130).to_u64() + 3 }
+    6
+}
+
+/// Read and validate all supported transform tags, including unused intents.
+/// The decoded sample budget covers curves, shared data and all CLUTs together.
+pub fn parse_icc_profile(bytes: [u8]) -> IccProfile fails { heme.core.HemeError } {
+    if bytes.len() < 132 || std.bytes.load_u32_be(bytes, 36) != 0x61637370 {
+        fail .MalformedInput { detail: "missing ICC header or acsp signature" }
+    }
+    let limit = std.bytes.load_u32_be(bytes, 0).to_u64()
+    if limit < 132 || limit > bytes.len() { fail .MalformedInput { detail: "invalid ICC profile size" } }
+    let version = bytes[8]
+    if version != 2 && version != 4 { fail .UnsupportedFormat { detail: "expected ICC v2 or v4" } }
+    let color_space = icc_space(std.bytes.load_u32_be(bytes, 16))?
+    let pcs = icc_space(std.bytes.load_u32_be(bytes, 20))?
+    if !(pcs is .Xyz | .Lab) { fail .UnsupportedFormat { detail: "expected ICC XYZ or Lab PCS" } }
+    let intent: RenderingIntent = match std.bytes.load_u32_be(bytes, 64) {
+        0 => .Perceptual,
+        1 => .RelativeColorimetric,
+        2 => .Saturation,
+        3 => .AbsoluteColorimetric,
+        _ => fail .MalformedInput { detail: "invalid ICC rendering intent" },
+    }
+    let tags = icc_directory(bytes[0..limit])?
+    let profile = IccProfile {
+        version, color_space, pcs, intent, illuminant: icc_xyz(bytes, 68),
+        kind: parse_icc_profile_kind(bytes), display: std.bytes.load_u32_be(bytes, 12) == 0x6d6e7472,
+    }
+    let xyz_keys = [0x7258595au32, 0x6758595au32, 0x6258595au32]
+    let trc_keys = [0x72545243u32, 0x67545243u32, 0x62545243u32, 0x6b545243u32]
+    let colorants = 0u64
+    let budget = 16777216u64
+    let offsets = [0u64; 6]
+    for tag in tags {
+        let d = bytes[tag.start..tag.end]
+        let key = tag.key
+        let ty = std.bytes.load_u32_be(d, 0)
+        let route = icc_route(key)
+        if route < 6 {
+            let reverse = route >= 3
+            for i in 0..6u64 {
+                if offsets[i] == tag.start && (i >= 3) == reverse {
+                    profile.routes[route] = profile.routes[i]
+                }
+            }
+            if profile.routes[route] == 0 {
+                let lut = parse_icc_lut(d, color_space, pcs, reverse, mut budget)?
+                profile.luts.push(move lut)
+                profile.routes[route] = profile.luts.len()
+            }
+            offsets[route] = tag.start
+        } else if key == 0x63686164 {
+            if ty != 0x73663332 || d.len() < 44 { fail .MalformedInput { detail: "invalid ICC chad" } }
+            profile.chad = icc_matrix(d, 8)
+        } else if key == 0x77747074 || key == xyz_keys[0] || key == xyz_keys[1] || key == xyz_keys[2] {
+            if ty != 0x58595a20 || d.len() < 20 { fail .MalformedInput { detail: "invalid ICC XYZ tag" } }
+            let xyz = icc_xyz(d, 8)
+            if key == 0x77747074 {
+                profile.white_point = xyz
+            } else {
+                for c in 0..3u64 {
+                    if key == xyz_keys[c] {
+                        for row in 0..3u64 { profile.matrix[3 * row + c] = xyz[row] }
+                        colorants += 1
+                    }
+                }
+            }
+        }
+    }
+    if color_space is .Rgb | .Gray {
+        let count = icc_channels(color_space)
+        for c in 0..count {
+            let key = if count == 1 { trc_keys[3] } else { trc_keys[c] }
+            for tag in tags {
+                if key == tag.key {
+                    let (curve, _) = parse_icc_curve(bytes[tag.start..tag.end], mut budget)?
+                    profile.trc.push(move curve)
+                }
+            }
+        }
+        if profile.trc.len() != count || (count == 3 && colorants != 3) { profile.trc.clear() }
+    }
+    if profile.trc.len() == 0 && profile.luts.len() == 0 {
+        fail .MalformedInput { detail: "no complete ICC transformation" }
+    }
+    move profile
+}
+
+/// Built-in sRGB primaries adapted to the ICC D50 PCS.
+pub fn IccProfile.srgb() -> IccProfile {
+    let profile = IccProfile {
+        version: 4, color_space: .Rgb, pcs: .Xyz, intent: .RelativeColorimetric, illuminant: PCS_WHITE,
+        kind: .Srgb, display: true,
+        matrix: [
+            0.43604125f32, 0.38511291f32, 0.14304584f32,
+            0.22248454f32, 0.71690508f32, 0.06061038f32,
+            0.01392019f32, 0.09706724f32, 0.71391257f32,
+        ],
+    }
+    for _ in 0..3u64 {
+        profile.trc.push(IccCurve {
+            form: 3, args: [2.4f32, 1.0f32 / 1.055f32, 0.055f32 / 1.055f32, 1.0f32 / 12.92f32, 0.04045f32, 0.0f32, 0.0f32],
+        })
+    }
+    move profile
+}
+
+pub fn IccProfile.linear_srgb() -> IccProfile {
+    let profile = IccProfile.srgb()
+    profile.linear = true
+    profile.trc.clear()
+    for _ in 0..3u64 { profile.trc.push(IccCurve {}) }
+    move profile
+}

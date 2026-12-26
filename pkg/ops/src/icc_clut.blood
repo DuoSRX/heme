@@ -1,0 +1,813 @@
+namespace heme.ops
+
+// Curves use ICC parameter order g, a, b, c, d, e, f. Sampled curves
+// retain their native grid. Identity and gamma are special cases of form 0.
+priv struct IccCurve {
+    pub form: u16 = 0,
+    pub args: [f32; 7] = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32],
+    pub table: Vec<f32> = [],
+}
+
+priv fn icc_samples(
+    d: [u8], at: u64, count: u64, width: u64, mut budget: u64,
+) -> Vec<f32> fails { heme.core.HemeError } {
+    if at + count * width > d.len() { fail .MalformedInput { detail: "truncated ICC samples" } }
+    if count > budget { fail .LimitExceeded { detail: "ICC sample budget exceeded" } }
+    budget -= count
+    let values = Vec.with_capacity<f32>(count)
+    if width == 1 {
+        for i in 0..count { values.push(d[at + i].to_f32() / 255.0f32) }
+    } else {
+        for i in 0..count { values.push(std.bytes.load_u16_be(d, at + 2 * i).to_f32() / 65535.0f32) }
+    }
+    move values
+}
+
+priv fn parse_icc_curve(d: [u8], mut budget: u64) -> (IccCurve, u64) fails { heme.core.HemeError } {
+    if d.len() < 12 { fail .MalformedInput { detail: "short ICC curve header" } }
+    let ty = std.bytes.load_u32_be(d, 0)
+    let curve = IccCurve {}
+    if ty == 0x63757276 {
+        let count = std.bytes.load_u32_be(d, 8).to_u64()
+        if count == 1 {
+            if d.len() < 14 { fail .MalformedInput { detail: "truncated ICC gamma" } }
+            curve.args[0] = std.bytes.load_u16_be(d, 12).to_f32() / 256.0f32
+            if curve.args[0] == 0.0f32 { fail .MalformedInput { detail: "zero ICC gamma" } }
+        } else if count > 1 {
+            curve.table = icc_samples(d, 12, count, 2, mut budget)?
+        }
+        return (move curve, 12 + 2 * count)
+    }
+    if ty != 0x70617261 { fail .UnsupportedFormat { detail: "unknown ICC curve type" } }
+    curve.form = std.bytes.load_u16_be(d, 8)
+    let sizes = [1u64, 3u64, 4u64, 5u64, 7u64]
+    if curve.form > 4 { fail .MalformedInput { detail: "invalid ICC parametric curve function" } }
+    let n = sizes[curve.form.to_u64()]
+    if d.len() < 12 + 4 * n { fail .MalformedInput { detail: "short parametric ICC curve" } }
+    for i in 0..n { curve.args[i] = icc_fixed(d, 12 + 4 * i) }
+    if curve.args[0] <= 0.0f32 || (curve.form > 0 && curve.args[1] == 0.0f32) {
+        fail .MalformedInput { detail: "degenerate ICC parametric curve" }
+    }
+    (move curve, 12 + 4 * n)
+}
+
+priv fn unit(x: f32) -> f32 { std.f32.clamp(x, 0.0f32, 1.0f32) }
+
+priv fn icc_curve(curve: IccCurve, x: f32) -> f32 {
+    if curve.table.len() > 0 { return lookup(curve.table.view_of(), x) }
+    let p = curve.args
+    if curve.form == 0 {
+        if p[0] == 1.0f32 { return x }
+        return std.f32.pow(std.f32.max(x, 0.0f32), p[0])
+    }
+    if curve.form < 3 {
+        if x < -p[2] / p[1] { return p[3] }
+        return std.f32.pow(std.f32.max(p[1] * x + p[2], 0.0f32), p[0]) + p[3]
+    }
+    if x < p[4] { return p[3] * x + p[6] }
+    std.f32.pow(std.f32.max(p[1] * x + p[2], 0.0f32), p[0]) + p[5]
+}
+
+priv fn inverse_curve(curve: IccCurve, y: f32) -> f32 {
+    let t = curve.table.view_of()
+    if t.len() > 0 {
+        let lo = 0u64
+        let hi = t.len() - 1
+        if y <= t[lo] { return 0.0f32 }
+        if y >= t[hi] { return 1.0f32 }
+        while lo + 1 < hi {
+            let mid = (lo + hi) / 2
+            if t[mid] < y { lo = mid } else { hi = mid }
+        }
+        if t[hi] <= t[lo] { return lo.to_f32() / (t.len() - 1).to_f32() }
+        return (lo.to_f32() + (y - t[lo]) / (t[hi] - t[lo])) / (t.len() - 1).to_f32()
+    }
+    let p = curve.args
+    if curve.form == 0 {
+        if p[0] == 1.0f32 { return y }
+        return std.f32.pow(std.f32.max(y, 0.0f32), 1.0f32 / p[0])
+    }
+    if curve.form >= 3 && y < p[3] * p[4] + p[6] {
+        return if p[3] == 0.0f32 { 0.0f32 } else { (y - p[6]) / p[3] }
+    }
+    let offset = if curve.form < 3 { p[3] } else { p[5] }
+    (std.f32.pow(std.f32.max(y - offset, 0.0f32), 1.0f32 / p[0]) - p[2]) / p[1]
+}
+
+priv struct IccLut {
+    pub input: Vec<IccCurve> = [],
+    pub middle: Vec<IccCurve> = [],
+    pub output: Vec<IccCurve> = [],
+    pub matrix: [f32; 9] = ICC_IDENTITY,
+    pub offset: [f32; 3] = [0.0f32; 3],
+    pub has_matrix: bool = false,
+    pub reverse: bool,
+    pub legacy: bool,
+    pub inputs: u64,
+    pub outputs: u64,
+    pub grid: [u64; 4] = [0u64; 4],
+    pub stride: [u64; 4] = [0u64; 4],
+    pub samples: Vec<f32> = [],
+    pub pcs_scale: f32,
+}
+
+// ICC stores the first input dimension outermost and all output channels
+// together. At most 255^4 * 4 samples, so all size products fit in u64.
+priv fn read_icc_grid(
+    mut lut: IccLut, d: [u8], at: u64, width: u64, mut budget: u64,
+) fails { heme.core.HemeError } {
+    let count = lut.outputs
+    for i in 0..lut.inputs {
+        let c = lut.inputs - 1 - i
+        if lut.grid[c] < 2 { fail .MalformedInput { detail: "ICC grid dimension below two" } }
+        lut.stride[c] = count
+        count *= lut.grid[c]
+    }
+    lut.samples = icc_samples(d, at, count, width, mut budget)?
+}
+
+priv fn read_legacy_curves(
+    d: [u8], at: u64, channels: u64, n: u64, width: u64, mut budget: u64,
+) -> Vec<IccCurve> fails { heme.core.HemeError } {
+    if n < 2 || n > 4096 { fail .MalformedInput { detail: "invalid ICC lut16 curve length" } }
+    let curves = Vec.with_capacity<IccCurve>(channels)
+    let identity = true
+    for c in 0..channels {
+        let table = icc_samples(d, at + c * n * width, n, width, mut budget)?
+        if identity {
+            for i in 0..n {
+                if table[i] != i.to_f32() / (n - 1).to_f32() {
+                    identity = false
+                    break
+                }
+            }
+        }
+        curves.push(IccCurve { table: move table })
+    }
+    if identity { curves.clear() }
+    move curves
+}
+
+priv fn read_embedded_curves(
+    d: [u8], channels: u64, mut budget: u64,
+) -> Vec<IccCurve> fails { heme.core.HemeError } {
+    let curves = Vec.with_capacity<IccCurve>(channels)
+    let at = 0u64
+    for _ in 0..channels {
+        if at >= d.len() { fail .MalformedInput { detail: "missing ICC embedded curve" } }
+        let (curve, size) = parse_icc_curve(d[at..], mut budget)?
+        curves.push(move curve)
+        at += (size + 3) / 4 * 4
+    }
+    move curves
+}
+
+priv fn read_multistage(mut lut: IccLut, d: [u8], mut budget: u64) fails { heme.core.HemeError } {
+    // Offsets are relative to the tag. Sections can appear in any order.
+    let pos = [0u64; 5]
+    for i in 0..5u64 {
+        pos[i] = std.bytes.load_u32_be(d, 12 + 4 * i).to_u64()
+        if pos[i] != 0 && (pos[i] < 32 || pos[i] >= d.len() || pos[i] % 4 != 0) {
+            fail .MalformedInput { detail: "ICC multistage offset outside tag" }
+        }
+    }
+    if pos[0] == 0 || (pos[1] == 0) != (pos[2] == 0) || (pos[3] == 0) != (pos[4] == 0)
+        || (pos[3] == 0 && lut.inputs != lut.outputs) {
+        fail .MalformedInput { detail: "incomplete ICC multistage pipeline" }
+    }
+    for i in 0..5u64 {
+        let start = pos[i]
+        if start == 0 { continue }
+        let end = d.len()
+        for other in pos {
+            if other > start && other < end { end = other }
+        }
+        let b = d[start..end]
+        if i == 1 {
+            if b.len() < 48 { fail .MalformedInput { detail: "truncated ICC affine matrix" } }
+            lut.matrix = icc_matrix(b, 0)
+            lut.offset = icc_xyz(b, 36)
+            lut.has_matrix = true
+        } else if i == 3 {
+            if b.len() < 20 || (b[16] != 1 && b[16] != 2) {
+                fail .MalformedInput { detail: "invalid ICC grid header" }
+            }
+            for c in 0..lut.inputs { lut.grid[c] = b[c].to_u64() }
+            read_icc_grid(mut lut, b, 20, b[16].to_u64(), mut budget)?
+        } else if i == 2 {
+            lut.middle = read_embedded_curves(b, 3, mut budget)?
+        } else if (i == 0) == lut.reverse {
+            lut.input = read_embedded_curves(b, lut.inputs, mut budget)?
+        } else {
+            lut.output = read_embedded_curves(b, lut.outputs, mut budget)?
+        }
+    }
+}
+
+priv fn parse_icc_lut(
+    d: [u8], device: IccColorSpace, pcs: IccColorSpace, reverse: bool, mut budget: u64,
+) -> IccLut fails { heme.core.HemeError } {
+    let ty = std.bytes.load_u32_be(d, 0)
+    let inputs = if reverse { 3u64 } else { icc_channels(device) }
+    let outputs = if reverse { icc_channels(device) } else { 3u64 }
+    if d.len() < 32 || d[8].to_u64() != inputs || d[9].to_u64() != outputs {
+        fail .MalformedInput { detail: "short ICC LUT or mismatched channel counts" }
+    }
+    let legacy = ty == 0x6d667431 || ty == 0x6d667432
+    // PCSXYZ is u1.15. Only lut16 uses legacy Lab (white = 0xff00),
+    // independent of profile version. lut8 and mAB/mBA use full-scale Lab.
+    let pcs_scale = if pcs is .Xyz { 65535.0f32 / 32768.0f32 }
+        else if ty == 0x6d667432 { 65535.0f32 / 65280.0f32 } else { 1.0f32 }
+    let lut = IccLut { inputs, outputs, reverse, legacy, pcs_scale }
+    if legacy {
+        let eight = ty == 0x6d667431
+        let width = if eight { 1u64 } else { 2u64 }
+        let start = if eight { 48u64 } else { 52u64 }
+        if d.len() < start { fail .MalformedInput { detail: "truncated ICC LUT header" } }
+        let ni = if eight { 256u64 } else { std.bytes.load_u16_be(d, 48).to_u64() }
+        let no = if eight { 256u64 } else { std.bytes.load_u16_be(d, 50).to_u64() }
+        lut.matrix = icc_matrix(d, 12)
+        lut.has_matrix = (if reverse { pcs } else { device }) is .Xyz
+        lut.input = read_legacy_curves(d, start, inputs, ni, width, mut budget)?
+        let at = start + inputs * ni * width
+        for c in 0..inputs { lut.grid[c] = d[10].to_u64() }
+        read_icc_grid(mut lut, d, at, width, mut budget)?
+        lut.output = read_legacy_curves(d, at + width * lut.samples.len(), outputs, no, width, mut budget)?
+    } else {
+        if (reverse && ty != 0x6d424120) || (!reverse && ty != 0x6d414220) {
+            fail .UnsupportedFormat { detail: "unsupported ICC LUT or wrong direction" }
+        }
+        read_multistage(mut lut, d, mut budget)?
+    }
+    move lut
+}
+
+// Sort fractional coordinates in descending order, carrying their strides.
+// Walking the corresponding simplex visits 4 vertices for RGB or 5 for
+// CMYK. The same formula reduces to linear interpolation for Gray.
+@overflow(wrap)
+priv fn icc_interpolate(lut: IccLut, p: [f32; 4]) -> [f32; 4] {
+    let at = 0u64
+    let fraction = [0.0f32; 4]
+    let stride = [0u64; 4]
+    // Legacy CMYK LUTs conventionally interpolate between two tetrahedra
+    // on adjacent C planes. This also preserves cross-terms between C and
+    // the other inks. Multistage CLUTs use a single four-dimensional simplex.
+    let planes = lut.legacy && lut.inputs == 4
+    let start = if planes { 1u64 } else { 0u64 }
+    let blend = 0.0f32
+    if planes {
+        let last = lut.grid[0] - 1
+        let x = unit(p[0]) * last.to_f32()
+        let i = std.num.min(last - 1, x.to_u64())
+        at = i * lut.stride[0]
+        blend = x - i.to_f32()
+    }
+    for c in start..lut.inputs {
+        let last = lut.grid[c] - 1
+        let x = unit(p[c]) * last.to_f32()
+        let i = std.num.min(last - 1, x.to_u64())
+        at += i * lut.stride[c]
+        let f = x - i.to_f32()
+        let j = c - start
+        while j > 0 && f > fraction[j - 1] {
+            fraction[j] = fraction[j - 1]
+            stride[j] = stride[j - 1]
+            j -= 1
+        }
+        fraction[j] = f
+        stride[j] = lut.stride[c]
+    }
+    if planes {
+        let data = lut.samples.view_of()
+        let q = icc_tetra3(data, at, fraction, stride)
+        let upper = icc_tetra3(data, at + lut.stride[0], fraction, stride)
+        for c in 0..3u64 { q[c] = std.f32.lerp(q[c], upper[c], blend) }
+        return q
+    }
+    if lut.inputs == 3 && lut.outputs == 3 { return icc_tetra3(lut.samples.view_of(), at, fraction, stride) }
+    icc_simplex(lut, at, fraction, stride, lut.inputs)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn icc_tetra3(data: [f32], base: u64, f: [f32; 4], stride: [u64; 4]) -> [f32; 4] {
+    let b = base + stride[0]
+    let c = b + stride[1]
+    let d = c + stride[2]
+    let q = [0.0f32; 4]
+    for i in 0..3u64 {
+        let v0 = data[base + i]
+        let v1 = data[b + i]
+        let v2 = data[c + i]
+        let v3 = data[d + i]
+        q[i] = v0 + (v1 - v0) * f[0] + (v2 - v1) * f[1] + (v3 - v2) * f[2]
+    }
+    q
+}
+
+@inline
+@overflow(wrap)
+priv fn icc_simplex(lut: IccLut, base: u64, fraction: [f32; 4], stride: [u64; 4], dims: u64) -> [f32; 4] {
+    let at = base
+    let q = [0.0f32; 4]
+    let data = lut.samples.view_of()
+    for c in 0..lut.outputs { q[c] = data[at + c] }
+    for i in 0..dims {
+        let next = at + stride[i]
+        for c in 0..lut.outputs { q[c] += fraction[i] * (data[next + c] - data[at + c]) }
+        at = next
+    }
+    q
+}
+
+priv fn curve_stage(curves: Vec<IccCurve>, p: [f32; 4]) -> [f32; 4] {
+    let q = p
+    for c in 0..curves.len() { q[c] = icc_curve(curves[c], p[c]) }
+    q
+}
+
+priv fn matrix_stage(lut: IccLut, p: [f32; 4]) -> [f32; 4] {
+    let q = matrix_rgb(lut.matrix, p)
+    for c in 0..3u64 { q[c] += lut.offset[c] }
+    q
+}
+
+priv fn run_icc_lut(lut: IccLut, p: [f32; 4]) -> [f32; 4] {
+    let q = p
+    if lut.legacy && lut.has_matrix { q = matrix_stage(lut, q) }
+    q = curve_stage(lut.input, q)
+    if !lut.legacy && lut.reverse && lut.has_matrix {
+        q = curve_stage(lut.middle, matrix_stage(lut, q))
+    }
+    if lut.samples.len() != 0 { q = icc_interpolate(lut, q) }
+    if !lut.legacy && !lut.reverse && lut.has_matrix {
+        q = matrix_stage(lut, curve_stage(lut.middle, q))
+    }
+    curve_stage(lut.output, q)
+}
+
+priv fn icc_inverse(m: [f32; 9]) -> [f32; 9] fails { heme.core.HemeError } {
+    let adj = [
+        m[4] * m[8] - m[5] * m[7], m[2] * m[7] - m[1] * m[8], m[1] * m[5] - m[2] * m[4],
+        m[5] * m[6] - m[3] * m[8], m[0] * m[8] - m[2] * m[6], m[2] * m[3] - m[0] * m[5],
+        m[3] * m[7] - m[4] * m[6], m[1] * m[6] - m[0] * m[7], m[0] * m[4] - m[1] * m[3],
+    ]
+    let det = m[0] * adj[0] + m[1] * adj[3] + m[2] * adj[6]
+    if std.f32.abs(det) < 1.0e-12f32 { fail .MalformedInput { detail: "singular ICC matrix" } }
+    for i in 0..9u64 { adj[i] /= det }
+    adj
+}
+
+priv struct IccSide {
+    pub device: IccColorSpace,
+    pub pcs: IccColorSpace,
+    pub matrix: [f32; 9] = ICC_IDENTITY,
+    pub curves: Vec<IccCurve> = [],
+    pub lut: Option<IccLut> = .None,
+}
+
+priv fn icc_side(
+    profile: IccProfile, intent: RenderingIntent, reverse: bool,
+) -> IccSide fails { heme.core.HemeError } {
+    let start = if reverse { 3u64 } else { 0u64 }
+    let index = match intent { .Perceptual => 0u64, .Saturation => 2u64, _ => 1u64 }
+    let route = profile.routes[start + index]
+    if route == 0 { route = profile.routes[start] }
+    let side = IccSide { device: profile.color_space, pcs: profile.pcs }
+    if route > 0 {
+        side.lut = .Some(profile.luts[route - 1].clone())
+    } else {
+        if profile.trc.len() != icc_channels(profile.color_space) { fail .UnsupportedFormat { detail: "missing ICC transform direction or intent" } }
+        side.matrix = if reverse { icc_inverse(profile.matrix)? } else { profile.matrix }
+        if reverse {
+            for curve in profile.trc {
+                for i in 1u64..curve.table.len() {
+                    if curve.table[i] < curve.table[i - 1] {
+                        fail .MalformedInput { detail: "nonmonotone ICC destination TRC" }
+                    }
+                }
+            }
+        }
+        side.curves = profile.trc.clone()
+    }
+    move side
+}
+
+priv fn device_to_xyz(side: IccSide, p: [f32; 4]) -> [f32; 3] {
+    if side.lut is .Some(lut) {
+        let q = run_icc_lut(lut, p)
+        let s = lut.pcs_scale
+        if side.pcs is .Lab {
+            return lab_xyz([q[0] * s * 100.0f32, q[1] * s * 255.0f32 - 128.0f32, q[2] * s * 255.0f32 - 128.0f32], PCS_WHITE)
+        }
+        return [q[0] * s, q[1] * s, q[2] * s]
+    }
+    let q = curve_stage(side.curves, p)
+    if side.device is .Gray {
+        let y = if side.pcs is .Lab { lab_inverse((q[0] * 100.0f32 + 16.0f32) / 116.0f32) } else { q[0] }
+        return [y * PCS_WHITE[0], y, y * PCS_WHITE[2]]
+    }
+    color_product(side.matrix, [q[0], q[1], q[2]])
+}
+
+priv fn xyz_to_device(side: IccSide, xyz: [f32; 3]) -> [f32; 4] {
+    if side.lut is .Some(lut) {
+        let s = 1.0f32 / lut.pcs_scale
+        let q = [xyz[0] * s, xyz[1] * s, xyz[2] * s, 0.0f32]
+        if side.pcs is .Lab {
+            let l = xyz_lab(xyz, PCS_WHITE)
+            q = [l[0] * s / 100.0f32, (l[1] + 128.0f32) * s / 255.0f32, (l[2] + 128.0f32) * s / 255.0f32, 0.0f32]
+        }
+        for c in 0..3u64 { q[c] = unit(q[c]) }
+        return run_icc_lut(lut, q)
+    }
+    if side.device is .Gray {
+        let v = if side.pcs is .Lab { (116.0f32 * lab_f(xyz[1]) - 16.0f32) / 100.0f32 } else { xyz[1] }
+        let g = inverse_curve(side.curves[0], v)
+        return [g, g, g, 1.0f32]
+    }
+    let q = matrix_rgb(side.matrix, [xyz[0], xyz[1], xyz[2], 1.0f32])
+    for c in 0..3u64 { q[c] = inverse_curve(side.curves[c], q[c]) }
+    q
+}
+
+// ICC black point compensation (ISO 18619). For an output-capable CMYK
+// device, use the perceptual separation of PCS black instead of assuming
+// that four solid inks make a printable neutral.
+priv fn local_black(profile: IccProfile, forward: IccSide) -> [f32; 3] fails { heme.core.HemeError } {
+    if forward.device is .Lab | .Xyz { return [0.0f32; 3] }
+    let black = [0.0f32; 4]
+    if forward.device is .Cmyk && profile.routes[3] != 0 {
+        black = xyz_to_device(icc_side(profile, .Perceptual, true)?, [0.0f32; 3])
+    } else {
+        let y = device_to_xyz(forward, black)[1]
+        let vertices = [[1.0f32; 4], [0.0f32, 0.0f32, 0.0f32, 1.0f32], [1.0f32, 1.0f32, 1.0f32, 0.0f32]]
+        for v in vertices {
+            let other = device_to_xyz(forward, v)[1]
+            if other < y {
+                black = v
+                y = other
+            }
+            if !(forward.device is .Cmyk) { break }
+        }
+    }
+    let lab = xyz_lab(device_to_xyz(forward, black), PCS_WHITE)
+    lab[0] = std.f32.clamp(lab[0], 0.0f32, 50.0f32)
+    if forward.device is .Cmyk { return [lab[0], 0.0f32, 0.0f32] }
+    lab
+}
+
+// Solve the normal equations for y = a*x^2 + b*x + c in double precision.
+// The root with positive gradient is the extrapolated shadow intercept.
+priv fn shadow_intercept(ramp: [f32; 256], relative: bool) -> f32 {
+    let min_l = ramp[0]
+    let span = ramp[255] - min_l
+    let low = if relative { 0.1f32 } else { 0.03f32 }
+    let high = if relative { 0.5f32 } else { 0.25f32 }
+    let sums = [0.0f64; 5]
+    let rhs = [0.0f64; 3]
+    for i in 0..256u64 {
+        let y = (ramp[i] - min_l) / span
+        if y < low || y >= high { continue }
+        let x = i.to_f64() * (100.0f64 / 255.0f64)
+        let power = 1.0f64
+        for j in 0..5u64 {
+            sums[j] += power
+            if j < 3 { rhs[j] += power * y.to_f64() }
+            power *= x
+        }
+    }
+    if sums[0] < 3.0f64 { return 0.0f32 }
+    let xx = sums[2] - sums[1] * sums[1] / sums[0]
+    let xq = sums[3] - sums[1] * sums[2] / sums[0]
+    let qq = sums[4] - sums[2] * sums[2] / sums[0]
+    let xy = rhs[1] - sums[1] * rhs[0] / sums[0]
+    let qy = rhs[2] - sums[2] * rhs[0] / sums[0]
+    let det = xx * qq - xq * xq
+    if det <= 0.0f64 { return 0.0f32 }
+    let a = (xx * qy - xq * xy) / det
+    let b = (xy - a * xq) / xx
+    let c = (rhs[0] - a * sums[2] - b * sums[1]) / sums[0]
+    let disc = b * b - 4.0f64 * a * c
+    let z = if std.f64.abs(a) < 1.0e-10f64 {
+        if b == 0.0f64 { 0.0f64 } else { -c / b }
+    } else if disc <= 0.0f64 { 0.0f64 } else { (std.f64.sqrt(disc) - b) / (2.0f64 * a) }
+    std.f32.clamp(z.to_f32(), 0.0f32, 50.0f32)
+}
+
+priv fn destination_black(
+    profile: IccProfile, reverse: IccSide, intent: RenderingIntent,
+) -> f32 fails { heme.core.HemeError } {
+    let forward = icc_side(profile, .RelativeColorimetric, false)?
+    if reverse.lut is .None { return local_black(profile, forward)?[0] }
+    let relative = intent is .RelativeColorimetric
+    let initial = if relative { local_black(profile, forward)? } else { [0.0f32; 3] }
+    let a = std.f32.clamp(initial[1], -50.0f32, 50.0f32)
+    let b = std.f32.clamp(initial[2], -50.0f32, 50.0f32)
+    let ramp = [0.0f32; 256]
+    for i in 0..256u64 {
+        let t = i.to_f32() / 255.0f32
+        let xyz = lab_xyz([100.0f32 * t, a * (1.0f32 - t), b * (1.0f32 - t)], PCS_WHITE)
+        let result = device_to_xyz(forward, xyz_to_device(reverse, xyz))
+        ramp[i] = 116.0f32 * lab_f(result[1]) - 16.0f32
+    }
+    for i in 0..255u64 { ramp[254 - i] = std.f32.min(ramp[254 - i], ramp[255 - i]) }
+    if ramp[0] >= ramp[255] { return 0.0f32 }
+    if relative {
+        let cutoff = ramp[0] + 0.2f32 * (ramp[255] - ramp[0])
+        let straight = true
+        for i in 0..256u64 {
+            let l = 100.0f32 * i.to_f32() / 255.0f32
+            if l > cutoff && std.f32.abs(l - ramp[i]) >= 4.0f32 { straight = false }
+        }
+        if straight { return initial[0] }
+    }
+    shadow_intercept(ramp, relative)
+}
+
+priv fn media_white(profile: IccProfile) -> [f32; 3] {
+    // v2 monitor wtpt describes the actual display illuminant. Its
+    // media-relative white in the adapted PCS is D50 (as in v4).
+    if profile.version == 2 && profile.display { PCS_WHITE } else { profile.white_point }
+}
+
+/// Prepared, immutable transform. Only the selected tables are retained.
+/// Separate byte caches keep all float and 16-bit paths at full precision.
+pub struct IccTransform {
+    priv src: IccSide,
+    priv dst: IccSide,
+    priv space: heme.core.ColorSpace,
+    priv kind: heme.core.IccProfileKind,
+    priv scale: [f32; 3] = [1.0f32; 3],
+    priv bias: [f32; 3] = [0.0f32; 3],
+    priv decode: Vec<f32> = [],
+    priv encode: Vec<u8> = [],
+    priv fused: [f32; 9] = ICC_IDENTITY,
+    priv offset: [f32; 3] = [0.0f32; 3],
+}
+
+priv fn icc_storage(profile: IccProfile) -> heme.core.ColorSpace {
+    if profile.color_space is .Cmyk { return .Cmyk }
+    if profile.color_space is .Gray { return .GraySrgb }
+    if profile.linear { return .LinearSrgb }
+    match profile.kind {
+        .AdobeRgb => .AdobeRgb,
+        .DisplayP3 => .DisplayP3,
+        _ => .Srgb,
+    }
+}
+
+priv fn icc_byte_cache(mut x: IccTransform) {
+    if x.dst.lut is .Some(_) || !(x.dst.device is .Rgb) { return }
+    // Invert the TRC at the 255 half-code boundaries, then fill runs of
+    // the same output byte instead of running pow/binary search per pixel.
+    x.encode = Vec.with_capacity<u8>(3 * 65536)
+    for c in 0..3u64 {
+        let at = 0u64
+        for i in 0..255u64 {
+            let threshold = icc_curve(x.dst.curves[c], (i.to_f32() + 0.5f32) / 255.0f32)
+            let end = std.f32.ceil(unit(threshold) * 65535.0f32).to_u64()
+            while at < end {
+                x.encode.push(i.to_u8())
+                at += 1
+            }
+        }
+        while at < 65536 {
+            x.encode.push(255u8)
+            at += 1
+        }
+    }
+    if x.src.lut is .Some(_) || !(x.src.device is .Rgb) { return }
+    x.decode = Vec.with_capacity<f32>(3 * 256)
+    for c in 0..3u64 {
+        for i in 0..256u64 { x.decode.push(icc_curve(x.src.curves[c], i.to_f32() / 255.0f32)) }
+        let column = [0.0f32; 3]
+        for r in 0..3u64 { column[r] = x.src.matrix[3 * r + c] * x.scale[r] }
+        let mapped = color_product(x.dst.matrix, column)
+        for r in 0..3u64 { x.fused[3 * r + c] = mapped[r] }
+    }
+    x.offset = color_product(x.dst.matrix, x.bias)
+}
+
+pub fn build_icc_transform(
+    src: IccProfile, dst: IccProfile, options: IccTransformOptions,
+) -> IccTransform fails { heme.core.HemeError } {
+    let x = IccTransform {
+        src: icc_side(src, options.intent, false)?, dst: icc_side(dst, options.intent, true)?,
+        space: icc_storage(dst), kind: if dst.linear { .None } else { dst.kind },
+    }
+    if options.intent is .AbsoluteColorimetric {
+        let sw = media_white(src)
+        let dw = media_white(dst)
+        for c in 0..3u64 {
+            if sw[c] <= 0.0f32 || dw[c] <= 0.0f32 { fail .MalformedInput { detail: "invalid ICC media white" } }
+            x.scale[c] = sw[c] / dw[c]
+        }
+    } else if options.bpc {
+        let s = local_black(src, x.src)?[0]
+        let d = destination_black(dst, x.dst, options.intent)?
+        let scale = (1.0f32 - lab_inverse((d + 16.0f32) / 116.0f32)) / (1.0f32 - lab_inverse((s + 16.0f32) / 116.0f32))
+        for c in 0..3u64 {
+            x.scale[c] = scale
+            x.bias[c] = (1.0f32 - scale) * PCS_WHITE[c]
+        }
+    }
+    icc_byte_cache(mut x)
+    move x
+}
+
+priv fn mapped_xyz(x: IccTransform, p: [f32; 4]) -> [f32; 3] {
+    let xyz = device_to_xyz(x.src, p)
+    for c in 0..3u64 { xyz[c] = xyz[c] * x.scale[c] + x.bias[c] }
+    xyz
+}
+
+/// Transform a straight pixel. Lane four is K for CMYK and alpha otherwise.
+/// For Lab/XYZ identity profiles use normalized ICC device codes.
+pub fn IccTransform.pixel(x: IccTransform, p: [f32; 4]) -> [f32; 4] {
+    let q = xyz_to_device(x.dst, mapped_xyz(x, p))
+    if !(x.dst.device is .Cmyk) { q[3] = if x.src.device is .Cmyk { 1.0f32 } else { p[3] } }
+    q
+}
+
+priv fn icc_output_meta(
+    meta: heme.core.ImageMeta, x: IccTransform,
+) -> heme.core.ImageMeta fails { heme.core.HemeError } {
+    meta.validate()?
+    let alpha = meta.layout.has_alpha()
+    let channels = if alpha { meta.channels() - 1 } else { meta.channels() }
+    if channels.to_u64() != icc_channels(x.src.device) {
+        fail .ChannelMismatch { expected: icc_channels(x.src.device).to_u8(), actual: channels }
+    }
+    if alpha && x.dst.device is .Cmyk {
+        fail .UnsupportedFormat { detail: "CMYK raster cannot carry alpha" }
+    }
+    let layout: heme.core.ChannelLayout = match x.dst.device {
+        .Gray => if alpha { .GrayAlpha } else { .Gray },
+        .Cmyk => .Cmyk,
+        _ => if alpha { .Rgba } else { .Rgb },
+    }
+    let out = meta.with_layout(layout).with_color_space(x.space)
+    out.icc = x.kind
+    out
+}
+
+@inline
+priv fn encode_icc_byte(table: [u8], start: u64, linear: f32) -> u8 {
+    table[start + (unit(linear) * 65535.0f32 + 0.5f32).to_u64()]
+}
+
+@overflow(wrap)
+priv fn icc_byte_run(
+    src: [u8], mut dst: [u8], meta: heme.core.ImageMeta, out: heme.core.ImageMeta, x: IccTransform,
+) {
+    let inc = meta.channels().to_u64()
+    let step = out.channels().to_u64()
+    let decode = x.decode.view_of()
+    let encode = x.encode.view_of()
+    for i in 0..dst.len() / step {
+        let at = i * inc
+        let to = i * step
+        let v = if decode.len() > 0 {
+            let p = [decode[src[at].to_u64()], decode[256 + src[at + 1].to_u64()], decode[512 + src[at + 2].to_u64()]]
+            let q = color_product(x.fused, p)
+            [q[0] + x.offset[0], q[1] + x.offset[1], q[2] + x.offset[2]]
+        } else {
+            color_product(x.dst.matrix, mapped_xyz(x, color_sample(src, at, meta)))
+        }
+        dst[to] = encode_icc_byte(encode, 0, v[0])
+        dst[to + 1] = encode_icc_byte(encode, 65536, v[1])
+        dst[to + 2] = encode_icc_byte(encode, 131072, v[2])
+        if step == 4 { dst[to + 3] = src[at + inc - 1] }
+    }
+}
+
+priv fn icc_run<T: heme.core.FilterSample>(
+    src: [T], mut dst: [T], meta: heme.core.ImageMeta, out: heme.core.ImageMeta, x: IccTransform,
+) {
+    let inc = meta.channels().to_u64()
+    let step = out.channels().to_u64()
+    for i in 0..dst.len() / step {
+        let p = color_sample(src, i * inc, meta)
+        let q = pack(x.pixel(p), out)
+        for c in 0..step { dst[i * step + c] = heme.core.FilterSample.quantized(q[c]) }
+    }
+}
+
+priv fn icc_rows<T: heme.core.FilterSample + std.Portable + std.Shareable>(
+    src: [T], mut dst: [T], stride: u64, meta: heme.core.ImageMeta, out: heme.core.ImageMeta, x: IccTransform,
+) needs { std.tasks.Tasks } {
+    let row = out.row_elems()
+    let rows = std.num.max(1u64, 16384u64 / meta.width.to_u64())
+    std.tasks.par_for_chunks_mut(mut dst, row * rows, { index, mut chunk =>
+        for i in 0..chunk.len() / row {
+            let start = (index * rows + i) * stride
+            icc_run(src[start..], mut chunk[i * row..(i + 1) * row], meta, out, x)
+        }
+    })
+}
+
+priv fn icc_byte_rows(
+    src: [u8], mut dst: [u8], stride: u64, meta: heme.core.ImageMeta, out: heme.core.ImageMeta, x: IccTransform,
+) needs { std.tasks.Tasks } {
+    if x.encode.len() == 0 || meta.alpha is .Premultiplied {
+        icc_rows(src, mut dst, stride, meta, out, x)
+        return
+    }
+    let row = out.row_elems()
+    let rows = std.num.max(1u64, 16384u64 / meta.width.to_u64())
+    std.tasks.par_for_chunks_mut(mut dst, row * rows, { index, mut chunk =>
+        for i in 0..chunk.len() / row {
+            let start = (index * rows + i) * stride
+            icc_byte_run(src[start..], mut chunk[i * row..(i + 1) * row], meta, out, x)
+        }
+    })
+}
+
+/// Preserve sample format, orientation and alpha convention. Custom RGB
+/// and PCS rasters carry .Custom ICC metadata and use the RGB layout as a
+/// three-channel container. Keep their profile to interpret the raw codes.
+pub fn apply_icc_transform(
+    image: heme.core.RasterImage, xform: IccTransform,
+) -> heme.core.RasterImage fails { heme.core.HemeError } {
+    let m = image.meta
+    let out = check_icc_raster(image, xform)?
+    let result = heme.core.RasterImage.zeros(out)?
+    let stride = image.tile.stride_elems
+    let row = out.row_elems()
+    for y in 0..m.height.to_u64() {
+        let start = y * stride
+        let lo = y * row
+        let hi = lo + row
+        match m.format {
+            .U8 => {
+                let src = image.tile.u8_data.view_of()[start..]
+                if xform.encode.len() == 0 || m.alpha is .Premultiplied {
+                    icc_run(src, mut result.tile.u8_data[lo..hi], m, out, xform)
+                } else {
+                    icc_byte_run(src, mut result.tile.u8_data[lo..hi], m, out, xform)
+                }
+            },
+            .U16 => icc_run(image.tile.u16_data.view_of()[start..], mut result.tile.u16_data[lo..hi], m, out, xform),
+            .F32 => icc_run(image.tile.f32_data.view_of()[start..], mut result.tile.f32_data[lo..hi], m, out, xform),
+        }
+    }
+    move result
+}
+
+priv fn check_icc_raster(
+    image: heme.core.RasterImage, xform: IccTransform,
+) -> heme.core.ImageMeta fails { heme.core.HemeError } {
+    let m = image.meta
+    let out = icc_output_meta(m, xform)?
+    validate_color_image(image)?
+    out
+}
+
+pub fn apply_icc_transform_parallel(
+    image: heme.core.RasterImage, xform: IccTransform,
+) -> heme.core.RasterImage needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let m = image.meta
+    let out = check_icc_raster(image, xform)?
+    let stride = image.tile.stride_elems
+    let result = heme.core.RasterImage.zeros(out)?
+    match m.format {
+        .U8 => icc_byte_rows(image.tile.u8_data.view_of(), mut result.tile.u8_data[..], stride, m, out, xform),
+        .U16 => icc_rows(image.tile.u16_data.view_of(), mut result.tile.u16_data[..], stride, m, out, xform),
+        .F32 => icc_rows(image.tile.f32_data.view_of(), mut result.tile.f32_data[..], stride, m, out, xform),
+    }
+    move result
+}
+
+/// Packed, non-inverted CMYK (0 = no ink). No copy of the input is made.
+pub fn apply_cmyk_icc_to_srgb(
+    cmyk: [u8], width: u32, height: u32, src_profile: IccProfile, options: IccTransformOptions,
+) -> heme.core.RasterImage fails { heme.core.HemeError } {
+    let meta = check_cmyk(cmyk, width, height, src_profile)?
+    let x = build_icc_transform(src_profile, IccProfile.srgb(), options)?
+    let out = icc_output_meta(meta, x)?
+    let result = heme.core.RasterImage.zeros(out)?
+    icc_byte_run(cmyk, mut result.tile.u8_data[..], meta, out, x)
+    move result
+}
+
+priv fn check_cmyk(
+    cmyk: [u8], width: u32, height: u32, src_profile: IccProfile,
+) -> heme.core.ImageMeta fails { heme.core.HemeError } {
+    let meta = heme.core.ImageMeta.new(width, height, .U8, .Cmyk, .Cmyk)?
+    if !(src_profile.color_space is .Cmyk) { fail .InvalidParameter { detail: "expected CMYK profile" } }
+    if cmyk.len() < meta.total_samples() { fail .BufferTooSmall { needed: meta.total_samples(), actual: cmyk.len() } }
+    meta
+}
+
+pub fn apply_cmyk_icc_to_srgb_parallel(
+    cmyk: [u8], width: u32, height: u32, src_profile: IccProfile, options: IccTransformOptions,
+) -> heme.core.RasterImage needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let meta = check_cmyk(cmyk, width, height, src_profile)?
+    let x = build_icc_transform(src_profile, IccProfile.srgb(), options)?
+    let out = icc_output_meta(meta, x)?
+    let result = heme.core.RasterImage.zeros(out)?
+    icc_byte_rows(cmyk, mut result.tile.u8_data[..], meta.row_elems(), meta, out, x)
+    move result
+}

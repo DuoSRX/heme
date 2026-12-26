@@ -1,0 +1,511 @@
+namespace heme.ops
+
+priv fn color_close(got: [f32; 3], want: [f32; 3], tolerance: f32) {
+    for i in 0..3u64 {
+        assert std.f32.abs(got[i] - want[i]) < tolerance
+    }
+}
+
+test "perceptual color known values and HDR continuation" {
+    let red = [1.0f32, 0.0f32, 0.0f32]
+    color_close(srgb_to_xyz_d65(red), [0.412391f32, 0.212639f32, 0.019331f32], 0.000002f32)
+    color_close(srgb_to_xyz_d50([1.0f32; 3]), WHITE_D50, 0.000002f32)
+    color_close(srgb_to_lab(red), [54.29054f32, 80.80492f32, 69.89099f32], 0.002f32)
+    color_close(srgb_to_lab_d65(red), [53.2371f32, 80.0901f32, 67.2033f32], 0.002f32)
+    color_close(srgb_to_oklab(red), [0.627955f32, 0.224863f32, 0.125846f32], 0.000002f32)
+    color_close(srgb_to_hsv([0.0f32, 0.5f32, 1.0f32]), [210.0f32, 1.0f32, 1.0f32], 0.0001f32)
+    color_close(hsv_to_srgb([-120.0f32, 1.0f32, 1.0f32]), [0.0f32, 0.0f32, 1.0f32], 0.0001f32)
+    let hdr = [-0.1f32, 0.04045f32, 2.0f32]
+    let linear = srgb_to_scrgb(hdr)
+    assert linear[0] < 0.0f32 && linear[2] > 1.0f32
+    color_close(scrgb_to_srgb(linear), hdr, 0.000002f32)
+    color_close(oklab_to_srgb(srgb_to_oklab(hdr)), hdr, 0.00003f32)
+}
+
+test "perceptual batch round trips on RGB cube, neutrals and transfer knees" {
+    let modes: [PerceptualSpace; 9] = [.XyzD65, .XyzD50, .LabD50, .LabD65, .Lch, .Oklab, .Oklch, .Hsv, .ScRgb]
+    let values = [0.0f32, 0.0031308f32, 0.04045f32, 0.18f32, 0.5f32, 1.0f32]
+    let samples = Vec.with_capacity<[f32; 3]>(216)
+    for r in values {
+        for g in values {
+            for b in values { samples.push([r, g, b]) }
+        }
+    }
+    for mode in modes {
+        let pixels = samples.clone()
+        perceptual_from_srgb(mut pixels[..], mode)
+        assert pixels[1][0] != samples[1][0] || pixels[1][1] != samples[1][1] || pixels[1][2] != samples[1][2]
+        perceptual_to_srgb(mut pixels[..], mode)
+        for i in 0..pixels.len() { color_close(pixels[i], samples[i], 0.00004f32) }
+    }
+}
+
+test "perceptual Delta E Sharma reference pairs, hue wrap, achromatic" {
+    let zero = [0.0f32; 3]
+    near(delta_e_76(zero, [0.0f32, 3.0f32, 4.0f32]), 5.0f32)
+    near(delta_e_oklab(zero, [0.0f32, 0.3f32, 0.4f32]), 0.5f32)
+    let pairs = [
+        ([50.0f32, 2.6772f32, -79.7751f32], [50.0f32, 0.0f32, -82.7485f32], 2.0425f32),
+        ([50.0f32, 3.1571f32, -77.2803f32], [50.0f32, 0.0f32, -82.7485f32], 2.8615f32),
+        ([50.0f32, 0.0f32, 0.0f32], [50.0f32, -1.0f32, 2.0f32], 2.3669f32),
+        ([50.0f32, 2.49f32, -0.001f32], [50.0f32, -2.49f32, 0.001f32], 7.1792f32),
+        ([50.0f32, -0.001f32, 2.49f32], [50.0f32, 0.001f32, -2.49f32], 4.8045f32),
+        ([50.0f32, 2.49f32, -0.001f32], [50.0f32, -2.49f32, 0.0011f32], 7.2195f32),
+        ([60.2574f32, -34.0099f32, 36.2677f32], [60.4626f32, -34.1751f32, 39.4387f32], 1.2644f32),
+        ([36.4612f32, 47.8580f32, 18.3852f32], [36.2715f32, 50.5065f32, 21.2231f32], 1.4146f32),
+    ]
+    for pair in pairs {
+        let d = delta_e_2000(pair.0, pair.1)
+        assert std.f32.abs(d - pair.2) < 0.0002f32
+        near(d, delta_e_2000(pair.1, pair.0))
+        near(delta_e_2000(pair.0, pair.0), 0.0f32)
+    }
+}
+
+test "perceptual sharpen changes only L star, preserves alpha and strip seams" {
+    let meta = heme.core.ImageMeta.new(515, 35, .F32, .Srgb, .Rgba)?
+    let input = heme.core.RasterImage.zeros(meta)?
+    for i in 0..meta.total_samples() / 4 {
+        let light = if i % 515 < 512 && i / 515 < 32 { 42.0f32 } else { 62.0f32 }
+        let rgb = lab_to_srgb([light, 15.0f32, -12.0f32])
+        for c in 0..3u64 { input.tile.f32_data[4 * i + c] = rgb[c] }
+        input.tile.f32_data[4 * i + 3] = if i % 515 == 0 { 0.0f32 } else { 0.75f32 }
+    }
+    let result = sharpen_lab(input, 1.0f32, 0.5f32, 0.02f32)
+    provide { std.tasks.PoolTasks } {
+        assert sharpen_lab_parallel(input, 1.0f32, 0.5f32, 0.02f32) == result
+    }
+    assert input == sharpen_lab(input, 1.0f32, 2.0f32, 100.0f32)
+    assert input == sharpen_lab(input, std.f32.NAN, 2.0f32, 1.0f32)
+    for i in 0..meta.total_samples() / 4 {
+        let p = color_sample(result.tile.f32_data.view_of(), 4 * i, meta)
+        let lab = srgb_to_lab([p[0], p[1], p[2]])
+        assert p[3] == input.tile.f32_data[4 * i + 3]
+        assert std.f32.abs(lab[1] - 15.0f32) < 0.002f32
+        assert std.f32.abs(lab[2] + 12.0f32) < 0.002f32
+        if i == 511 { assert lab[0] < 40.0f32 }
+        if i == 512 { assert lab[0] > 64.0f32 }
+    }
+}
+
+test "ICC built in transforms preserve alpha, HDR and parallel results" {
+    let s = IccProfile.srgb()
+    let lin = IccProfile.linear_srgb()
+    let to_linear = build_icc_transform(s, lin, IccTransformOptions {})?
+    let encode = build_icc_transform(lin, s, IccTransformOptions {})?
+    let meta = heme.core.ImageMeta.rgba_u8(259, 77)?
+    let pixels = heme.core.RasterImage.zeros(meta)?
+    for i in 0..meta.total_samples() { pixels.tile.u8_data[i] = (i * 173 + i / 17).to_u8() }
+    let output = apply_icc_transform(pixels, to_linear)?
+    assert output.meta.color_space == .LinearSrgb
+    provide { std.tasks.PoolTasks } {
+        assert apply_icc_transform_parallel(pixels, to_linear)? == output
+    }
+    for i in 0..meta.total_samples() {
+        let code = pixels.tile.u8_data[i]
+        let expected = if i % 4 == 3 { code } else { heme.core.f32_to_u8_round(SRGB_DECODE[code.to_u64()]) }
+        assert output.tile.u8_data[i] == expected
+    }
+    let m = heme.core.ImageMeta.rgba_f32(1, 1)?.with_alpha(.Premultiplied)
+    let fp = heme.core.RasterImage.from_f32(m, [0.7f32, 0.3f32, 0.1f32, 0.5f32])?
+    let back = apply_icc_transform(apply_icc_transform(fp, encode)?, to_linear)?
+    for i in 0..4u64 { near(back.tile.f32_data[i], fp.tile.f32_data[i]) }
+    let u16_image = heme.core.RasterImage.from_u16(m.with_format(.U16), [3u16, 12345u16, 40000u16, 60000u16])?
+    let u16_back = apply_icc_transform(apply_icc_transform(u16_image, encode)?, to_linear)?
+    for i in 0..4u64 {
+        assert std.i32.abs(u16_back.tile.u16_data[i].to_i32() - u16_image.tile.u16_data[i].to_i32()) <= 1
+    }
+}
+
+priv const ICC_RGB: u32 = 0x52474220
+priv const ICC_XYZ: u32 = 0x58595a20
+priv const ICC_LAB: u32 = 0x4c616220
+priv const ICC_CMYK: u32 = 0x434d594b
+priv const ICC_A0: u32 = 0x41324230
+priv const ICC_B0: u32 = 0x42324130
+
+priv fn put_icc(mut data: Vec<u8>, at: u64, word: u32) {
+    std.bytes.store_u32_be_slice(mut data[..], at, word)
+}
+
+priv fn icc_fixture(
+    version: u8, device: u32, pcs: u32, keys: [u32], tags: [Vec<u8>],
+) -> Vec<u8> {
+    let data = Vec.filled<u8>(132 + keys.len() * 12, 0u8)
+    data[8] = version
+    put_icc(mut data, 16, device)
+    put_icc(mut data, 20, pcs)
+    put_icc(mut data, 36, 0x61637370)
+    put_icc(mut data, 64, 1)
+    put_icc(mut data, 68, 0xf6d6)
+    put_icc(mut data, 72, 0x10000)
+    put_icc(mut data, 76, 0xd32d)
+    put_icc(mut data, 128, keys.len().to_u32())
+    for i in 0..keys.len() {
+        let at = 132 + 12 * i
+        let start = data.len().to_u32()
+        put_icc(mut data, at, keys[i])
+        put_icc(mut data, at + 4, start)
+        put_icc(mut data, at + 8, tags[i].len().to_u32())
+        data.append_copy(tags[i])
+        while data.len() % 4 != 0 { data.push(0u8) }
+    }
+    let size = data.len().to_u32()
+    put_icc(mut data, 0, size)
+    move data
+}
+
+// Compact v4 Display P3 matrix and type 3 TRC. Reference bytes from
+// vips icc_transform with the system sRGB and Display P3 profiles.
+priv fn icc_p3_fixture() -> Vec<u8> {
+    let curve = std.text.from_hex("706172610000000000030000000266660000f2a700000d59000013d000000a5b") ?? []
+    icc_fixture(4, ICC_RGB, ICC_XYZ, [
+        0x7258595au32, 0x6758595au32, 0x6258595au32, 0x72545243u32, 0x67545243u32, 0x62545243u32, 0x77747074u32, 0x63686164u32,
+    ], [
+        std.text.from_hex("58595a2000000000000083df00003dbfffffffbb") ?? [],
+        std.text.from_hex("58595a200000000000004abf0000b13700000ab9") ?? [],
+        std.text.from_hex("58595a2000000000000028380000110b0000c8b9") ?? [],
+        curve.clone(), curve.clone(), move curve,
+        std.text.from_hex("58595a20000000000000f6d5000100000000d32c") ?? [],
+        std.text.from_hex("736633320000000000010c42000005defffff326000007930000fd90fffffba2fffffda3000003dc0000c06e") ?? [],
+    ])
+}
+
+test "ICC Display P3 matrix and inverse agree with reference bytes" {
+    let p = parse_icc_profile(icc_p3_fixture()[..])?
+    assert p.kind == .DisplayP3 && p.intent == .RelativeColorimetric && p.version == 4
+    assert p.chad[2] < 0.0f32 && p.matrix[6] < 0.0f32
+    let s = IccProfile.srgb()
+    let f = build_icc_transform(s, p, IccTransformOptions {})?
+    let r = build_icc_transform(p, s, IccTransformOptions {})?
+    let image = heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgb_u8(5, 1)?,
+        [255u8, 0, 0, 0, 255, 0, 0, 0, 255, 128, 64, 32, 55, 80, 165])?
+    let a = apply_icc_transform(image, f)?
+    let b = apply_icc_transform(image, r)?
+    let forward: [u8; 15] = [234, 51, 35, 117, 251, 76, 0, 0, 245, 120, 67, 39, 60, 79, 160]
+    let reverse: [u8; 15] = [255, 0, 0, 0, 255, 0, 0, 0, 255, 138, 59, 21, 47, 81, 171]
+    assert a.meta.color_space == .DisplayP3 && a.meta.icc == .DisplayP3
+    for i in 0..15u64 {
+        assert std.i32.abs(a.tile.u8_data[i].to_i32() - forward[i].to_i32()) <= 1
+        assert std.i32.abs(b.tile.u8_data[i].to_i32() - reverse[i].to_i32()) <= 1
+    }
+}
+
+test "ICC gray sampled TRC, gamma, absolute white and black point compensation" {
+    let gamma = std.text.from_hex("6375727600000000000000010200")?
+    let sampled = std.text.from_hex("637572760000000000000003199a8000ffff")?
+    let white = std.text.from_hex("58595a2000000000000080000000800000008000")?
+    let keys = [0x6b545243u32, 0x77747074u32]
+    let g = parse_icc_profile(icc_fixture(2, 0x47524159, ICC_XYZ, keys, [move gamma, white.clone()])[..])?
+    let s = parse_icc_profile(icc_fixture(2, 0x47524159, ICC_XYZ, keys, [move sampled, move white])[..])?
+    let lin = IccProfile.linear_srgb()
+    let x = build_icc_transform(g, lin, IccTransformOptions {})?
+    let y = build_icc_transform(lin, g, IccTransformOptions {})?
+    let p = [0.5f32, 0.5f32, 0.5f32, 0.9f32]
+    near(x.pixel(p)[0], 0.25f32)
+    near(y.pixel(x.pixel(p))[0], 0.5f32)
+    let abs = build_icc_transform(g, lin, IccTransformOptions { intent: .AbsoluteColorimetric, bpc: true })?
+    near(mapped_xyz(abs, p)[1], 0.125f32)
+    let black = [0.0f32; 4]
+    let uncompensated = build_icc_transform(s, lin, IccTransformOptions {})?
+    let compensated = build_icc_transform(s, lin, IccTransformOptions { bpc: true })?
+    near(uncompensated.pixel(black)[1], 0.1f32)
+    near(compensated.pixel(black)[1], 0.0f32)
+    let inverse = build_icc_transform(lin, s, IccTransformOptions {})?
+    near(inverse.pixel(uncompensated.pixel(p))[0], p[0])
+    let ga = heme.core.ImageMeta.new(1, 1, .U8, .GraySrgb, .GrayAlpha)?
+    let out = apply_icc_transform(heme.core.RasterImage.from_u8(ga, [128u8, 33u8])?, x)?
+    assert out.tile.u8_data == [64u8, 64u8, 64u8, 33u8]
+}
+
+test "ICC all parametric functions, including toes and offsets" {
+    let sizes = [1u64, 3u64, 4u64, 5u64, 7u64]
+    let coeff = [131072u32, 65536u32, 0u32, 16384u32, 16384u32, 8192u32, 8192u32]
+    let want = [0.25f32, 0.25f32, 0.5f32, 0.25f32, 0.375f32]
+    let toe = [0.015625f32, 0.015625f32, 0.265625f32, 0.03125f32, 0.15625f32]
+    for i in 0..5u64 {
+        let tag = Vec.filled<u8>(12 + 4 * sizes[i], 0u8)
+        put_icc(mut tag, 0, 0x70617261)
+        tag[9] = i.to_u8()
+        for j in 0..sizes[i] { put_icc(mut tag, 12 + 4 * j, coeff[j]) }
+        let budget = 100u64
+        let (curve, used) = parse_icc_curve(tag.view_of(), mut budget)?
+        assert used == tag.len()
+        near(icc_curve(curve, 0.5f32), want[i])
+        near(icc_curve(curve, 0.125f32), toe[i])
+        near(inverse_curve(curve, want[i]), 0.5f32)
+        near(inverse_curve(curve, toe[i]), 0.125f32)
+    }
+}
+
+// Legacy CMYK -> Lab: K drives lightness, C and M drive a* and b*.
+// The inverse LUT exposes all four output lanes, including K at index 3.
+priv fn icc_ink_table(reverse: bool) -> Vec<u8> {
+    let inputs = if reverse { 3u64 } else { 4u64 }
+    let outputs = 7 - inputs
+    let nodes = if reverse { 8u64 } else { 16u64 }
+    let d = Vec.filled<u8>(48 + (inputs + outputs) * 256 + nodes * outputs, 0u8)
+    put_icc(mut d, 0, 0x6d667431)
+    d[8] = inputs.to_u8()
+    d[9] = outputs.to_u8()
+    d[10] = 2
+    for i in 0..3u64 { put_icc(mut d, 12 + 16 * i, 65536) }
+    for i in 0..inputs * 256 { d[48 + i] = i.to_u8() }
+    let base = 48 + inputs * 256
+    for i in 0..nodes {
+        let at = base + i * outputs
+        if reverse {
+            d[at] = ((i / 2) % 2 * 255).to_u8()
+            d[at + 1] = (i % 2 * 255).to_u8()
+            d[at + 2] = 42
+            d[at + 3] = if i < 4 { 255u8 } else { 0u8 }
+        } else {
+            d[at] = if i % 2 == 0 { 255u8 } else { 0u8 }
+            d[at + 1] = if i < 8 { 128u8 } else { 144u8 }
+            d[at + 2] = if (i / 4) % 2 == 0 { 128u8 } else { 144u8 }
+        }
+    }
+    for i in 0..outputs * 256 { d[base + nodes * outputs + i] = i.to_u8() }
+    move d
+}
+
+priv fn icc_ink_fixture() -> Vec<u8> {
+    icc_fixture(2, ICC_CMYK, ICC_LAB, [ICC_A0, ICC_B0], [icc_ink_table(false), icc_ink_table(true)])
+}
+
+test "ICC mft1 CMYK both directions, packed source bounds, ink polarity and parallelism" {
+    let profile = parse_icc_profile(icc_ink_fixture()[..])?
+    let options = IccTransformOptions { intent: .Saturation }
+    let bytes = Vec.filled<u8>(4 * 257 * 67, 0u8)
+    for i in 0..bytes.len() / 4 { bytes[4 * i + 3] = i.to_u8() }
+    let image = apply_cmyk_icc_to_srgb(bytes.view_of(), 257, 67, profile, options)?
+    provide { std.tasks.PoolTasks } {
+        assert image == apply_cmyk_icc_to_srgb_parallel(bytes.view_of(), 257, 67, profile, options)?
+    }
+    assert image.meta.layout == .Rgb && image.meta.icc == .Srgb
+    for c in 0..3u64 {
+        assert image.tile.u8_data[c] == 255
+        assert image.tile.u8_data[255 * 3 + c] == 0
+        assert image.tile.u8_data[128 * 3 + c] == 118
+    }
+    assert (try apply_cmyk_icc_to_srgb(bytes.view_of()[..3], 1, 1, profile, options)).is_err()
+    assert (try apply_cmyk_icc_to_srgb(bytes.view_of(), std.u32.MAX, std.u32.MAX, profile, options)).is_err()
+    assert (try apply_cmyk_icc_to_srgb(bytes.view_of(), 1, 1, IccProfile.srgb(), options)).is_err()
+    let x = build_icc_transform(profile, profile, options)?
+    let p = x.pixel([0.3f32, 0.6f32, 0.8f32, 0.75f32])
+    near(p[0], 132.8f32 / 255.0f32)
+    near(p[1], 137.6f32 / 255.0f32)
+    near(p[2], 42.0f32 / 255.0f32)
+    near(p[3], 0.75f32)
+    let reverse = build_icc_transform(IccProfile.srgb(), profile, IccTransformOptions { bpc: true })?
+    assert (try apply_icc_transform(image, reverse)) is .Ok(_)
+    let rgba = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgba_u8(2, 2)?)?
+    assert (try apply_icc_transform(rgba, reverse)).is_err()
+}
+
+priv fn icc_lut16() -> Vec<u8> {
+    let d = Vec.filled<u8>(124, 0u8)
+    put_icc(mut d, 0, 0x6d667432)
+    put_icc(mut d, 8, 0x03030200)
+    for i in 0..3u64 { put_icc(mut d, 12 + 16 * i, 65536) }
+    put_icc(mut d, 48, 0x00020002)
+    for c in 0..3u64 {
+        put_icc(mut d, 52 + c * 4, 65535)
+        put_icc(mut d, 112 + c * 4, 65535)
+        for i in 0..8u64 {
+            if i & (4u64 >> c) != 0 { std.bytes.store_u16_be_slice(mut d[..], 64 + i * 6 + c * 2, 65535) }
+        }
+    }
+    move d
+}
+
+test "ICC lut16 identity through XYZ and legacy Lab PCS encodings" {
+    let d = icc_lut16()
+    let xyz = parse_icc_profile(icc_fixture(2, ICC_XYZ, ICC_XYZ, [ICC_A0, ICC_B0], [d.clone(), d.clone()])[..])?
+    let lab = parse_icc_profile(icc_fixture(4, ICC_LAB, ICC_LAB, [ICC_A0, ICC_B0], [d.clone(), move d])[..])?
+    let f = build_icc_transform(xyz, lab, IccTransformOptions {})?
+    let g = build_icc_transform(lab, xyz, IccTransformOptions {})?
+    let unit_xyz = 32768.0f32 / 65535.0f32
+    let white = [PCS_WHITE[0] * unit_xyz, unit_xyz, PCS_WHITE[2] * unit_xyz, 0.25f32]
+    let code = f.pixel(white)
+    near(code[0], 65280.0f32 / 65535.0f32)
+    near(code[1], unit_xyz)
+    near(code[2], unit_xyz)
+    let back = g.pixel(code)
+    for i in 0..4u64 { near(back[i], white[i]) }
+}
+
+// Full mAB/mBA sections, deliberately stored out of execution order.
+// First channel has a gamma-2 A, M and B, and matrix x -> x/2 + 1/8.
+priv fn icc_multi(reverse: bool, inks: bool, precision: u8) -> Vec<u8> {
+    let d = Vec.filled<u8>(32, 0u8)
+    put_icc(mut d, 0, if reverse { 0x6d424120u32 } else { 0x6d414220u32 })
+    let count = if inks { 4u64 } else { 3u64 }
+    d[8] = if reverse { 3u8 } else { count.to_u8() }
+    d[9] = if reverse { count.to_u8() } else { 3u8 }
+    for i in [0u64, 2u64, 4u64] {
+        let start = d.len().to_u32()
+        put_icc(mut d, 12 + 4 * i, start)
+        let n = if i == 4 { count } else { 3u64 }
+        for j in 0..n {
+            let gamma = if j == 0 && !inks { 0x02000000u32 } else { 0x01000000u32 }
+            let at = d.len()
+            for _ in 0..16u64 { d.push(0u8) }
+            put_icc(mut d, at, 0x63757276)
+            put_icc(mut d, at + 8, 1)
+            put_icc(mut d, at + 12, gamma)
+        }
+    }
+    let m = d.len()
+    put_icc(mut d, 16, m.to_u32())
+    for _ in 0..48u64 { d.push(0u8) }
+    for i in 0..3u64 { put_icc(mut d, m + 16 * i, 65536) }
+    if !inks {
+        put_icc(mut d, m, 32768)
+        put_icc(mut d, m + 36, 8192)
+    }
+    let g = d.len()
+    put_icc(mut d, 24, g.to_u32())
+    for _ in 0..20u64 { d.push(0u8) }
+    for i in 0..d[8].to_u64() { d[g + i] = 2 }
+    d[g + 16] = precision
+    let nodes = if inks && !reverse { 16u64 } else { 8u64 }
+    for i in 0..nodes {
+        for c in 0..d[9].to_u64() {
+            // Only the all-ones corner contributes to the last channel.
+            let high = if c == d[9].to_u64() - 1 { i == nodes - 1 } else { (i & (nodes >> (c + 1))) != 0 }
+            for _ in 0..precision.to_u64() { d.push(if high { 255u8 } else { 0u8 }) }
+        }
+    }
+    move d
+}
+
+test "ICC multistage A M B order, matrix offset, tetrahedral and four dimensional simplex" {
+    let p = [0.75f32, 0.3f32, 0.9f32, 0.4f32]
+    for reverse in [false, true] {
+        for inks in [false, true] {
+            let device = if inks { IccColorSpace.Cmyk } else { IccColorSpace.Rgb }
+            let d = icc_multi(reverse, inks, if reverse { 1u8 } else { 2u8 })
+            let budget = 65536u64
+            let lut = parse_icc_lut(d.view_of(), device, .Lab, reverse, mut budget)?
+            let q = run_icc_lut(lut, p)
+            if inks {
+                near(q[0], p[0])
+                near(q[if reverse { 3u64 } else { 2u64 }], 0.3f32)
+            } else if reverse {
+                near(q[0], square(square(0.5f32 * square(p[0]) + 0.125f32)))
+                near(q[2], square(0.5f32 * square(p[0]) + 0.125f32))
+            } else {
+                near(q[0], square(0.5f32 * square(square(p[0])) + 0.125f32))
+                near(q[2], 0.3f32)
+            }
+            near(q[1], 0.3f32)
+        }
+    }
+}
+
+test "ICC rendering intent route selection and fallback in both directions" {
+    let d = icc_lut16()
+    let tag = Vec.filled<u8>(44, 0u8)
+    put_icc(mut tag, 0, 0x6d414220)
+    put_icc(mut tag, 8, 0x03030200)
+    put_icc(mut tag, 12, 32)
+    // B-only multistage pipelines can have any order of section offsets.
+    for _ in 0..24u64 { tag.push(0u8) }
+    for c in 0..3u64 { put_icc(mut tag, 32 + c * 12, 0x63757276) }
+    let rev = tag.clone()
+    put_icc(mut rev, 0, 0x6d424120)
+    let data = icc_fixture(4, ICC_RGB, ICC_XYZ, [ICC_A0, ICC_A0 + 1, ICC_A0 + 2, ICC_B0, ICC_B0 + 1, ICC_B0 + 2],
+        [d.clone(), move tag, icc_multi(false, false, 2), move d, move rev, icc_multi(true, false, 1)])
+    let profile = parse_icc_profile(data.view_of())?
+    let intents: [RenderingIntent; 4] = [.Perceptual, .RelativeColorimetric, .Saturation, .AbsoluteColorimetric]
+    for reverse in [false, true] {
+        for intent in intents {
+            let side = icc_side(profile, intent, reverse)?
+            let .Some(lut) = side.lut else {
+                assert false
+                return
+            }
+            assert lut.reverse == reverse
+            assert lut.legacy == (intent == .Perceptual)
+            assert lut.has_matrix == ((intent == .Perceptual && reverse) || intent == .Saturation)
+            if intent is .RelativeColorimetric | .AbsoluteColorimetric { assert lut.samples.len() == 0 }
+        }
+    }
+    let forward = icc_fixture(2, ICC_RGB, ICC_XYZ, [ICC_A0], [icc_lut16()])
+    let source = parse_icc_profile(forward.view_of())?
+    assert (try icc_side(source, .Saturation, false)).is_ok()
+    assert (try build_icc_transform(profile, source, IccTransformOptions {})).is_err()
+}
+
+test "ICC malformed counts, offsets, overlaps, channels, precision and truncation" {
+    let original = icc_fixture(4, ICC_CMYK, ICC_LAB, [ICC_A0, ICC_B0], [icc_multi(false, true, 1), icc_multi(true, true, 2)])
+    let _ = parse_icc_profile(original.view_of())?
+    for cut in 0..original.len() { assert (try parse_icc_profile(original.view_of()[0..cut])).is_err() }
+    for at in [0u64, 8u64, 16u64, 20u64, 36u64, 64u64, 128u64, 136u64, 140u64, 148u64, 152u64,
+        156u64, 164u64, 168u64, 172u64, 176u64, 180u64, 184u64, 196u64] {
+        let d = original.clone()
+        put_icc(mut d, at, std.u32.MAX)
+        assert (try parse_icc_profile(d.view_of())).is_err()
+    }
+    let clut = 156 + std.bytes.load_u32_be(original.view_of(), 180).to_u64()
+    for at in [clut, clut + 1, clut + 2, clut + 3, clut + 16] {
+        let d = original.clone()
+        d[at] = 0
+        assert (try parse_icc_profile(d.view_of())).is_err()
+    }
+    let overlap = original.clone()
+    put_icc(mut overlap, 148, 160)
+    assert (try parse_icc_profile(overlap.view_of())).is_err()
+    let huge = icc_ink_fixture()
+    huge[166] = 255
+    assert (try parse_icc_profile(huge.view_of())).is_err()
+    let budget = 8u64
+    assert (try parse_icc_lut(icc_lut16()[..], .Rgb, .Xyz, false, mut budget)).is_err()
+}
+
+test "ICC execution survives hostile words in valid profiles and arbitrary byte strings" (seed: u64) {
+    let seeds = [icc_p3_fixture(), icc_ink_fixture(),
+        icc_fixture(4, ICC_CMYK, ICC_LAB, [ICC_A0, ICC_B0], [icc_multi(false, true, 1), icc_multi(true, true, 2)]),
+        icc_fixture(2, ICC_XYZ, ICC_XYZ, [ICC_A0, ICC_B0], [icc_lut16(), icc_lut16()])]
+    verify.property(seed: 6700u64 + seed, trials: 350u64) { mut t =>
+        let random = any_profile(mut t)
+        let _ = try parse_icc_profile(random.view_of())
+        let bytes = seeds[t.pick(4u64)].clone()
+        for _ in 0u64..t.uint_span(1u64, 5u64) {
+            let at = t.pick(bytes.len() - 3)
+            put_icc(mut bytes, at, any_u32(mut t))
+        }
+        let cut = t.pick(bytes.len())
+        let _ = try parse_icc_profile(bytes.view_of()[..cut])
+        if (try parse_icc_profile(bytes.view_of())) is .Ok(p) {
+            let modes: [RenderingIntent; 4] = [.Perceptual, .RelativeColorimetric, .Saturation, .AbsoluteColorimetric]
+            let options = IccTransformOptions { intent: modes[t.pick(4u64)], bpc: t.pick(2u64) == 1 }
+            if (try build_icc_transform(p, p, options)) is .Ok(x) {
+                let _ = x.pixel([0.0f32, 0.5f32, 1.0f32, 0.75f32])
+                let _ = x.pixel([std.f32.NAN, std.f32.INFINITY, -1.0f32, 0.0f32])
+            }
+        }
+        true
+    }
+}
+
+test "perceptual image batch restores metadata and alpha from padded input rows" {
+    let meta = heme.core.ImageMeta.rgba_u8(1, 2)?.with_alpha(.Premultiplied)
+    let frame = heme.core.RasterImage.from_u8(meta, [23u8, 30, 61, 128, 177, 188, 35, 122, 170, 200])?
+    frame.tile.stride_elems = 6
+    let modes: [PerceptualSpace; 9] = [.XyzD65, .XyzD50, .LabD50, .LabD65, .Lch, .Oklab, .Oklch, .Hsv, .ScRgb]
+    for mode in modes {
+        let batch = perceptual_from_image(frame, mode)?
+        let back = perceptual_to_image(batch)?
+        assert back.meta == meta
+        assert back.tile.u8_data == [23u8, 30, 61, 128, 35, 122, 170, 200]
+    }
+    let sharp = sharpen_lab(frame, 0.9f32, 1.0f32, 0.0f32)
+    assert sharp.tile.u8_data[3] == 128 && sharp.tile.u8_data[7] == 200
+    provide { std.tasks.PoolTasks } {
+        assert sharp == sharpen_lab_parallel(frame, 0.9f32, 1.0f32, 0.0f32)
+    }
+    frame.tile.stride_elems = std.u64.MAX
+    assert (try perceptual_from_image(frame, .LabD50)).is_err()
+}

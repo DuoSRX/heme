@@ -1,0 +1,436 @@
+namespace heme.ops
+
+// RGB and XYZ use unit white. Keep signed, extended-range values until
+// quantization. Cylindrical spaces use hue angles in degrees.
+priv const WHITE_D65: [f32; 3] = [0.95045593f32, 1.0f32, 1.08905775f32]
+priv const WHITE_D50: [f32; 3] = [0.96429568f32, 1.0f32, 0.82510460f32]
+priv const RAD: f32 = 0.017453292519943295f32
+
+priv fn color_product(m: [f32; 9], p: [f32; 3]) -> [f32; 3] {
+    let q = matrix_rgb(m, [p[0], p[1], p[2], 1.0f32])
+    [q[0], q[1], q[2]]
+}
+
+pub fn srgb_to_scrgb(p: [f32; 3]) -> [f32; 3] {
+    [transfer(p[0], .Srgb, true), transfer(p[1], .Srgb, true), transfer(p[2], .Srgb, true)]
+}
+
+pub fn scrgb_to_srgb(p: [f32; 3]) -> [f32; 3] {
+    [transfer(p[0], .Srgb, false), transfer(p[1], .Srgb, false), transfer(p[2], .Srgb, false)]
+}
+
+pub fn srgb_to_xyz_d65(p: [f32; 3]) -> [f32; 3] {
+    color_product(to_xyz(.LinearSrgb), srgb_to_scrgb(p))
+}
+
+pub fn xyz_d65_to_srgb(p: [f32; 3]) -> [f32; 3] {
+    scrgb_to_srgb(color_product(from_xyz(.LinearSrgb), p))
+}
+
+/// Bradford adaptation between the CIE D65 and D50 standard illuminants.
+pub fn xyz_d65_to_d50(p: [f32; 3]) -> [f32; 3] {
+    color_product([
+        1.04792979f32, 0.02294687f32, -0.05019227f32,
+        0.02962781f32, 0.99043443f32, -0.01707380f32,
+        -0.00924304f32, 0.01505523f32, 0.75187428f32,
+    ], p)
+}
+
+pub fn xyz_d50_to_d65(p: [f32; 3]) -> [f32; 3] {
+    color_product([
+        0.95547342f32, -0.02309845f32, 0.06325924f32,
+        -0.02836971f32, 1.00999540f32, 0.02104144f32,
+        0.01231401f32, -0.02050765f32, 1.33036593f32,
+    ], p)
+}
+
+pub fn srgb_to_xyz_d50(p: [f32; 3]) -> [f32; 3] { xyz_d65_to_d50(srgb_to_xyz_d65(p)) }
+pub fn xyz_d50_to_srgb(p: [f32; 3]) -> [f32; 3] { xyz_d65_to_srgb(xyz_d50_to_d65(p)) }
+
+priv fn lab_f(t: f32) -> f32 {
+    if t > 216.0f32 / 24389.0f32 { std.f32.cbrt(t) }
+    else { (24389.0f32 / 27.0f32 * t + 16.0f32) / 116.0f32 }
+}
+
+priv fn cube(t: f32) -> f32 { t * t * t }
+
+priv fn lab_inverse(t: f32) -> f32 {
+    if t > 6.0f32 / 29.0f32 { cube(t) }
+    else { (116.0f32 * t - 16.0f32) * (27.0f32 / 24389.0f32) }
+}
+
+priv fn xyz_lab(p: [f32; 3], white: [f32; 3]) -> [f32; 3] {
+    let y = lab_f(p[1])
+    [116.0f32 * y - 16.0f32, 500.0f32 * (lab_f(p[0] / white[0]) - y),
+        200.0f32 * (y - lab_f(p[2] / white[2]))]
+}
+
+priv fn lab_xyz(p: [f32; 3], white: [f32; 3]) -> [f32; 3] {
+    let y = (p[0] + 16.0f32) / 116.0f32
+    [white[0] * lab_inverse(y + p[1] / 500.0f32), lab_inverse(y), white[2] * lab_inverse(y - p[2] / 200.0f32)]
+}
+
+/// CIE Lab uses D50 by default, with L* in [0,100] for SDR.
+pub fn srgb_to_lab(p: [f32; 3]) -> [f32; 3] { xyz_lab(srgb_to_xyz_d50(p), WHITE_D50) }
+pub fn lab_to_srgb(p: [f32; 3]) -> [f32; 3] { xyz_d50_to_srgb(lab_xyz(p, WHITE_D50)) }
+pub fn srgb_to_lab_d65(p: [f32; 3]) -> [f32; 3] { xyz_lab(srgb_to_xyz_d65(p), WHITE_D65) }
+pub fn lab_d65_to_srgb(p: [f32; 3]) -> [f32; 3] { xyz_d65_to_srgb(lab_xyz(p, WHITE_D65)) }
+
+pub fn srgb_to_oklab(p: [f32; 3]) -> [f32; 3] {
+    let lms = color_product([
+        0.4122214708f32, 0.5363325363f32, 0.0514459929f32,
+        0.2119034982f32, 0.6806995451f32, 0.1073969566f32,
+        0.0883024619f32, 0.2817188376f32, 0.6299787005f32,
+    ], srgb_to_scrgb(p))
+    color_product([
+        0.2104542553f32, 0.7936177850f32, -0.0040720468f32,
+        1.9779984951f32, -2.4285922050f32, 0.4505937099f32,
+        0.0259040371f32, 0.7827717662f32, -0.8086757660f32,
+    ], [std.f32.cbrt(lms[0]), std.f32.cbrt(lms[1]), std.f32.cbrt(lms[2])])
+}
+
+pub fn oklab_to_srgb(p: [f32; 3]) -> [f32; 3] {
+    let l = p[0] + 0.3963377774f32 * p[1] + 0.2158037573f32 * p[2]
+    let m = p[0] - 0.1055613458f32 * p[1] - 0.0638541728f32 * p[2]
+    let s = p[0] - 0.0894841775f32 * p[1] - 1.2914855480f32 * p[2]
+    scrgb_to_srgb(color_product([
+        4.0767416621f32, -3.3077115913f32, 0.2309699292f32,
+        -1.2684380046f32, 2.6097574011f32, -0.3413193965f32,
+        -0.0041960863f32, -0.7034186147f32, 1.7076147010f32,
+    ], [cube(l), cube(m), cube(s)]))
+}
+
+priv fn hue_turn(h: f32) -> f32 {
+    let x = h % 360.0f32
+    if x < 0.0f32 { x + 360.0f32 } else { x }
+}
+
+priv fn square(x: f32) -> f32 { x * x }
+
+pub fn lab_to_lch(p: [f32; 3]) -> [f32; 3] {
+    let c = std.f32.sqrt(square(p[1]) + square(p[2]))
+    [p[0], c, if c == 0.0f32 { 0.0f32 } else { hue_turn(std.f32.atan2(p[2], p[1]) / RAD) }]
+}
+
+pub fn lch_to_lab(p: [f32; 3]) -> [f32; 3] {
+    let sc = std.f32.sin_cos(hue_turn(p[2]) * RAD)
+    [p[0], p[1] * sc.1, p[1] * sc.0]
+}
+
+pub fn oklab_to_oklch(p: [f32; 3]) -> [f32; 3] { lab_to_lch(p) }
+pub fn oklch_to_oklab(p: [f32; 3]) -> [f32; 3] { lch_to_lab(p) }
+
+/// Conventional HSV on nonnegative, gamma-encoded RGB. S and V are fractions.
+pub fn srgb_to_hsv(p: [f32; 3]) -> [f32; 3] {
+    let v = std.f32.max(p[0], std.f32.max(p[1], p[2]))
+    let c = v - std.f32.min(p[0], std.f32.min(p[1], p[2]))
+    if c == 0.0f32 || v == 0.0f32 { return [0.0f32, 0.0f32, v] }
+    let sector = if v == p[0] { (p[1] - p[2]) / c }
+        else if v == p[1] { 2.0f32 + (p[2] - p[0]) / c }
+        else { 4.0f32 + (p[0] - p[1]) / c }
+    [hue_turn(60.0f32 * sector), c / v, v]
+}
+
+pub fn hsv_to_srgb(p: [f32; 3]) -> [f32; 3] {
+    let h = hue_turn(p[0]) / 60.0f32
+    let v = p[2]
+    let c = v * p[1]
+    let m = v - c
+    let x = v - c * std.f32.abs(h % 2.0f32 - 1.0f32)
+    match h.to_u32() {
+        0 => [v, x, m],
+        1 => [x, v, m],
+        2 => [m, v, x],
+        3 => [m, x, v],
+        4 => [x, m, v],
+        _ => [v, m, x],
+    }
+}
+
+pub fn delta_e_76(a: [f32; 3], b: [f32; 3]) -> f32 {
+    std.f32.sqrt(square(a[0] - b[0]) + square(a[1] - b[1]) + square(a[2] - b[2]))
+}
+
+/// Euclidean distance in native Oklab units (white has L = 1).
+pub fn delta_e_oklab(a: [f32; 3], b: [f32; 3]) -> f32 { delta_e_76(a, b) }
+
+priv fn chroma_ratio(c: f32) -> f32 {
+    let x = c / 25.0f32
+    let x7 = square(cube(x)) * x
+    std.f32.sqrt(x7 / (1.0f32 + x7))
+}
+
+/// CIEDE2000 with unit weighting factors. Distinguish average hue from
+/// shortest signed hue difference, including the achromatic special case.
+pub fn delta_e_2000(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let c1 = std.f32.sqrt(square(a[1]) + square(a[2]))
+    let c2 = std.f32.sqrt(square(b[1]) + square(b[2]))
+    let gain = 1.5f32 - 0.5f32 * chroma_ratio((c1 + c2) * 0.5f32)
+    let p = lab_to_lch([a[0], gain * a[1], a[2]])
+    let q = lab_to_lch([b[0], gain * b[1], b[2]])
+    let cp = p[1] * q[1]
+    let dh = q[2] - p[2]
+    let h = p[2] + q[2]
+    if cp == 0.0f32 {
+        dh = 0.0f32
+    } else {
+        if std.f32.abs(dh) > 180.0f32 {
+            dh += if dh > 0.0f32 { -360.0f32 } else { 360.0f32 }
+            h += if h < 360.0f32 { 360.0f32 } else { -360.0f32 }
+        }
+        h *= 0.5f32
+    }
+    let c = (p[1] + q[1]) * 0.5f32
+    let t = 1.0f32 - 0.17f32 * std.f32.cos((h - 30.0f32) * RAD) + 0.24f32 * std.f32.cos(2.0f32 * h * RAD)
+        + 0.32f32 * std.f32.cos((3.0f32 * h + 6.0f32) * RAD) - 0.20f32 * std.f32.cos((4.0f32 * h - 63.0f32) * RAD)
+    let l2 = square((p[0] + q[0]) * 0.5f32 - 50.0f32)
+    let dl = (q[0] - p[0]) / (1.0f32 + 0.015f32 * l2 / std.f32.sqrt(20.0f32 + l2))
+    let dc = (q[1] - p[1]) / (1.0f32 + 0.045f32 * c)
+    let d_h = 2.0f32 * std.f32.sqrt(cp) * std.f32.sin(dh * 0.5f32 * RAD) / (1.0f32 + 0.015f32 * c * t)
+    let rotation = 60.0f32 * RAD * std.f32.exp(-square((h - 275.0f32) / 25.0f32))
+    let rt = -2.0f32 * chroma_ratio(c) * std.f32.sin(rotation)
+    std.f32.sqrt(square(dl) + square(dc) + square(d_h) + rt * dc * d_h)
+}
+
+@derive(Copy, Eq, Show)
+pub enum PerceptualSpace {
+    XyzD65, XyzD50, LabD50, LabD65, Lch, Oklab, Oklch, Hsv, ScRgb,
+}
+
+/// In-place batch over packed triples, with no intermediate quantization.
+pub fn perceptual_from_srgb(mut pixels: [[f32; 3]], space: PerceptualSpace) {
+    for p in mut pixels { p = triple_from_srgb(p, space) }
+}
+
+priv fn triple_from_srgb(p: [f32; 3], space: PerceptualSpace) -> [f32; 3] {
+    match space {
+        .XyzD65 => srgb_to_xyz_d65(p),
+        .XyzD50 => srgb_to_xyz_d50(p),
+        .LabD50 => srgb_to_lab(p),
+        .LabD65 => srgb_to_lab_d65(p),
+        .Lch => lab_to_lch(srgb_to_lab(p)),
+        .Oklab => srgb_to_oklab(p),
+        .Oklch => oklab_to_oklch(srgb_to_oklab(p)),
+        .Hsv => srgb_to_hsv(p),
+        .ScRgb => srgb_to_scrgb(p),
+    }
+}
+
+pub fn perceptual_to_srgb(mut pixels: [[f32; 3]], space: PerceptualSpace) {
+    for p in mut pixels { p = triple_to_srgb(p, space) }
+}
+
+priv fn triple_to_srgb(p: [f32; 3], space: PerceptualSpace) -> [f32; 3] {
+    match space {
+        .XyzD65 => xyz_d65_to_srgb(p),
+        .XyzD50 => xyz_d50_to_srgb(p),
+        .LabD50 => lab_to_srgb(p),
+        .LabD65 => lab_d65_to_srgb(p),
+        .Lch => lab_to_srgb(lch_to_lab(p)),
+        .Oklab => oklab_to_srgb(p),
+        .Oklch => oklab_to_srgb(oklch_to_oklab(p)),
+        .Hsv => hsv_to_srgb(p),
+        .ScRgb => scrgb_to_srgb(p),
+    }
+}
+
+priv fn validate_color_image(image: heme.core.RasterImage) fails { heme.core.HemeError } {
+    let m = image.meta
+    m.validate()?
+    let stride = image.tile.stride_elems
+    let len = image.tile.sample_len()
+    if image.tile.format != m.format || image.tile.channels != m.channels() || image.tile.rect != m.bounds()
+        || stride < m.row_elems() || len < m.row_elems()
+        || m.height.to_u64() - 1 > (len - m.row_elems()) / stride {
+        fail .InvalidParameter { detail: "inconsistent color raster" }
+    }
+}
+
+/// Straight color triples and unmodified alpha, with the source metadata
+/// needed to restore the original layout, transfer curve and sample format.
+pub struct PerceptualImage {
+    pub meta: heme.core.ImageMeta,
+    pub space: PerceptualSpace,
+    pub pixels: Vec<[f32; 4]>,
+}
+
+pub fn perceptual_from_image(
+    image: heme.core.RasterImage, space: PerceptualSpace,
+) -> PerceptualImage fails { heme.core.HemeError } {
+    validate_color_image(image)?
+    let meta = image.meta
+    let count = meta.bounds().area()
+    if count > heme.core.MAX_BUFFER_SAMPLES / 4 {
+        fail .LimitExceeded { detail: "perceptual image exceeds sample limit" }
+    }
+    if meta.layout is .Cmyk {
+        fail .UnsupportedFormat { detail: "convert CMYK to RGB before perceptual editing" }
+    }
+    let pixels = Vec.with_capacity<[f32; 4]>(count)
+    for y in 0..meta.height.to_i64() {
+        for x in 0..meta.width.to_i64() {
+            let p = convert(read_pixel(image.tile, meta, x, y), meta.color_space, .Srgb)
+            let q = triple_from_srgb([p[0], p[1], p[2]], space)
+            pixels.push([q[0], q[1], q[2], p[3]])
+        }
+    }
+    PerceptualImage { meta, space, pixels: move pixels }
+}
+
+pub fn perceptual_to_image(image: PerceptualImage) -> heme.core.RasterImage fails { heme.core.HemeError } {
+    let m = image.meta
+    m.validate()?
+    if image.pixels.len() != m.bounds().area() {
+        fail .InvalidParameter { detail: "perceptual pixel count does not match dimensions" }
+    }
+    let output = heme.core.RasterImage.zeros(m)?
+    let writer = output.tile.writer()
+    for y in 0..m.height.to_i64() {
+        for x in 0..m.width.to_i64() {
+            let p = image.pixels[y.to_u64() * m.width.to_u64() + x.to_u64()]
+            let q = triple_to_srgb([p[0], p[1], p[2]], image.space)
+            let rgb = convert([q[0], q[1], q[2], p[3]], .Srgb, m.color_space)
+            write_pixel(mut writer, m, x, y, rgb)
+        }
+    }
+    move output
+}
+
+// Convolve interleaved (alpha * L*, alpha) pairs. Rows include replicated
+// borders so the same contiguous vector loads work for both directions.
+@overflow(wrap)
+priv fn lightness_pass(src: [f32], mut dst: [f32], step: u64, weights: [f32]) {
+    let i = 0u64
+    while i + 8 <= dst.len() {
+        let sum = std.simd.f32x8.splat(0.0f32)
+        for k in 0..weights.len() {
+            let v = std.simd.f32x8.load_slice(src, i + k * step)
+            sum = std.simd.f32x8.fma(v, std.simd.f32x8.splat(weights[k]), sum)
+        }
+        std.simd.f32x8.store_slice(sum, mut dst, i)
+        i += 8
+    }
+    while i < dst.len() {
+        let sum = 0.0f32
+        for k in 0..weights.len() { sum = std.f32.fma(src[i + k * step], weights[k], sum) }
+        dst[i] = sum
+        i += 1
+    }
+}
+
+priv fn color_sample<T: heme.core.FilterSample>(src: [T], at: u64, meta: heme.core.ImageMeta) -> [f32; 4] {
+    let p = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    for c in 0..meta.channels().to_u64() { p[c] = src[at + c].normalized() }
+    unpack(p, meta)
+}
+
+priv fn sharp_strip<T: heme.core.FilterSample + std.Copy>(
+    src: [T], mut dst: [T], meta: heme.core.ImageMeta, stride: u64, top: u64, kernel: [f32], amount: f32, threshold: f32,
+) {
+    let width = meta.width.to_u64()
+    let ch = meta.channels().to_u64()
+    let rows = dst.len() / (width * ch)
+    let radius = kernel.len() / 2
+    let cols = std.num.min(width, 512u64)
+    let row = Vec.filled<f32>((cols + 2 * radius) * 2, 0.0f32)
+    let temp = Vec.filled<f32>((rows + 2 * radius) * cols * 2, 0.0f32)
+    let blur = Vec.filled<f32>(cols * 2, 0.0f32)
+    let lab = Vec.filled<[f32; 4]>(rows * cols, [0.0f32; 4])
+    let left = 0u64
+    while left < width {
+        let w = std.num.min(cols, width - left)
+        let step = w * 2
+        for y in 0..rows + 2 * radius {
+            let sy = std.num.clamp(top + y, radius, meta.height.to_u64() - 1 + radius) - radius
+            for x in 0..w + 2 * radius {
+                let sx = std.num.clamp(left + x, radius, width - 1 + radius) - radius
+                let p = convert(color_sample(src, sy * stride + sx * ch, meta), meta.color_space, .LinearSrgb)
+                let xyz = xyz_d65_to_d50(color_product(to_xyz(.LinearSrgb), [p[0], p[1], p[2]]))
+                let l = xyz_lab(xyz, WHITE_D50)
+                row[x * 2] = l[0] * p[3]
+                row[x * 2 + 1] = p[3]
+                if y >= radius && y < rows + radius && x >= radius && x < w + radius {
+                    lab[(y - radius) * w + (x - radius)] = [l[0], l[1], l[2], p[3]]
+                }
+            }
+            lightness_pass(row.view_of(), mut temp[y * step..(y + 1) * step], 2, kernel)
+        }
+        for y in 0..rows {
+            lightness_pass(temp.view_of()[y * step..], mut blur[0..step], step, kernel)
+            for x in 0..w {
+                let p = lab[y * w + x]
+                let weight = blur[2 * x + 1]
+                let diff = if weight > 0.0f32 { p[0] - blur[2 * x] / weight } else { 0.0f32 }
+                let at = (y * width + left + x) * ch
+                if p[3] == 0.0f32 || std.f32.abs(diff) <= threshold {
+                    for c in 0..ch { dst[at + c] = src[(top + y) * stride + (left + x) * ch + c] }
+                    continue
+                }
+                let light = std.f32.clamp(p[0] + amount * diff, 0.0f32, 100.0f32)
+                let xyz = xyz_d50_to_d65(lab_xyz([light, p[1], p[2]], WHITE_D50))
+                let rgb = color_product(from_xyz(.LinearSrgb), xyz)
+                let q = pack(convert([rgb[0], rgb[1], rgb[2], p[3]], .LinearSrgb, meta.color_space), meta)
+                for c in 0..ch { dst[at + c] = heme.core.FilterSample.quantized(q[c]) }
+            }
+        }
+        left += w
+    }
+}
+
+priv fn sharp_rows<T: heme.core.FilterSample + std.Copy + std.Portable + std.Shareable>(
+    src: [T], mut dst: [T], meta: heme.core.ImageMeta, stride: u64, kernel: [f32], amount: f32, threshold: f32,
+) needs { std.tasks.Tasks } {
+    let rows = 32u64
+    std.tasks.par_for_chunks_mut(mut dst, rows * meta.row_elems(), { i, mut chunk =>
+        sharp_strip(src, mut chunk, meta, stride, i * rows, kernel, amount, threshold)
+    })
+}
+
+/// L*-only unsharp mask with clamped borders. Threshold is in L* units.
+/// Invalid kernel parameters and zero amount return an unchanged copy.
+pub fn sharpen_lab(
+    image: heme.core.RasterImage, sigma: f32, amount: f32, threshold: f32,
+) -> heme.core.RasterImage {
+    let m = image.meta
+    let kernel = sharp_kernel(image, sigma, amount, threshold)
+    if kernel.len() == 0 { return image.clone() }
+    let out = heme.core.RasterImage.zeros(m) ?? image.clone()
+    let k = kernel.view_of()
+    let top = 0u64
+    while top < m.height.to_u64() {
+        let lo = top * m.row_elems()
+        let hi = std.num.min(top + 32, m.height.to_u64()) * m.row_elems()
+        match m.format {
+            .U8 => sharp_strip(image.tile.u8_data.view_of(), mut out.tile.u8_data[lo..hi], m, image.tile.stride_elems, top, k, amount, threshold),
+            .U16 => sharp_strip(image.tile.u16_data.view_of(), mut out.tile.u16_data[lo..hi], m, image.tile.stride_elems, top, k, amount, threshold),
+            .F32 => sharp_strip(image.tile.f32_data.view_of(), mut out.tile.f32_data[lo..hi], m, image.tile.stride_elems, top, k, amount, threshold),
+        }
+        top += 32
+    }
+    move out
+}
+
+priv fn sharp_kernel(image: heme.core.RasterImage, sigma: f32, amount: f32, threshold: f32) -> Vec<f32> {
+    let m = image.meta
+    if (try validate_color_image(image)).is_err() || m.total_samples() > heme.core.MAX_BUFFER_SAMPLES
+        || amount == 0.0f32 || !std.f32.is_finite(amount) || !std.f32.is_finite(threshold) || threshold < 0.0f32 {
+        return []
+    }
+    heme.core.build_gaussian_kernel_1d(sigma) ?? []
+}
+
+pub fn sharpen_lab_parallel(
+    image: heme.core.RasterImage, sigma: f32, amount: f32, threshold: f32,
+) -> heme.core.RasterImage needs { std.tasks.Tasks } {
+    let m = image.meta
+    let kernel = sharp_kernel(image, sigma, amount, threshold)
+    if kernel.len() == 0 { return image.clone() }
+    let out = heme.core.RasterImage.zeros(m) ?? image.clone()
+    let k = kernel.view_of()
+    match m.format {
+        .U8 => sharp_rows(image.tile.u8_data.view_of(), mut out.tile.u8_data[..], m, image.tile.stride_elems, k, amount, threshold),
+        .U16 => sharp_rows(image.tile.u16_data.view_of(), mut out.tile.u16_data[..], m, image.tile.stride_elems, k, amount, threshold),
+        .F32 => sharp_rows(image.tile.f32_data.view_of(), mut out.tile.f32_data[..], m, image.tile.stride_elems, k, amount, threshold),
+    }
+    move out
+}
