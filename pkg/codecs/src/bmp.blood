@@ -2,7 +2,8 @@ namespace heme.codecs
 
 @overflow(wrap)
 priv fn bmp_masks(d: [u8], header: u64, offset: u64, compression: u32) -> [u32; 4] fails { heme.core.HemeError } {
-    if compression == 0 { return [0xff0000, 0xff00, 0xff, 0xff000000] }
+    // The fourth byte of a BI_RGB pixel is reserved, not alpha: writers leave it zero.
+    if compression == 0 { return [0xff0000, 0xff00, 0xff, 0] }
     let alpha = header >= 56 || compression == 6 || (header == 40 && offset == 70)
     let n = if alpha { 4u64 } else { 3u64 }
     if offset < 54 + n * 4 { fail .MalformedInput { detail: "short BMP bitfields" } }
