@@ -1,0 +1,107 @@
+namespace heme.codecs
+
+@derive(Copy, Eq, Show)
+pub struct PngPaletteEncodeOptions {
+    pub max_colors: u16 = 256u16,
+    pub dither: f32 = 0.8f32,
+    pub compression_level: u8 = 6u8,
+    pub strip_metadata: bool = false,
+}
+
+// Indexed rows use filter None. Pack high bits first, resetting to zero
+// at each row boundary so the final byte has zero padding.
+priv fn png_indexed_rows(mut out: Vec<u8>, indexed: QuantizedImage, depth: u64, level: u8) {
+    let w = indexed.width.to_u64()
+    let h = indexed.height.to_u64()
+    let row_bytes = (w * depth + 7) / 8
+    let row = Vec.with_capacity<u8>(row_bytes + 1)
+    let writer = ZlibWriter.new(level)
+    // The raster sample limit bounds even uncompressed IDAT below 2^31.
+    // Append compressed blocks directly and backfill the length once.
+    let at = out.len()
+    out.push_u32_be(0)
+    out.push_bytes(b"IDAT")
+    for y in 0..h {
+        let pixels = indexed.indices.view_of()[y * w..(y + 1) * w]
+        row.clear()
+        row.push(0)
+        if depth == 8 {
+            row.push_bytes(pixels)
+        } else {
+            let byte = 0u8
+            let shift = 8u8
+            for index in pixels {
+                shift -= depth.to_u8()
+                byte |= index << shift
+                if shift == 0 {
+                    row.push(byte)
+                    byte = 0
+                    shift = 8
+                }
+            }
+            if shift != 8 { row.push(byte) }
+        }
+        writer.write(row.view_of(), mut out)
+    }
+    ZlibWriter.finish(move writer, mut out)
+    out.put_u32_be(at, (out.len() - at - 8).to_u32())
+    let crc = std.hash.crc32(out.view_of()[at + 4..])
+    out.push_u32_be(crc)
+}
+
+/// Non-interlaced indexed PNG with an optional, minimal alpha table.
+pub fn encode_png_palette(img: heme.core.RasterImage, meta: ImageMetadata, options: PngPaletteEncodeOptions)
+    -> Vec<u8> fails { heme.core.HemeError } {
+    if !options.strip_metadata && (meta.icc.len() > PROFILE_LIMIT || meta.exif.len() > PROFILE_LIMIT) {
+        fail .LimitExceeded { detail: "PNG metadata exceeds limit" }
+    }
+    let indexed = quantize_rgba_palette(img, PaletteOptions { max_colors: options.max_colors, dither: options.dither })?
+    let count = indexed.color_count.to_u64()
+    let depth = png_depth(count)
+    let out: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
+    let info: Vec<u8> = []
+    info.push_u32_be(indexed.width)
+    info.push_u32_be(indexed.height)
+    info.push(depth.to_u8())
+    info.push(3)
+    info.push_u24_be(0)
+    png_chunk(mut out, b"IHDR", info)
+    if !options.strip_metadata && !meta.icc.is_empty() {
+        let scratch = std.compress.deflate.CompressScratch.new()
+        let start = out.len()
+        png_deflated_chunk(mut out, b"iCCP", b"ICC\x00\x00", meta.icc, options.compression_level, mut scratch)
+        if out.len() - start - 12 > PROFILE_LIMIT + 128 {
+            fail .LimitExceeded { detail: "PNG iCCP exceeds limit" }
+        }
+    }
+    let palette = Vec.with_capacity<u8>(count * 3)
+    let alpha: Vec<u8> = []
+    for i in 0..count {
+        let p = i * 4
+        palette.push_bytes(indexed.palette_rgba.view_of()[p..p + 3])
+        let a = indexed.palette_rgba[p + 3]
+        if a < 255 { alpha.push(a) }
+    }
+    png_chunk(mut out, b"PLTE", palette)
+    if indexed.has_alpha { png_chunk(mut out, b"tRNS", alpha) }
+    png_indexed_rows(mut out, indexed, depth, options.compression_level)
+    if !options.strip_metadata {
+        if !meta.exif.is_empty() {
+            png_chunk(mut out, b"eXIf", meta.exif.view_of()[exif_prefix(meta.exif)..])
+        } else if meta.orientation != .Normal {
+            let bytes = build_exif_orientation(meta.orientation)
+            png_chunk(mut out, b"eXIf", bytes.view_of()[6..])
+        }
+    }
+    png_chunk(mut out, b"IEND", b"")
+    out
+}
+
+/// Atomically replace the file only after quantization and compression succeed.
+pub fn write_png_palette_file(path: str, img: heme.core.RasterImage, meta: ImageMetadata, options: PngPaletteEncodeOptions)
+    needs { std.sys.Fs } fails { heme.core.HemeError } {
+    let bytes = encode_png_palette(img, meta, options)?
+    if (try std.sys.Fs.write_atomic(path, bytes)) is .Err(e) {
+        fail .CodecError { format: "PNG", detail: "could not write $path: $e" }
+    }
+}

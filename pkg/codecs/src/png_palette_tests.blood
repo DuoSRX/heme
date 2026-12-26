@@ -1,0 +1,301 @@
+namespace heme.codecs
+
+test "PNG-8 exact RGB palettes select depth, pack odd widths and zero padding" {
+    for count in [2u64, 3, 4, 5, 16, 17, 64, 256] {
+        let w = 19u64
+        let h = 15u64
+        let raw = Vec.with_capacity<u8>(w * h * 3)
+        for i in 0..w * h {
+            let v = i % count
+            raw.push(v.to_u8())
+            raw.push((255 - v).to_u8())
+            raw.push((v * 71).to_u8())
+        }
+        let src = heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgb_u8(w.to_u32(), h.to_u32())?, move raw)?
+        let depth = if count <= 2 { 1u64 } else if count <= 4 { 2u64 } else if count <= 16 { 4u64 } else { 8u64 }
+        let bytes = encode_png_palette(src, ImageMetadata.empty(), PngPaletteEncodeOptions {})?
+        let chunks = png_parse(bytes, DecodeOptions {})?
+        assert chunks.hdr.color == 3 && chunks.hdr.depth == depth && !chunks.hdr.interlace
+        assert chunks.trns.is_empty() && chunks.palette.len() == count * 3
+        let step = 1 + (w * depth + 7) / 8
+        let packed = png_inflate(bytes.view_of()[chunks.idat_start + 8..chunks.idat_end - 4], h * step, 0)?
+        assert packed.len() == h * step
+        for y in 0..h {
+            assert packed[y * step] == 0
+            let pad = (step - 1) * 8 - w * depth
+            assert (packed[(y + 1) * step - 1].to_u64() & ((1u64 << pad) - 1)) == 0
+        }
+        assert decode_png(bytes, DecodeOptions {})?.image == src
+    }
+}
+
+test "PNG-8 exact RGBA reorders transparency and preserves hidden colors" {
+    let raw: Vec<u8> = [
+        10, 20, 30, 255, 40, 50, 60, 128, 70, 80, 90, 255, 3, 7, 9, 0, 40, 50, 60, 128,
+        70, 80, 90, 255, 3, 7, 9, 0, 40, 50, 60, 128, 10, 20, 30, 255, 70, 80, 90, 255,
+    ]
+    let src = heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgba_u8(5, 2)?, move raw)?
+    let q = quantize_rgba_palette(src, PaletteOptions { max_colors: 4 })?
+    assert q.has_alpha && q.color_count == 4 && q.palette_rgba.len() == 16
+    assert q.palette_rgba[3] == 128 && q.palette_rgba[7] == 0
+    assert q.palette_rgba[11] == 255 && q.palette_rgba[15] == 255
+    let bytes = encode_png_palette(src, ImageMetadata.empty(), PngPaletteEncodeOptions {})?
+    let chunks = png_parse(bytes, DecodeOptions {})?
+    assert chunks.hdr.depth == 2 && chunks.palette.len() == 12
+    assert chunks.trns.view_of() == b"\x80\x00"
+    assert decode_png(bytes, DecodeOptions {})?.image == src
+}
+
+test "PNG-8 1x1, gray, gray-alpha, opaque RGBA and padded rows" {
+    let m = heme.core.ImageMeta.new(1, 1, .U8, .GraySrgb, .Gray)?
+    let gray = heme.core.RasterImage.from_u8(m, [113])?
+    let bytes = encode_png_palette(gray, ImageMetadata.empty(), PngPaletteEncodeOptions {})?
+    assert bytes[24] == 1 && bytes[25] == 3
+    assert decode_png(bytes, DecodeOptions {})?.image.tile.u8_data.view_of() == b"qqq"
+    let ga = heme.core.ImageMeta.new(3, 1, .U8, .GraySrgb, .GrayAlpha)?
+    let src = heme.core.RasterImage.from_u8(ga, [127, 29, 64, 255, 201, 0])?
+    let out = encode_png_palette(src, ImageMetadata.empty(), PngPaletteEncodeOptions {})?
+    let expected: Vec<u8> = [127, 127, 127, 29, 64, 64, 64, 255, 201, 201, 201, 0]
+    assert decode_png(out, DecodeOptions {})?.image.tile.u8_data == expected
+    let padded = heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgba_u8(1, 2)?,
+        [1, 2, 3, 255, 0, 0, 0, 0, 4, 5, 6, 255])?
+    padded.tile.stride_elems = 8
+    let rgb = encode_png_palette(padded, ImageMetadata.empty(), PngPaletteEncodeOptions {})?
+    assert png_parse(rgb, DecodeOptions {})?.trns.is_empty()
+    assert decode_png(rgb, DecodeOptions {})?.image.tile.u8_data.view_of() == b"\x01\x02\x03\x04\x05\x06"
+}
+
+test "PNG-8 rounds U16 and F32 and unpremultiplies before rounding" {
+    let m = heme.core.ImageMeta.new(2, 1, .U16, .Srgb, .Rgba)?
+    let u = heme.core.RasterImage.from_u16(m, [0, 128, 129, 65535, 65535, 32768, 257, 32896])?
+    let bytes = encode_png_palette(u, ImageMetadata.empty(), PngPaletteEncodeOptions {})?
+    let expected: Vec<u8> = [0, 0, 1, 255, 255, 128, 1, 128]
+    assert decode_png(bytes, DecodeOptions {})?.image.tile.u8_data == expected
+    let associated = heme.core.ImageMeta { alpha: .Premultiplied, ..m }
+    let u8_src = heme.core.RasterImage.from_u8(associated.with_format(.U8), [1, 2, 4, 6, 0, 0, 0, 0])?
+    let u8_out = encode_png_palette(u8_src, ImageMetadata.empty(), PngPaletteEncodeOptions {})?
+    let unassociated: Vec<u8> = [43, 85, 170, 6, 0, 0, 0, 0]
+    assert decode_png(u8_out, DecodeOptions {})?.image.tile.u8_data == unassociated
+    let small = heme.core.RasterImage.from_u16(associated, [10, 100, 200, 255, 0, 0, 0, 0])?
+    let premul = encode_png_palette(small, ImageMetadata.empty(), PngPaletteEncodeOptions {})?
+    let straight: Vec<u8> = [10, 100, 200, 1, 0, 0, 0, 0]
+    assert decode_png(premul, DecodeOptions {})?.image.tile.u8_data == straight
+    let f = heme.core.RasterImage.from_f32(associated.with_format(.F32),
+        [0.125f32, 0.25f32, 0.5f32, 0.5f32, 0.0f32, 1.0f32, 0.75f32, 1.0f32])?
+    let out = encode_png_palette(f, ImageMetadata.empty(), PngPaletteEncodeOptions {})?
+    let target: Vec<u8> = [64, 128, 255, 128, 0, 255, 191, 255]
+    assert decode_png(out, DecodeOptions {})?.image.tile.u8_data == target
+}
+
+test "PNG-8 lossy RGB palettes honor limits and map every index deterministically" {
+    let src = heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgb_u8(67, 39)?, png_test_noise(67 * 39 * 3))?
+    for n in [2u16, 4, 16, 64, 256] {
+        let q = quantize_rgba_palette(src, PaletteOptions { max_colors: n })?
+        assert q.width == 67 && q.height == 39 && q.indices.len() == 67 * 39
+        assert q.color_count == n && !q.has_alpha
+        let options = PngPaletteEncodeOptions { max_colors: n, compression_level: if n == 2 { 0u8 } else { 9u8 } }
+        let bytes = encode_png_palette(src, ImageMetadata.empty(), options)?
+        let got = decode_png(bytes, DecodeOptions {})?.image
+        assert got.meta == src.meta && bytes[24].to_u64() == png_depth(n.to_u64())
+        for i in 0..q.indices.len() {
+            let j = q.indices[i].to_u64()
+            assert j < n.to_u64()
+            assert got.tile.u8_data.view_of().load_u24_be(3 * i) == q.palette_rgba.view_of().load_u24_be(4 * j)
+        }
+    }
+}
+
+test "PNG-8 alpha ramp keeps color at edges and diffuses bounded error" {
+    let src = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgba_u8(257, 7)?)?
+    for i in 0..257 * 7u64 {
+        let a = (i % 257).to_u8()
+        let p = if a == 0 { 0x00ff0000u32 } else { 0xf0401000u32 | a.to_u32() }
+        src.tile.u8_data.put_u32_be(i * 4, p)
+    }
+    let plain = quantize_rgba_palette(src, PaletteOptions { max_colors: 16, dither: 0.0f32 })?
+    let diffused = quantize_rgba_palette(src, PaletteOptions { max_colors: 16, dither: 1.0f32 })?
+    assert plain.indices != diffused.indices && plain.palette_rgba == diffused.palette_rgba
+    let bytes = encode_png_palette(src, ImageMetadata.empty(), PngPaletteEncodeOptions { max_colors: 16 })?
+    let chunks = png_parse(bytes, DecodeOptions {})?
+    assert chunks.trns.len() == 15
+    let got = decode_png(bytes, DecodeOptions {})?.image
+    for i in 0..257 * 7u64 {
+        let a = src.tile.u8_data[i * 4 + 3]
+        let b = got.tile.u8_data[i * 4 + 3]
+        if a == 0 || a == 255 { assert b == a }
+        if a != 0 { assert got.tile.u8_data.view_of().load_u24_be(i * 4) == 0xf04010 }
+        assert std.i32.abs(a.to_i32() - b.to_i32()) <= 20
+    }
+}
+
+test "PNG-8 transparent pixels cannot contaminate lossy RGB centroids" {
+    let src = heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgba_u8(4, 1)?,
+        [255, 0, 0, 0, 0, 0, 255, 0, 0, 252, 0, 255, 0, 254, 0, 255])?
+    let options = PngPaletteEncodeOptions { max_colors: 2 }
+    let bytes = encode_png_palette(src, ImageMetadata.empty(), options)?
+    let target: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 253, 0, 255, 0, 253, 0, 255]
+    assert decode_png(bytes, DecodeOptions {})?.image.tile.u8_data == target
+    src.tile.u8_data[11] = 0
+    src.tile.u8_data[15] = 0
+    let blank = encode_png_palette(src, ImageMetadata.empty(), options)?
+    assert decode_png(blank, DecodeOptions {})?.image.tile.u8_data == Vec.filled<u8>(16, 0)
+}
+
+test "PNG-8 preserves ICC, EXIF and synthesized orientation, or strips all metadata" {
+    let src = heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgba_u8(1, 1)?, [51, 83, 127, 179])?
+    let md = ImageMetadata { exif: build_exif_orientation(.Rotate90), icc: png_test_noise(1024) }
+    let data = encode_png_palette(src, md, PngPaletteEncodeOptions {})?
+    let decoded = decode_png(data, DecodeOptions {})?
+    assert decoded.metadata.icc == md.icc && decoded.metadata.orientation == .Rotate90
+    assert decoded.metadata.exif.view_of() == md.exif.view_of()[6..]
+    let tags: Vec<u8> = []
+    let at = 8u64
+    while at < data.len() {
+        tags.push_bytes(data.view_of()[at + 4..at + 8])
+        at += 12 + data.view_of().load_u32_be(at).to_u64()
+    }
+    assert tags.view_of() == b"IHDRiCCPPLTEtRNSIDATeXIfIEND"
+    let stripped = encode_png_palette(src, md, PngPaletteEncodeOptions { strip_metadata: true })?
+    assert decode_png(stripped, DecodeOptions {})?.metadata == ImageMetadata.empty()
+    md.exif.clear()
+    md.orientation = .Rotate180
+    let synthesized = encode_png_palette(src, md, PngPaletteEncodeOptions {})?
+    assert decode_png(synthesized, DecodeOptions {})?.metadata.orientation == .Rotate180
+}
+
+test "PNG-8 file output matches memory and rejects invalid input before replacement" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let img = heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgb_u8(1, 1)?, [42, 57, 127])?
+        let md = ImageMetadata.empty()
+        let options = PngPaletteEncodeOptions {}
+        write_png_palette_file("palette.png", img, md, options)?
+        let bytes = encode_png_palette(img, md, options)?
+        assert std.sys.Fs.read("palette.png")? == bytes
+        img.tile.u8_data.clear()
+        assert (try write_png_palette_file("palette.png", img, md, options)).is_err()
+        assert std.sys.Fs.read("palette.png")? == bytes
+    }
+}
+
+test "PNG-8 invalid quantizer settings and CMYK fail cleanly" {
+    let img = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(1, 1)?)?
+    for n in [0u16, 1, 257] {
+        assert (try quantize_rgba_palette(img, PaletteOptions { max_colors: n })).is_err()
+    }
+    for amount in [-0.1f32, 1.01f32, std.f32.NAN] {
+        assert (try quantize_rgba_palette(img, PaletteOptions { dither: amount })).is_err()
+    }
+    assert (try quantize_rgba_palette(img, PaletteOptions { quality: 101 })).is_err()
+    assert (try quantize_rgba_palette(img, PaletteOptions { speed: 0 })).is_err()
+    let cmyk = heme.core.RasterImage.zeros(heme.core.ImageMeta.new(1, 1, .U8, .Cmyk, .Cmyk)?)?
+    assert (try encode_png_palette(cmyk, ImageMetadata.empty(), PngPaletteEncodeOptions {})).is_err()
+}
+
+// Evaluate squared differences directly, independently of the affine
+// costs and candidate pruning used in the 3-D and 4-D lookup grids.
+priv fn png_palette_error(p: u32, q: u32, weight: i32) -> i32 {
+    let r = ((p >> 16) & 255).to_i32() - ((q >> 16) & 255).to_i32()
+    let g = ((p >> 8) & 255).to_i32() - ((q >> 8) & 255).to_i32()
+    let b = (p & 255).to_i32() - (q & 255).to_i32()
+    let a = (p >> 24).to_i32() - (q >> 24).to_i32()
+    let y = 7 * r + 23 * g + 2 * b
+    weight * (r * r + g * g + b * b) + y * y + PALETTE_ALPHA_WEIGHT * a * a
+}
+
+test "PNG-8 nearest search matches exhaustive perceptual distances" {
+    let rng = std.rand.seeded(14571)
+    let table = Vec.with_capacity<u32>(256)
+    for i in 0..256u64 {
+        let a = if i < 177 { 1 + rng.next() % 254 } else { 255u64 }
+        table.push((a.to_u32() << 24) | (rng.next().to_u32() & 0xffffff))
+    }
+    for fine in [false, true] {
+        let weight = if fine { 352i32 } else { 184i32 }
+        let search = palette_search(table, fine, weight)
+        for i in 0..2048u64 {
+            let a = if i % 2 == 0 { 1 + rng.next() % 254 } else { 255u64 }
+            let p = palette_point((a.to_u32() << 24) | (rng.next().to_u32() & 0xffffff))
+            let j = palette_nearest(mut search, ((p >> 16) & 255).to_i32(), ((p >> 8) & 255).to_i32(),
+                (p & 255).to_i32(), a.to_i32(), fine)
+            assert (j < 177) == (a < 255)
+            let best = png_palette_error(p, palette_point(table[j]), weight)
+            for k in 0..table.len() {
+                if (k < 177) == (a < 255) { assert best <= png_palette_error(p, palette_point(table[k]), weight) }
+            }
+        }
+    }
+}
+
+test "PNG-8 RGBA gradient preserves endpoints, alpha and composite color" {
+    let src = ext_gradient(153, 137, true)?
+    let bytes = encode_png_palette(src, ImageMetadata.empty(), PngPaletteEncodeOptions {})?
+    let got = decode_png(bytes, DecodeOptions {})?.image
+    assert got.meta == src.meta
+    let alpha_error = 0i64
+    let rgb_error = 0i64
+    let count = 153 * 137u64
+    for i in 0..count {
+        let p = i * 4
+        let a = src.tile.u8_data[p + 3].to_i64()
+        let b = got.tile.u8_data[p + 3].to_i64()
+        if a == 0 || a == 255 { assert a == b }
+        alpha_error += (a - b) * (a - b)
+        for c in 0..3u64 {
+            let v = src.tile.u8_data[p + c].to_i64() * a
+            let w = got.tile.u8_data[p + c].to_i64() * b
+            for bg in [0i64, 255] {
+                let diff = (v - w + bg * (b - a)) / 255
+                rgb_error += diff * diff
+            }
+        }
+    }
+    assert alpha_error < count.to_i64() * 100
+    assert rgb_error < count.to_i64() * 6 * 100
+}
+
+test "PNG-8 textured RGB retains luma and crosses multiple DEFLATE blocks" {
+    let src = gif_texture()?
+    let bytes = encode_png_palette(src, ImageMetadata.empty(), PngPaletteEncodeOptions {})?
+    let got = decode_png(bytes, DecodeOptions {})?.image
+    assert got.meta == src.meta
+    let rgb = 0.0
+    let luma = 0.0
+    for i in 0..512 * 512u64 {
+        let p = i * 3
+        let r = src.tile.u8_data[p].to_f64() - got.tile.u8_data[p].to_f64()
+        let g = src.tile.u8_data[p + 1].to_f64() - got.tile.u8_data[p + 1].to_f64()
+        let b = src.tile.u8_data[p + 2].to_f64() - got.tile.u8_data[p + 2].to_f64()
+        let y = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        rgb += r * r + g * g + b * b
+        luma += y * y
+    }
+    let peak = 65025.0 * 512.0 * 512.0
+    let psnr = 10.0 * std.f64.log10(3.0 * peak / rgb)
+    let y_psnr = 10.0 * std.f64.log10(peak / luma)
+    std.test.assert_msg(psnr > 29.0 && y_psnr > 34.0, "RGB $psnr dB, luma $y_psnr dB")
+}
+
+test "PNG-8 opaque alpha channels give identical results on RGB and gray ramps" {
+    for gray in [false, true] {
+        let color = if gray { heme.core.ColorSpace.GraySrgb } else { heme.core.ColorSpace.Srgb }
+        let layout = if gray { heme.core.ChannelLayout.Gray } else { heme.core.ChannelLayout.Rgb }
+        let alpha = if gray { heme.core.ChannelLayout.GrayAlpha } else { heme.core.ChannelLayout.Rgba }
+        let src = heme.core.RasterImage.zeros(heme.core.ImageMeta.new(129, 83, .U8, color, layout)?)?
+        let opaque = heme.core.RasterImage.zeros(src.meta.with_layout(alpha))?
+        let n = layout.channels().to_u64()
+        for i in 0..129 * 83u64 {
+            for c in 0..n {
+                let v = (i / (1 + c * 29) + i * c).to_u8()
+                src.tile.u8_data[i * n + c] = v
+                opaque.tile.u8_data[i * (n + 1) + c] = v
+            }
+            opaque.tile.u8_data[i * (n + 1) + n] = 255
+        }
+        let options = PngPaletteEncodeOptions { max_colors: 31 }
+        let plain = encode_png_palette(src, ImageMetadata.empty(), options)?
+        let rgba = encode_png_palette(opaque, ImageMetadata.empty(), options)?
+        assert plain == rgba
+        let got = decode_png(plain, DecodeOptions {})?.image
+        assert got.meta.layout == .Rgb && got.meta.width == 129 && got.meta.height == 83
+    }
+}
