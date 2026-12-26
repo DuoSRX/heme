@@ -178,19 +178,28 @@ test "JPEG overshoot extends only clipped runs and suppresses ringing on both si
             image.tile.u8_data[i] = row[i % 8]
             ys[i] = row[i % 8].to_f32() - 128.0f32
         }
-        let before = jpeg_forward([-128.0f32, -128.0, -128.0, -75.0, 72.0, 127.0, 127.0, 127.0])
+        let raw_before = [-128.0f32, -128.0, -128.0, -75.0, 72.0, 127.0, 127.0, 127.0]
+        let before_in = [std.simd.f32x8.splat(0.0f32); 8]
+        for i in 0..8u64 { before_in[i] = std.simd.f32x8.splat(raw_before[i]) }
+        let before = jpeg_forward(before_in)
         jpeg_dering(mut ys, 0, 8, 10.0f32)
         let arc = [0.0f32; 8]
-        for i in 0..8u64 { arc[i] = ys[i] }
+        let after_in = [std.simd.f32x8.splat(0.0f32); 8]
+        for i in 0..8u64 {
+            arc[i] = ys[i]
+            after_in[i] = std.simd.f32x8.splat(ys[i])
+        }
         assert arc[0] < arc[1] && arc[1] < arc[2] && arc[2] < -128.0f32
         assert arc[7] > arc[6] && arc[6] > arc[5] && arc[5] > 127.0f32
         assert arc[3] == -75.0f32 && arc[4] == 72.0f32
-        let after = jpeg_forward(arc)
+        let after = jpeg_forward(after_in)
         let old_energy = 0.0f32
         let new_energy = 0.0f32
         for k in 4..8u64 {
-            old_energy += before[k] * before[k] / (JPEG_AAN[k] * JPEG_AAN[k])
-            new_energy += after[k] * after[k] / (JPEG_AAN[k] * JPEG_AAN[k])
+            let bk = std.simd.f32x8.to_array(before[k])[0]
+            let ak = std.simd.f32x8.to_array(after[k])[0]
+            old_energy += bk * bk / (JPEG_AAN[k] * JPEG_AAN[k])
+            new_energy += ak * ak / (JPEG_AAN[k] * JPEG_AAN[k])
         }
         assert new_energy < old_energy * 0.95f32
         let config = JpegEncodeConfig { subsampling: .Gray }

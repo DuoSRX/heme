@@ -11,6 +11,16 @@ pub trait FilterSample {
         ])
     }
     fn store4(mut dst: [Self], i: u64, v: simd<f32, 4>);
+    fn load8(src: [Self], i: u64) -> simd<f32, 8> {
+        let a = std.simd.f32x4.to_array(FilterSample.load4(src, i))
+        let b = std.simd.f32x4.to_array(FilterSample.load4(src, i + 4))
+        std.simd.f32x8.from_array([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]])
+    }
+    fn store8(mut dst: [Self], i: u64, v: simd<f32, 8>) {
+        let a = std.simd.f32x8.to_array(v)
+        FilterSample.store4(mut dst, i, std.simd.f32x4.from_array([a[0], a[1], a[2], a[3]]))
+        FilterSample.store4(mut dst, i + 4, std.simd.f32x4.from_array([a[4], a[5], a[6], a[7]]))
+    }
 }
 
 impl FilterSample for f32 {
@@ -18,6 +28,10 @@ impl FilterSample for f32 {
     fn normalized(v: f32) -> f32 { v }
     @inline
     fn quantized(v: f32) -> f32 { v }
+    @inline
+    fn load8(src: [f32], i: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(src, i) }
+    @inline
+    fn store8(mut dst: [f32], i: u64, v: simd<f32, 8>) { std.simd.f32x8.store_slice(v, mut dst, i) }
     @inline
     fn load4(src: [f32], i: u64) -> simd<f32, 4> { std.simd.f32x4.load_slice(src, i) }
     @inline
@@ -29,6 +43,18 @@ impl FilterSample for u8 {
     fn normalized(v: u8) -> f32 { v.to_f32() * (1.0f32 / 255.0f32) }
     @inline
     fn quantized(v: f32) -> u8 { f32_to_u8_round(v) }
+    @inline
+    @overflow(wrap)
+    fn load8(src: [u8], i: u64) -> simd<f32, 8> {
+        let s = src[i..i + 8]
+        std.simd.f32x8.mul(
+            std.simd.f32x8.from_array([
+                s[0].to_f32(), s[1].to_f32(), s[2].to_f32(), s[3].to_f32(),
+                s[4].to_f32(), s[5].to_f32(), s[6].to_f32(), s[7].to_f32(),
+            ]),
+            std.simd.f32x8.splat(1.0f32 / 255.0f32),
+        )
+    }
     @inline
     @overflow(wrap)
     fn store4(mut dst: [u8], i: u64, v: simd<f32, 4>) {

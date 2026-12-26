@@ -195,6 +195,27 @@ test "tile rect halo and strip plan partition coverage" {
     assert t_area == bounds.area()
 }
 
+test "wide convolution keeps scalar FMA order across RGB rows and vector tails" {
+    let k = build_gaussian_kernel_1d(2.0f32)?
+    let src = [((i * 43 + 19) % 251).to_f32() / 250.0f32 for i in 0..4096u64]
+    for width in [1u64, 7, 8, 11, 15, 16, 17, 21, 22, 33] {
+        let n = width * 3
+        let stride = n + 43
+        for step in [3u64, stride] {
+            let out = Vec.filled<f32>(3 * (n + 1), -1.0f32)
+            convolve_rows(src, mut out.view_of_mut(), k, step, stride, n + 1, n, 3)
+            for y in 0..3u64 {
+                for x in 0..n {
+                    let sum = 0.0f32
+                    for i in 0..k.len() { sum = std.f32.fma(src[y * stride + x + i * step], k[i], sum) }
+                    assert out[y * (n + 1) + x] == sum
+                }
+                assert out[y * (n + 1) + n] == -1.0f32
+            }
+        }
+    }
+}
+
 test "separable gaussian blur zero seam across border modes and partitions" {
     let img = make_gradient_rgba_u8(29u32, 23u32)?
     let borders: [BorderMode; 4] = [.ClampEdge, .Mirror, .Wrap, .Constant]

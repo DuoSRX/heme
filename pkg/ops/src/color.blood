@@ -167,14 +167,24 @@ priv fn decode_rgb8<T: heme.core.FilterSample>(
     let ch = meta.channels().to_u64()
     let src_space = meta.color_space.to_linear()
     if src_space == out.color_space && out.layout == meta.layout {
-        if ch == 3u64 {
-            for i in 0..dst.len() { dst[i] = heme.core.FilterSample.quantized(table[src[i].to_u64()]) }
-        } else {
-            for i in 0..dst.len() / 4u64 {
-                let j = i * 4u64
-                for c in 0u64..3u64 { dst[j + c] = heme.core.FilterSample.quantized(table[src[j + c].to_u64()]) }
-                dst[j + 3] = heme.core.FilterSample.quantized(src[j + 3].to_f32() * (1.0f32 / 255.0f32))
-            }
+        // Group independent reads even on targets without vector gather.
+        let i = 0u64
+        while i + 8 <= dst.len() {
+            let v = src[i..i + 8]
+            let values = std.simd.f32x8.from_array([
+                table[v[0].to_u64()], table[v[1].to_u64()], table[v[2].to_u64()],
+                if ch == 4 { v[3].to_f32() * (1.0f32 / 255.0f32) } else { table[v[3].to_u64()] },
+                table[v[4].to_u64()], table[v[5].to_u64()], table[v[6].to_u64()],
+                if ch == 4 { v[7].to_f32() * (1.0f32 / 255.0f32) } else { table[v[7].to_u64()] },
+            ])
+            heme.core.FilterSample.store8(mut dst, i, values)
+            i += 8
+        }
+        while i < dst.len() {
+            let value = if ch == 4 && i % 4 == 3 { src[i].to_f32() * (1.0f32 / 255.0f32) }
+                else { table[src[i].to_u64()] }
+            dst[i] = heme.core.FilterSample.quantized(value)
+            i += 1
         }
         return
     }
@@ -197,29 +207,65 @@ priv fn srgb8(v: f32) -> u8 {
     if x >= SRGB_CUTOFF[base.to_u64()] { base + 1u8 } else { base }
 }
 
+// Clamp whole vectors before splitting off the table index. A NaN
+// selects the lower bound, which is below the first sRGB transition.
+@inline(always)
+@overflow(wrap)
+priv fn srgb_bytes(src: [f32], at: u64, bins: [u32; 2048]) -> [u8; 8] {
+    let v = std.simd.f32x8.load_slice(src, at)
+    let x = std.simd.f32x8.to_array(std.simd.f32x8.clamp(v, 0.000030517578125f32, 1.0f32))
+    let bytes = [0u8; 8]
+    for i in 0..8u64 {
+        let bits = std.f32.to_bits(x[i])
+        let packed = bins[((bits >> 16) & 2047).to_u64()]
+        bytes[i] = ((packed + (bits & 65535)) >> 16).to_u8()
+    }
+    bytes
+}
+
+// Amortize the table over a strip. Small tiles keep the scalar LUT.
+priv const SRGB_BIN_MIN_SAMPLES: u64 = 4096
+
 @overflow(wrap)
 priv fn encode_srgb8(src: [f32], mut dst: [u8], alpha: bool) {
-    if !alpha {
-        for i in 0..dst.len() { dst[i] = srgb8(src[i]) }
-        return
+    let i = 0u64
+    if dst.len() >= SRGB_BIN_MIN_SAMPLES {
+        let bins = srgb_bins()
+        while i + 8 <= dst.len() {
+            let bytes = srgb_bytes(src, i, bins)
+            if alpha {
+                bytes[3] = heme.core.f32_to_u8_round(src[i + 3])
+                bytes[7] = heme.core.f32_to_u8_round(src[i + 7])
+            }
+            let _ = std.slice.copy_from(mut dst[i..i + 8], bytes)
+            i += 8
+        }
     }
-    for i in 0..dst.len() / 4u64 {
-        let j = i * 4u64
-        for c in 0u64..3u64 { dst[j + c] = srgb8(src[j + c]) }
-        dst[j + 3] = heme.core.f32_to_u8_round(src[j + 3])
+    while i < dst.len() {
+        dst[i] = if alpha && i % 4 == 3 { heme.core.f32_to_u8_round(src[i]) } else { srgb8(src[i]) }
+        i += 1
     }
 }
 
 @overflow(wrap)
 priv fn quantize_srgb8(src: [f32], mut dst: [f32], alpha: bool) {
-    if !alpha {
-        for i in 0..dst.len() { dst[i] = SRGB_DECODE[srgb8(src[i]).to_u64()] }
-        return
+    let i = 0u64
+    if dst.len() >= SRGB_BIN_MIN_SAMPLES {
+        let bins = srgb_bins()
+        while i + 8 <= dst.len() {
+            let bytes = srgb_bytes(src, i, bins)
+            for c in 0..8u64 { dst[i + c] = SRGB_DECODE[bytes[c].to_u64()] }
+            if alpha {
+                dst[i + 3] = heme.core.f32_to_u8_round(src[i + 3]).to_f32() * (1.0f32 / 255.0f32)
+                dst[i + 7] = heme.core.f32_to_u8_round(src[i + 7]).to_f32() * (1.0f32 / 255.0f32)
+            }
+            i += 8
+        }
     }
-    for i in 0..dst.len() / 4u64 {
-        let j = i * 4u64
-        for c in 0u64..3u64 { dst[j + c] = SRGB_DECODE[srgb8(src[j + c]).to_u64()] }
-        dst[j + 3] = heme.core.f32_to_u8_round(src[j + 3]).to_f32() * (1.0f32 / 255.0f32)
+    while i < dst.len() {
+        dst[i] = if alpha && i % 4 == 3 { heme.core.f32_to_u8_round(src[i]).to_f32() * (1.0f32 / 255.0f32) }
+            else { SRGB_DECODE[srgb8(src[i]).to_u64()] }
+        i += 1
     }
 }
 

@@ -406,6 +406,35 @@ test "sRGB byte encode matches the scalar curve on both sides of every rounding 
     }
 }
 
+test "packed sRGB bins preserve every cutoff, bin endpoint, alpha and short tail" {
+    let samples: Vec<f32> = [std.f32.NAN, -std.f32.INFINITY, -0.1f32, 0.0f32, 1.0f32, std.f32.INFINITY]
+    for i in 0u64..255u64 {
+        let bits = std.f32.to_bits(SRGB_CUTOFF[i])
+        assert (bits >> 16) < (std.f32.to_bits(SRGB_CUTOFF[i + 1]) >> 16)
+        samples.push(std.f32.from_bits(bits - 1))
+        samples.push(SRGB_CUTOFF[i])
+        samples.push(std.f32.from_bits(bits + 1))
+    }
+    for bin in 0x3800u32..=0x3f80u32 {
+        samples.push(std.f32.from_bits(bin << 16))
+        samples.push(std.f32.from_bits((bin << 16) | 65535))
+    }
+    assert samples.len() > SRGB_BIN_MIN_SAMPLES
+    for alpha in [false, true] {
+        let n = if alpha { samples.len() / 8 * 8 - 4 } else { samples.len() / 3 * 3 }
+        let bytes = Vec.filled<u8>(n, 0)
+        let linear = Vec.filled<f32>(n, 0.0f32)
+        encode_srgb8(samples, mut bytes.view_of_mut(), alpha)
+        quantize_srgb8(samples, mut linear.view_of_mut(), alpha)
+        for i in 0..n {
+            let a = alpha && i % 4 == 3
+            let want = if a { heme.core.f32_to_u8_round(samples[i]) } else { srgb8(samples[i]) }
+            let decoded = if a { want.to_f32() * (1.0f32 / 255.0f32) } else { SRGB_DECODE[want.to_u64()] }
+            assert bytes[i] == want && linear[i] == decoded
+        }
+    }
+}
+
 test "fused sRGB and Display P3 encodes preserve integer rounding and leave alpha linear" {
     let spaces: [heme.core.ColorSpace; 2] = [.Srgb, .DisplayP3]
     let layouts: [heme.core.ChannelLayout; 2] = [.Rgb, .Rgba]

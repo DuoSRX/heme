@@ -111,7 +111,16 @@ priv fn png_unfilter(mut raw: [u8], dst: u64, src: u64, width: u64, bpp: u64, fi
     }
     let prev = dst - width
     if filter == 2 {
-        for i in 0..width { raw[dst + i] = raw[src + i] + raw[prev + i] }
+        let i = 0u64
+        while i + 16 <= width {
+            let v = std.simd.u8x16.load_slice(raw, src + i) + std.simd.u8x16.load_slice(raw, prev + i)
+            std.simd.u8x16.store_slice(v, mut raw, dst + i)
+            i += 16
+        }
+        while i < width {
+            raw[dst + i] = raw[src + i] + raw[prev + i]
+            i += 1
+        }
         return
     }
     for i in 0..bpp { raw[dst + i] = raw[src + i] + png_predict(filter, 0, raw[prev + i], 0) }
@@ -1586,94 +1595,43 @@ priv fn png_fast_prefix(raw: [u8], level: u8) -> u64 {
     pos
 }
 
-// Split the histogram to avoid serial increments for repeated residuals.
-@overflow(wrap)
-priv fn png_histogram(src: [u8], mut counts: [u32]) {
-    let even = [0u32; 256]
-    let odd = [0u32; 256]
-    let i = 0u64
-    while i + 2 <= src.len() {
-        even[src[i].to_u64()] += 1
-        odd[src[i + 1].to_u64()] += 1
-        i += 2
-    }
-    if i < src.len() { even[src[i].to_u64()] += 1 }
-    for j in 0u64..256 { counts[j] = even[j] + odd[j] }
-    counts[256] = 1
-}
-
-// Four codes of at most 14 bits plus seven carried bits fit in a word.
-// Overlapping stores leave the incomplete byte for the next group.
-@overflow(wrap)
-priv fn png_literal_payload(mut b: DeflateBlock, src: [u8], lengths: [u8]) {
-    let codes = [0u32; 257]
-    deflate_codes(lengths, mut codes)
-    while b.nbits >= 8 {
-        b.bytes.push(b.bits.to_u8())
-        b.bits >>= 8
-        b.nbits -= 8
-    }
-    let at = b.bytes.len()
-    b.bytes.resize_u8((b.cost >> 3) + 8, 0)
-    let dst = b.bytes.view_of_mut()
-    let pending = b.bits
-    let shift = b.nbits
-    let i = 0u64
-    while i + 4 <= src.len() {
-        let p = codes[src[i].to_u64()]
-        let q = codes[src[i + 1].to_u64()]
-        let r = codes[src[i + 2].to_u64()]
-        let s = codes[src[i + 3].to_u64()]
-        let pq = ((p >> 4) | ((q >> 4) << (p & 15))).to_u64()
-        let rs = ((r >> 4) | ((s >> 4) << (r & 15))).to_u64()
-        let n = ((p & 15) + (q & 15)).to_u64()
-        let word = pending | ((pq | (rs << n)) << shift)
-        let bits = shift + n + ((r & 15) + (s & 15)).to_u64()
-        std.bytes.store_u64_le_slice(mut dst, at, word)
-        pending = word >> (bits & 56)
-        shift = bits & 7
-        at += bits >> 3
-        i += 4
-    }
-    b.bytes.truncate(at)
-    b.bits = pending
-    b.nbits = shift
-    while i < src.len() {
-        deflate_symbol(mut b, codes[src[i].to_u64()])
-        i += 1
-    }
-    deflate_symbol(mut b, codes[256])
-    while b.nbits >= 8 {
-        b.bytes.push(b.bits.to_u8())
-        b.bits >>= 8
-        b.nbits -= 8
-    }
-}
-
-// Many successful predictions in a row are cheaper as a distance-one
-// copy. Look for whole words first so scattered zeros need no byte scan.
+// Every useful run has at least nine zeros (one source plus eight
+// copied bytes). Test 24 possible starts per 32-byte window, retaining
+// eight bytes of overlap. A scalar tail covers the last short window.
 @overflow(wrap)
 priv fn png_zero_runs(mut b: DeflateBlock, src: [u8], mut counts: [u32]) -> u64 {
     b.matches.clear()
     if counts[0].to_u64() * 4 < src.len() { return 0 }
     let extra = 0u64
     let i = 0u64
-    let low = 0u64
-    while i + 4 <= src.len() {
-        if src.load_u32_le(i) != 0 {
-            i += 4
+    while i + 9 <= src.len() {
+        if i + 32 <= src.len() {
+            let zeros = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(src, i) == std.simd.u8x32.splat(0))
+            let pairs = zeros & (zeros >> 1)
+            let quads = pairs & (pairs >> 2)
+            let starts = quads & (quads >> 4) & (zeros >> 8)
+            if starts == 0 {
+                i += 24
+                continue
+            }
+            i += std.u32.trailing_zeros(starts).to_u64()
+        } else if src.load_u64_le(i) != 0 || src[i + 8] != 0 {
+            i += 1
             continue
         }
         let begin = i
-        while begin > low && src[begin - 1] == 0 { begin -= 1 }
-        // Retain at least one literal zero as the match source.
         let limit = std.num.min(src.len(), begin + 259)
-        i += 4
-        while i + 8 <= limit && src.load_u64_le(i) == 0 { i += 8 }
+        i += 9
+        while i + 8 <= limit {
+            let word = src.load_u64_le(i)
+            if word != 0 {
+                i += word.trailing_zeros() / 8
+                break
+            }
+            i += 8
+        }
         while i < limit && src[i] == 0 { i += 1 }
-        low = i
         let len = i - begin - 1
-        if len < 8 { continue }
         let lc = deflate_length_code(len)
         counts[0] -= len.to_u32()
         counts[257 + lc] += 1
@@ -1687,11 +1645,10 @@ priv fn png_zero_runs(mut b: DeflateBlock, src: [u8], mut counts: [u32]) -> u64 
 
 priv fn png_rle_block(mut b: DeflateBlock, src: [u8], last: bool) {
     let counts = [0u32; 286]
-    png_histogram(src, mut counts)
+    deflate_histogram(src, mut counts)
     let extra = png_zero_runs(mut b, src, mut counts)
     let lengths = [0u8; 288]
-    let limit = if extra == 0 { 14u8 } else { 15u8 }
-    let nl = deflate_tree(counts, limit, mut lengths[0..286])
+    let nl = deflate_tree(counts, 15, mut lengths[0..286])
     // Complete distance tree. The only distance used by a run is one.
     lengths[nl] = 1
     lengths[nl + 1] = 1
@@ -1702,8 +1659,7 @@ priv fn png_rle_block(mut b: DeflateBlock, src: [u8], last: bool) {
     for i in 0..nl { cost += counts[i].to_u64() * lengths[i].to_u64() }
     b.cost = cost
     if cost > src.len() * 8 + 42 { return }
-    if extra == 0 { png_literal_payload(mut b, src, lengths[0..257]) }
-    else { deflate_payload(mut b, src, lengths[0..nl + 2], nl) }
+    deflate_payload(mut b, src, lengths[0..nl + 2], nl)
 }
 
 priv fn png_empty_block() -> DeflateBlock {

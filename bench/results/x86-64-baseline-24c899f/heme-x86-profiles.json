@@ -1,0 +1,3862 @@
+{
+  "heme-vp8l-decode": {
+    "trials": 14,
+    "command": [
+      "/home/duosrx/heme-x86.lq4R5nVc/build/raw-profile",
+      "heme",
+      "decode",
+      "/home/duosrx/heme-x86.lq4R5nVc/raw-data/lossless.webp",
+      "-"
+    ],
+    "sampler": "perf cpu-clock:u at 1999 Hz user-mode self samples, profiled separately",
+    "total_samples": 2673,
+    "top": [
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.vl_entropy",
+        "samples": 947,
+        "share_pct": 35.43
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.vl_interior",
+        "samples": 627,
+        "share_pct": 23.46
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.vl_decode",
+        "samples": 371,
+        "share_pct": 13.88
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "u24_be",
+        "samples": 313,
+        "share_pct": 11.71
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.vl_symbol",
+        "samples": 259,
+        "share_pct": 9.69
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.vp_read_image",
+        "samples": 99,
+        "share_pct": 3.7
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.vl_extra",
+        "samples": 28,
+        "share_pct": 1.05
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "blood$rawbench_rawbench.finish",
+        "samples": 17,
+        "share_pct": 0.64
+      },
+      {
+        "module": "ld-linux-x86-64.so.2",
+        "symbol": "[unknown]",
+        "samples": 4,
+        "share_pct": 0.15
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.vl_tree",
+        "samples": 4,
+        "share_pct": 0.15
+      },
+      {
+        "module": "libc.so.6",
+        "symbol": "[unknown]",
+        "samples": 2,
+        "share_pct": 0.07
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "free_bytes",
+        "samples": 1,
+        "share_pct": 0.04
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "blood$rawbench_rawbench.run",
+        "samples": 1,
+        "share_pct": 0.04
+      }
+    ],
+    "blood_binary_samples": 2667,
+    "blood_top": [
+      {
+        "symbol": "heme.codecs.vl_entropy",
+        "samples": 947,
+        "share_pct": 35.51
+      },
+      {
+        "symbol": "heme.codecs.vl_interior",
+        "samples": 627,
+        "share_pct": 23.51
+      },
+      {
+        "symbol": "heme.codecs.vl_decode",
+        "samples": 371,
+        "share_pct": 13.91
+      },
+      {
+        "symbol": "u24_be",
+        "samples": 313,
+        "share_pct": 11.74
+      },
+      {
+        "symbol": "heme.codecs.vl_symbol",
+        "samples": 259,
+        "share_pct": 9.71
+      },
+      {
+        "symbol": "heme.codecs.vp_read_image",
+        "samples": 99,
+        "share_pct": 3.71
+      },
+      {
+        "symbol": "heme.codecs.vl_extra",
+        "samples": 28,
+        "share_pct": 1.05
+      },
+      {
+        "symbol": "blood$rawbench_rawbench.finish",
+        "samples": 17,
+        "share_pct": 0.64
+      },
+      {
+        "symbol": "heme.codecs.vl_tree",
+        "samples": 4,
+        "share_pct": 0.15
+      },
+      {
+        "symbol": "free_bytes",
+        "samples": 1,
+        "share_pct": 0.04
+      },
+      {
+        "symbol": "blood$rawbench_rawbench.run",
+        "samples": 1,
+        "share_pct": 0.04
+      }
+    ]
+  },
+  "image-vp8l-decode": {
+    "trials": 14,
+    "command": [
+      "/home/duosrx/heme-x86.lq4R5nVc/build/raw-profile",
+      "image",
+      "decode",
+      "/home/duosrx/heme-x86.lq4R5nVc/raw-data/lossless.webp",
+      "-"
+    ],
+    "sampler": "perf cpu-clock:u at 1999 Hz user-mode self samples, profiled separately",
+    "total_samples": 1110,
+    "top": [
+      {
+        "module": "raw-profile",
+        "symbol": "image.webp_fast_direct_rgb",
+        "samples": 507,
+        "share_pct": 45.68
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.webp_fast_direct_rgb_lz",
+        "samples": 187,
+        "share_pct": 16.85
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.webp_predict_select_seg",
+        "samples": 128,
+        "share_pct": 11.53
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.webp_decode_data",
+        "samples": 71,
+        "share_pct": 6.4
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.webp_copy_match",
+        "samples": 46,
+        "share_pct": 4.14
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.webp_copy_u32_row",
+        "samples": 31,
+        "share_pct": 2.79
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "blood$rawbench_rawbench.finish",
+        "samples": 22,
+        "share_pct": 1.98
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.webp_predict_span_rows",
+        "samples": 21,
+        "share_pct": 1.89
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.webp_predict_swar_seg",
+        "samples": 21,
+        "share_pct": 1.89
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.webp_color_xform_seg",
+        "samples": 20,
+        "share_pct": 1.8
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.webp_subgreen_swizzle_row",
+        "samples": 19,
+        "share_pct": 1.71
+      },
+      {
+        "module": "libc.so.6",
+        "symbol": "[unknown]",
+        "samples": 14,
+        "share_pct": 1.26
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.webp_read_huff_lengths_into",
+        "samples": 5,
+        "share_pct": 0.45
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.webp_huff_table_flat",
+        "samples": 4,
+        "share_pct": 0.36
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.webp_predict_clamp_full_seg",
+        "samples": 4,
+        "share_pct": 0.36
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.webp_color_xform_row",
+        "samples": 3,
+        "share_pct": 0.27
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.webp_build_codes",
+        "samples": 3,
+        "share_pct": 0.27
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.webp_predict_row",
+        "samples": 2,
+        "share_pct": 0.18
+      },
+      {
+        "module": "ld-linux-x86-64.so.2",
+        "symbol": "[unknown]",
+        "samples": 2,
+        "share_pct": 0.18
+      }
+    ],
+    "blood_binary_samples": 1094,
+    "blood_top": [
+      {
+        "symbol": "image.webp_fast_direct_rgb",
+        "samples": 507,
+        "share_pct": 46.34
+      },
+      {
+        "symbol": "image.webp_fast_direct_rgb_lz",
+        "samples": 187,
+        "share_pct": 17.09
+      },
+      {
+        "symbol": "image.webp_predict_select_seg",
+        "samples": 128,
+        "share_pct": 11.7
+      },
+      {
+        "symbol": "image.webp_decode_data",
+        "samples": 71,
+        "share_pct": 6.49
+      },
+      {
+        "symbol": "image.webp_copy_match",
+        "samples": 46,
+        "share_pct": 4.2
+      },
+      {
+        "symbol": "image.webp_copy_u32_row",
+        "samples": 31,
+        "share_pct": 2.83
+      },
+      {
+        "symbol": "blood$rawbench_rawbench.finish",
+        "samples": 22,
+        "share_pct": 2.01
+      },
+      {
+        "symbol": "image.webp_predict_span_rows",
+        "samples": 21,
+        "share_pct": 1.92
+      },
+      {
+        "symbol": "image.webp_predict_swar_seg",
+        "samples": 21,
+        "share_pct": 1.92
+      },
+      {
+        "symbol": "image.webp_color_xform_seg",
+        "samples": 20,
+        "share_pct": 1.83
+      },
+      {
+        "symbol": "image.webp_subgreen_swizzle_row",
+        "samples": 19,
+        "share_pct": 1.74
+      },
+      {
+        "symbol": "image.webp_read_huff_lengths_into",
+        "samples": 5,
+        "share_pct": 0.46
+      },
+      {
+        "symbol": "image.webp_huff_table_flat",
+        "samples": 4,
+        "share_pct": 0.37
+      },
+      {
+        "symbol": "image.webp_predict_clamp_full_seg",
+        "samples": 4,
+        "share_pct": 0.37
+      },
+      {
+        "symbol": "image.webp_color_xform_row",
+        "samples": 3,
+        "share_pct": 0.27
+      },
+      {
+        "symbol": "image.webp_build_codes",
+        "samples": 3,
+        "share_pct": 0.27
+      },
+      {
+        "symbol": "image.webp_predict_row",
+        "samples": 2,
+        "share_pct": 0.18
+      }
+    ]
+  },
+  "heme-vp8-decode": {
+    "trials": 12,
+    "command": [
+      "/home/duosrx/heme-x86.lq4R5nVc/build/raw-profile",
+      "heme",
+      "decode",
+      "/tmp/heme-public-corpus/photo_2048.webp",
+      "-"
+    ],
+    "sampler": "perf cpu-clock:u at 1999 Hz user-mode self samples, profiled separately",
+    "total_samples": 2704,
+    "top": [
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.vp_lookup_block",
+        "samples": 1046,
+        "share_pct": 38.68
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.vp_rgb_rows",
+        "samples": 433,
+        "share_pct": 16.01
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.vp_filter_line",
+        "samples": 376,
+        "share_pct": 13.91
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.vp_add_block",
+        "samples": 165,
+        "share_pct": 6.1
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.vp_predict",
+        "samples": 145,
+        "share_pct": 5.36
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.vp_channel",
+        "samples": 105,
+        "share_pct": 3.88
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.vp_filter",
+        "samples": 89,
+        "share_pct": 3.29
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.vp_edges",
+        "samples": 85,
+        "share_pct": 3.14
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.VpCoder.bit",
+        "samples": 84,
+        "share_pct": 3.11
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "eq_nonempty",
+        "samples": 35,
+        "share_pct": 1.29
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.vp_direction4",
+        "samples": 27,
+        "share_pct": 1.0
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.vp_filter_vector",
+        "samples": 25,
+        "share_pct": 0.92
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.vp_submode",
+        "samples": 24,
+        "share_pct": 0.89
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "blood$rawbench_rawbench.finish",
+        "samples": 18,
+        "share_pct": 0.67
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.vp_modes",
+        "samples": 16,
+        "share_pct": 0.59
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.vp_quant",
+        "samples": 9,
+        "share_pct": 0.33
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.vp_run",
+        "samples": 8,
+        "share_pct": 0.3
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.vp_token_table",
+        "samples": 5,
+        "share_pct": 0.18
+      },
+      {
+        "module": "libc.so.6",
+        "symbol": "[unknown]",
+        "samples": 4,
+        "share_pct": 0.15
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.vp_refill",
+        "samples": 2,
+        "share_pct": 0.07
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.vp_level_table",
+        "samples": 2,
+        "share_pct": 0.07
+      },
+      {
+        "module": "ld-linux-x86-64.so.2",
+        "symbol": "[unknown]",
+        "samples": 1,
+        "share_pct": 0.04
+      }
+    ],
+    "blood_binary_samples": 2699,
+    "blood_top": [
+      {
+        "symbol": "heme.codecs.vp_lookup_block",
+        "samples": 1046,
+        "share_pct": 38.76
+      },
+      {
+        "symbol": "heme.codecs.vp_rgb_rows",
+        "samples": 433,
+        "share_pct": 16.04
+      },
+      {
+        "symbol": "heme.codecs.vp_filter_line",
+        "samples": 376,
+        "share_pct": 13.93
+      },
+      {
+        "symbol": "heme.codecs.vp_add_block",
+        "samples": 165,
+        "share_pct": 6.11
+      },
+      {
+        "symbol": "heme.codecs.vp_predict",
+        "samples": 145,
+        "share_pct": 5.37
+      },
+      {
+        "symbol": "heme.codecs.vp_channel",
+        "samples": 105,
+        "share_pct": 3.89
+      },
+      {
+        "symbol": "heme.codecs.vp_filter",
+        "samples": 89,
+        "share_pct": 3.3
+      },
+      {
+        "symbol": "heme.codecs.vp_edges",
+        "samples": 85,
+        "share_pct": 3.15
+      },
+      {
+        "symbol": "heme.codecs.VpCoder.bit",
+        "samples": 84,
+        "share_pct": 3.11
+      },
+      {
+        "symbol": "eq_nonempty",
+        "samples": 35,
+        "share_pct": 1.3
+      },
+      {
+        "symbol": "heme.codecs.vp_direction4",
+        "samples": 27,
+        "share_pct": 1.0
+      },
+      {
+        "symbol": "heme.codecs.vp_filter_vector",
+        "samples": 25,
+        "share_pct": 0.93
+      },
+      {
+        "symbol": "heme.codecs.vp_submode",
+        "samples": 24,
+        "share_pct": 0.89
+      },
+      {
+        "symbol": "blood$rawbench_rawbench.finish",
+        "samples": 18,
+        "share_pct": 0.67
+      },
+      {
+        "symbol": "heme.codecs.vp_modes",
+        "samples": 16,
+        "share_pct": 0.59
+      },
+      {
+        "symbol": "heme.codecs.vp_quant",
+        "samples": 9,
+        "share_pct": 0.33
+      },
+      {
+        "symbol": "heme.codecs.vp_run",
+        "samples": 8,
+        "share_pct": 0.3
+      },
+      {
+        "symbol": "heme.codecs.vp_token_table",
+        "samples": 5,
+        "share_pct": 0.19
+      }
+    ]
+  },
+  "image-vp8-decode": {
+    "trials": 12,
+    "command": [
+      "/home/duosrx/heme-x86.lq4R5nVc/build/raw-profile",
+      "image",
+      "decode",
+      "/tmp/heme-public-corpus/photo_2048.webp",
+      "-"
+    ],
+    "sampler": "perf cpu-clock:u at 1999 Hz user-mode self samples, profiled separately",
+    "total_samples": 1399,
+    "top": [
+      {
+        "module": "raw-profile",
+        "symbol": "image.vp8_parse_residuals",
+        "samples": 885,
+        "share_pct": 63.26
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.vp8_parse_residuals4_nz",
+        "samples": 107,
+        "share_pct": 7.65
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.vp8_reconstruct_macroblock",
+        "samples": 106,
+        "share_pct": 7.58
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.vp8_parse_pred_y4",
+        "samples": 85,
+        "share_pct": 6.08
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.vp8_fancy_pair_vec",
+        "samples": 45,
+        "share_pct": 3.22
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.vp8_decode_frame_body",
+        "samples": 28,
+        "share_pct": 2.0
+      },
+      {
+        "module": "libc.so.6",
+        "symbol": "[unknown]",
+        "samples": 24,
+        "share_pct": 1.72
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.vp8_filter_mb_uv_vert_s",
+        "samples": 19,
+        "share_pct": 1.36
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.vp8_filter_mb_y_vert",
+        "samples": 19,
+        "share_pct": 1.36
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.vp8_filter_uv_h_s",
+        "samples": 18,
+        "share_pct": 1.29
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "blood$rawbench_rawbench.finish",
+        "samples": 15,
+        "share_pct": 1.07
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.vp8_fast_refill_cold",
+        "samples": 13,
+        "share_pct": 0.93
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.vp8_filter_mb_y_horiz",
+        "samples": 13,
+        "share_pct": 0.93
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.vp8_predict_large",
+        "samples": 9,
+        "share_pct": 0.64
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.vp8_read_cat3456",
+        "samples": 6,
+        "share_pct": 0.43
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.vp8_fancy_rows_strip",
+        "samples": 2,
+        "share_pct": 0.14
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.vp8_fancy_pixel",
+        "samples": 2,
+        "share_pct": 0.14
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.vp8_filter246_h16",
+        "samples": 1,
+        "share_pct": 0.07
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.vp8_inverse_wht",
+        "samples": 1,
+        "share_pct": 0.07
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.vp8_normal_filter_strip",
+        "samples": 1,
+        "share_pct": 0.07
+      }
+    ],
+    "blood_binary_samples": 1375,
+    "blood_top": [
+      {
+        "symbol": "image.vp8_parse_residuals",
+        "samples": 885,
+        "share_pct": 64.36
+      },
+      {
+        "symbol": "image.vp8_parse_residuals4_nz",
+        "samples": 107,
+        "share_pct": 7.78
+      },
+      {
+        "symbol": "image.vp8_reconstruct_macroblock",
+        "samples": 106,
+        "share_pct": 7.71
+      },
+      {
+        "symbol": "image.vp8_parse_pred_y4",
+        "samples": 85,
+        "share_pct": 6.18
+      },
+      {
+        "symbol": "image.vp8_fancy_pair_vec",
+        "samples": 45,
+        "share_pct": 3.27
+      },
+      {
+        "symbol": "image.vp8_decode_frame_body",
+        "samples": 28,
+        "share_pct": 2.04
+      },
+      {
+        "symbol": "image.vp8_filter_mb_uv_vert_s",
+        "samples": 19,
+        "share_pct": 1.38
+      },
+      {
+        "symbol": "image.vp8_filter_mb_y_vert",
+        "samples": 19,
+        "share_pct": 1.38
+      },
+      {
+        "symbol": "image.vp8_filter_uv_h_s",
+        "samples": 18,
+        "share_pct": 1.31
+      },
+      {
+        "symbol": "blood$rawbench_rawbench.finish",
+        "samples": 15,
+        "share_pct": 1.09
+      },
+      {
+        "symbol": "image.vp8_fast_refill_cold",
+        "samples": 13,
+        "share_pct": 0.95
+      },
+      {
+        "symbol": "image.vp8_filter_mb_y_horiz",
+        "samples": 13,
+        "share_pct": 0.95
+      },
+      {
+        "symbol": "image.vp8_predict_large",
+        "samples": 9,
+        "share_pct": 0.65
+      },
+      {
+        "symbol": "image.vp8_read_cat3456",
+        "samples": 6,
+        "share_pct": 0.44
+      },
+      {
+        "symbol": "image.vp8_fancy_rows_strip",
+        "samples": 2,
+        "share_pct": 0.15
+      },
+      {
+        "symbol": "image.vp8_fancy_pixel",
+        "samples": 2,
+        "share_pct": 0.15
+      },
+      {
+        "symbol": "image.vp8_filter246_h16",
+        "samples": 1,
+        "share_pct": 0.07
+      },
+      {
+        "symbol": "image.vp8_inverse_wht",
+        "samples": 1,
+        "share_pct": 0.07
+      }
+    ]
+  },
+  "heme-jpeg-encode": {
+    "trials": 28,
+    "command": [
+      "/home/duosrx/heme-x86.lq4R5nVc/build/raw-profile",
+      "heme",
+      "jpeg",
+      "/home/duosrx/heme-x86.lq4R5nVc/raw-data/source.rgb",
+      "-"
+    ],
+    "sampler": "perf cpu-clock:u at 1999 Hz user-mode self samples, profiled separately",
+    "total_samples": 2381,
+    "top": [
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.jpeg_write_block",
+        "samples": 702,
+        "share_pct": 29.48
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.jpeg_number",
+        "samples": 685,
+        "share_pct": 28.77
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.jpeg_fdct",
+        "samples": 522,
+        "share_pct": 21.92
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.jpeg_quantize_mcu",
+        "samples": 444,
+        "share_pct": 18.65
+      },
+      {
+        "module": "libc.so.6",
+        "symbol": "[unknown]",
+        "samples": 13,
+        "share_pct": 0.55
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.jpeg_encode_rows",
+        "samples": 7,
+        "share_pct": 0.29
+      },
+      {
+        "module": "ld-linux-x86-64.so.2",
+        "symbol": "[unknown]",
+        "samples": 4,
+        "share_pct": 0.17
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "blood$rawbench_rawbench.finish",
+        "samples": 4,
+        "share_pct": 0.17
+      }
+    ],
+    "blood_binary_samples": 2364,
+    "blood_top": [
+      {
+        "symbol": "heme.codecs.jpeg_write_block",
+        "samples": 702,
+        "share_pct": 29.7
+      },
+      {
+        "symbol": "heme.codecs.jpeg_number",
+        "samples": 685,
+        "share_pct": 28.98
+      },
+      {
+        "symbol": "heme.codecs.jpeg_fdct",
+        "samples": 522,
+        "share_pct": 22.08
+      },
+      {
+        "symbol": "heme.codecs.jpeg_quantize_mcu",
+        "samples": 444,
+        "share_pct": 18.78
+      },
+      {
+        "symbol": "heme.codecs.jpeg_encode_rows",
+        "samples": 7,
+        "share_pct": 0.3
+      },
+      {
+        "symbol": "blood$rawbench_rawbench.finish",
+        "samples": 4,
+        "share_pct": 0.17
+      }
+    ]
+  },
+  "image-jpeg-encode": {
+    "trials": 28,
+    "command": [
+      "/home/duosrx/heme-x86.lq4R5nVc/build/raw-profile",
+      "image",
+      "jpeg",
+      "/home/duosrx/heme-x86.lq4R5nVc/raw-data/source.rgba",
+      "-"
+    ],
+    "sampler": "perf cpu-clock:u at 1999 Hz user-mode self samples, profiled separately",
+    "total_samples": 466,
+    "top": [
+      {
+        "module": "raw-profile",
+        "symbol": "image.jpeg.encode_block",
+        "samples": 215,
+        "share_pct": 46.14
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.jpeg.fdct_quant_420",
+        "samples": 158,
+        "share_pct": 33.91
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.jpeg.tile_420_mcu_interior",
+        "samples": 80,
+        "share_pct": 17.17
+      },
+      {
+        "module": "libc.so.6",
+        "symbol": "[unknown]",
+        "samples": 6,
+        "share_pct": 1.29
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.jpeg.encode_with",
+        "samples": 3,
+        "share_pct": 0.64
+      },
+      {
+        "module": "ld-linux-x86-64.so.2",
+        "symbol": "[unknown]",
+        "samples": 2,
+        "share_pct": 0.43
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.jpeg.encode_ac_slow",
+        "samples": 1,
+        "share_pct": 0.21
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "blood$rawbench_rawbench.finish",
+        "samples": 1,
+        "share_pct": 0.21
+      }
+    ],
+    "blood_binary_samples": 458,
+    "blood_top": [
+      {
+        "symbol": "image.jpeg.encode_block",
+        "samples": 215,
+        "share_pct": 46.94
+      },
+      {
+        "symbol": "image.jpeg.fdct_quant_420",
+        "samples": 158,
+        "share_pct": 34.5
+      },
+      {
+        "symbol": "image.jpeg.tile_420_mcu_interior",
+        "samples": 80,
+        "share_pct": 17.47
+      },
+      {
+        "symbol": "image.jpeg.encode_with",
+        "samples": 3,
+        "share_pct": 0.66
+      },
+      {
+        "symbol": "image.jpeg.encode_ac_slow",
+        "samples": 1,
+        "share_pct": 0.22
+      },
+      {
+        "symbol": "blood$rawbench_rawbench.finish",
+        "samples": 1,
+        "share_pct": 0.22
+      }
+    ]
+  },
+  "heme-jpeg-decode": {
+    "trials": 28,
+    "command": [
+      "/home/duosrx/heme-x86.lq4R5nVc/build/raw-profile",
+      "heme",
+      "decode",
+      "/home/duosrx/heme-x86.lq4R5nVc/raw-data/q90-420.jpg",
+      "-"
+    ],
+    "sampler": "perf cpu-clock:u at 1999 Hz user-mode self samples, profiled separately",
+    "total_samples": 1919,
+    "top": [
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.jpeg_render_ycc",
+        "samples": 920,
+        "share_pct": 47.94
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.jpeg_idct8",
+        "samples": 415,
+        "share_pct": 21.63
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.jpeg_sequential_ac",
+        "samples": 397,
+        "share_pct": 20.69
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.jpeg_decode_mcus",
+        "samples": 59,
+        "share_pct": 3.07
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "blood$rawbench_rawbench.finish",
+        "samples": 30,
+        "share_pct": 1.56
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "blood$std.f32.lerp",
+        "samples": 28,
+        "share_pct": 1.46
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.jpeg_sample",
+        "samples": 25,
+        "share_pct": 1.3
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.jpeg_dc",
+        "samples": 16,
+        "share_pct": 0.83
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.jpeg_idct",
+        "samples": 12,
+        "share_pct": 0.63
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.jpeg_extend",
+        "samples": 6,
+        "share_pct": 0.31
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.jpeg_refill_bytes",
+        "samples": 4,
+        "share_pct": 0.21
+      },
+      {
+        "module": "ld-linux-x86-64.so.2",
+        "symbol": "[unknown]",
+        "samples": 3,
+        "share_pct": 0.16
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.jpeg_long_symbol",
+        "samples": 2,
+        "share_pct": 0.1
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.jpeg_pairs",
+        "samples": 2,
+        "share_pct": 0.1
+      }
+    ],
+    "blood_binary_samples": 1916,
+    "blood_top": [
+      {
+        "symbol": "heme.codecs.jpeg_render_ycc",
+        "samples": 920,
+        "share_pct": 48.02
+      },
+      {
+        "symbol": "heme.codecs.jpeg_idct8",
+        "samples": 415,
+        "share_pct": 21.66
+      },
+      {
+        "symbol": "heme.codecs.jpeg_sequential_ac",
+        "samples": 397,
+        "share_pct": 20.72
+      },
+      {
+        "symbol": "heme.codecs.jpeg_decode_mcus",
+        "samples": 59,
+        "share_pct": 3.08
+      },
+      {
+        "symbol": "blood$rawbench_rawbench.finish",
+        "samples": 30,
+        "share_pct": 1.57
+      },
+      {
+        "symbol": "blood$std.f32.lerp",
+        "samples": 28,
+        "share_pct": 1.46
+      },
+      {
+        "symbol": "heme.codecs.jpeg_sample",
+        "samples": 25,
+        "share_pct": 1.3
+      },
+      {
+        "symbol": "heme.codecs.jpeg_dc",
+        "samples": 16,
+        "share_pct": 0.84
+      },
+      {
+        "symbol": "heme.codecs.jpeg_idct",
+        "samples": 12,
+        "share_pct": 0.63
+      },
+      {
+        "symbol": "heme.codecs.jpeg_extend",
+        "samples": 6,
+        "share_pct": 0.31
+      },
+      {
+        "symbol": "heme.codecs.jpeg_refill_bytes",
+        "samples": 4,
+        "share_pct": 0.21
+      },
+      {
+        "symbol": "heme.codecs.jpeg_long_symbol",
+        "samples": 2,
+        "share_pct": 0.1
+      },
+      {
+        "symbol": "heme.codecs.jpeg_pairs",
+        "samples": 2,
+        "share_pct": 0.1
+      }
+    ]
+  },
+  "image-jpeg-decode": {
+    "trials": 28,
+    "command": [
+      "/home/duosrx/heme-x86.lq4R5nVc/build/raw-profile",
+      "image",
+      "decode",
+      "/home/duosrx/heme-x86.lq4R5nVc/raw-data/q90-420.jpg",
+      "-"
+    ],
+    "sampler": "perf cpu-clock:u at 1999 Hz user-mode self samples, profiled separately",
+    "total_samples": 616,
+    "top": [
+      {
+        "module": "raw-profile",
+        "symbol": "image.jpeg.decode_one_block",
+        "samples": 261,
+        "share_pct": 42.37
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.jpeg.render_ycc_420_quad_cached",
+        "samples": 89,
+        "share_pct": 14.45
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.jpeg.butterfly8",
+        "samples": 55,
+        "share_pct": 8.93
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.jpeg.idct8_slice_top",
+        "samples": 49,
+        "share_pct": 7.95
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.jpeg.idct8_slice_full",
+        "samples": 48,
+        "share_pct": 7.79
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "blood$rawbench_rawbench.finish",
+        "samples": 36,
+        "share_pct": 5.84
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.jpeg.decode_ac_tail",
+        "samples": 22,
+        "share_pct": 3.57
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.jpeg.render_420_scalar_row_dst",
+        "samples": 13,
+        "share_pct": 2.11
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.jpeg.decode_ac_slow",
+        "samples": 12,
+        "share_pct": 1.95
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.jpeg.scan_segments",
+        "samples": 7,
+        "share_pct": 1.14
+      },
+      {
+        "module": "ld-linux-x86-64.so.2",
+        "symbol": "[unknown]",
+        "samples": 5,
+        "share_pct": 0.81
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.jpeg.decode_baseline_420_stream",
+        "samples": 5,
+        "share_pct": 0.81
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.jpeg.build_fast_ac",
+        "samples": 3,
+        "share_pct": 0.49
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.jpeg.refill_left_tail",
+        "samples": 2,
+        "share_pct": 0.32
+      },
+      {
+        "module": "libc.so.6",
+        "symbol": "[unknown]",
+        "samples": 2,
+        "share_pct": 0.32
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.jpeg.render_420_tail_row",
+        "samples": 2,
+        "share_pct": 0.32
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.jpeg.MarkerCursor.next_marker",
+        "samples": 1,
+        "share_pct": 0.16
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.jpeg.jpeg_try_write_out_u8",
+        "samples": 1,
+        "share_pct": 0.16
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.jpeg.left_symbol",
+        "samples": 1,
+        "share_pct": 0.16
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.jpeg.dht_one",
+        "samples": 1,
+        "share_pct": 0.16
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.jpeg.build_prefix_opts",
+        "samples": 1,
+        "share_pct": 0.16
+      }
+    ],
+    "blood_binary_samples": 609,
+    "blood_top": [
+      {
+        "symbol": "image.jpeg.decode_one_block",
+        "samples": 261,
+        "share_pct": 42.86
+      },
+      {
+        "symbol": "image.jpeg.render_ycc_420_quad_cached",
+        "samples": 89,
+        "share_pct": 14.61
+      },
+      {
+        "symbol": "image.jpeg.butterfly8",
+        "samples": 55,
+        "share_pct": 9.03
+      },
+      {
+        "symbol": "image.jpeg.idct8_slice_top",
+        "samples": 49,
+        "share_pct": 8.05
+      },
+      {
+        "symbol": "image.jpeg.idct8_slice_full",
+        "samples": 48,
+        "share_pct": 7.88
+      },
+      {
+        "symbol": "blood$rawbench_rawbench.finish",
+        "samples": 36,
+        "share_pct": 5.91
+      },
+      {
+        "symbol": "image.jpeg.decode_ac_tail",
+        "samples": 22,
+        "share_pct": 3.61
+      },
+      {
+        "symbol": "image.jpeg.render_420_scalar_row_dst",
+        "samples": 13,
+        "share_pct": 2.13
+      },
+      {
+        "symbol": "image.jpeg.decode_ac_slow",
+        "samples": 12,
+        "share_pct": 1.97
+      },
+      {
+        "symbol": "image.jpeg.scan_segments",
+        "samples": 7,
+        "share_pct": 1.15
+      },
+      {
+        "symbol": "image.jpeg.decode_baseline_420_stream",
+        "samples": 5,
+        "share_pct": 0.82
+      },
+      {
+        "symbol": "image.jpeg.build_fast_ac",
+        "samples": 3,
+        "share_pct": 0.49
+      },
+      {
+        "symbol": "image.jpeg.refill_left_tail",
+        "samples": 2,
+        "share_pct": 0.33
+      },
+      {
+        "symbol": "image.jpeg.render_420_tail_row",
+        "samples": 2,
+        "share_pct": 0.33
+      },
+      {
+        "symbol": "image.jpeg.MarkerCursor.next_marker",
+        "samples": 1,
+        "share_pct": 0.16
+      },
+      {
+        "symbol": "image.jpeg.jpeg_try_write_out_u8",
+        "samples": 1,
+        "share_pct": 0.16
+      },
+      {
+        "symbol": "image.jpeg.left_symbol",
+        "samples": 1,
+        "share_pct": 0.16
+      },
+      {
+        "symbol": "image.jpeg.dht_one",
+        "samples": 1,
+        "share_pct": 0.16
+      }
+    ]
+  },
+  "heme-png1-encode": {
+    "trials": 22,
+    "command": [
+      "/home/duosrx/heme-x86.lq4R5nVc/build/raw-profile",
+      "heme",
+      "png1",
+      "/home/duosrx/heme-x86.lq4R5nVc/raw-data/source.rgb",
+      "-"
+    ],
+    "sampler": "perf cpu-clock:u at 1999 Hz user-mode self samples, profiled separately",
+    "total_samples": 1369,
+    "top": [
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.png_literal_payload",
+        "samples": 209,
+        "share_pct": 15.27
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.png_rle_block",
+        "samples": 204,
+        "share_pct": 14.9
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.png_zero_runs",
+        "samples": 163,
+        "share_pct": 11.91
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.deflate_payload",
+        "samples": 146,
+        "share_pct": 10.66
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.deflate_tree",
+        "samples": 83,
+        "share_pct": 6.06
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.png_emit_filter",
+        "samples": 81,
+        "share_pct": 5.92
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "u64_le",
+        "samples": 80,
+        "share_pct": 5.84
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.deflate_header",
+        "samples": 59,
+        "share_pct": 4.31
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.png_block_ends",
+        "samples": 51,
+        "share_pct": 3.73
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.png_select_filter",
+        "samples": 41,
+        "share_pct": 2.99
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.deflate_codes",
+        "samples": 38,
+        "share_pct": 2.78
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "u32_le",
+        "samples": 38,
+        "share_pct": 2.78
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "from",
+        "samples": 37,
+        "share_pct": 2.7
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.png_fast_band",
+        "samples": 29,
+        "share_pct": 2.12
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.deflate_join",
+        "samples": 25,
+        "share_pct": 1.83
+      },
+      {
+        "module": "libc.so.6",
+        "symbol": "[unknown]",
+        "samples": 20,
+        "share_pct": 1.46
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "msd_try_256_39f396d641cc7bfd811fd9c489bfbbbe2d0a31effe$b7f7ed49a4f5b3044e50bcec6dcdfd23.llvm.4761291289512985583",
+        "samples": 18,
+        "share_pct": 1.31
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "blood$rawbench_rawbench.finish",
+        "samples": 12,
+        "share_pct": 0.88
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "scatter8_u32",
+        "samples": 6,
+        "share_pct": 0.44
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "u64_into",
+        "samples": 6,
+        "share_pct": 0.44
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "insertion_f681c1876164aadebd4941e19b1e4a0cc99c3558da2f$2c30d2a99ea146b1446c249e26c80116.llvm.4761291289512985583",
+        "samples": 4,
+        "share_pct": 0.29
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "u64",
+        "samples": 3,
+        "share_pct": 0.22
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "lsd4_run_u32",
+        "samples": 3,
+        "share_pct": 0.22
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "eq_nonempty",
+        "samples": 3,
+        "share_pct": 0.22
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.png_encode_blocks",
+        "samples": 2,
+        "share_pct": 0.15
+      }
+    ],
+    "blood_binary_samples": 1347,
+    "blood_top": [
+      {
+        "symbol": "heme.codecs.png_literal_payload",
+        "samples": 209,
+        "share_pct": 15.52
+      },
+      {
+        "symbol": "heme.codecs.png_rle_block",
+        "samples": 204,
+        "share_pct": 15.14
+      },
+      {
+        "symbol": "heme.codecs.png_zero_runs",
+        "samples": 163,
+        "share_pct": 12.1
+      },
+      {
+        "symbol": "heme.codecs.deflate_payload",
+        "samples": 146,
+        "share_pct": 10.84
+      },
+      {
+        "symbol": "heme.codecs.deflate_tree",
+        "samples": 83,
+        "share_pct": 6.16
+      },
+      {
+        "symbol": "heme.codecs.png_emit_filter",
+        "samples": 81,
+        "share_pct": 6.01
+      },
+      {
+        "symbol": "u64_le",
+        "samples": 80,
+        "share_pct": 5.94
+      },
+      {
+        "symbol": "heme.codecs.deflate_header",
+        "samples": 59,
+        "share_pct": 4.38
+      },
+      {
+        "symbol": "heme.codecs.png_block_ends",
+        "samples": 51,
+        "share_pct": 3.79
+      },
+      {
+        "symbol": "heme.codecs.png_select_filter",
+        "samples": 41,
+        "share_pct": 3.04
+      },
+      {
+        "symbol": "heme.codecs.deflate_codes",
+        "samples": 38,
+        "share_pct": 2.82
+      },
+      {
+        "symbol": "u32_le",
+        "samples": 38,
+        "share_pct": 2.82
+      },
+      {
+        "symbol": "from",
+        "samples": 37,
+        "share_pct": 2.75
+      },
+      {
+        "symbol": "heme.codecs.png_fast_band",
+        "samples": 29,
+        "share_pct": 2.15
+      },
+      {
+        "symbol": "heme.codecs.deflate_join",
+        "samples": 25,
+        "share_pct": 1.86
+      },
+      {
+        "symbol": "msd_try_256_39f396d641cc7bfd811fd9c489bfbbbe2d0a31effe$b7f7ed49a4f5b3044e50bcec6dcdfd23.llvm.4761291289512985583",
+        "samples": 18,
+        "share_pct": 1.34
+      },
+      {
+        "symbol": "blood$rawbench_rawbench.finish",
+        "samples": 12,
+        "share_pct": 0.89
+      },
+      {
+        "symbol": "scatter8_u32",
+        "samples": 6,
+        "share_pct": 0.45
+      }
+    ]
+  },
+  "image-png1-encode": {
+    "trials": 22,
+    "command": [
+      "/home/duosrx/heme-x86.lq4R5nVc/build/raw-profile",
+      "image",
+      "png1",
+      "/home/duosrx/heme-x86.lq4R5nVc/raw-data/source.rgba",
+      "-"
+    ],
+    "sampler": "perf cpu-clock:u at 1999 Hz user-mode self samples, profiled separately",
+    "total_samples": 804,
+    "top": [
+      {
+        "module": "raw-profile",
+        "symbol": "image.png.emit_dynamic_min2",
+        "samples": 222,
+        "share_pct": 27.61
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.png.build_literal_table_fast",
+        "samples": 183,
+        "share_pct": 22.76
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.png.emit_dynamic_body",
+        "samples": 139,
+        "share_pct": 17.29
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.png.canonical_10_into",
+        "samples": 64,
+        "share_pct": 7.96
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.png.score_emit_rgb_avg",
+        "samples": 62,
+        "share_pct": 7.71
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.png.filter_row_hint",
+        "samples": 40,
+        "share_pct": 4.98
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "from",
+        "samples": 25,
+        "share_pct": 3.11
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.png.encode",
+        "samples": 21,
+        "share_pct": 2.61
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.png.score_emit_rgb_paeth",
+        "samples": 16,
+        "share_pct": 1.99
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "blood$rawbench_rawbench.finish",
+        "samples": 14,
+        "share_pct": 1.74
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.png.filter_rgb",
+        "samples": 8,
+        "share_pct": 1.0
+      },
+      {
+        "module": "ld-linux-x86-64.so.2",
+        "symbol": "[unknown]",
+        "samples": 3,
+        "share_pct": 0.37
+      },
+      {
+        "module": "libc.so.6",
+        "symbol": "[unknown]",
+        "samples": 2,
+        "share_pct": 0.25
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.png.score_emit_rgb_sub",
+        "samples": 2,
+        "share_pct": 0.25
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "bytes",
+        "samples": 1,
+        "share_pct": 0.12
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.png.ExactPhotoGate.feed_block",
+        "samples": 1,
+        "share_pct": 0.12
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.png.score_emit_rgb_up",
+        "samples": 1,
+        "share_pct": 0.12
+      }
+    ],
+    "blood_binary_samples": 799,
+    "blood_top": [
+      {
+        "symbol": "image.png.emit_dynamic_min2",
+        "samples": 222,
+        "share_pct": 27.78
+      },
+      {
+        "symbol": "image.png.build_literal_table_fast",
+        "samples": 183,
+        "share_pct": 22.9
+      },
+      {
+        "symbol": "image.png.emit_dynamic_body",
+        "samples": 139,
+        "share_pct": 17.4
+      },
+      {
+        "symbol": "image.png.canonical_10_into",
+        "samples": 64,
+        "share_pct": 8.01
+      },
+      {
+        "symbol": "image.png.score_emit_rgb_avg",
+        "samples": 62,
+        "share_pct": 7.76
+      },
+      {
+        "symbol": "image.png.filter_row_hint",
+        "samples": 40,
+        "share_pct": 5.01
+      },
+      {
+        "symbol": "from",
+        "samples": 25,
+        "share_pct": 3.13
+      },
+      {
+        "symbol": "image.png.encode",
+        "samples": 21,
+        "share_pct": 2.63
+      },
+      {
+        "symbol": "image.png.score_emit_rgb_paeth",
+        "samples": 16,
+        "share_pct": 2.0
+      },
+      {
+        "symbol": "blood$rawbench_rawbench.finish",
+        "samples": 14,
+        "share_pct": 1.75
+      },
+      {
+        "symbol": "image.png.filter_rgb",
+        "samples": 8,
+        "share_pct": 1.0
+      },
+      {
+        "symbol": "image.png.score_emit_rgb_sub",
+        "samples": 2,
+        "share_pct": 0.25
+      },
+      {
+        "symbol": "bytes",
+        "samples": 1,
+        "share_pct": 0.13
+      },
+      {
+        "symbol": "image.png.ExactPhotoGate.feed_block",
+        "samples": 1,
+        "share_pct": 0.13
+      },
+      {
+        "symbol": "image.png.score_emit_rgb_up",
+        "samples": 1,
+        "share_pct": 0.13
+      }
+    ]
+  },
+  "heme-vp8l-encode": {
+    "trials": 24,
+    "command": [
+      "/home/duosrx/heme-x86.lq4R5nVc/build/raw-profile",
+      "heme",
+      "vp8l",
+      "/home/duosrx/heme-x86.lq4R5nVc/raw-data/source.rgb",
+      "-"
+    ],
+    "sampler": "perf cpu-clock:u at 1999 Hz user-mode self samples, profiled separately",
+    "total_samples": 936,
+    "top": [
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.vl_literals",
+        "samples": 733,
+        "share_pct": 78.31
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.vl_rgb_residuals",
+        "samples": 111,
+        "share_pct": 11.86
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.vl_average_rgb",
+        "samples": 27,
+        "share_pct": 2.88
+      },
+      {
+        "module": "libc.so.6",
+        "symbol": "[unknown]",
+        "samples": 25,
+        "share_pct": 2.67
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "blood$rawbench_rawbench.finish",
+        "samples": 14,
+        "share_pct": 1.5
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.vl_sift",
+        "samples": 11,
+        "share_pct": 1.18
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.vl_write_codes",
+        "samples": 3,
+        "share_pct": 0.32
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "eq_nonempty",
+        "samples": 3,
+        "share_pct": 0.32
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.vl_codes",
+        "samples": 3,
+        "share_pct": 0.32
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.vl_sparse_matches",
+        "samples": 2,
+        "share_pct": 0.21
+      },
+      {
+        "module": "ld-linux-x86-64.so.2",
+        "symbol": "[unknown]",
+        "samples": 2,
+        "share_pct": 0.21
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "heme.codecs.vl_lengths",
+        "samples": 2,
+        "share_pct": 0.21
+      }
+    ],
+    "blood_binary_samples": 909,
+    "blood_top": [
+      {
+        "symbol": "heme.codecs.vl_literals",
+        "samples": 733,
+        "share_pct": 80.64
+      },
+      {
+        "symbol": "heme.codecs.vl_rgb_residuals",
+        "samples": 111,
+        "share_pct": 12.21
+      },
+      {
+        "symbol": "heme.codecs.vl_average_rgb",
+        "samples": 27,
+        "share_pct": 2.97
+      },
+      {
+        "symbol": "blood$rawbench_rawbench.finish",
+        "samples": 14,
+        "share_pct": 1.54
+      },
+      {
+        "symbol": "heme.codecs.vl_sift",
+        "samples": 11,
+        "share_pct": 1.21
+      },
+      {
+        "symbol": "heme.codecs.vl_write_codes",
+        "samples": 3,
+        "share_pct": 0.33
+      },
+      {
+        "symbol": "eq_nonempty",
+        "samples": 3,
+        "share_pct": 0.33
+      },
+      {
+        "symbol": "heme.codecs.vl_codes",
+        "samples": 3,
+        "share_pct": 0.33
+      },
+      {
+        "symbol": "heme.codecs.vl_sparse_matches",
+        "samples": 2,
+        "share_pct": 0.22
+      },
+      {
+        "symbol": "heme.codecs.vl_lengths",
+        "samples": 2,
+        "share_pct": 0.22
+      }
+    ]
+  },
+  "image-vp8l-encode": {
+    "trials": 24,
+    "command": [
+      "/home/duosrx/heme-x86.lq4R5nVc/build/raw-profile",
+      "image",
+      "vp8l",
+      "/home/duosrx/heme-x86.lq4R5nVc/raw-data/source.rgba",
+      "-"
+    ],
+    "sampler": "perf cpu-clock:u at 1999 Hz user-mode self samples, profiled separately",
+    "total_samples": 1530,
+    "top": [
+      {
+        "module": "raw-profile",
+        "symbol": "image.webp_plan_with",
+        "samples": 963,
+        "share_pct": 62.94
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.webp_emit_lit_opaque",
+        "samples": 379,
+        "share_pct": 24.77
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.webp_residual_row_vec",
+        "samples": 81,
+        "share_pct": 5.29
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.webp_write_pixels",
+        "samples": 72,
+        "share_pct": 4.71
+      },
+      {
+        "module": "libc.so.6",
+        "symbol": "[unknown]",
+        "samples": 15,
+        "share_pct": 0.98
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "blood$rawbench_rawbench.finish",
+        "samples": 8,
+        "share_pct": 0.52
+      },
+      {
+        "module": "ld-linux-x86-64.so.2",
+        "symbol": "[unknown]",
+        "samples": 3,
+        "share_pct": 0.2
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.webp_residuals_with_opaque",
+        "samples": 3,
+        "share_pct": 0.2
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.entropy.canonical",
+        "samples": 3,
+        "share_pct": 0.2
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.webp_repetitive",
+        "samples": 1,
+        "share_pct": 0.07
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "__blood_drop_t_Buf_Str",
+        "samples": 1,
+        "share_pct": 0.07
+      },
+      {
+        "module": "raw-profile",
+        "symbol": "image.webp_try_index",
+        "samples": 1,
+        "share_pct": 0.07
+      }
+    ],
+    "blood_binary_samples": 1512,
+    "blood_top": [
+      {
+        "symbol": "image.webp_plan_with",
+        "samples": 963,
+        "share_pct": 63.69
+      },
+      {
+        "symbol": "image.webp_emit_lit_opaque",
+        "samples": 379,
+        "share_pct": 25.07
+      },
+      {
+        "symbol": "image.webp_residual_row_vec",
+        "samples": 81,
+        "share_pct": 5.36
+      },
+      {
+        "symbol": "image.webp_write_pixels",
+        "samples": 72,
+        "share_pct": 4.76
+      },
+      {
+        "symbol": "blood$rawbench_rawbench.finish",
+        "samples": 8,
+        "share_pct": 0.53
+      },
+      {
+        "symbol": "image.webp_residuals_with_opaque",
+        "samples": 3,
+        "share_pct": 0.2
+      },
+      {
+        "symbol": "image.entropy.canonical",
+        "samples": 3,
+        "share_pct": 0.2
+      },
+      {
+        "symbol": "image.webp_repetitive",
+        "samples": 1,
+        "share_pct": 0.07
+      },
+      {
+        "symbol": "__blood_drop_t_Buf_Str",
+        "samples": 1,
+        "share_pct": 0.07
+      },
+      {
+        "symbol": "image.webp_try_index",
+        "samples": 1,
+        "share_pct": 0.07
+      }
+    ]
+  },
+  "cli-heme-vips_bench_jpeg_5000": {
+    "trials": 3,
+    "command": [
+      "/home/duosrx/heme-x86.lq4R5nVc/build/heme-profile",
+      "pipeline",
+      "/tmp/heme-public-corpus/photo_5000.jpg",
+      "/home/duosrx/heme-x86.lq4R5nVc/profiles/heme_vips_bench_jpeg_5000.jpg",
+      "--ops",
+      "crop:100,100,4800,4800,resize:4320x4320:force:lanczos3,sharpen:1.0:0.8",
+      "--quality",
+      "90"
+    ],
+    "sampler": "perf cpu-clock:u at 1999 Hz user-mode self samples, profiled separately",
+    "total_samples": 13629,
+    "top": [
+      {
+        "module": "heme-profile",
+        "symbol": "heme.ops.quantize_srgb8",
+        "samples": 2783,
+        "share_pct": 20.42
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.ops.encode_srgb8",
+        "samples": 2398,
+        "share_pct": 17.59
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.ops.resize_axis",
+        "samples": 1639,
+        "share_pct": 12.03
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.core.convolve_rows",
+        "samples": 958,
+        "share_pct": 7.03
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.codecs.jpeg_idct8",
+        "samples": 682,
+        "share_pct": 5.0
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.codecs.jpeg_rgb_blocks",
+        "samples": 666,
+        "share_pct": 4.89
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.ops.resize_vertical",
+        "samples": 651,
+        "share_pct": 4.78
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "blood$std.f64.sin",
+        "samples": 557,
+        "share_pct": 4.09
+      },
+      {
+        "module": "libc.so.6",
+        "symbol": "[unknown]",
+        "samples": 453,
+        "share_pct": 3.32
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.codecs.jpeg_write_block",
+        "samples": 409,
+        "share_pct": 3.0
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.codecs.jpeg_number",
+        "samples": 403,
+        "share_pct": 2.96
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.ops.decode_rgb8",
+        "samples": 391,
+        "share_pct": 2.87
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.codecs.jpeg_quantize_mcu",
+        "samples": 328,
+        "share_pct": 2.41
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.codecs.jpeg_sequential_ac",
+        "samples": 295,
+        "share_pct": 2.16
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.codecs.jpeg_fdct",
+        "samples": 294,
+        "share_pct": 2.16
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.core.unsharp",
+        "samples": 218,
+        "share_pct": 1.6
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.core.copy_rows",
+        "samples": 112,
+        "share_pct": 0.82
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.ops.resize_horizontal",
+        "samples": 44,
+        "share_pct": 0.32
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.core.TileBuffer.sample_border_f32",
+        "samples": 37,
+        "share_pct": 0.27
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.codecs.jpeg_read_batch",
+        "samples": 35,
+        "share_pct": 0.26
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.codecs.jpeg_dc",
+        "samples": 31,
+        "share_pct": 0.23
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.codecs.jpeg_idct",
+        "samples": 30,
+        "share_pct": 0.22
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.core.convolve_edge",
+        "samples": 27,
+        "share_pct": 0.2
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.core.TileBuffer.sample_f32",
+        "samples": 24,
+        "share_pct": 0.18
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "help_on",
+        "samples": 12,
+        "share_pct": 0.09
+      }
+    ],
+    "blood_binary_samples": 13157,
+    "blood_top": [
+      {
+        "symbol": "heme.ops.quantize_srgb8",
+        "samples": 2783,
+        "share_pct": 21.15
+      },
+      {
+        "symbol": "heme.ops.encode_srgb8",
+        "samples": 2398,
+        "share_pct": 18.23
+      },
+      {
+        "symbol": "heme.ops.resize_axis",
+        "samples": 1639,
+        "share_pct": 12.46
+      },
+      {
+        "symbol": "heme.core.convolve_rows",
+        "samples": 958,
+        "share_pct": 7.28
+      },
+      {
+        "symbol": "heme.codecs.jpeg_idct8",
+        "samples": 682,
+        "share_pct": 5.18
+      },
+      {
+        "symbol": "heme.codecs.jpeg_rgb_blocks",
+        "samples": 666,
+        "share_pct": 5.06
+      },
+      {
+        "symbol": "heme.ops.resize_vertical",
+        "samples": 651,
+        "share_pct": 4.95
+      },
+      {
+        "symbol": "blood$std.f64.sin",
+        "samples": 557,
+        "share_pct": 4.23
+      },
+      {
+        "symbol": "heme.codecs.jpeg_write_block",
+        "samples": 409,
+        "share_pct": 3.11
+      },
+      {
+        "symbol": "heme.codecs.jpeg_number",
+        "samples": 403,
+        "share_pct": 3.06
+      },
+      {
+        "symbol": "heme.ops.decode_rgb8",
+        "samples": 391,
+        "share_pct": 2.97
+      },
+      {
+        "symbol": "heme.codecs.jpeg_quantize_mcu",
+        "samples": 328,
+        "share_pct": 2.49
+      },
+      {
+        "symbol": "heme.codecs.jpeg_sequential_ac",
+        "samples": 295,
+        "share_pct": 2.24
+      },
+      {
+        "symbol": "heme.codecs.jpeg_fdct",
+        "samples": 294,
+        "share_pct": 2.23
+      },
+      {
+        "symbol": "heme.core.unsharp",
+        "samples": 218,
+        "share_pct": 1.66
+      },
+      {
+        "symbol": "heme.core.copy_rows",
+        "samples": 112,
+        "share_pct": 0.85
+      },
+      {
+        "symbol": "heme.ops.resize_horizontal",
+        "samples": 44,
+        "share_pct": 0.33
+      },
+      {
+        "symbol": "heme.core.TileBuffer.sample_border_f32",
+        "samples": 37,
+        "share_pct": 0.28
+      }
+    ]
+  },
+  "cli-libvips-vips_bench_jpeg_5000": {
+    "trials": 3,
+    "command": [
+      "/tmp/vips-driver",
+      "vips-bench-jpg",
+      "/tmp/heme-public-corpus/photo_5000.jpg",
+      "/home/duosrx/heme-x86.lq4R5nVc/profiles/vips_vips_bench_jpeg_5000.jpg"
+    ],
+    "sampler": "perf cpu-clock:u at 1999 Hz user-mode self samples, profiled separately",
+    "total_samples": 10747,
+    "top": [
+      {
+        "module": "libvips.so.42.21.0",
+        "symbol": "vips_convi_gen",
+        "samples": 1537,
+        "share_pct": 14.3
+      },
+      {
+        "module": "libvips.so.42.21.0",
+        "symbol": "vips_XYZ2Lab_line.avx.0",
+        "samples": 1192,
+        "share_pct": 11.09
+      },
+      {
+        "module": "libvips.so.42.21.0",
+        "symbol": "vips_col_scRGB2sRGB_8",
+        "samples": 1065,
+        "share_pct": 9.91
+      },
+      {
+        "module": "libvips.so.42.21.0",
+        "symbol": "vips_bandjoin_buffer",
+        "samples": 781,
+        "share_pct": 7.27
+      },
+      {
+        "module": "libvips.so.42.21.0",
+        "symbol": "N_AVX2::vips_reduceh_uchar_hwy",
+        "samples": 618,
+        "share_pct": 5.75
+      },
+      {
+        "module": "libc.so.6",
+        "symbol": "[unknown]",
+        "samples": 606,
+        "share_pct": 5.64
+      },
+      {
+        "module": "libvips.so.42.21.0",
+        "symbol": "vips_Lab2XYZ_line",
+        "samples": 548,
+        "share_pct": 5.1
+      },
+      {
+        "module": "libgcc_s.so.1",
+        "symbol": "__divti3",
+        "samples": 531,
+        "share_pct": 4.94
+      },
+      {
+        "module": "libvips.so.42.21.0",
+        "symbol": "vips_extract_band_buffer",
+        "samples": 477,
+        "share_pct": 4.44
+      },
+      {
+        "module": "libjpeg.so.8.3.2",
+        "symbol": "decode_mcu",
+        "samples": 333,
+        "share_pct": 3.1
+      },
+      {
+        "module": "libvips.so.42.21.0",
+        "symbol": "vips_XYZ2scRGB_line",
+        "samples": 259,
+        "share_pct": 2.41
+      },
+      {
+        "module": "libvips.so.42.21.0",
+        "symbol": "vips_Lab2LabS_line",
+        "samples": 233,
+        "share_pct": 2.17
+      },
+      {
+        "module": "libvips.so.42.21.0",
+        "symbol": "vips_LabS2Lab_line",
+        "samples": 185,
+        "share_pct": 1.72
+      },
+      {
+        "module": "libvips.so.42.21.0",
+        "symbol": "vips_scRGB2XYZ_line",
+        "samples": 167,
+        "share_pct": 1.55
+      },
+      {
+        "module": "libvips.so.42.21.0",
+        "symbol": "vips_col_XYZ2scRGB",
+        "samples": 157,
+        "share_pct": 1.46
+      },
+      {
+        "module": "libvips.so.42.21.0",
+        "symbol": "vips_sRGB2scRGB_line",
+        "samples": 153,
+        "share_pct": 1.42
+      },
+      {
+        "module": "libjpeg.so.8.3.2",
+        "symbol": "jsimd_idct_islow_avx2.column_end",
+        "samples": 105,
+        "share_pct": 0.98
+      },
+      {
+        "module": "libvips.so.42.21.0",
+        "symbol": "vips_scRGB2sRGB_line",
+        "samples": 104,
+        "share_pct": 0.97
+      },
+      {
+        "module": "libjpeg.so.8.3.2",
+        "symbol": "jsimd_huff_encode_one_block_sse2.ERLOOP",
+        "samples": 95,
+        "share_pct": 0.88
+      },
+      {
+        "module": "libvips.so.42.21.0",
+        "symbol": "vips_sharpen_generate",
+        "samples": 84,
+        "share_pct": 0.78
+      },
+      {
+        "module": "libgobject-2.0.so.0.7200.4",
+        "symbol": "[unknown]",
+        "samples": 72,
+        "share_pct": 0.67
+      },
+      {
+        "module": "libvips.so.42.21.0",
+        "symbol": "N_AVX2::vips_reducev_uchar_hwy",
+        "samples": 71,
+        "share_pct": 0.66
+      },
+      {
+        "module": "libglib-2.0.so.0.7200.4",
+        "symbol": "g_hash_table_lookup",
+        "samples": 64,
+        "share_pct": 0.6
+      },
+      {
+        "module": "libglib-2.0.so.0.7200.4",
+        "symbol": "g_slice_alloc",
+        "samples": 56,
+        "share_pct": 0.52
+      },
+      {
+        "module": "libjpeg.so.8.3.2",
+        "symbol": "jsimd_fdct_islow_avx2",
+        "samples": 56,
+        "share_pct": 0.52
+      }
+    ],
+    "blood_binary_samples": 0,
+    "blood_top": []
+  },
+  "cli-heme-cdn_thumb_4000x3000": {
+    "trials": 20,
+    "command": [
+      "/home/duosrx/heme-x86.lq4R5nVc/build/heme-profile",
+      "resize",
+      "/tmp/heme-public-corpus/photo_4000x3000.jpg",
+      "/home/duosrx/heme-x86.lq4R5nVc/profiles/heme_cdn_thumb_4000x3000.jpg",
+      "--width",
+      "400",
+      "--height",
+      "300",
+      "--kernel",
+      "lanczos3",
+      "--quality",
+      "85"
+    ],
+    "sampler": "perf cpu-clock:u at 1999 Hz user-mode self samples, profiled separately",
+    "total_samples": 1879,
+    "top": [
+      {
+        "module": "heme-profile",
+        "symbol": "heme.codecs.jpeg_sequential_ac",
+        "samples": 1102,
+        "share_pct": 58.65
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.codecs.jpeg_decode_mcus",
+        "samples": 390,
+        "share_pct": 20.76
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.ops.encode_srgb8",
+        "samples": 91,
+        "share_pct": 4.84
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.codecs.jpeg_dc",
+        "samples": 77,
+        "share_pct": 4.1
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.ops.resize_axis",
+        "samples": 77,
+        "share_pct": 4.1
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.ops.resize_vertical",
+        "samples": 22,
+        "share_pct": 1.17
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "blood$std.f64.sin",
+        "samples": 20,
+        "share_pct": 1.06
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.codecs.jpeg_write_block",
+        "samples": 18,
+        "share_pct": 0.96
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.codecs.jpeg_number",
+        "samples": 14,
+        "share_pct": 0.75
+      },
+      {
+        "module": "libc.so.6",
+        "symbol": "[unknown]",
+        "samples": 10,
+        "share_pct": 0.53
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.codecs.jpeg_fdct",
+        "samples": 10,
+        "share_pct": 0.53
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.ops.decode_rgb8",
+        "samples": 8,
+        "share_pct": 0.43
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.codecs.jpeg_extend",
+        "samples": 6,
+        "share_pct": 0.32
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.codecs.jpeg_quantize_mcu",
+        "samples": 6,
+        "share_pct": 0.32
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.codecs.jpeg_long_symbol",
+        "samples": 3,
+        "share_pct": 0.16
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.codecs.jpeg_refill_bytes",
+        "samples": 3,
+        "share_pct": 0.16
+      },
+      {
+        "module": "libc.so.6",
+        "symbol": "__libc_calloc",
+        "samples": 2,
+        "share_pct": 0.11
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.core.copy_rows",
+        "samples": 2,
+        "share_pct": 0.11
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "cancel64",
+        "samples": 2,
+        "share_pct": 0.11
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "help_on",
+        "samples": 2,
+        "share_pct": 0.11
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.codecs.jpeg_encode_rows",
+        "samples": 1,
+        "share_pct": 0.05
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "wait_with",
+        "samples": 1,
+        "share_pct": 0.05
+      },
+      {
+        "module": "libc.so.6",
+        "symbol": "malloc",
+        "samples": 1,
+        "share_pct": 0.05
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "grow_val_aligned",
+        "samples": 1,
+        "share_pct": 0.05
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.ops.resize_horizontal",
+        "samples": 1,
+        "share_pct": 0.05
+      }
+    ],
+    "blood_binary_samples": 1864,
+    "blood_top": [
+      {
+        "symbol": "heme.codecs.jpeg_sequential_ac",
+        "samples": 1102,
+        "share_pct": 59.12
+      },
+      {
+        "symbol": "heme.codecs.jpeg_decode_mcus",
+        "samples": 390,
+        "share_pct": 20.92
+      },
+      {
+        "symbol": "heme.ops.encode_srgb8",
+        "samples": 91,
+        "share_pct": 4.88
+      },
+      {
+        "symbol": "heme.codecs.jpeg_dc",
+        "samples": 77,
+        "share_pct": 4.13
+      },
+      {
+        "symbol": "heme.ops.resize_axis",
+        "samples": 77,
+        "share_pct": 4.13
+      },
+      {
+        "symbol": "heme.ops.resize_vertical",
+        "samples": 22,
+        "share_pct": 1.18
+      },
+      {
+        "symbol": "blood$std.f64.sin",
+        "samples": 20,
+        "share_pct": 1.07
+      },
+      {
+        "symbol": "heme.codecs.jpeg_write_block",
+        "samples": 18,
+        "share_pct": 0.97
+      },
+      {
+        "symbol": "heme.codecs.jpeg_number",
+        "samples": 14,
+        "share_pct": 0.75
+      },
+      {
+        "symbol": "heme.codecs.jpeg_fdct",
+        "samples": 10,
+        "share_pct": 0.54
+      },
+      {
+        "symbol": "heme.ops.decode_rgb8",
+        "samples": 8,
+        "share_pct": 0.43
+      },
+      {
+        "symbol": "heme.codecs.jpeg_extend",
+        "samples": 6,
+        "share_pct": 0.32
+      },
+      {
+        "symbol": "heme.codecs.jpeg_quantize_mcu",
+        "samples": 6,
+        "share_pct": 0.32
+      },
+      {
+        "symbol": "heme.codecs.jpeg_long_symbol",
+        "samples": 3,
+        "share_pct": 0.16
+      },
+      {
+        "symbol": "heme.codecs.jpeg_refill_bytes",
+        "samples": 3,
+        "share_pct": 0.16
+      },
+      {
+        "symbol": "heme.core.copy_rows",
+        "samples": 2,
+        "share_pct": 0.11
+      },
+      {
+        "symbol": "cancel64",
+        "samples": 2,
+        "share_pct": 0.11
+      },
+      {
+        "symbol": "help_on",
+        "samples": 2,
+        "share_pct": 0.11
+      }
+    ]
+  },
+  "cli-libvips-cdn_thumb_4000x3000": {
+    "trials": 20,
+    "command": [
+      "vipsthumbnail",
+      "/tmp/heme-public-corpus/photo_4000x3000.jpg",
+      "-s",
+      "400x300",
+      "-o",
+      "/home/duosrx/heme-x86.lq4R5nVc/profiles/vips_cdn_thumb_4000x3000.jpg[Q=85]"
+    ],
+    "sampler": "perf cpu-clock:u at 1999 Hz user-mode self samples, profiled separately",
+    "total_samples": 2312,
+    "top": [
+      {
+        "module": "libjpeg.so.8.3.2",
+        "symbol": "decode_mcu",
+        "samples": 1548,
+        "share_pct": 66.96
+      },
+      {
+        "module": "libjpeg.so.8.3.2",
+        "symbol": "jsimd_idct_2x2_sse2",
+        "samples": 164,
+        "share_pct": 7.09
+      },
+      {
+        "module": "ld-linux-x86-64.so.2",
+        "symbol": "[unknown]",
+        "samples": 128,
+        "share_pct": 5.54
+      },
+      {
+        "module": "libc.so.6",
+        "symbol": "[unknown]",
+        "samples": 125,
+        "share_pct": 5.41
+      },
+      {
+        "module": "libjpeg.so.8.3.2",
+        "symbol": "decompress_onepass",
+        "samples": 82,
+        "share_pct": 3.55
+      },
+      {
+        "module": "libvips.so.42.21.0",
+        "symbol": "N_AVX2::vips_reduceh_uchar_hwy",
+        "samples": 29,
+        "share_pct": 1.25
+      },
+      {
+        "module": "libglib-2.0.so.0.7200.4",
+        "symbol": "[unknown]",
+        "samples": 16,
+        "share_pct": 0.69
+      },
+      {
+        "module": "libvips.so.42.21.0",
+        "symbol": "N_AVX2::vips_reducev_uchar_hwy",
+        "samples": 14,
+        "share_pct": 0.61
+      },
+      {
+        "module": "libglib-2.0.so.0.7200.4",
+        "symbol": "g_hash_table_lookup",
+        "samples": 12,
+        "share_pct": 0.52
+      },
+      {
+        "module": "libglib-2.0.so.0.7200.4",
+        "symbol": "g_slice_alloc",
+        "samples": 10,
+        "share_pct": 0.43
+      },
+      {
+        "module": "libgobject-2.0.so.0.7200.4",
+        "symbol": "[unknown]",
+        "samples": 9,
+        "share_pct": 0.39
+      },
+      {
+        "module": "libvips.so.42.21.0",
+        "symbol": "[unknown]",
+        "samples": 7,
+        "share_pct": 0.3
+      },
+      {
+        "module": "libc.so.6",
+        "symbol": "pthread_rwlock_unlock",
+        "samples": 6,
+        "share_pct": 0.26
+      },
+      {
+        "module": "libglib-2.0.so.0.7200.4",
+        "symbol": "g_slist_remove",
+        "samples": 5,
+        "share_pct": 0.22
+      },
+      {
+        "module": "libglib-2.0.so.0.7200.4",
+        "symbol": "g_mutex_lock",
+        "samples": 5,
+        "share_pct": 0.22
+      },
+      {
+        "module": "libjpeg.so.8.3.2",
+        "symbol": "jsimd_ycc_rgb_convert_avx2.columnloop",
+        "samples": 5,
+        "share_pct": 0.22
+      },
+      {
+        "module": "libgobject-2.0.so.0.7200.4",
+        "symbol": "g_type_check_instance_is_fundamentally_a",
+        "samples": 4,
+        "share_pct": 0.17
+      },
+      {
+        "module": "libc.so.6",
+        "symbol": "malloc",
+        "samples": 4,
+        "share_pct": 0.17
+      },
+      {
+        "module": "libglib-2.0.so.0.7200.4",
+        "symbol": "g_hash_table_replace",
+        "samples": 4,
+        "share_pct": 0.17
+      },
+      {
+        "module": "libgobject-2.0.so.0.7200.4",
+        "symbol": "g_signal_emit_valist",
+        "samples": 4,
+        "share_pct": 0.17
+      },
+      {
+        "module": "libexif.so.12.3.4",
+        "symbol": "[unknown]",
+        "samples": 4,
+        "share_pct": 0.17
+      },
+      {
+        "module": "libglib-2.0.so.0.7200.4",
+        "symbol": "g_private_get",
+        "samples": 3,
+        "share_pct": 0.13
+      },
+      {
+        "module": "libgobject-2.0.so.0.7200.4",
+        "symbol": "g_type_check_instance_is_a",
+        "samples": 3,
+        "share_pct": 0.13
+      },
+      {
+        "module": "libjpeg.so.8.3.2",
+        "symbol": "jsimd_idct_2x2",
+        "samples": 3,
+        "share_pct": 0.13
+      },
+      {
+        "module": "libglib-2.0.so.0.7200.4",
+        "symbol": "g_mutex_unlock",
+        "samples": 3,
+        "share_pct": 0.13
+      }
+    ],
+    "blood_binary_samples": 0,
+    "blood_top": []
+  },
+  "cli-heme-compute_tif_2048": {
+    "trials": 13,
+    "command": [
+      "/home/duosrx/heme-x86.lq4R5nVc/build/heme-profile",
+      "pipeline",
+      "/tmp/heme-public-corpus/photo_2048.tif",
+      "/home/duosrx/heme-x86.lq4R5nVc/profiles/heme_compute_tif_2048.tif",
+      "--ops",
+      "rotate:90,blur:2.0",
+      "--compression",
+      "0"
+    ],
+    "sampler": "perf cpu-clock:u at 1999 Hz user-mode self samples, profiled separately",
+    "total_samples": 5510,
+    "top": [
+      {
+        "module": "heme-profile",
+        "symbol": "heme.ops.encode_srgb8",
+        "samples": 2533,
+        "share_pct": 45.97
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.core.convolve_rows",
+        "samples": 1684,
+        "share_pct": 30.56
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.core.TileBuffer.sample_border_f32",
+        "samples": 255,
+        "share_pct": 4.63
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.ops.decode_rgb8",
+        "samples": 251,
+        "share_pct": 4.56
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.core.rotate_rgb8",
+        "samples": 224,
+        "share_pct": 4.07
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.core.convolve_edge",
+        "samples": 181,
+        "share_pct": 3.28
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.core.TileBuffer.sample_f32",
+        "samples": 121,
+        "share_pct": 2.2
+      },
+      {
+        "module": "libc.so.6",
+        "symbol": "[unknown]",
+        "samples": 109,
+        "share_pct": 1.98
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.core.copy_rows",
+        "samples": 75,
+        "share_pct": 1.36
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.core.pull_tile_cached",
+        "samples": 10,
+        "share_pct": 0.18
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.core.TileWriter.set_f32",
+        "samples": 9,
+        "share_pct": 0.16
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "free_bytes",
+        "samples": 8,
+        "share_pct": 0.15
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.ops.heme_core_OpBackend_for_FullBackend",
+        "samples": 7,
+        "share_pct": 0.13
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.core.eval_default_into",
+        "samples": 6,
+        "share_pct": 0.11
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.core.Pipeline.input_demands",
+        "samples": 5,
+        "share_pct": 0.09
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "n",
+        "samples": 4,
+        "share_pct": 0.07
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "__blood_drop_t_TileBuffer",
+        "samples": 3,
+        "share_pct": 0.05
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "qfnthunk",
+        "samples": 2,
+        "share_pct": 0.04
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.core.copy_rect_from",
+        "samples": 2,
+        "share_pct": 0.04
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "alloc_zeroed_buf_aligned",
+        "samples": 2,
+        "share_pct": 0.04
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.ops.point_op",
+        "samples": 2,
+        "share_pct": 0.04
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "help_on",
+        "samples": 2,
+        "share_pct": 0.04
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "grow_val_aligned",
+        "samples": 2,
+        "share_pct": 0.04
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "worker_available",
+        "samples": 1,
+        "share_pct": 0.02
+      },
+      {
+        "module": "libc.so.6",
+        "symbol": "__madvise",
+        "samples": 1,
+        "share_pct": 0.02
+      }
+    ],
+    "blood_binary_samples": 5396,
+    "blood_top": [
+      {
+        "symbol": "heme.ops.encode_srgb8",
+        "samples": 2533,
+        "share_pct": 46.94
+      },
+      {
+        "symbol": "heme.core.convolve_rows",
+        "samples": 1684,
+        "share_pct": 31.21
+      },
+      {
+        "symbol": "heme.core.TileBuffer.sample_border_f32",
+        "samples": 255,
+        "share_pct": 4.73
+      },
+      {
+        "symbol": "heme.ops.decode_rgb8",
+        "samples": 251,
+        "share_pct": 4.65
+      },
+      {
+        "symbol": "heme.core.rotate_rgb8",
+        "samples": 224,
+        "share_pct": 4.15
+      },
+      {
+        "symbol": "heme.core.convolve_edge",
+        "samples": 181,
+        "share_pct": 3.35
+      },
+      {
+        "symbol": "heme.core.TileBuffer.sample_f32",
+        "samples": 121,
+        "share_pct": 2.24
+      },
+      {
+        "symbol": "heme.core.copy_rows",
+        "samples": 75,
+        "share_pct": 1.39
+      },
+      {
+        "symbol": "heme.core.pull_tile_cached",
+        "samples": 10,
+        "share_pct": 0.19
+      },
+      {
+        "symbol": "heme.core.TileWriter.set_f32",
+        "samples": 9,
+        "share_pct": 0.17
+      },
+      {
+        "symbol": "free_bytes",
+        "samples": 8,
+        "share_pct": 0.15
+      },
+      {
+        "symbol": "heme.ops.heme_core_OpBackend_for_FullBackend",
+        "samples": 7,
+        "share_pct": 0.13
+      },
+      {
+        "symbol": "heme.core.eval_default_into",
+        "samples": 6,
+        "share_pct": 0.11
+      },
+      {
+        "symbol": "heme.core.Pipeline.input_demands",
+        "samples": 5,
+        "share_pct": 0.09
+      },
+      {
+        "symbol": "n",
+        "samples": 4,
+        "share_pct": 0.07
+      },
+      {
+        "symbol": "__blood_drop_t_TileBuffer",
+        "samples": 3,
+        "share_pct": 0.06
+      },
+      {
+        "symbol": "qfnthunk",
+        "samples": 2,
+        "share_pct": 0.04
+      },
+      {
+        "symbol": "heme.core.copy_rect_from",
+        "samples": 2,
+        "share_pct": 0.04
+      }
+    ]
+  },
+  "cli-libvips-compute_tif_2048": {
+    "trials": 13,
+    "command": [
+      "/tmp/vips-driver",
+      "compute-tif",
+      "/tmp/heme-public-corpus/photo_2048.tif",
+      "/home/duosrx/heme-x86.lq4R5nVc/profiles/vips_compute_tif_2048.tif"
+    ],
+    "sampler": "perf cpu-clock:u at 1999 Hz user-mode self samples, profiled separately",
+    "total_samples": 974,
+    "top": [
+      {
+        "module": "libvips.so.42.21.0",
+        "symbol": "vips_rot90_gen",
+        "samples": 204,
+        "share_pct": 20.94
+      },
+      {
+        "module": "libc.so.6",
+        "symbol": "[unknown]",
+        "samples": 194,
+        "share_pct": 19.92
+      },
+      {
+        "module": "libvips.so.42.21.0",
+        "symbol": "N_AVX2::vips_convi_uchar_hwy",
+        "samples": 140,
+        "share_pct": 14.37
+      },
+      {
+        "module": "ld-linux-x86-64.so.2",
+        "symbol": "[unknown]",
+        "samples": 91,
+        "share_pct": 9.34
+      },
+      {
+        "module": "libgobject-2.0.so.0.7200.4",
+        "symbol": "[unknown]",
+        "samples": 21,
+        "share_pct": 2.16
+      },
+      {
+        "module": "libc.so.6",
+        "symbol": "syscall",
+        "samples": 20,
+        "share_pct": 2.05
+      },
+      {
+        "module": "libglib-2.0.so.0.7200.4",
+        "symbol": "[unknown]",
+        "samples": 19,
+        "share_pct": 1.95
+      },
+      {
+        "module": "libglib-2.0.so.0.7200.4",
+        "symbol": "g_hash_table_lookup",
+        "samples": 18,
+        "share_pct": 1.85
+      },
+      {
+        "module": "libglib-2.0.so.0.7200.4",
+        "symbol": "g_mutex_lock",
+        "samples": 12,
+        "share_pct": 1.23
+      },
+      {
+        "module": "libglib-2.0.so.0.7200.4",
+        "symbol": "g_slice_alloc",
+        "samples": 11,
+        "share_pct": 1.13
+      },
+      {
+        "module": "libglib-2.0.so.0.7200.4",
+        "symbol": "g_private_get",
+        "samples": 8,
+        "share_pct": 0.82
+      },
+      {
+        "module": "libc.so.6",
+        "symbol": "__libc_calloc",
+        "samples": 8,
+        "share_pct": 0.82
+      },
+      {
+        "module": "libvips.so.42.21.0",
+        "symbol": "[unknown]",
+        "samples": 8,
+        "share_pct": 0.82
+      },
+      {
+        "module": "libgobject-2.0.so.0.7200.4",
+        "symbol": "g_type_check_instance_is_fundamentally_a",
+        "samples": 7,
+        "share_pct": 0.72
+      },
+      {
+        "module": "libc.so.6",
+        "symbol": "malloc",
+        "samples": 7,
+        "share_pct": 0.72
+      },
+      {
+        "module": "libgobject-2.0.so.0.7200.4",
+        "symbol": "g_type_value_table_peek",
+        "samples": 6,
+        "share_pct": 0.62
+      },
+      {
+        "module": "libgobject-2.0.so.0.7200.4",
+        "symbol": "g_object_set_valist",
+        "samples": 6,
+        "share_pct": 0.62
+      },
+      {
+        "module": "libglib-2.0.so.0.7200.4",
+        "symbol": "g_direct_hash",
+        "samples": 5,
+        "share_pct": 0.51
+      },
+      {
+        "module": "libc.so.6",
+        "symbol": "pthread_getspecific",
+        "samples": 5,
+        "share_pct": 0.51
+      },
+      {
+        "module": "libglib-2.0.so.0.7200.4",
+        "symbol": "g_hash_table_insert",
+        "samples": 5,
+        "share_pct": 0.51
+      },
+      {
+        "module": "libvips.so.42.21.0",
+        "symbol": "vips_rect_intersectrect",
+        "samples": 4,
+        "share_pct": 0.41
+      },
+      {
+        "module": "libglib-2.0.so.0.7200.4",
+        "symbol": "g_mutex_unlock",
+        "samples": 4,
+        "share_pct": 0.41
+      },
+      {
+        "module": "libvips.so.42.21.0",
+        "symbol": "vips_format_sizeof_unsafe",
+        "samples": 4,
+        "share_pct": 0.41
+      },
+      {
+        "module": "libglib-2.0.so.0.7200.4",
+        "symbol": "g_slist_prepend",
+        "samples": 4,
+        "share_pct": 0.41
+      },
+      {
+        "module": "libgobject-2.0.so.0.7200.4",
+        "symbol": "g_object_unref",
+        "samples": 4,
+        "share_pct": 0.41
+      }
+    ],
+    "blood_binary_samples": 0,
+    "blood_top": []
+  },
+  "cli-heme-webp_to_webp_2048": {
+    "trials": 6,
+    "command": [
+      "/home/duosrx/heme-x86.lq4R5nVc/build/heme-profile",
+      "resize",
+      "/tmp/heme-public-corpus/photo_2048.webp",
+      "/home/duosrx/heme-x86.lq4R5nVc/profiles/heme_webp_to_webp_2048.webp",
+      "--width",
+      "1024",
+      "--height",
+      "1024",
+      "--kernel",
+      "lanczos3",
+      "--quality",
+      "85"
+    ],
+    "sampler": "perf cpu-clock:u at 1999 Hz user-mode self samples, profiled separately",
+    "total_samples": 3287,
+    "top": [
+      {
+        "module": "heme-profile",
+        "symbol": "heme.codecs.vp_lookup_block",
+        "samples": 511,
+        "share_pct": 15.55
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.ops.resize_axis",
+        "samples": 393,
+        "share_pct": 11.96
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.codecs.vp_rgb_rows",
+        "samples": 312,
+        "share_pct": 9.49
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.ops.encode_srgb8",
+        "samples": 247,
+        "share_pct": 7.51
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.codecs.vp_pick4",
+        "samples": 228,
+        "share_pct": 6.94
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.codecs.vp_filter_line",
+        "samples": 179,
+        "share_pct": 5.45
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.ops.decode_rgb8",
+        "samples": 130,
+        "share_pct": 3.95
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.codecs.vp_coefficients",
+        "samples": 110,
+        "share_pct": 3.35
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.codecs.vp_write_bit",
+        "samples": 106,
+        "share_pct": 3.22
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "blood$std.f64.sin",
+        "samples": 95,
+        "share_pct": 2.89
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.codecs.vp_sad",
+        "samples": 95,
+        "share_pct": 2.89
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.codecs.vp_predict",
+        "samples": 92,
+        "share_pct": 2.8
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.ops.resize_vertical",
+        "samples": 91,
+        "share_pct": 2.77
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.codecs.vp_add_block",
+        "samples": 87,
+        "share_pct": 2.65
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.codecs.vp_edges",
+        "samples": 57,
+        "share_pct": 1.73
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.codecs.VpCoder.bit",
+        "samples": 57,
+        "share_pct": 1.73
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.codecs.VpCoder.token",
+        "samples": 56,
+        "share_pct": 1.7
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.codecs.vp_filter",
+        "samples": 55,
+        "share_pct": 1.67
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.codecs.vp_row_coefficients",
+        "samples": 44,
+        "share_pct": 1.34
+      },
+      {
+        "module": "libc.so.6",
+        "symbol": "[unknown]",
+        "samples": 39,
+        "share_pct": 1.19
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.core.copy_rows",
+        "samples": 35,
+        "share_pct": 1.06
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "eq_nonempty",
+        "samples": 34,
+        "share_pct": 1.03
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.codecs.vp_row_plane",
+        "samples": 31,
+        "share_pct": 0.94
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.codecs.vp_load_row",
+        "samples": 30,
+        "share_pct": 0.91
+      },
+      {
+        "module": "heme-profile",
+        "symbol": "heme.codecs.VpInput.rgb_at",
+        "samples": 21,
+        "share_pct": 0.64
+      }
+    ],
+    "blood_binary_samples": 3247,
+    "blood_top": [
+      {
+        "symbol": "heme.codecs.vp_lookup_block",
+        "samples": 511,
+        "share_pct": 15.74
+      },
+      {
+        "symbol": "heme.ops.resize_axis",
+        "samples": 393,
+        "share_pct": 12.1
+      },
+      {
+        "symbol": "heme.codecs.vp_rgb_rows",
+        "samples": 312,
+        "share_pct": 9.61
+      },
+      {
+        "symbol": "heme.ops.encode_srgb8",
+        "samples": 247,
+        "share_pct": 7.61
+      },
+      {
+        "symbol": "heme.codecs.vp_pick4",
+        "samples": 228,
+        "share_pct": 7.02
+      },
+      {
+        "symbol": "heme.codecs.vp_filter_line",
+        "samples": 179,
+        "share_pct": 5.51
+      },
+      {
+        "symbol": "heme.ops.decode_rgb8",
+        "samples": 130,
+        "share_pct": 4.0
+      },
+      {
+        "symbol": "heme.codecs.vp_coefficients",
+        "samples": 110,
+        "share_pct": 3.39
+      },
+      {
+        "symbol": "heme.codecs.vp_write_bit",
+        "samples": 106,
+        "share_pct": 3.26
+      },
+      {
+        "symbol": "blood$std.f64.sin",
+        "samples": 95,
+        "share_pct": 2.93
+      },
+      {
+        "symbol": "heme.codecs.vp_sad",
+        "samples": 95,
+        "share_pct": 2.93
+      },
+      {
+        "symbol": "heme.codecs.vp_predict",
+        "samples": 92,
+        "share_pct": 2.83
+      },
+      {
+        "symbol": "heme.ops.resize_vertical",
+        "samples": 91,
+        "share_pct": 2.8
+      },
+      {
+        "symbol": "heme.codecs.vp_add_block",
+        "samples": 87,
+        "share_pct": 2.68
+      },
+      {
+        "symbol": "heme.codecs.vp_edges",
+        "samples": 57,
+        "share_pct": 1.76
+      },
+      {
+        "symbol": "heme.codecs.VpCoder.bit",
+        "samples": 57,
+        "share_pct": 1.76
+      },
+      {
+        "symbol": "heme.codecs.VpCoder.token",
+        "samples": 56,
+        "share_pct": 1.72
+      },
+      {
+        "symbol": "heme.codecs.vp_filter",
+        "samples": 55,
+        "share_pct": 1.69
+      }
+    ]
+  },
+  "cli-libvips-webp_to_webp_2048": {
+    "trials": 6,
+    "command": [
+      "/tmp/vips-driver",
+      "webp-resize",
+      "/tmp/heme-public-corpus/photo_2048.webp",
+      "/home/duosrx/heme-x86.lq4R5nVc/profiles/vips_webp_to_webp_2048.webp"
+    ],
+    "sampler": "perf cpu-clock:u at 1999 Hz user-mode self samples, profiled separately",
+    "total_samples": 2227,
+    "top": [
+      {
+        "module": "libwebp.so.7.2.0",
+        "symbol": "GetCoeffsFast",
+        "samples": 363,
+        "share_pct": 16.3
+      },
+      {
+        "module": "libwebp.so.7.2.0",
+        "symbol": "GetLargeValue",
+        "samples": 148,
+        "share_pct": 6.65
+      },
+      {
+        "module": "libwebp.so.7.2.0",
+        "symbol": "VP8PutBit",
+        "samples": 148,
+        "share_pct": 6.65
+      },
+      {
+        "module": "libwebp.so.7.2.0",
+        "symbol": "GetResidualCost_SSE2",
+        "samples": 124,
+        "share_pct": 5.57
+      },
+      {
+        "module": "libglib-2.0.so.0.7200.4",
+        "symbol": "g_list_find",
+        "samples": 87,
+        "share_pct": 3.91
+      },
+      {
+        "module": "libc.so.6",
+        "symbol": "[unknown]",
+        "samples": 85,
+        "share_pct": 3.82
+      },
+      {
+        "module": "libwebp.so.7.2.0",
+        "symbol": "ITransform_SSE2",
+        "samples": 80,
+        "share_pct": 3.59
+      },
+      {
+        "module": "libwebp.so.7.2.0",
+        "symbol": "VP8RecordCoeffTokens",
+        "samples": 76,
+        "share_pct": 3.41
+      },
+      {
+        "module": "libwebp.so.7.2.0",
+        "symbol": "SSE4x4_SSE2",
+        "samples": 70,
+        "share_pct": 3.14
+      },
+      {
+        "module": "libwebp.so.7.2.0",
+        "symbol": "FTransform_SSE2",
+        "samples": 66,
+        "share_pct": 2.96
+      },
+      {
+        "module": "libwebp.so.7.2.0",
+        "symbol": "PickBestIntra4.isra.0",
+        "samples": 59,
+        "share_pct": 2.65
+      },
+      {
+        "module": "libwebp.so.7.2.0",
+        "symbol": "QuantizeBlock_SSE41",
+        "samples": 56,
+        "share_pct": 2.51
+      },
+      {
+        "module": "libvips.so.42.21.0",
+        "symbol": "N_AVX2::vips_reduceh_uchar_hwy",
+        "samples": 44,
+        "share_pct": 1.98
+      },
+      {
+        "module": "libwebp.so.7.2.0",
+        "symbol": "VP8ParseIntraModeRow",
+        "samples": 43,
+        "share_pct": 1.93
+      },
+      {
+        "module": "libwebp.so.7.2.0",
+        "symbol": "Disto4x4_SSE41",
+        "samples": 42,
+        "share_pct": 1.89
+      },
+      {
+        "module": "ld-linux-x86-64.so.2",
+        "symbol": "[unknown]",
+        "samples": 41,
+        "share_pct": 1.84
+      },
+      {
+        "module": "libvips.so.42.21.0",
+        "symbol": "read_webp_generate",
+        "samples": 41,
+        "share_pct": 1.84
+      },
+      {
+        "module": "libvips.so.42.21.0",
+        "symbol": "vips_tile_find_is_topper",
+        "samples": 33,
+        "share_pct": 1.48
+      },
+      {
+        "module": "libwebp.so.7.2.0",
+        "symbol": "CollectHistogram_SSE41",
+        "samples": 30,
+        "share_pct": 1.35
+      },
+      {
+        "module": "libwebp.so.7.2.0",
+        "symbol": "Quantize2Blocks_SSE41",
+        "samples": 27,
+        "share_pct": 1.21
+      },
+      {
+        "module": "libwebp.so.7.2.0",
+        "symbol": "FTransform2_SSE2",
+        "samples": 27,
+        "share_pct": 1.21
+      },
+      {
+        "module": "libwebp.so.7.2.0",
+        "symbol": "Transform_SSE2",
+        "samples": 23,
+        "share_pct": 1.03
+      },
+      {
+        "module": "libwebp.so.7.2.0",
+        "symbol": "VP8EmitTokens",
+        "samples": 23,
+        "share_pct": 1.03
+      },
+      {
+        "module": "libwebp.so.7.2.0",
+        "symbol": "VP8DecodeMB",
+        "samples": 21,
+        "share_pct": 0.94
+      },
+      {
+        "module": "libwebp.so.7.2.0",
+        "symbol": "ImportYUVAFromRGBA",
+        "samples": 21,
+        "share_pct": 0.94
+      }
+    ],
+    "blood_binary_samples": 0,
+    "blood_top": []
+  }
+}
