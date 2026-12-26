@@ -133,6 +133,52 @@ priv fn resize_horizontal<T: heme.core.FilterSample>(
     }
 }
 
+// Process the same RGB pixel in four rows together. Unlike adjacent
+// columns they always share the same span and coefficients. Keep the
+// rightmost spans scalar so no load crosses a row boundary.
+@overflow(wrap)
+priv fn resize_rgb_rows(
+    src: [f32], mut dst: [f32], weights: [f32], spans: [Span], stride: u64, rows: u64,
+) {
+    let width = spans.len() * 3u64
+    let y = 0u64
+    while y + 4u64 <= rows {
+        for x in 0..spans.len() {
+            let span = spans[x]
+            let pos = y * stride + span.start * 3u64
+            let out = y * width + x * 3u64
+            if (span.start + span.count) * 3u64 >= stride {
+                for r in 0u64..4u64 {
+                    for c in 0u64..3u64 {
+                        dst[out + r * width + c] = resize1(src, pos + r * stride + c, 3, span, weights)
+                    }
+                }
+                continue
+            }
+            let first = [
+                std.simd.f32x4.load_slice(src, pos), std.simd.f32x4.load_slice(src, pos + stride),
+                std.simd.f32x4.load_slice(src, pos + 2 * stride), std.simd.f32x4.load_slice(src, pos + 3 * stride),
+            ]
+            let sum = first
+            for i in 1u64..span.count {
+                let w = std.simd.f32x4.splat(weights[span.offset + i])
+                for r in 0u64..4u64 {
+                    let v = std.simd.f32x4.load_slice(src, pos + i * 3 + r * stride)
+                    sum[r] = std.simd.f32x4.fma(std.simd.f32x4.sub(v, first[r]), w, sum[r])
+                }
+            }
+            for r in 0u64..4u64 {
+                let rgb = std.simd.f32x4.to_array(sum[r])
+                for c in 0u64..3u64 { dst[out + r * width + c] = rgb[c] }
+            }
+        }
+        y += 4u64
+    }
+    if y < rows {
+        resize_horizontal(src[y * stride..], mut dst[y * width..], weights, spans, stride, 3, rows - y)
+    }
+}
+
 @overflow(wrap)
 priv fn resize_vertical<T: heme.core.FilterSample>(
     src: [T], mut dst: [T], weights: [f32], spans: [Span], stride: u64,
@@ -142,6 +188,24 @@ priv fn resize_vertical<T: heme.core.FilterSample>(
         let pos = span.start * stride
         let out = y * stride
         let x = 0u64
+        // Adjacent vectors share the same vertical taps for every layout.
+        while x + 8u64 <= stride {
+            let first = heme.core.FilterSample.load4(src, pos + x)
+            let second = heme.core.FilterSample.load4(src, pos + x + 4)
+            let a = first
+            let b = second
+            for i in 1u64..span.count {
+                let at = pos + x + i * stride
+                let w = std.simd.f32x4.splat(weights[span.offset + i])
+                let lo = heme.core.FilterSample.load4(src, at)
+                let hi = heme.core.FilterSample.load4(src, at + 4)
+                a = std.simd.f32x4.fma(std.simd.f32x4.sub(lo, first), w, a)
+                b = std.simd.f32x4.fma(std.simd.f32x4.sub(hi, second), w, b)
+            }
+            heme.core.FilterSample.store4(mut dst, out + x, a)
+            heme.core.FilterSample.store4(mut dst, out + x + 4, b)
+            x += 8u64
+        }
         while x + 4u64 <= stride {
             let sum = resize4(src, pos + x, stride, span, weights)
             heme.core.FilterSample.store4(mut dst, out + x, sum)
@@ -193,7 +257,10 @@ priv fn resize_axis(
     }
     let stride = src.stride_elems
     let ch = src.channels.to_u64()
-    if horizontal {
+    if horizontal && src.format is .F32 && ch == 3u64 {
+        resize_rgb_rows(src.f32_data.view_of(), mut dst.f32_data[..],
+            weights.view_of(), spans.view_of(), stride, r.h.to_u64())
+    } else if horizontal {
         match src.format {
             .F32 => resize_horizontal(src.f32_data.view_of(), mut dst.f32_data[..],
                 weights.view_of(), spans.view_of(), stride, ch, r.h.to_u64()),

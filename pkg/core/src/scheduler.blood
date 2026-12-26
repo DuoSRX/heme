@@ -201,6 +201,11 @@ pub fn eval_default_into(
             let iw = in_meta.width.to_i64()
             let ih = in_meta.height.to_i64()
             let src = inputs[0u64]
+            if angle is .Deg90 | .Deg270 && src.format is .U8 && dst.format is .U8
+                && src.channels == 3u8 && ch == 3u8 && src.rect.w == out_rect.h && src.rect.h == out_rect.w {
+                rotate_rgb8(src.u8_data.view_of(), mut dst.u8_data[..], out_rect, angle is .Deg90)
+                return
+            }
             for y in out_rect.y..out_rect.bottom() {
                 for x in out_rect.x..out_rect.right() {
                     let coords: (i64, i64) = match angle {
@@ -292,6 +297,23 @@ pub fn eval_default_into(
     }
 }
 
+// The demanded source rectangle is exactly the transpose of the output
+// tile. Work in local coordinates and copy the original three bytes.
+@overflow(wrap)
+priv fn rotate_rgb8(src: [u8], mut dst: [u8], rect: TileRect, clockwise: bool) {
+    let w = rect.w.to_u64()
+    let h = rect.h.to_u64()
+    for y in 0..h {
+        let sx = if clockwise { y } else { h - 1 - y }
+        for x in 0..w {
+            let sy = if clockwise { w - 1 - x } else { x }
+            let s = (sy * h + sx) * 3
+            let d = (y * w + x) * 3
+            for c in 0u64..3u64 { dst[d + c] = src[s + c] }
+        }
+    }
+}
+
 priv fn cast_samples<S: FilterSample, D: FilterSample>(src: [S], mut dst: [D]) {
     for i in 0..dst.len() { dst[i] = FilterSample.quantized(src[i].normalized()) }
 }
@@ -306,21 +328,29 @@ priv fn sharpen_sample(o: f32, b: f32, amount: f32, threshold: f32) -> f32 {
 priv fn unsharp<T: FilterSample + std.Copy>(
     orig: [T], blur: [T], mut dst: [T], ch: u64, alpha: bool, amount: f32, threshold: f32,
 ) {
-    if !alpha {
-        for i in 0..dst.len() {
-            let v = sharpen_sample(orig[i].normalized(), blur[i].normalized(), amount, threshold)
-            dst[i] = FilterSample.quantized(v)
-        }
-        return
+    let gain = std.simd.f32x4.splat(amount)
+    let cutoff = std.simd.f32x4.splat(threshold)
+    // GrayAlpha and RGBA repeat on a four-lane boundary. Keep alpha
+    // unchanged even for a zero threshold or nonfinite color samples.
+    let color = std.simd.boolx4.from_array([true, ch != 2, true, false])
+    let i = 0u64
+    while i + 4u64 <= dst.len() {
+        let o = FilterSample.load4(orig, i)
+        let diff = std.simd.f32x4.sub(o, FilterSample.load4(blur, i))
+        // Match the two roundings of sharpen_sample and its NaN comparison.
+        let sharp = std.simd.f32x4.add(o, std.simd.f32x4.mul(gain, diff))
+        let v = std.simd.f32x4.select(std.simd.f32x4.abs(diff) >= cutoff, sharp, o)
+        if alpha { v = std.simd.f32x4.select(color, v, o) }
+        FilterSample.store4(mut dst, i, v)
+        i += 4u64
     }
-    for p in 0..dst.len() / ch {
-        let base = p * ch
-        for c in 0..ch - 1u64 {
-            let i = base + c
+    while i < dst.len() {
+        if alpha && i % ch == ch - 1 { dst[i] = orig[i] }
+        else {
             let v = sharpen_sample(orig[i].normalized(), blur[i].normalized(), amount, threshold)
             dst[i] = FilterSample.quantized(v)
         }
-        dst[base + ch - 1] = orig[base + ch - 1]
+        i += 1u64
     }
 }
 
@@ -334,6 +364,27 @@ priv fn convolve_rows<T: FilterSample>(
         let start = y * in_stride
         let out = y * out_stride
         let x = 0u64
+        // Four independent accumulators reuse the broadcast coefficient
+        // and span pixel boundaries, including interleaved three-channel RGB.
+        while x + 16u64 <= count {
+            let a = std.simd.f32x4.splat(0.0f32)
+            let b = a
+            let c = a
+            let d = a
+            for i in 0..k.len() {
+                let at = start + x + i * step
+                let w = std.simd.f32x4.splat(k[i])
+                a = std.simd.f32x4.fma(FilterSample.load4(src, at), w, a)
+                b = std.simd.f32x4.fma(FilterSample.load4(src, at + 4), w, b)
+                c = std.simd.f32x4.fma(FilterSample.load4(src, at + 8), w, c)
+                d = std.simd.f32x4.fma(FilterSample.load4(src, at + 12), w, d)
+            }
+            FilterSample.store4(mut dst, out + x, a)
+            FilterSample.store4(mut dst, out + x + 4, b)
+            FilterSample.store4(mut dst, out + x + 8, c)
+            FilterSample.store4(mut dst, out + x + 12, d)
+            x += 16u64
+        }
         while x + 4u64 <= count {
             let sum = std.simd.f32x4.splat(0.0f32)
             for i in 0..k.len() {
@@ -530,14 +581,8 @@ pub fn render_sequential<B: OpBackend>(
     for i in 0..plan.total_chunks.to_u64() {
         let r = plan.rect_at(i.to_u32())
         let ct0 = std.perf.now_ns()
-        if plan.cols == 1u32 {
-            let writer = strip_writer(mut dst, r)
-            pull_into(backend, pipe, root, uses.view_of(), mut writer)?
-        } else {
-            let cache = Map.new<PullKey, TileBuffer>()
-            let chunk = pull_tile_cached(backend, pipe, root, r, uses.view_of(), mut cache)?
-            dst.blit_from(chunk, r)?
-        }
+        let writer = strip_writer(mut dst, TileRect { x: target_rect.x, w: target_rect.w, ..r })
+        pull_chunk(backend, pipe, root, uses.view_of(), r, mut writer)?
         let ct1 = std.perf.now_ns()
         let cb = r.area() * root_meta.bytes_per_pixel()
         if cb > peak_bytes {
@@ -558,32 +603,46 @@ pub fn render_sequential<B: OpBackend>(
     (move dst, move stats)
 }
 
-// Only errors and optional timings cross the worker boundary. The normal
-// untraced success path never locks and never allocates a root tile.
+// Each worker owns a full-width band of the destination. Write strips
+// directly, or blit one tile at a time so completed tiles never accumulate.
 priv struct StripResults {
     error: Option<(u64, HemeError)>,
     trace: Vec<TileTraceEntry>,
 }
 
-priv fn render_strip<B: OpBackend>(
-    backend: B, pipe: Pipeline, root: NodeId, uses: [u64], idx: u64, trace: bool,
+priv fn pull_chunk<B: OpBackend>(
+    backend: B, pipe: Pipeline, root: NodeId, uses: [u64], rect: TileRect, mut dst: TileWriter,
+) fails { HemeError } {
+    if rect == dst.rect { return pull_into(backend, pipe, root, uses, mut dst)? }
+    let cache = Map.new<PullKey, TileBuffer>()
+    let tile = pull_tile_cached(backend, pipe, root, rect, uses, mut cache)?
+    dst.blit_from(tile, rect)?
+}
+
+priv fn render_band<B: OpBackend>(
+    backend: B, pipe: Pipeline, root: NodeId, uses: [u64], plan: StripPlan, row: u64, trace: bool,
     results: std.sync.Mutex<StripResults>, mut dst: TileWriter,
 ) {
-    let start = if trace { std.perf.now_ns() } else { 0u64 }
-    let outcome = try pull_into(backend, pipe, root, uses, mut dst)
-    match move outcome {
-        .Ok(_) => {
-            if trace {
-                let entry = TileTraceEntry { rect: dst.rect, elapsed_ns: std.perf.now_ns() - start, chunk_index: idx.to_u32() }
-                results.with { mut state => state.trace[idx] = entry }
-            }
-        },
-        .Err(e) => {
-            results.with { mut state =>
-                if state.error is .Some(prior) && prior.0 <= idx { return }
-                state.error = .Some((idx, e.clone()))
-            }
-        },
+    let cols = plan.cols.to_u64()
+    for idx in row * cols..(row + 1) * cols {
+        let rect = plan.rect_at(idx.to_u32())
+        let start = if trace { std.perf.now_ns() } else { 0u64 }
+        let outcome = try pull_chunk(backend, pipe, root, uses, rect, mut dst)
+        match move outcome {
+            .Ok(_) => {
+                if trace {
+                    let entry = TileTraceEntry { rect, elapsed_ns: std.perf.now_ns() - start, chunk_index: idx.to_u32() }
+                    results.with { mut state => state.trace[idx] = entry }
+                }
+            },
+            .Err(e) => {
+                results.with { mut state =>
+                    if state.error is .Some(prior) && prior.0 <= idx { return }
+                    state.error = .Some((idx, e.clone()))
+                }
+                return
+            },
+        }
     }
 }
 
@@ -612,14 +671,16 @@ pub fn render_rect<B: OpBackend + std.Shareable>(
     if !root_meta.bounds().contains_rect(target_rect) {
         fail .InvalidRect { x: target_rect.x, y: target_rect.y, w: target_rect.w, h: target_rect.h }
     }
-    let n = plan.total_chunks.to_u64()
+    let n = plan.rows.to_u64()
     let uses = consumer_counts(pipe, root)
     let dst = TileBuffer.zeros(target_rect, root_meta.format, root_meta.channels())?
-    if config.partition is .Strips { strip_height } {
+    if plan.cols == 1u32 || n >= workers {
+        let strip_height = plan.rect_at(0u32).h
+        let bands = StripPlan.strips(target_rect, strip_height)?
         let channels = dst.channels
         let stride_elems = dst.stride_elems
         let len = stride_elems * strip_height.to_u64()
-        let trace = Vec.filled<TileTraceEntry>(if config.trace_tiles { n } else { 0u64 },
+        let trace = Vec.filled<TileTraceEntry>(if config.trace_tiles { plan.total_chunks.to_u64() } else { 0u64 },
             TileTraceEntry { rect: TileRect.empty(), elapsed_ns: 0u64, chunk_index: 0u32 })
         let results = std.sync.Mutex.new(StripResults { error: .None, trace: move trace })
         // par_for_chunks_mut uses the whole pool. Bound each batch when the
@@ -636,30 +697,30 @@ pub fn render_rect<B: OpBackend + std.Shareable>(
                     let empty_u16: Vec<u16> = []
                     let empty_f32: Vec<f32> = []
                     let writer = TileWriter {
-                        rect: plan.rect_at(idx.to_u32()), format: .U8, channels, stride_elems,
+                        rect: bands.rect_at(idx.to_u32()), format: .U8, channels, stride_elems,
                         u8_data: chunk, u16_data: empty_u16.view_of_mut(), f32_data: empty_f32.view_of_mut(),
                     }
-                    render_strip(backend, pipe, root, uses.view_of(), idx, config.trace_tiles, results, mut writer)
+                    render_band(backend, pipe, root, uses.view_of(), plan, idx, config.trace_tiles, results, mut writer)
                 }),
                 .U16 => std.tasks.par_for_chunks_mut(mut dst.u16_data.slice_mut(lo, hi), len, { i, mut chunk =>
                     let idx = first + i
                     let empty_u8: Vec<u8> = []
                     let empty_f32: Vec<f32> = []
                     let writer = TileWriter {
-                        rect: plan.rect_at(idx.to_u32()), format: .U16, channels, stride_elems,
+                        rect: bands.rect_at(idx.to_u32()), format: .U16, channels, stride_elems,
                         u16_data: chunk, u8_data: empty_u8.view_of_mut(), f32_data: empty_f32.view_of_mut(),
                     }
-                    render_strip(backend, pipe, root, uses.view_of(), idx, config.trace_tiles, results, mut writer)
+                    render_band(backend, pipe, root, uses.view_of(), plan, idx, config.trace_tiles, results, mut writer)
                 }),
                 .F32 => std.tasks.par_for_chunks_mut(mut dst.f32_data.slice_mut(lo, hi), len, { i, mut chunk =>
                     let idx = first + i
                     let empty_u8: Vec<u8> = []
                     let empty_u16: Vec<u16> = []
                     let writer = TileWriter {
-                        rect: plan.rect_at(idx.to_u32()), format: .F32, channels, stride_elems,
+                        rect: bands.rect_at(idx.to_u32()), format: .F32, channels, stride_elems,
                         f32_data: chunk, u8_data: empty_u8.view_of_mut(), u16_data: empty_u16.view_of_mut(),
                     }
-                    render_strip(backend, pipe, root, uses.view_of(), idx, config.trace_tiles, results, mut writer)
+                    render_band(backend, pipe, root, uses.view_of(), plan, idx, config.trace_tiles, results, mut writer)
                 }),
             }
             first = last
@@ -667,47 +728,44 @@ pub fn render_rect<B: OpBackend + std.Shareable>(
         let completed = std.sync.Mutex.into_inner(move results)
         if move completed.error is .Some(err) { fail err.1 }
         let stats = RenderStats {
-            chunks_rendered: n, total_pixels: target_rect.area(), elapsed_ns: std.perf.now_ns() - t0,
+            chunks_rendered: plan.total_chunks.to_u64(), total_pixels: target_rect.area(), elapsed_ns: std.perf.now_ns() - t0,
             peak_chunk_bytes: plan.rect_at(0u32).area() * root_meta.bytes_per_pixel(), trace: move completed.trace,
         }
         return (move dst, move stats)
     }
-    let res = std.tasks.all_n<(TileBuffer, TileTraceEntry), HemeError>(n, workers, { idx =>
-        let r = plan.rect_at(idx.to_u32())
-        let ct0 = std.perf.now_ns()
-        let cache = Map.new<PullKey, TileBuffer>()
-        let chunk_res = try pull_tile_cached(backend, pipe, root, r, uses.view_of(), mut cache)
-        let ct1 = std.perf.now_ns()
-        match move chunk_res {
-            .Ok(buf) => .Ok((move buf, TileTraceEntry { rect: r, elapsed_ns: ct1 - ct0, chunk_index: idx.to_u32() })),
-            .Err(e) => .Err(move e),
-        }
-    })
-    let items = match move res {
-        .Ok(v) => move v,
-        .Err(e) => fail e,
-    }
-    let peak_bytes: u64 = 0u64
+
+    // A short, wide image may have only one band. Parallelize across its
+    // columns instead and retain at most one batch of completed tiles.
     let trace: Vec<TileTraceEntry> = []
-    for item in move items {
-        let chunk = item.0
-        let entry = item.1
-        let cb = chunk.byte_len()
-        if cb > peak_bytes {
-            peak_bytes = cb
+    let total = plan.total_chunks.to_u64()
+    let first = 0u64
+    while first < total {
+        let count = std.num.min(total - first, workers)
+        let res = std.tasks.all_n<(TileBuffer, TileTraceEntry), HemeError>(count, workers, { i =>
+            let idx = first + i
+            let r = plan.rect_at(idx.to_u32())
+            let ct0 = if config.trace_tiles { std.perf.now_ns() } else { 0u64 }
+            let cache = Map.new<PullKey, TileBuffer>()
+            let chunk_res = try pull_tile_cached(backend, pipe, root, r, uses.view_of(), mut cache)
+            let elapsed = if config.trace_tiles { std.perf.now_ns() - ct0 } else { 0u64 }
+            match move chunk_res {
+                .Ok(buf) => .Ok((move buf, TileTraceEntry { rect: r, elapsed_ns: elapsed, chunk_index: idx.to_u32() })),
+                .Err(e) => .Err(move e),
+            }
+        })
+        let items = match move res {
+            .Ok(v) => move v,
+            .Err(e) => fail e,
         }
-        dst.blit_from(chunk, entry.rect)?
-        if config.trace_tiles {
-            trace.push(entry)
+        for item in move items {
+            dst.blit_from(item.0, item.1.rect)?
+            if config.trace_tiles { trace.push(item.1) }
         }
+        first += count
     }
-    let t1 = std.perf.now_ns()
     let stats = RenderStats {
-        chunks_rendered: n,
-        total_pixels: target_rect.area(),
-        elapsed_ns: t1 - t0,
-        peak_chunk_bytes: peak_bytes,
-        trace: move trace,
+        chunks_rendered: total, total_pixels: target_rect.area(), elapsed_ns: std.perf.now_ns() - t0,
+        peak_chunk_bytes: plan.rect_at(0u32).area() * root_meta.bytes_per_pixel(), trace: move trace,
     }
     (move dst, move stats)
 }

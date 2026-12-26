@@ -116,7 +116,7 @@ test "CLI odd JPEG dimensions survive orientation and DCT rounding" {
         let jpeg = heme.codecs.encode_jpeg(image, metadata, heme.codecs.EncodeOptions { progressive: true })?
         let job = Job { steps: parse_ops("orient,resize:10x20:fit:mitchell")? }
         assert shrink_plan(jpeg, job.steps).0 == 4
-        let product = transform(jpeg, job)?
+        let product = transform(move jpeg, job)?
         // 61x101 fits at 10x17. Recomputing from a 16x26 IDCT would give 10x16.
         assert product.width == 10 && product.height == 17
         let decoded = heme.codecs.decode_jpeg(product.bytes, heme.codecs.DecodeOptions {})?
@@ -129,12 +129,25 @@ test "CLI composite transforms and all resize kernels produce decodable images" 
         let src = sample_jpeg()?
         for name in ["lanczos3", "lanczos2", "mitchell", "bicubic", "bilinear", "nearest", "box"] {
             let job = Job { steps: parse_ops("resize:17x13:force:$name")?, format: .Some(.Png) }
-            let product = transform(src, job)?
+            let product = transform(src.clone(), job)?
             let decoded = heme.codecs.decode_png(product.bytes, heme.codecs.DecodeOptions {})?
             assert decoded.image.meta.width == 17 && decoded.image.meta.height == 13
         }
         let ops = "rs:20x20,flip,flop,rotate:12,extend:1,2,3,4:wrap,blur:1,modulate:1,0.9,30,grayscale,negate,normalize,levels:0,1,threshold:0.5,trim:0.1"
-        let result = transform(src, Job { steps: parse_ops(ops)?, format: .Some(.Png), strips: 5 })?
+        let result = transform(move src, Job { steps: parse_ops(ops)?, format: .Some(.Png), strips: .Some(5) })?
         assert heme.codecs.decode_png(result.bytes, heme.codecs.DecodeOptions {})?.image.meta.channels() == 1
+    }
+}
+
+test "tiled resize and sharpen retain the exact byte boundary of separate CLI steps" {
+    provide { std.tasks.PoolTasks } {
+        let src = heme.codecs.encode_image(pattern(257)?, .Png, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
+        let resize = "crop:5,7,247,239,resize:201x159:force:lanczos3"
+        let combined = Job { steps: parse_ops("$resize,sharpen:1:0.8")? }
+        let tiled = transform(src.clone(), combined)?
+        let strips = transform(src.clone(), Job { strips: .Some(7), ..combined })?
+        let scaled = transform(move src, Job { steps: parse_ops(resize)? })?
+        let separate = transform(move scaled.bytes, Job { steps: parse_ops("sharpen:1:0.8")? })?
+        assert tiled.bytes == strips.bytes && tiled.bytes == separate.bytes
     }
 }

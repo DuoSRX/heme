@@ -388,3 +388,78 @@ test "custom resize nodes can change storage without rounding the source" {
     let id = pipe.add_custom_op(out, .ResizeH { input: src, out_w: 1, kernel: .Bilinear })?
     assert frame(pipe, id)?.f32_data[0] == 0.5f32
 }
+
+test "sRGB byte encode matches the scalar curve on both sides of every rounding boundary" {
+    for i in 0u64..255u64 {
+        let cutoff = SRGB_CUTOFF[i]
+        let below = std.f32.from_bits(std.f32.to_bits(cutoff) - 1u32)
+        assert heme.core.f32_to_u8_round(transfer(below, .Srgb, false)) == i.to_u8()
+        assert heme.core.f32_to_u8_round(transfer(cutoff, .Srgb, false)) == (i + 1u64).to_u8()
+        assert srgb8(below) == i.to_u8() && srgb8(cutoff) == (i + 1u64).to_u8()
+    }
+    for i in 0u64..513u64 {
+        let s = i.to_f32() / 512.0f32
+        assert SRGB_BASE[i] == heme.core.f32_to_u8_round(transfer(s * s, .DisplayP3, false))
+    }
+    for v in [-std.f32.INFINITY, -0.1f32, 0.0f32, 1.0f32, 1.1f32, std.f32.INFINITY, std.f32.NAN] {
+        assert srgb8(v) == heme.core.f32_to_u8_round(transfer(v, .Srgb, false))
+    }
+}
+
+test "fused sRGB and Display P3 encodes preserve integer rounding and leave alpha linear" {
+    let spaces: [heme.core.ColorSpace; 2] = [.Srgb, .DisplayP3]
+    let layouts: [heme.core.ChannelLayout; 2] = [.Rgb, .Rgba]
+    for space in spaces {
+        for layout in layouts {
+            let pipe = heme.core.Pipeline.new()
+            let meta = heme.core.ImageMeta.new(255, 1, .F32, space.to_linear(), layout)?
+            let values: Vec<f32> = []
+            for i in 0u64..255u64 {
+                let x = SRGB_CUTOFF[i]
+                values.push(std.f32.from_bits(std.f32.to_bits(x) - 1u32))
+                values.push(x)
+                values.push(if i % 2 == 0 { -x } else { 1.0f32 + x })
+                if layout.has_alpha() { values.push(x) }
+            }
+            let src = pipe.add_raster(heme.core.RasterImage.from_f32(meta, values.clone())?)?
+            let fp = pipe.add_convert_color(src, space)?
+            let bytes = pipe.add_cast(fp, .U8)?
+            let words = pipe.add_cast(fp, .U16)?
+            let cast = pipe.add_cast(bytes, .F32)?
+            let back = pipe.add_convert_color(cast, meta.color_space)?
+            assert pipe.get_node(bytes)?.op is .ConvertColor { input, .. } && input == src
+            assert pipe.get_node(back)?.op is .QuantizeSrgb8 { input } && input == src
+            let u8_out = frame(pipe, bytes)?
+            let u16_out = frame(pipe, words)?
+            let round_trip = frame(pipe, back)?
+            let full = frame(pipe, fp)?
+            seams(pipe, fp)?
+            for i in 0..values.len() {
+                let alpha = layout.has_alpha() && i % 4 == 3
+                let v = if alpha { values[i] } else { transfer(values[i], space, false) }
+                let code = heme.core.f32_to_u8_round(v)
+                assert u8_out.u8_data[i] == code
+                assert u16_out.u16_data[i] == heme.core.f32_to_u16_round(v)
+                let decoded = code.to_f32() * (1.0f32 / 255.0f32)
+                let expected = if alpha { decoded } else { transfer(decoded, space, true) }
+                assert round_trip.f32_data[i] == expected
+                if alpha || values[i] > 1.0f32 { assert full.f32_data[i] == v }
+                else { assert std.f32.abs(full.f32_data[i] - v) < 2.0e-7f32 }
+            }
+        }
+    }
+}
+
+test "SIMD sRGB transfer agrees with the double precision curve through the toe and highlights" {
+    for i in 0u64..16385u64 {
+        let x = i.to_f32() / 16384.0f32
+        let v = std.simd.f32x4.from_array([x, -x, 0.0031308f32, 1.25f32])
+        let y = std.simd.f32x4.to_array(srgb4(v))
+        let expected = if x <= 0.0031308f32 { x.to_f64() * 12.92f64 }
+            else { 1.055f64 * std.f64.pow(x.to_f64(), 1.0f64 / 2.4f64) - 0.055f64 }
+        assert std.f64.abs(y[0].to_f64() - expected) < 1.0e-7f64
+        assert y[1] == -y[0]
+        assert y[2] == 0.0031308f32 * 12.92f32
+        assert y[3] == transfer(1.25f32, .Srgb, false)
+    }
+}

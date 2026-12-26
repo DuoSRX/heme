@@ -4,7 +4,7 @@ priv struct Job {
     steps: Vec<Step>,
     format: Option<heme.codecs.CodecFormat> = .None,
     encode: heme.codecs.EncodeOptions = heme.codecs.EncodeOptions {},
-    strips: u32 = 64,
+    strips: Option<u32> = .None,
     max_pixels: u64 = 268435456,
 }
 
@@ -125,17 +125,7 @@ priv fn apply_step(
         .Flop => pipe.add_flop(input)?,
         .Orient => heme.ops.add_auto_orient(mut pipe, input)?,
         .Extend(pad, border) => pipe.add_extend(input, pad, border, bg)?,
-        .Blur(sigma) => {
-            // Match the linear-light, premultiplied working space of resize and sharpen.
-            let m = pipe.meta_of(input)?
-            let fp = pipe.add_cast(input, .F32)?
-            let linear = pipe.add_convert_color(fp, m.color_space.to_linear())?
-            let premul = pipe.add_premultiply(linear)?
-            let blurred = pipe.add_gaussian_blur(premul, sigma, .ClampEdge)?
-            let straight = if m.alpha is .Straight { pipe.add_unpremultiply(blurred)? } else { blurred }
-            let encoded = pipe.add_convert_color(straight, m.color_space)?
-            pipe.add_cast(encoded, m.format)?
-        },
+        .Blur(sigma) => heme.ops.blur_linear(mut pipe, input, sigma, .ClampEdge)?,
         .Sharpen(sigma, amount, threshold) => heme.ops.add_sharpen(mut pipe, input, sigma, amount, threshold)?,
         .Gamma(g) => heme.ops.add_gamma(mut pipe, input, g)?,
         .Modulate(b, s, h) => heme.ops.add_modulate(mut pipe, input, b, s, h)?,
@@ -148,27 +138,51 @@ priv fn apply_step(
     }
 }
 
-priv fn transform(data: [u8], job: Job) -> Product needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+// Keep the encoded input, source raster and rendered raster in separate
+// scopes so each is released before the next full-size allocation.
+priv fn decode_owned(
+    move data: Vec<u8>, job: Job,
+) -> (heme.codecs.DecodedImage, Option<Size>) fails { heme.core.HemeError } {
     let plan = shrink_plan(data, job.steps)
     let decoded = heme.codecs.decode_image(data, heme.codecs.DecodeOptions {
         shrink_factor: plan.0, max_pixels: job.max_pixels,
     })?
-    let format = match job.format { .Some(f) => f, .None => decoded.format }
+    (move decoded, plan.1)
+}
+
+priv fn render_image(
+    move image: heme.core.RasterImage, mut metadata: heme.codecs.ImageMetadata, target: Option<Size>, job: Job,
+) -> heme.core.RasterImage needs { std.tasks.Tasks } fails { heme.core.HemeError } {
     let pipe = heme.core.Pipeline.new()
-    let id = pipe.add_raster(move decoded.image)?
-    let first = plan.1
+    let id = pipe.add_raster(move image)?
+    let first = target
     for step in job.steps {
         id = apply_step(mut pipe, id, step, first, job.max_pixels)?
         if step is .Scale { first = .None }
-        if step is .Orient && decoded.metadata.orientation != .Normal {
-            decoded.metadata.orientation = .Normal
-            decoded.metadata.exif.clear()
+        if step is .Orient && metadata.orientation != .Normal {
+            metadata.orientation = .Normal
+            metadata.exif.clear()
         }
         let m = pipe.meta_of(id)?
         check_pixels(m.width, m.height, job.max_pixels)?
     }
-    let result = heme.core.render_full(heme.ops.FullBackend.new(), pipe, id, heme.core.RenderConfig.strips(job.strips))?
-    let meta = result.0.meta
-    let bytes = heme.codecs.encode_image(result.0, format, decoded.metadata, job.encode)?
+    // Bound the live F32 working set of wide filters to 144 KiB per RGB
+    // tile before halos. Pure conversions can write whole strips directly.
+    let config = match job.strips {
+        .Some(h) => heme.core.RenderConfig.strips(h),
+        .None => if job.steps.is_empty() { heme.core.RenderConfig.default() }
+            else { heme.core.RenderConfig.tiles(192, 64) },
+    }
+    let result = heme.core.render_full(heme.ops.FullBackend.new(), pipe, id, config)?
+    move result.0
+}
+
+priv fn transform(move data: Vec<u8>, job: Job) -> Product needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let decoded = decode_owned(move data, job)?
+    let format = match job.format { .Some(f) => f, .None => decoded.0.format }
+    let metadata = move decoded.0.metadata
+    let image = render_image(move decoded.0.image, mut metadata, decoded.1, job)?
+    let meta = image.meta
+    let bytes = heme.codecs.encode_image(image, format, metadata, job.encode)?
     Product { bytes, format, width: meta.width, height: meta.height }
 }
