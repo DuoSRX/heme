@@ -142,9 +142,9 @@ priv fn apply_step(
 // scopes so each is released before the next full-size allocation.
 priv fn decode_owned(
     move data: Vec<u8>, job: Job,
-) -> (heme.codecs.DecodedImage, Option<Size>) fails { heme.core.HemeError } {
+) -> (heme.codecs.DecodedImage, Option<Size>) needs { std.tasks.Tasks } fails { heme.core.HemeError } {
     let plan = shrink_plan(data, job.steps)
-    let decoded = heme.codecs.decode_image(data, heme.codecs.DecodeOptions {
+    let decoded = heme.codecs.decode_image_parallel(data, heme.codecs.DecodeOptions {
         shrink_factor: plan.0, max_pixels: job.max_pixels,
     })?
     (move decoded, plan.1)
@@ -178,7 +178,7 @@ priv fn transform(move data: Vec<u8>, job: Job) -> Product needs { std.tasks.Tas
     let metadata = move decoded.0.metadata
     let image = render_image(move decoded.0.image, mut metadata, decoded.1, job)?
     let meta = image.meta
-    let bytes = heme.codecs.encode_image(image, format, metadata, job.encode)?
+    let bytes = heme.codecs.encode_image_parallel(image, format, metadata, job.encode)?
     Product { bytes, format, width: meta.width, height: meta.height }
 }
 

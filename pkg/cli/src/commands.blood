@@ -135,7 +135,7 @@ priv fn write_image(input: str, output: str, job: Job) needs { std.sys.Fs, std.t
     }
     if format == .Tiff { return write_tiff_file(mut graph, fd, output, job)? }
     let image = render_to_raster(mut graph, fd, job)?
-    let bytes = heme.codecs.encode_image(image, format, graph.metadata, job.encode)?
+    let bytes = heme.codecs.encode_image_parallel(image, format, graph.metadata, job.encode)?
     std.sys.Fs.write_atomic(output, bytes)?
 }
 
