@@ -65,7 +65,8 @@ priv fn vl_read_tree(d: [u8], mut bit: u64, size: u64) -> VlTree fails { heme.co
         let width = 1 + 7 * vl_bits(d, mut bit, 1)?
         for j in 0..count {
             let s = vl_bits(d, mut bit, if j == 0 { width } else { 8u64 })?
-            if s >= size || lens[s] != 0 { fail .MalformedInput { detail: "bad VP8L simple tree" } }
+            // Two equal symbols are wasteful but legal: they form one zero-bit code.
+            if s >= size { fail .MalformedInput { detail: "bad VP8L simple tree" } }
             lens[s] = 1
         }
     } else {
@@ -406,8 +407,10 @@ priv fn vl_encode(mut pixels: Vec<u32>, w: u64, h: u64, alpha: bool) -> Vec<u8> 
     b.bytes
 }
 
+// Compression above one is undefined. Readers must ignore the reserved bits,
+// and the preprocessing bits only describe what the encoder did.
 priv fn vp_alpha(d: [u8], w: u64, h: u64, mut pixels: Vec<u32>) fails { heme.core.HemeError } {
-    if d.len() < 2 || d[0] & 3 > 1 || d[0] & 0xc0 != 0 { fail .MalformedInput { detail: "bad ALPH header" } }
+    if d.len() < 2 || d[0] & 3 > 1 { fail .MalformedInput { detail: "bad ALPH header" } }
     let filter = (d[0] >> 2) & 3
     let plane: Vec<u32> = []
     if d[0] & 1 != 0 { plane = vl_decode(d[1..d.len()], w, h)? }
@@ -451,7 +454,13 @@ pub fn encode_webp(image: heme.core.RasterImage, metadata: ImageMetadata, option
     let pixels = ext_pixels(image)?
     let alpha = image.meta.layout.has_alpha() && (lossless || vp_has_alpha(pixels.view_of()))
     let icc = !options.strip_metadata && metadata.icc.len() != 0
-    let exif = !options.strip_metadata && metadata.exif.len() != 0
+    // The chunk holds a bare TIFF block, without the JPEG APP1 signature.
+    let info: Vec<u8> = []
+    if !options.strip_metadata {
+        if metadata.exif.len() != 0 { info.push_bytes(metadata.exif.view_of()[exif_prefix(metadata.exif.view_of())..]) }
+        else if metadata.orientation != .Normal { info.push_bytes(build_exif_orientation(metadata.orientation).view_of()[6..]) }
+    }
+    let exif = info.len() != 0
     let out: Vec<u8> = []
     out.push_str("RIFF")
     out.push_u32_le(0)
@@ -480,7 +489,7 @@ pub fn encode_webp(image: heme.core.RasterImage, metadata: ImageMetadata, option
         let bytes = vp_encode(pixels.view_of(), w, h, options.quality)?
         webp_chunk(mut out,"VP8 ", bytes.view_of())
     }
-    if exif { webp_chunk(mut out,"EXIF", metadata.exif.view_of()) }
+    if exif { webp_chunk(mut out,"EXIF", info.view_of()) }
     let size = out.len() - 8
     if size > 0xfffffffeu64 { fail .LimitExceeded { detail: "WebP RIFF size" } }
     out.put_u32_le(4, size.to_u32())
@@ -510,6 +519,8 @@ pub fn decode_webp(data: [u8], options: DecodeOptions) -> DecodedImage fails { h
         pos += 8
         if pos + size + size % 2 > end { fail .MalformedInput { detail: "WebP chunk out of bounds" } }
         let chunk = data[pos..pos + size]
+        // Only the first ICCP and EXIF chunk counts. Appending later ones
+        // would corrupt the profile.
         match tag {
             0x56503858 => {
                 if size != 10 || canvas_w != 0 || chunk[0] & 2 != 0 { fail .UnsupportedFormat { detail: "invalid or animated VP8X" } }
@@ -517,8 +528,8 @@ pub fn decode_webp(data: [u8], options: DecodeOptions) -> DecodedImage fails { h
                 canvas_h = 1 + std.bytes.load_u24_le(chunk, 7).to_u64()
                 validate_decode_dims(canvas_w.to_u32(), canvas_h.to_u32(), options,"WebP")?
             },
-            0x49434350 => { if options.preserve_metadata { metadata.icc.push_bytes(chunk) } },
-            0x45584946 => { if options.preserve_metadata { metadata.exif.push_bytes(chunk) } },
+            0x49434350 => { if options.preserve_metadata && metadata.icc.len() == 0 { metadata.icc.push_bytes(chunk) } },
+            0x45584946 => { if options.preserve_metadata && metadata.exif.len() == 0 { metadata.exif.push_bytes(chunk) } },
             0x414c5048 => {
                 if size == 0 || a0 != 0 || w != 0 { fail .MalformedInput { detail: "misplaced ALPH" } }
                 a0 = pos
@@ -560,6 +571,8 @@ pub fn decode_webp(data: [u8], options: DecodeOptions) -> DecodedImage fails { h
     if lossless && !alpha { alpha = vp_has_alpha(pixels.view_of()) }
     let layout: heme.core.ChannelLayout = if alpha { .Rgba } else { .Rgb }
     let m = heme.core.ImageMeta.new(w.to_u32(), h.to_u32(), .U8, .Srgb, layout)?
+    metadata.orientation = parse_exif_orientation(metadata.exif.view_of())
+    m.orientation = metadata.orientation
     let raw = Vec.with_capacity<u8>(m.total_samples())
     for p in pixels.view_of() {
         raw.push_u24_be(p & 0xffffff)
@@ -767,6 +780,9 @@ priv fn vp_reader(d: [u8]) -> VpCoder {
 
 @overflow(wrap)
 priv fn VpCoder.bit(mut r: VpCoder, probability: u8, send: bool) -> bool {
+    // A decision needs eight real bits. Zeros shifted in past the end only
+    // matter when the stream asks for another decision.
+    if !r.writing && r.pos > r.bytes.len() * 8 { r.bad = true }
     let split = 1 + (((r.range - 1) * probability.to_u64()) >> 8)
     let one = if r.writing { send } else { r.value >= split }
     if one {
@@ -791,7 +807,6 @@ priv fn VpCoder.bit(mut r: VpCoder, probability: u8, send: bool) -> bool {
         } else {
             r.value *= 2
             if r.pos / 8 < r.bytes.len() { r.value |= (r.bytes[r.pos / 8].to_u64() >> (7 - r.pos % 8)) & 1 }
-            else if r.pos >= r.bytes.len() * 8 + 8 { r.bad = true }
         }
         r.pos += 1
     }
@@ -870,6 +885,13 @@ priv fn vp_header(mut r: VpCoder, quant: u64) -> VpHeader fails { heme.core.Heme
     for i in 0..1056u64 {
         let p = if r.bit(VP_UPDATES[i], false) { r.uint(8, 0).to_u8() } else { VP_PROBS[i] }
         header.probs.push(p)
+    }
+    // A zero frame level switches the loop filter off for the whole frame,
+    // whatever the segment and mode adjustments say.
+    if level == 0 {
+        header.level = [0, 0, 0, 0]
+        header.intra_delta = 0
+        header.small_delta = 0
     }
     header.skip = r.bit(128, false)
     if header.skip { header.skip_prob = r.uint(8, 0).to_u8() }
@@ -998,8 +1020,9 @@ priv fn vp_coefficients(mut r: VpCoder, probs: [u8], mut block: [i32; 16], kind:
             let neg = r.bit(128, block[j] < 0)
             let value = magnitude * (if i == 0 { dc } else { ac })
             block[j] = if neg { -value } else { value }
-            nonzero = 1
         } else { block[j] = 0 }
+        // The neighbor context records coded tokens, even when all are zero.
+        nonzero = 1
     }
     nonzero
 }

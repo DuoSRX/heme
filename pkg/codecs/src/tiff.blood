@@ -136,6 +136,7 @@ pub fn decode_tiff(data: [u8], options: DecodeOptions) -> DecodedImage fails { h
         metadata.orientation = heme.core.ExifOrientation.from_tag(t[274].get(data, 0, 1).to_u16())
         meta.orientation = metadata.orientation
         if t[0].unit == 1 { metadata.icc.push_bytes(data[t[0].at..t[0].at + t[0].count]) }
+        meta.icc = profile_kind(metadata.icc.view_of())
     }
     let tiled = t[324].count > 0
     let tw = if tiled { t[322].get(data, 0, 0) } else { w }
@@ -156,6 +157,23 @@ pub fn decode_tiff(data: [u8], options: DecodeOptions) -> DecodedImage fails { h
     if tw * th * stride * unit > heme.core.MAX_BUFFER_SAMPLES {
         fail .LimitExceeded { detail: "TIFF block too large" }
     }
+    // Huge tiles around a few pixels, or many blocks sharing the same bytes,
+    // could demand work out of proportion to both the image and the file.
+    let padded = if tiled { tw * th * blocks } else { w * h }
+    if padded > 2 * std.num.min(options.max_pixels, heme.core.MAX_BUFFER_SAMPLES) + 16777216 {
+        fail .LimitExceeded { detail: "TIFF tile padding exceeds limit" }
+    }
+    let encoded = 0u64
+    for i in 0..blocks * planes {
+        let len = lengths.get(data, i, 0)
+        if offsets.get(data, i, 0) + len > data.len() { fail .MalformedInput { detail: "TIFF block outside file" } }
+        encoded += len
+    }
+    // Writers may share identical blocks, which never outgrow twice their raw
+    // size plus a small header.
+    if encoded > data.len() + 2 * padded * channels * unit + 64 * blocks * planes {
+        fail .LimitExceeded { detail: "TIFF blocks overlap excessively" }
+    }
     let image = heme.core.RasterImage.zeros(meta)?
     for i in 0..blocks * planes {
         let x0 = (i % across) * tw
@@ -163,7 +181,6 @@ pub fn decode_tiff(data: [u8], options: DecodeOptions) -> DecodedImage fails { h
         let rows = if tiled { th } else { std.num.min(th, h - y0) }
         let off = offsets.get(data, i, 0)
         let len = lengths.get(data, i, 0)
-        if off + len > data.len() { fail .MalformedInput { detail: "TIFF block outside file" } }
         let raw = tif_expand(data[off..off + len], tw * rows * stride * unit, compression)?
         for y in 0..std.num.min(rows, h - y0) {
             let last: [u64; 4] = [0, 0, 0, 0]

@@ -1,0 +1,900 @@
+namespace heme.codecs
+
+// Hostile-input and edge-dimension audit of the WebP, GIF and TIFF codecs.
+// A trap aborts the run, so every fuzz property doubles as a no-trap proof.
+
+priv const AUDIT_LIMITS: DecodeOptions = DecodeOptions { max_width: 128, max_height: 128, max_pixels: 4096 }
+priv const AUDIT_DIMS: [[u32; 2]; 12] = [
+    [1, 1], [1, 7], [7, 1], [15, 17], [17, 15], [1, 13],
+    [13, 1], [7, 11], [3, 5], [17, 19], [16, 16], [33, 2],
+]
+
+priv fn audit_dims(mut t: std.Tape) -> [u32; 2] {
+    AUDIT_DIMS[t.pick(12)]
+}
+
+priv fn audit_layout(channels: u64) -> heme.core.ChannelLayout {
+    if channels == 1 { .Gray } else if channels == 2 { .GrayAlpha } else if channels == 3 { .Rgb } else { .Rgba }
+}
+
+priv fn audit_blank(w: u32, h: u32, channels: u64, deep: bool) -> heme.core.RasterImage fails { heme.core.HemeError } {
+    let space: heme.core.ColorSpace = if channels < 3 { .GraySrgb } else { .Srgb }
+    let format: heme.core.PixelFormat = if deep { .U16 } else { .U8 }
+    heme.core.RasterImage.zeros(heme.core.ImageMeta.new(w, h, format, space, audit_layout(channels))?)?
+}
+
+// Noise, runs, or a ramp. The three shapes stress literals, matches and filters.
+priv fn audit_image(mut t: std.Tape, w: u32, h: u32, channels: u64, deep: bool) -> heme.core.RasterImage fails { heme.core.HemeError } {
+    let image = audit_blank(w, h, channels, deep)?
+    let shape = t.pick(3)
+    let rng = std.rand.seeded(t.pick_any())
+    let base = rng.next()
+    let run = 1 + t.pick(9)
+    for i in 0..image.meta.total_samples() {
+        if shape == 0 || (shape == 1 && i % run == 0) { base = rng.next() }
+        let v = if shape == 2 { (i * 7 + i / 5) % 65536 } else { base % 65536 }
+        if deep { image.tile.u16_data[i] = v.to_u16() } else { image.tile.u8_data[i] = v.to_u8() }
+    }
+    image
+}
+
+// Point edits, extreme values, truncation, and copying one span over another.
+priv fn audit_mutate(mut t: std.Tape, mut bytes: Vec<u8>) {
+    let extremes: [u8; 6] = [0, 1, 127, 128, 254, 255]
+    for _ in 0..1 + t.pick(8) {
+        if bytes.len() == 0 { return }
+        let reach = if t.pick(2) == 0 { std.num.min(64u64, bytes.len()) } else { bytes.len() }
+        let at = t.pick(reach)
+        match t.pick(6) {
+            0 | 1 => { bytes[at] ^= 1u8 << t.pick(8).to_u8() },
+            2 => { bytes[at] = extremes[t.pick(6)] },
+            3 => { bytes[at] = t.pick(256).to_u8() },
+            4 => {
+                let from = t.pick(bytes.len())
+                let n = std.num.min(1 + t.pick(16), bytes.len() - std.num.max(at, from))
+                for i in 0..n { bytes[at + i] = bytes[from + i] }
+            },
+            _ => { if t.pick(4) == 0 { bytes.truncate(at) } },
+        }
+    }
+}
+
+priv fn audit_consistent(image: heme.core.RasterImage) -> bool {
+    let m = image.meta
+    m.width <= 128 && m.height <= 128 && m.width.to_u64() * m.height.to_u64() <= 4096
+        && image.tile.sample_len() == m.total_samples()
+}
+
+// Every decoder sees every input, whatever its magic bytes claim. `accepted`
+// counts the files that decode, to show that the fuzzing reaches pixels.
+priv fn audit_decode_all(data: [u8], mut accepted: u64) -> bool {
+    let ok = true
+    if (try decode_webp(data, AUDIT_LIMITS)) is .Ok(d) {
+        accepted += 1
+        ok = ok && audit_consistent(d.image)
+    }
+    if (try decode_gif(data, AUDIT_LIMITS)) is .Ok(d) {
+        accepted += 1
+        ok = ok && audit_consistent(d.image)
+    }
+    if (try decode_tiff(data, AUDIT_LIMITS)) is .Ok(d) {
+        accepted += 1
+        ok = ok && audit_consistent(d.image)
+    }
+    if (try decode_gif_animated(data, AUDIT_LIMITS)) is .Ok(frames) {
+        for f in frames { ok = ok && audit_consistent(f.image) }
+    }
+    ok
+}
+
+priv fn audit_riff(chunks: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_str("RIFF")
+    out.push_u32_le((chunks.len() + 4).to_u32())
+    out.push_str("WEBP")
+    out.push_bytes(chunks)
+    out
+}
+
+priv fn audit_vp8l(body: [u8]) -> Vec<u8> {
+    let chunk: Vec<u8> = []
+    webp_chunk(mut chunk, "VP8L", body)
+    audit_riff(chunk.view_of())
+}
+
+@derive(Copy)
+priv struct AuditTiff {
+    w: u64,
+    h: u64,
+    channels: u64,
+    deep: bool,
+    // Zero tile width selects strips of `th` rows.
+    tw: u64,
+    th: u64,
+    planar: bool = false,
+    predict: bool = false,
+    compression: u64 = 1,
+    photo: u64 = 2,
+}
+
+// Literal-only MSB-first LZW. A clear code every 200 bytes pins the width at nine bits.
+priv fn audit_lzw(raw: [u8], end: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let bits = 0u64
+    let count = 0u64
+    for i in 0..=raw.len() {
+        let codes: Vec<u64> = []
+        if i % 200 == 0 && i < raw.len() { codes.push(256) }
+        if i < raw.len() { codes.push(raw[i].to_u64()) } else if end { codes.push(257) }
+        for code in codes {
+            bits = ((bits & 0xffff) << 9) | code
+            count += 9
+            while count >= 8 {
+                count -= 8
+                out.push((bits >> count).to_u8())
+            }
+        }
+    }
+    if count > 0 { out.push((bits << (8 - count)).to_u8()) }
+    out
+}
+
+priv fn audit_pack(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at = 0u64
+    while at < raw.len() {
+        let n = std.num.min(100u64, raw.len() - at)
+        out.push(128) // a no-op between runs
+        out.push((n - 1).to_u8())
+        out.push_bytes(raw[at..at + n])
+        at += n
+    }
+    out
+}
+
+// Serialize samples as little-endian strips or tiles. Tile padding is noise,
+// which a correct reader never lets into the image.
+priv fn audit_tiff(c: AuditTiff, samples: [u16]) -> Vec<u8> {
+    let tiled = c.tw != 0
+    let tw = if tiled { c.tw } else { c.w }
+    let across = (c.w + tw - 1) / tw
+    let down = (c.h + c.th - 1) / c.th
+    let planes = if c.planar { c.channels } else { 1u64 }
+    let stride = c.channels / planes
+    let mask = if c.deep { 65535u64 } else { 255u64 }
+    let out: Vec<u8> = [73, 73, 42, 0, 0, 0, 0, 0]
+    let offsets: Vec<u8> = []
+    let sizes: Vec<u8> = []
+    for i in 0..across * down * planes {
+        let x0 = (i % across) * tw
+        let y0 = (i / across % down) * c.th
+        let rows = if tiled { c.th } else { std.num.min(c.th, c.h - y0) }
+        let raw: Vec<u8> = []
+        for y in 0..rows {
+            let prev: [u64; 4] = [0, 0, 0, 0]
+            for x in 0..tw {
+                for s in 0..stride {
+                    let inside = x0 + x < c.w && y0 + y < c.h
+                    let plane = i / (across * down) + s
+                    let v = if inside { samples[((y0 + y) * c.w + x0 + x) * c.channels + plane].to_u64() } else { (x * 91 + y * 57 + 13) & mask }
+                    let coded = if c.predict { (v + mask + 1 - prev[s]) & mask } else { v }
+                    prev[s] = v
+                    if c.deep { raw.push_u16_le(coded.to_u16()) } else { raw.push(coded.to_u8()) }
+                }
+            }
+        }
+        let packed = match c.compression {
+            5 => audit_lzw(raw.view_of(), i % 2 == 0),
+            8 => std.compress.deflate.deflate_zlib(raw.view_of()),
+            32773 => audit_pack(raw.view_of()),
+            _ => raw.clone(),
+        }
+        offsets.push_u32_le(out.len().to_u32())
+        sizes.push_u32_le(packed.len().to_u32())
+        out.append_copy(packed)
+    }
+    let blocks = across * down * planes
+    let at = out.len()
+    out.append_copy(offsets)
+    out.append_copy(sizes)
+    let depth = out.len()
+    for _ in 0..c.channels { out.push_u16_le(if c.deep { 16u16 } else { 8u16 }) }
+    out.put_u32_le(4, out.len().to_u32())
+    out.push_u16_le(if tiled { 12u16 } else { 11u16 })
+    let first = if blocks == 1 { std.bytes.load_u32_le(offsets.view_of(), 0).to_u64() } else { at }
+    let size = if blocks == 1 { std.bytes.load_u32_le(sizes.view_of(), 0).to_u64() } else { at + 4 * blocks }
+    let unit = if c.deep { 16u64 } else { 8u64 }
+    tif_tag(mut out, 256, 4, 1, c.w)
+    tif_tag(mut out, 257, 4, 1, c.h)
+    tif_tag(mut out, 258, 3, c.channels, if c.channels == 1 { unit } else if c.channels == 2 { unit * 65537 } else { depth })
+    tif_tag(mut out, 259, 3, 1, c.compression)
+    tif_tag(mut out, 262, 3, 1, c.photo)
+    if !tiled { tif_tag(mut out, 273, 4, blocks, first) }
+    tif_tag(mut out, 277, 3, 1, c.channels)
+    if !tiled {
+        tif_tag(mut out, 278, 4, 1, c.th)
+        tif_tag(mut out, 279, 4, blocks, size)
+    }
+    tif_tag(mut out, 284, 3, 1, if c.planar { 2u64 } else { 1u64 })
+    tif_tag(mut out, 317, 3, 1, if c.predict { 2u64 } else { 1u64 })
+    if tiled {
+        tif_tag(mut out, 322, 4, 1, c.tw)
+        tif_tag(mut out, 323, 4, 1, c.th)
+        tif_tag(mut out, 324, 4, blocks, first)
+        tif_tag(mut out, 325, 4, blocks, size)
+    }
+    tif_tag(mut out, 339, 3, 1, 1)
+    out.push_u32_le(0)
+    out
+}
+
+// Overwrite the count or value field of one little-endian IFD entry.
+priv fn audit_patch(mut data: Vec<u8>, id: u16, field: u64, value: u32) {
+    let ifd = std.bytes.load_u32_le(data.view_of(), 4).to_u64()
+    for i in 0..std.bytes.load_u16_le(data.view_of(), ifd).to_u64() {
+        let p = ifd + 2 + 12 * i
+        if std.bytes.load_u16_le(data.view_of(), p) == id { data.put_u32_le(p + field, value) }
+    }
+}
+
+priv fn audit_tiff_limited(data: [u8], options: DecodeOptions) -> bool {
+    match try decode_tiff(data, options) {
+        .Err(.LimitExceeded { .. }) => true,
+        _ => false,
+    }
+}
+
+priv fn audit_frame(mut out: Vec<u8>, control: u8, rect: [u16; 4], flags: u8, indices: [u8]) {
+    out.push_u24_le(0x04f921)
+    out.push(control)
+    out.push_u32_le(0)
+    out.push(44)
+    for v in rect { out.push_u16_le(v) }
+    out.push(flags)
+    out.push(2)
+    let packed = gif_compress(indices, 2)
+    out.push(packed.len().to_u8())
+    out.append_copy(packed)
+    out.push(0)
+}
+
+// Two-color screen: index zero is black, index one is (9, 8, 7).
+priv fn audit_screen(w: u16, h: u16) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_str("GIF89a")
+    out.push_u16_le(w)
+    out.push_u16_le(h)
+    let rest: Vec<u8> = [128, 0, 0, 0, 0, 0, 9, 8, 7]
+    out.append_copy(rest)
+    out
+}
+
+// ---------------------------------------------------------------- fuzzing
+
+priv fn audit_corpus() -> Vec<Vec<u8>> fails { heme.core.HemeError } {
+    let t = std.tape.fresh(9)
+    let seeds: Vec<Vec<u8>> = []
+    let md = ImageMetadata { exif: build_exif_orientation(.Rotate90), icc: [1, 2, 3], orientation: .Rotate90 }
+    let rgba = audit_image(mut t, 17, 15, 4, false)?
+    let rgb = audit_image(mut t, 9, 21, 3, false)?
+    let gray = audit_image(mut t, 23, 5, 1, true)?
+    for lossless in [false, true] {
+        seeds.push(encode_webp(rgba, md, EncodeOptions { lossless })?)
+        seeds.push(encode_webp(rgb, ImageMetadata.empty(), EncodeOptions { lossless })?)
+    }
+    let frames: Vec<AnimatedFrame> = [
+        AnimatedFrame { image: rgba.clone(), delay_ms: 10, offset_x: 0, offset_y: 0 },
+        AnimatedFrame { image: rgb.clone(), delay_ms: 20, offset_x: 3, offset_y: 2 },
+    ]
+    seeds.push(encode_gif_animated(frames.view_of(), 0)?)
+    let interlaced = audit_screen(3, 8)
+    for control in [4u8, 8u8, 13u8] { audit_frame(mut interlaced, control, [0, 0, 3, 8], 64, Vec.filled<u8>(24, 1).view_of()) }
+    interlaced.push(59)
+    seeds.push(interlaced)
+    seeds.push(encode_tiff(rgba, md, EncodeOptions.default())?)
+    seeds.push(encode_tiff(gray, md, EncodeOptions { compression_level: 0 })?)
+    let samples: Vec<u16> = []
+    for v in rgb.tile.u8_data { samples.push(v.to_u16()) }
+    for compression in [1u64, 5u64, 8u64, 32773u64] {
+        seeds.push(audit_tiff(AuditTiff { w: 9, h: 21, channels: 3, deep: false, tw: 16, th: 16, compression, planar: compression == 5, predict: compression != 32773 }, samples.view_of()))
+        seeds.push(audit_tiff(AuditTiff { w: 9, h: 21, channels: 3, deep: false, tw: 0, th: 4, compression }, samples.view_of()))
+    }
+    seeds
+}
+
+test "audit fuzz: mutated files never trap any decoder" {
+    let seeds = audit_corpus()?
+    let accepted = 0u64
+    for s in seeds { assert audit_decode_all(s.view_of(), mut accepted) }
+    assert accepted == seeds.len()
+    verify.property(seed: 20261, trials: 3000, name: "mutated files") { mut t =>
+        let bytes = seeds[t.pick(seeds.len())].clone()
+        audit_mutate(mut t, mut bytes)
+        audit_decode_all(bytes.view_of(), mut accepted)
+    }
+    assert accepted > 700
+}
+
+test "audit fuzz: arbitrary bytes behind each magic never trap" {
+    let accepted = 0u64
+    verify.property(seed: 20262, trials: 3000, name: "garbage bodies") { mut t =>
+        let body = t.bytes(160)
+        let data: Vec<u8> = []
+        match t.pick(6) {
+            0 => {
+                let chunk: Vec<u8> = []
+                webp_chunk(mut chunk, if t.bool() { "VP8 " } else { "VP8L" }, body.view_of())
+                data = audit_riff(chunk.view_of())
+            },
+            1 => {
+                // One macroblock: random modes, probabilities and tokens.
+                let frame: Vec<u8> = []
+                frame.push_u24_le((150u32 << 5) | 16)
+                frame.push_u24_be(0x9d012a)
+                frame.push_u16_le((1 + t.pick(16)).to_u16())
+                frame.push_u16_le((1 + t.pick(16)).to_u16())
+                // A clear top bit keeps the reserved color space flag off.
+                frame.push(t.pick(128).to_u8())
+                for _ in 0..1200u64 { frame.push(t.pick(256).to_u8()) }
+                let chunk: Vec<u8> = []
+                if t.bool() { webp_chunk(mut chunk, "ALPH", t.bytes(24).view_of()) }
+                webp_chunk(mut chunk, "VP8 ", frame.view_of())
+                data = audit_riff(chunk.view_of())
+            },
+            2 => {
+                let b = LowBits { bytes: [47] }
+                low_put(mut b, t.pick(40), 14)
+                low_put(mut b, t.pick(40), 14)
+                low_put(mut b, t.pick(2), 4)
+                b.bytes.append_copy(body)
+                data = audit_vp8l(b.bytes.view_of())
+            },
+            3 => {
+                data = audit_screen(t.pick(40).to_u16(), t.pick(40).to_u16())
+                data.append_copy(body)
+            },
+            4 => {
+                data = audit_screen(6, 6)
+                data.push(44)
+                for _ in 0..4u64 { data.push_u16_le(t.pick(8).to_u16()) }
+                let flags = (t.pick(4) * 64).to_u8()
+                data.push(flags)
+                if flags >= 128 { data.push_bytes(b"\x01\x02\x03\x04\x05\x06") }
+                data.push(t.pick(10).to_u8())
+                data.push(body.len().to_u8())
+                data.append_copy(body)
+                data.push_u16_le(0x3b00)
+            },
+            _ => {
+                let header: Vec<u8> = if t.bool() { [73, 73, 42, 0, 8, 0, 0, 0] } else { [77, 77, 0, 42, 0, 0, 0, 8] }
+                data = move header
+                data.append_copy(body)
+            },
+        }
+        audit_decode_all(data.view_of(), mut accepted)
+    }
+    assert accepted > 20
+}
+
+test "audit fuzz: hostile TIFF directory entries never trap" {
+    let accepted = 0u64
+    let ids: [u64; 20] = [256, 257, 258, 259, 262, 266, 273, 274, 277, 278, 279, 284, 317, 320, 322, 323, 324, 325, 339, 34675]
+    let values: [u64; 18] = [0, 1, 2, 3, 4, 5, 6, 8, 9, 16, 64, 255, 65535, 65536, 32773, 0x7fffffff, 0x80000000, 0xffffffff]
+    verify.property(seed: 20263, trials: 4000, name: "TIFF directories") { mut t =>
+        let n = 1 + t.pick(16)
+        let d: Vec<u8> = [73, 73, 42, 0, 8, 0, 0, 0]
+        d.push_u16_le(n.to_u16())
+        for i in 0..n {
+            // Mostly a valid prefix, so that later stages are reached too.
+            let sane: [[u64; 3]; 8] = [[256, 1, 5], [257, 1, 3], [258, 1, 8], [277, 1, 1], [273, 1, 8], [279, 1, 90], [278, 1, 3], [262, 1, 1]]
+            if i < 8 && t.pick(8) != 0 { tif_tag(mut d, sane[i][0].to_u16(), 4, sane[i][1], sane[i][2]) }
+            else { tif_tag(mut d, ids[t.pick(20)].to_u16(), t.pick(14).to_u16(), values[t.pick(18)], values[t.pick(18)]) }
+        }
+        d.push_u32_le(8) // the next directory points back at this one
+        d.append_copy(t.bytes(64))
+        audit_decode_all(d.view_of(), mut accepted)
+    }
+    assert accepted > 300
+}
+
+test "audit fuzz: LZW, VP8L and alpha payloads never trap" {
+    verify.property(seed: 20264, trials: 4000, name: "entropy payloads") { mut t =>
+        let data = t.bytes(120)
+        let size = 1 + t.pick(600)
+        let ok = true
+        if (try unpack_lzw(data.view_of(), t.pick(14), t.bool(), size)) is .Ok(out) { ok = out.len() == size }
+        let dims = audit_dims(mut t)
+        let w = dims[0].to_u64()
+        let h = dims[1].to_u64()
+        if (try vl_decode(data.view_of(), w, h)) is .Ok(p) { ok = ok && p.len() == w * h }
+        let pixels = Vec.filled<u32>(w * h, 0)
+        let _ = try vp_alpha(data.view_of(), w, h, mut pixels)
+        ok && pixels.len() == w * h
+    }
+}
+
+// ------------------------------------------------- edge-dimension round trips
+
+priv fn audit_same(got: heme.core.RasterImage, want: heme.core.RasterImage) -> bool {
+    got.tile == want.tile && got.meta.layout == want.meta.layout
+}
+
+priv fn audit_vp8l_trip(mut t: std.Tape) -> bool fails { heme.core.HemeError } {
+    let d = audit_dims(mut t)
+    let image = audit_image(mut t, d[0], d[1], 3 + t.pick(2), false)?
+    let bytes = encode_webp(image, ImageMetadata.empty(), EncodeOptions { lossless: true })?
+    audit_same(decode_webp(bytes.view_of(), AUDIT_LIMITS)?.image, image)
+}
+
+// Lossy color is only bounded on smooth input. Alpha must survive exactly.
+priv fn audit_vp8_trip(mut t: std.Tape) -> bool fails { heme.core.HemeError } {
+    let d = audit_dims(mut t)
+    let image = audit_blank(d[0], d[1], 4, false)?
+    let base = [t.pick(200), t.pick(200), t.pick(200)]
+    let salt = t.pick(256)
+    for i in 0..image.meta.total_samples() {
+        let x = i / 4 % d[0].to_u64()
+        image.tile.u8_data[i] = if i % 4 == 3 { (i * 29 + salt).to_u8() } else { (base[i % 4] + x).to_u8() }
+    }
+    let bytes = encode_webp(image, ImageMetadata.empty(), EncodeOptions { quality: 95 })?
+    let got = decode_webp(bytes.view_of(), AUDIT_LIMITS)?.image
+    if got.meta.width != d[0] || got.meta.height != d[1] || got.meta.layout != .Rgba { return false }
+    for i in 0..image.meta.total_samples() {
+        let delta = vp_abs(got.tile.u8_data[i].to_i32() - image.tile.u8_data[i].to_i32())
+        if delta > (if i % 4 == 3 { 0i32 } else { 16i32 }) { return false }
+    }
+    true
+}
+
+// At most 200 distinct colors fit the local palette, so frames come back exactly.
+priv fn audit_gif_trip(mut t: std.Tape) -> bool fails { heme.core.HemeError } {
+    let frames: Vec<AnimatedFrame> = []
+    let w = 0u64
+    let h = 0u64
+    for _ in 0..1 + t.pick(4) {
+        let d = audit_dims(mut t)
+        let image = audit_blank(d[0], d[1], 4, false)?
+        let colors = 1 + t.pick(200)
+        let salt = t.pick(1000)
+        for i in 0..d[0].to_u64() * d[1].to_u64() {
+            let c = (i * 31 + salt) % colors
+            if t.pick(5) == 0 { continue }
+            image.tile.u8_data[4 * i] = c.to_u8()
+            image.tile.u8_data[4 * i + 1] = (c * 7).to_u8()
+            image.tile.u8_data[4 * i + 2] = (255 - c).to_u8()
+            image.tile.u8_data[4 * i + 3] = 255
+        }
+        let x = t.pick(4)
+        let y = t.pick(4)
+        w = std.num.max(w, x + d[0].to_u64())
+        h = std.num.max(h, y + d[1].to_u64())
+        frames.push(AnimatedFrame { image, delay_ms: (10 * t.pick(50)).to_u32(), offset_x: x.to_u32(), offset_y: y.to_u32() })
+    }
+    let bytes = encode_gif_animated(frames.view_of(), 0)?
+    let got = decode_gif_animated(bytes.view_of(), AUDIT_LIMITS)?
+    if got.len() != frames.len() { return false }
+    for k in 0..got.len() {
+        if got[k].delay_ms != frames[k].delay_ms { return false }
+        let want = Vec.filled<u8>(w * h * 4, 0)
+        let row = frames[k].image.meta.width.to_u64() * 4
+        for i in 0..frames[k].image.meta.total_samples() {
+            let y = frames[k].offset_y.to_u64() + i / row
+            want[(y * w + frames[k].offset_x.to_u64()) * 4 + i % row] = frames[k].image.tile.u8_data[i]
+        }
+        if got[k].image.tile.u8_data != want { return false }
+    }
+    decode_gif(bytes.view_of(), AUDIT_LIMITS)?.image == got[0].image
+}
+
+priv fn audit_tiff_trip(mut t: std.Tape) -> bool fails { heme.core.HemeError } {
+    let d = audit_dims(mut t)
+    let channels = 1 + t.pick(4)
+    let deep = t.bool()
+    let image = audit_image(mut t, d[0], d[1], channels, deep)?
+    let strips = encode_tiff(image, ImageMetadata.empty(), EncodeOptions { compression_level: t.pick(10).to_u8() })?
+    if !audit_same(decode_tiff(strips.view_of(), AUDIT_LIMITS)?.image, image) { return false }
+    let samples: Vec<u16> = []
+    for i in 0..image.meta.total_samples() {
+        samples.push(if deep { image.tile.u16_data[i] } else { image.tile.u8_data[i].to_u16() })
+    }
+    let kinds: [u64; 4] = [1, 5, 8, 32773]
+    let compression = kinds[t.pick(4)]
+    let tiled = t.bool()
+    let c = AuditTiff {
+        w: d[0].to_u64(), h: d[1].to_u64(), channels, deep, compression,
+        tw: if tiled { 16 * (1 + t.pick(2)) } else { 0u64 },
+        th: if tiled { 16 * (1 + t.pick(2)) } else { 1 + t.pick(20) },
+        planar: t.bool(),
+        predict: (compression == 5 || compression == 8) && t.bool(),
+        photo: if channels < 3 { 1u64 } else { 2u64 },
+    }
+    audit_same(decode_tiff(audit_tiff(c, samples.view_of()).view_of(), AUDIT_LIMITS)?.image, image)
+}
+
+test "audit round trip: VP8L is exact at prime and unit dimensions" {
+    verify.property(seed: 31, trials: 300, name: "VP8L") { mut t => (try audit_vp8l_trip(mut t)) == .Ok(true) }
+}
+
+test "audit round trip: VP8 keeps dimensions, color bounds and exact alpha" {
+    verify.property(seed: 32, trials: 200, name: "VP8") { mut t => (try audit_vp8_trip(mut t)) == .Ok(true) }
+}
+
+test "audit round trip: animated GIF frames, offsets and transparency" {
+    verify.property(seed: 33, trials: 120, name: "GIF") { mut t => (try audit_gif_trip(mut t)) == .Ok(true) }
+}
+
+test "audit round trip: TIFF strips, tiles, planes, predictors and depths" {
+    verify.property(seed: 34, trials: 500, name: "TIFF") { mut t => (try audit_tiff_trip(mut t)) == .Ok(true) }
+}
+
+// Write literal residuals for one predictor mode with 4x4 blocks, then let the
+// decoder undo them. Covers the right edge, where top-right wraps to column 0.
+test "audit round trip: all VP8L predictors at unit and prime dimensions" {
+    let t = std.tape.fresh(77)
+    for d in AUDIT_DIMS {
+        let w = d[0].to_u64()
+        let h = d[1].to_u64()
+        let pixels = ext_pixels(audit_image(mut t, d[0], d[1], 4, false)?)?
+        for mode in 0..14u64 {
+            let b = LowBits { bytes: [] }
+            low_put(mut b, 1, 6) // predictor, 4x4 blocks
+            low_put(mut b, 0, 1)
+            for i in 0..5u64 {
+                low_put(mut b, 5, 3)
+                low_put(mut b, if i == 0 { mode } else { 0u64 }, 8)
+            }
+            low_put(mut b, 0, 3)
+            vl_write_tree(mut b, 280, 8)
+            for _ in 0..3u64 { vl_write_tree(mut b, 256, 8) }
+            vl_write_tree(mut b, 40, 5)
+            for i in 0..pixels.len() {
+                let r = vl_sub(pixels[i], vl_predict(pixels.view_of(), i, w, mode.to_u32()))
+                vl_write_symbol(mut b, ((r >> 8) & 255).to_u64(), 232, 8)
+                vl_write_symbol(mut b, ((r >> 16) & 255).to_u64(), 256, 8)
+                vl_write_symbol(mut b, (r & 255).to_u64(), 256, 8)
+                vl_write_symbol(mut b, (r >> 24).to_u64(), 256, 8)
+            }
+            low_finish(mut b)
+            assert vl_decode(b.bytes.view_of(), w, h)? == pixels
+        }
+    }
+}
+
+// ----------------------------------------------- regressions for fixed defects
+
+// A 20x12 libwebp `-af` file: frame filter level zero, nonzero segment levels.
+// The checksum is that of libwebp 1.5's own RGB output.
+test "audit regression: a zero VP8 frame level disables segment filtering" {
+    let bytes: Vec<u8> = [
+        82, 73, 70, 70, 56, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 32, 44, 0, 0, 0, 112, 2,
+        0, 157, 1, 42, 20, 0, 12, 0, 63, 153, 178, 189, 115, 39, 17, 204, 0, 1, 12, 194, 80, 5,
+        135, 97, 109, 104, 0, 254, 225, 83, 143, 243, 86, 189, 104, 247, 61, 9, 122, 21, 128, 0,
+    ]
+    let got = decode_webp(bytes.view_of(), DecodeOptions.default())?
+    assert std.hash.crc32(got.image.tile.u8_data.view_of()) == 1677230270u32
+}
+
+// With every probability at one half, the stream reads as plain bits: a one
+// (not end-of-block) followed by sixteen zero tokens.
+test "audit regression: explicit VP8 zero tokens set the neighbor context" {
+    let probs = Vec.filled<u8>(1056, 128)
+    for kind in 0..4u64 {
+        let block = VP_ZERO
+        let r = vp_reader(b"\x80\x00\x00\x00")
+        assert vp_coefficients(mut r, probs.view_of(), mut block, kind, 0, 4, 4, false) == 1
+        assert block == VP_ZERO && !r.bad
+        // An immediate end-of-block leaves the context clear.
+        let e = vp_reader(b"\x00\x00")
+        assert vp_coefficients(mut e, probs.view_of(), mut block, kind, 0, 4, 4, false) == 0
+    }
+}
+
+// Shortening the token partition must fail or change nothing. Zeros past the
+// end used to pass for up to eight bits and could yield wrong pixels.
+test "audit regression: short VP8 token partitions never decode differently" {
+    let t = std.tape.fresh(5)
+    let image = audit_image(mut t, 17, 15, 3, false)?
+    let file = encode_webp(image, ImageMetadata.empty(), EncodeOptions { quality: 40 })?
+    let frame = file.view_of()[20..20 + std.bytes.load_u32_le(file.view_of(), 16).to_u64()]
+    let full = vp_decode(frame, 17, 15)?
+    let tokens = 10 + (std.bytes.load_u24_le(frame, 0) >> 5).to_u64()
+    let refused = 0u64
+    for n in tokens..frame.len() {
+        match try vp_decode(frame[0..n], 17, 15) {
+            .Ok(pixels) => { assert pixels == full },
+            .Err(_) => refused += 1,
+        }
+    }
+    assert refused + 6 > frame.len() - tokens
+    // One byte holds the first two decisions. The third needs a ninth bit.
+    let probs = Vec.filled<u8>(11, 128)
+    let r = vp_reader(b"\x00")
+    for _ in 0..2u64 { assert vp_magnitude(mut r, probs.view_of(), 0, 0) == 0 }
+    assert !r.bad
+    assert vp_magnitude(mut r, probs.view_of(), 0, 0) == 0
+    assert r.bad
+}
+
+test "audit regression: ALPH reserved and preprocessing bits are ignored" {
+    for high in 0..16u8 {
+        let plane: Vec<u8> = [high << 4, 11, 22, 33]
+        let pixels = Vec.filled<u32>(3, 0x123456)
+        vp_alpha(plane.view_of(), 3, 1, mut pixels)?
+        assert pixels == [0x0b123456, 0x16123456, 0x21123456]
+    }
+    // Undefined compression methods and short raw planes still fail.
+    for bad in [b"\x02\x01\x01\x01", b"\x03\x01\x01\x01"] {
+        let pixels = Vec.filled<u32>(3, 0)
+        assert (try vp_alpha(bad, 3, 1, mut pixels)).is_err()
+    }
+    let pixels = Vec.filled<u32>(4, 0)
+    assert (try vp_alpha(b"\x00\x01\x01\x01", 2, 2, mut pixels)).is_err()
+}
+
+test "audit regression: VP8L simple codes may repeat their symbol" {
+    let b = LowBits { bytes: [] }
+    low_put(mut b, 0, 3)
+    for v in [42u64, 10u64, 20u64, 255u64, 0u64] {
+        low_put(mut b, 7, 3)
+        low_put(mut b, v, 8)
+        low_put(mut b, v, 8)
+    }
+    low_finish(mut b)
+    assert vl_decode(b.bytes.view_of(), 3, 1)? == Vec.filled<u32>(3, 0xff0a2a14)
+}
+
+test "audit regression: WebP orientation survives decode and encode" {
+    let image = audit_blank(3, 2, 3, false)?
+    for lossless in [false, true] {
+        let options = EncodeOptions { lossless }
+        for tag in 1u16..=8u16 {
+            let o = heme.core.ExifOrientation.from_tag(tag)
+            // With an EXIF block, whose JPEG signature must not reach the file.
+            let block = build_exif_orientation(o)
+            let full = ImageMetadata { exif: block.clone(), icc: [], orientation: o }
+            let got = decode_webp(encode_webp(image, full, options)?.view_of(), DecodeOptions.default())?
+            assert got.metadata.orientation == o && got.image.meta.orientation == o
+            assert got.metadata.exif == block.slice(6, block.len())
+            // With only the orientation field set.
+            let lone = ImageMetadata { exif: [], icc: [], orientation: o }
+            assert decode_webp(encode_webp(image, lone, options)?.view_of(), DecodeOptions.default())?.metadata.orientation == o
+            let bare = encode_webp(image, full, EncodeOptions { lossless, strip_metadata: true })?
+            assert decode_webp(bare.view_of(), DecodeOptions.default())?.metadata == ImageMetadata.empty()
+        }
+    }
+}
+
+test "audit regression: only the first ICCP and EXIF chunk is kept" {
+    let image = audit_blank(2, 2, 3, false)?
+    let md = ImageMetadata { exif: [5, 6, 7], icc: [1, 2, 3], orientation: .Normal }
+    let file = encode_webp(image, md, EncodeOptions { lossless: true })?
+    let chunks = file.slice(12, file.len())
+    webp_chunk(mut chunks, "ICCP", b"\x09\x09")
+    webp_chunk(mut chunks, "EXIF", b"\x08\x08\x08")
+    let got = decode_webp(audit_riff(chunks.view_of()).view_of(), DecodeOptions.default())?
+    assert got.metadata == md
+}
+
+test "audit regression: associated alpha is undone for WebP and GIF" {
+    let image = audit_blank(3, 1, 4, false)?
+    image.meta.alpha = .Premultiplied
+    let stored: [u8; 12] = [100, 50, 25, 128, 0, 0, 0, 0, 7, 8, 9, 255]
+    for i in 0..12u64 { image.tile.u8_data[i] = stored[i] }
+    let webp = decode_webp(encode_webp(image, ImageMetadata.empty(), EncodeOptions { lossless: true })?.view_of(), DecodeOptions.default())?
+    let straight: Vec<u8> = [199, 100, 50, 128, 0, 0, 0, 0, 7, 8, 9, 255]
+    assert webp.image.tile.u8_data == straight
+    let gif = decode_gif(encode_gif(image, EncodeOptions { lossless: true })?.view_of(), DecodeOptions.default())?
+    let opaque: Vec<u8> = [199, 100, 50, 255, 0, 0, 0, 0, 7, 8, 9, 255]
+    assert gif.image.tile.u8_data == opaque
+}
+
+test "audit regression: LZW data may omit its end code" {
+    let raw: Vec<u8> = []
+    for i in 0..700u64 { raw.push((i * 13).to_u8()) }
+    for end in [false, true] {
+        assert unpack_lzw(audit_lzw(raw.view_of(), end).view_of(), 8, true, raw.len())? == raw
+        assert (try unpack_lzw(audit_lzw(raw.view_of(), end).view_of(), 8, true, raw.len() + 1)).is_err()
+    }
+    // Clear, 1, then five zero bits of padding at three bits per code.
+    let gif: Vec<u8> = [0b00001100]
+    let one: Vec<u8> = [1]
+    assert unpack_lzw(gif.view_of(), 2, false, 1)? == one
+}
+
+test "audit regression: TIFF rejects work out of proportion to its pixels" {
+    // One gray pixel inside a 4200x4200 tile.
+    let options = DecodeOptions { max_pixels: 4096 }
+    let bomb = audit_tiff(AuditTiff { w: 1, h: 1, channels: 1, deep: false, tw: 16, th: 16, compression: 8, photo: 1 }, [7])
+    assert decode_tiff(bomb.view_of(), options)?.image.tile.u8_data[0] == 7
+    audit_patch(mut bomb, 322, 8, 4200)
+    audit_patch(mut bomb, 323, 8, 4200)
+    assert audit_tiff_limited(bomb.view_of(), options)
+
+    // Sixty-four one-pixel strips sharing 60000 PackBits no-ops.
+    let samples = Vec.filled<u16>(64, 7)
+    let shared = audit_tiff(AuditTiff { w: 1, h: 64, channels: 1, deep: false, tw: 0, th: 1, compression: 32773, photo: 1 }, samples.view_of())
+    let ifd = std.bytes.load_u32_le(shared.view_of(), 4).to_u64()
+    let arrays = ifd - 2 - 64 * 8
+    let start = shared.len()
+    for _ in 0..60000u64 { shared.push(128) }
+    shared.push(0)
+    shared.push(7)
+    for i in 0..64u64 {
+        shared.put_u32_le(arrays + 4 * i, start.to_u32())
+        shared.put_u32_le(arrays + 256 + 4 * i, 60002)
+    }
+    assert audit_tiff_limited(shared.view_of(), options)
+    // Sharing one small block between all strips stays legal.
+    for i in 0..64u64 {
+        shared.put_u32_le(arrays + 4 * i, (start + 60000).to_u32())
+        shared.put_u32_le(arrays + 256 + 4 * i, 2)
+    }
+    assert decode_tiff(shared.view_of(), options)?.image.tile.u8_data == Vec.filled<u8>(64, 7)
+}
+
+test "audit regression: TIFF classifies its ICC profile" {
+    let md = ImageMetadata { exif: [], icc: [], orientation: .Normal }
+    md.icc.push_str("....Display P3....")
+    let image = audit_blank(1, 1, 3, false)?
+    let bytes = encode_tiff(image, md, EncodeOptions.default())?
+    assert decode_tiff(bytes.view_of(), DecodeOptions.default())?.image.meta.icc == .DisplayP3
+    assert decode_tiff(bytes.view_of(), DecodeOptions { preserve_metadata: false })?.image.meta.icc == .None
+}
+
+// -------------------------------------------- behavior the audit found correct
+
+test "audit VP8L rejects bad transforms, caches, trees and references" {
+    // Each row is a list of (value, width) fields of an 8x1 stream.
+    let streams: Vec<Vec<[u64; 2]>> = [
+        [[1, 1], [2, 2], [1, 1], [2, 2]], // subtract green twice
+        [[0, 1], [1, 1], [0, 4]], // zero cache bits
+        [[0, 1], [1, 1], [12, 4]], // twelve cache bits
+        [[0, 3], [1, 1], [0, 1], [1, 1], [255, 8], [5, 3], [0, 8], [5, 3], [0, 8], [5, 3], [0, 8], [5, 3], [40, 8]], // distance symbol 40
+        [[0, 3], [0, 1], [0, 4], [0, 12], [0, 64]], // empty code length code
+        [[0, 3], [0, 1], [0, 4], [0x249, 12], [0, 64]], // over-subscribed code lengths
+    ]
+    for fields in streams {
+        let b = LowBits { bytes: [] }
+        for f in fields {
+            for i in 0..f[1] { low_put(mut b, if i < 32 { (f[0] >> i) & 1 } else { 0u64 }, 1) }
+        }
+        for _ in 0..64u64 { low_put(mut b, 0, 8) }
+        assert (try vl_decode(b.bytes.view_of(), 8, 1)).is_err()
+    }
+    // A palette of one color leaves index one out of range: transparent black.
+    let p = LowBits { bytes: [] }
+    low_put(mut p, 7, 3)
+    low_put(mut p, 0, 8)
+    low_put(mut p, 0, 1)
+    for v in [30u64, 20u64, 10u64, 255u64, 0u64] {
+        low_put(mut p, 5, 3)
+        low_put(mut p, v, 8)
+    }
+    low_put(mut p, 0, 3)
+    for v in [2u64, 0u64, 0u64, 0u64, 0u64] {
+        low_put(mut p, 5, 3)
+        low_put(mut p, v, 8)
+    }
+    low_finish(mut p)
+    assert vl_decode(p.bytes.view_of(), 3, 1)? == [0xff141e0a, 0, 0xff141e0a]
+}
+
+test "audit WebP rejects inconsistent containers" {
+    let image = audit_blank(3, 5, 4, false)?
+    let file = encode_webp(image, ImageMetadata.empty(), EncodeOptions.default())?
+    let options = DecodeOptions.default()
+    assert (try decode_webp(file.view_of(), options)).is_ok()
+    // VP8X canvas, VP8X size, ALPH size and VP8 size, each made to lie.
+    for edit in [[24u64, 9u64], [16u64, 9u64], [34u64, 15u64], [16u64, 255u64]] {
+        let bad = file.clone()
+        bad[edit[0]] = edit[1].to_u8()
+        assert (try decode_webp(bad.view_of(), options)).is_err()
+    }
+    for size in [0xffffffffu32, 0xfffffffeu32, 0x7fffffffu32] {
+        let bad = file.clone()
+        bad.put_u32_le(16, size)
+        assert (try decode_webp(bad.view_of(), options)).is_err()
+        bad = file.clone()
+        bad.put_u32_le(4, size)
+        assert (try decode_webp(bad.view_of(), options)).is_err()
+    }
+}
+
+test "audit GIF screens, frames, palettes and code sizes" {
+    let options = DecodeOptions.default()
+    let dot: Vec<u8> = [1]
+    for rect in [[1u16, 0u16, 1u16, 1u16], [0u16, 1u16, 1u16, 1u16], [65535u16, 0u16, 65535u16, 1u16], [0u16, 0u16, 0u16, 1u16]] {
+        let g = audit_screen(1, 1)
+        audit_frame(mut g, 0, rect, 0, dot.view_of())
+        g.push(59)
+        assert (try decode_gif(g.view_of(), options)).is_err()
+    }
+    for dims in [[0u16, 1u16], [1u16, 0u16]] {
+        let g = audit_screen(dims[0], dims[1])
+        audit_frame(mut g, 0, [0, 0, 1, 1], 0, dot.view_of())
+        assert (try decode_gif(g.view_of(), options)).is_err()
+    }
+    // Neither a global nor a local color table.
+    let bare: Vec<u8> = []
+    bare.push_str("GIF89a")
+    bare.push_u32_le(0x00010001)
+    bare.push_u24_le(0)
+    audit_frame(mut bare, 0, [0, 0, 1, 1], 0, dot.view_of())
+    assert (try decode_gif(bare.view_of(), options)).is_err()
+    for minimum in [0u64, 1u64, 9u64, 12u64, 63u64, 64u64, 255u64] {
+        assert (try unpack_lzw(b"\x00\x00\x00", minimum, false, 1)).is_err()
+    }
+}
+
+test "audit GIF interlacing at every height and restore-previous on frame zero" {
+    for h in 1..=9u64 {
+        let rows: Vec<u64> = []
+        for pass in [[0u64, 8u64], [4u64, 8u64], [2u64, 4u64], [1u64, 2u64]] {
+            let row = pass[0]
+            while row < h {
+                rows.push(row)
+                row += pass[1]
+            }
+        }
+        for lit in 0..h {
+            let indices: Vec<u8> = []
+            for row in rows { indices.push(if row == lit { 1u8 } else { 0u8 }) }
+            let g = audit_screen(1, h.to_u16())
+            // Dispose to previous: the second, fully transparent frame shows
+            // the untouched starting canvas.
+            audit_frame(mut g, 13, [0, 0, 1, h.to_u16()], 64, indices.view_of())
+            audit_frame(mut g, 1, [0, 0, 1, h.to_u16()], 64, Vec.filled<u8>(h, 0).view_of())
+            g.push(59)
+            let frames = decode_gif_animated(g.view_of(), DecodeOptions.default())?
+            assert frames.len() == 2
+            for y in 0..h {
+                assert frames[0].image.tile.u8_data[4 * y] == (if y == lit { 9u8 } else { 0u8 })
+                assert frames[1].image.tile.u8_data[4 * y + 3] == 0
+            }
+        }
+    }
+}
+
+test "audit TIFF rejects bad directories, blocks and streams" {
+    let options = DecodeOptions.default()
+    let samples: Vec<u16> = [1, 2, 3, 4, 5, 6]
+    let tiled = audit_tiff(AuditTiff { w: 2, h: 1, channels: 3, deep: false, tw: 16, th: 16, compression: 8, predict: true }, samples.view_of())
+    let planar = audit_tiff(AuditTiff { w: 2, h: 1, channels: 3, deep: false, tw: 0, th: 1, planar: true }, samples.view_of())
+    assert (try decode_tiff(tiled.view_of(), options)).is_ok() && (try decode_tiff(planar.view_of(), options)).is_ok()
+    // (tag, field, value): field 4 is the count and field 8 the value.
+    for e in [[322u64, 8u64, 0u64], [323, 8, 0], [322, 8, 0xffffffff], [324, 4, 2], [325, 4, 0xffffffff], [324, 8, 0xfffffff0], [325, 8, 0xffffffff], [258, 4, 0xffffffff], [277, 8, 0], [277, 8, 5], [317, 8, 3], [256, 8, 0], [257, 8, 0xffffffff], [325, 8, 3]] {
+        let bad = tiled.clone()
+        audit_patch(mut bad, e[0].to_u16(), e[1], e[2].to_u32())
+        assert (try decode_tiff(bad.view_of(), options)).is_err()
+    }
+    for e in [[273u64, 4u64, 1u64], [273, 4, 4], [279, 4, 2], [278, 8, 0], [284, 8, 1]] {
+        let bad = planar.clone()
+        audit_patch(mut bad, e[0].to_u16(), e[1], e[2].to_u32())
+        assert (try decode_tiff(bad.view_of(), options)).is_err()
+    }
+    for off in [0u32, 7u32, tiled.len().to_u32(), tiled.len().to_u32() - 1, 0xffffffffu32] {
+        let bad = tiled.clone()
+        bad.put_u32_le(4, off)
+        assert (try decode_tiff(bad.view_of(), options)).is_err()
+    }
+    // PackBits: -128 is a no-op, runs may not pass the end, short data fails.
+    let run: Vec<u8> = [9, 9, 9]
+    assert tif_expand(b"\x80\xfe\x09\x80", 3, 32773)? == run
+    for bad in [b"\xfd\x09", b"\x03\x01", b"\x80\x80", b"\xff\x09"] { assert (try tif_expand(bad, 3, 32773)).is_err() }
+    // A deflate stream longer than its block is refused, not expanded.
+    let bomb = std.compress.deflate.deflate_zlib(Vec.filled<u8>(1000000, 0).view_of())
+    assert (try tif_expand(bomb.view_of(), 64, 8)).is_err()
+}
+
+test "audit TIFF keeps CMYK inks and predictors apart per channel" {
+    let samples: Vec<u16> = []
+    for i in 0..4 * 17 * 3u64 { samples.push((i * i * 311).to_u16()) }
+    for planar in [false, true] {
+        for tw in [0u64, 16u64] {
+            let c = AuditTiff { w: 17, h: 3, channels: 4, deep: true, tw, th: 16, planar, predict: true, compression: 8, photo: 5 }
+            let got = decode_tiff(audit_tiff(c, samples.view_of()).view_of(), DecodeOptions.default())?.image
+            assert got.meta.layout == .Cmyk && got.meta.color_space == .Cmyk && got.meta.alpha == .None
+            assert got.tile.u16_data == samples
+        }
+    }
+}
