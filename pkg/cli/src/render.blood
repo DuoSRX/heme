@@ -228,13 +228,19 @@ priv struct FileGraph {
     root: heme.core.NodeId,
     layout: Option<heme.codecs.TiffStreamLayout>,
     jpeg: Option<heme.codecs.JpegStreamReader> = .None,
+    png: Option<heme.codecs.PngStreamReader> = .None,
     metadata: heme.codecs.ImageMetadata,
 }
 
-priv fn finish_jpeg_source(mut g: FileGraph) fails { heme.core.HemeError } {
-    let reader_opt = std.mem.replace(mut g.jpeg, .None)
-    if move reader_opt is .Some(reader) {
+priv fn finish_sources(mut g: FileGraph, fd: std.os.Fd)
+    needs { std.sys.Fs } fails { std.sys.IoError, heme.core.HemeError } {
+    let jpeg_opt = std.mem.replace(mut g.jpeg, .None)
+    if move jpeg_opt is .Some(reader) {
         heme.codecs.JpegStreamReader.finish(move reader)?
+    }
+    let png_opt = std.mem.replace(mut g.png, .None)
+    if move png_opt is .Some(reader) {
+        g.metadata = heme.codecs.PngStreamReader.finish(move reader, fd)?
     }
 }
 
@@ -263,6 +269,20 @@ priv fn FileGraph.pull(mut g: FileGraph, fd: std.os.Fd, mut stream: heme.core.St
                 .Ok(t) => move t,
                 .Err(e) => fail e,
             }
+            g.pipe.set_window(g.source, move tile)?
+        }
+    } else if g.png is .Some {
+        let rect = g.pipe.source_demand(g.root, g.source, window)?
+        let src_meta = g.pipe.meta_of(g.source)?
+        if rect.w > src_meta.width / 2u32 {
+            rect.x = 0i64
+            rect.w = src_meta.width
+        }
+        let prior = g.pipe.take_window(g.source)?
+        let reader_opt = std.mem.replace(mut g.png, .None)
+        if move reader_opt is .Some(reader) {
+            let tile = reader.read_window(fd, rect, move prior)?
+            g.png = .Some(move reader)
             g.pipe.set_window(g.source, move tile)?
         }
     }
@@ -338,7 +358,7 @@ priv fn write_tiff_file(
             let strips = g.pull(input, mut stream, window)?
             for strip in strips { writer.write_strip(fd, strip)? }
         }
-        finish_jpeg_source(mut g)?
+        finish_sources(mut g, input)?
         heme.codecs.TiffStreamWriter.finish(move writer, fd, g.metadata)?
     }
     std.sys.Fs.rename_os(temp, std.path.OsPath.from_str(output))?
@@ -367,7 +387,7 @@ priv fn write_jpeg_file(
             let strips = g.pull(input, mut stream, window)?
             for strip in strips { writer.write_strip(fd, strip)? }
         }
-        finish_jpeg_source(mut g)?
+        finish_sources(mut g, input)?
         heme.codecs.JpegStreamWriter.finish(move writer, fd)?
     }
     std.sys.Fs.rename_os(temp, std.path.OsPath.from_str(output))?

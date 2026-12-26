@@ -365,6 +365,795 @@ pub fn decode_png_owned(move data: Vec<u8>, options: DecodeOptions) -> DecodedIm
     png_pixels(move chunks, data.view_of()[start..dst])?
 }
 
+priv const PNG_IO_CHUNK: u64 = 65536u64
+
+// Unfilter a single PNG scanline directly from `src` into `dst` using `prev`
+// (which must be all zeros for row 0). Uses SIMD u8x16 for Up filter.
+@inline(always)
+@overflow(wrap)
+priv fn png_unfilter_direct(
+    src: [u8], prev: [u8], mut dst: [u8], width: u64, bpp: u64, filter: u8, is_first_row: bool,
+) {
+    if filter == 0u8 || (filter == 2u8 && is_first_row) {
+        let _ = std.slice.copy_from(mut dst[0..width], src[0..width])
+        return
+    }
+    if filter == 2u8 {
+        let i = 0u64
+        while i + 16u64 <= width {
+            let v = std.simd.u8x16.load_slice(src, i) + std.simd.u8x16.load_slice(prev, i)
+            std.simd.u8x16.store_slice(v, mut dst, i)
+            i += 16u64
+        }
+        while i < width {
+            dst[i] = src[i] + prev[i]
+            i += 1u64
+        }
+        return
+    }
+    if filter == 1u8 || is_first_row {
+        for i in 0u64..bpp { dst[i] = src[i] }
+        if filter == 3u8 {
+            for i in bpp..width { dst[i] = src[i] + (dst[i - bpp] >> 1u8) }
+        } else {
+            // With an all-zero previous row, Paeth reduces to Sub.
+            for i in bpp..width { dst[i] = src[i] + dst[i - bpp] }
+        }
+        return
+    }
+    for i in 0u64..bpp { dst[i] = src[i] + png_predict(filter, 0u8, prev[i], 0u8) }
+    if filter == 3u8 {
+        for i in bpp..width {
+            dst[i] = src[i] + ((dst[i - bpp].to_u16() + prev[i].to_u16()) >> 1u16).to_u8()
+        }
+    } else {
+        for i in bpp..width {
+            dst[i] = src[i] + png_predict(4u8, dst[i - bpp], prev[i], prev[i - bpp])
+        }
+    }
+}
+
+/// Incremental `Fd`-backed streaming PNG reader for non-interlaced PNGs.
+/// Streams compressed IDAT chunks through a bounded 64 KiB I/O buffer and a
+/// 32 KiB sliding zlib window without materializing the input file or full raster.
+pub struct PngStreamReader {
+    priv hdr: PngHeader,
+    priv meta: heme.core.ImageMeta,
+    priv metadata: ImageMetadata,
+    priv options: DecodeOptions,
+    priv palette: Vec<u8>,
+    priv trns: Vec<u8>,
+    priv row_bytes: u64,
+    priv bpp: u64,
+    priv expected_raw: u64,
+    priv fast_u8: bool,
+    priv file_size: u64,
+    priv file_pos: u64,
+    priv io_buf: std.bytes.Bytes,
+    priv io_pos: u64,
+    priv idat_rem: u64,
+    priv idat_crc: u32,
+    priv idat_closed: bool,
+    priv has_exif: bool,
+    priv next_chunk_len: u64,
+    priv next_chunk_kind: u32,
+    priv has_pending_chunk: bool,
+    priv zlib: ZlibStream,
+    priv decoded_y: u64,
+    priv prev_row: Vec<u8>,
+    priv cur_row: Vec<u8>,
+    priv finished: bool,
+    priv failed: bool,
+}
+
+pub fn PngStreamReader.meta(r: PngStreamReader) -> heme.core.ImageMeta {
+    r.meta
+}
+
+pub fn PngStreamReader.metadata(r: PngStreamReader) -> ImageMetadata {
+    r.metadata.clone()
+}
+
+pub fn PngStreamReader.file_size(r: PngStreamReader) -> u64 {
+    r.file_size
+}
+
+priv fn png_io_refill(
+    fd: std.os.Fd, file_size: u64, mut file_pos: u64, mut io_buf: std.bytes.Bytes, mut io_pos: u64, min_bytes: u64,
+) needs { std.sys.Fs } fails { std.sys.IoError, heme.core.HemeError } {
+    let unread = io_buf.len() - io_pos
+    if unread >= min_bytes { return }
+    if io_pos > 0u64 {
+        io_buf.consume(io_pos)
+        io_pos = 0u64
+    }
+    let remaining_file = file_size - file_pos
+    if unread + remaining_file < min_bytes {
+        fail .MalformedInput { detail: "truncated PNG file" }
+    }
+    let want = std.num.min(remaining_file, std.num.max(PNG_IO_CHUNK, min_bytes - unread))
+    let got = std.sys.Fs.read_at(fd, file_pos, want, mut io_buf)?
+    if got != want {
+        fail .MalformedInput { detail: "short read on PNG file" }
+    }
+    file_pos += got
+}
+
+priv fn png_io_read_u32_be(
+    fd: std.os.Fd, file_size: u64, mut file_pos: u64, mut io_buf: std.bytes.Bytes, mut io_pos: u64,
+) -> u32 needs { std.sys.Fs } fails { std.sys.IoError, heme.core.HemeError } {
+    png_io_refill(fd, file_size, mut file_pos, mut io_buf, mut io_pos, 4u64)?
+    let v = io_buf.view_of().load_u32_be(io_pos)
+    io_pos += 4u64
+    v
+}
+
+priv fn png_io_read_chunk_bytes(
+    fd: std.os.Fd, file_size: u64, mut file_pos: u64, mut io_buf: std.bytes.Bytes, mut io_pos: u64,
+    kind: u32, len: u64,
+) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, heme.core.HemeError } {
+    let out = Vec.with_capacity<u8>(len)
+    let tag: [u8; 4] = [
+        ((kind >> 24u32) & 255u32).to_u8(),
+        ((kind >> 16u32) & 255u32).to_u8(),
+        ((kind >> 8u32) & 255u32).to_u8(),
+        (kind & 255u32).to_u8(),
+    ]
+    let crc = std.hash.crc32(tag)
+    let left = len
+    while left > 0u64 {
+        let avail = io_buf.len() - io_pos
+        if avail == 0u64 {
+            png_io_refill(fd, file_size, mut file_pos, mut io_buf, mut io_pos, 1u64)?
+            avail = io_buf.len() - io_pos
+        }
+        let take = std.num.min(left, avail)
+        let slice = io_buf.view_of()[io_pos..io_pos + take]
+        crc = std.hash.crc32_from(crc, slice)
+        out.push_bytes(slice)
+        io_pos += take
+        left -= take
+    }
+    let stored = png_io_read_u32_be(fd, file_size, mut file_pos, mut io_buf, mut io_pos)?
+    if stored != crc {
+        fail .MalformedInput { detail: "PNG CRC mismatch" }
+    }
+    out
+}
+
+priv fn png_io_skip_chunk_crc(
+    fd: std.os.Fd, file_size: u64, mut file_pos: u64, mut io_buf: std.bytes.Bytes, mut io_pos: u64,
+    kind: u32, len: u64,
+) needs { std.sys.Fs } fails { std.sys.IoError, heme.core.HemeError } {
+    let tag: [u8; 4] = [
+        ((kind >> 24u32) & 255u32).to_u8(),
+        ((kind >> 16u32) & 255u32).to_u8(),
+        ((kind >> 8u32) & 255u32).to_u8(),
+        (kind & 255u32).to_u8(),
+    ]
+    let crc = std.hash.crc32(tag)
+    let left = len
+    while left > 0u64 {
+        let avail = io_buf.len() - io_pos
+        if avail == 0u64 {
+            png_io_refill(fd, file_size, mut file_pos, mut io_buf, mut io_pos, 1u64)?
+            avail = io_buf.len() - io_pos
+        }
+        let take = std.num.min(left, avail)
+        crc = std.hash.crc32_from(crc, io_buf.view_of()[io_pos..io_pos + take])
+        io_pos += take
+        left -= take
+    }
+    let stored = png_io_read_u32_be(fd, file_size, mut file_pos, mut io_buf, mut io_pos)?
+    if stored != crc {
+        fail .MalformedInput { detail: "PNG CRC mismatch" }
+    }
+}
+
+/// Probe `fd` for a non-interlaced PNG and prepare streaming scanline decoding.
+/// Returns `.None` for non-PNG files or interlaced Adam7 PNGs so callers can
+/// fall back to in-memory decoding cleanly.
+pub fn PngStreamReader.probe_fd(fd: std.os.Fd, options: DecodeOptions) -> Option<PngStreamReader>
+    needs { std.sys.Fs } fails { std.sys.IoError, heme.core.HemeError } {
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if stat.kind != .File || stat.len < 8u64 { return .None }
+    let io_buf = std.bytes.Bytes.with_capacity(PNG_IO_CHUNK)
+    let file_size = stat.len
+    let file_pos = 0u64
+    let io_pos = 0u64
+    let initial = std.num.min(file_size, 8u64)
+    if std.sys.Fs.read_at(fd, 0u64, initial, mut io_buf)? != initial {
+        return .None
+    }
+    if sniff_format(io_buf.view_of()) != .Some(.Png) {
+        return .None
+    }
+    file_pos = 8u64
+    io_pos = 8u64
+
+    let hdr = PngHeader { w: 0u64, h: 0u64, depth: 0u64, color: 0u8, interlace: false }
+    let palette: Vec<u8> = []
+    let trns: Vec<u8> = []
+    let metadata = ImageMetadata.empty()
+    let has_ihdr = false
+    let iccp = false
+    let exif = false
+
+    loop {
+        let unread = io_buf.len() - io_pos
+        let rem_total = unread + (file_size - file_pos)
+        if rem_total < 12u64 {
+            fail .MalformedInput { detail: "missing PNG IEND" }
+        }
+        let n = png_io_read_u32_be(fd, file_size, mut file_pos, mut io_buf, mut io_pos)?.to_u64()
+        let kind = png_io_read_u32_be(fd, file_size, mut file_pos, mut io_buf, mut io_pos)?
+        let avail_after = (io_buf.len() - io_pos) + (file_size - file_pos)
+        if n > 0x7fffffffu64 || n + 4u64 > avail_after {
+            fail .MalformedInput { detail: "PNG chunk length" }
+        }
+        if !has_ihdr && kind != 0x49484452u32 {
+            fail .MalformedInput { detail: "missing PNG IHDR" }
+        }
+        match kind {
+            0x49484452u32 => { // IHDR
+                if has_ihdr { fail .MalformedInput { detail: "repeated PNG IHDR" } }
+                if n != 13u64 { fail .MalformedInput { detail: "PNG IHDR size" } }
+                let d = png_io_read_chunk_bytes(fd, file_size, mut file_pos, mut io_buf, mut io_pos, kind, n)?
+                hdr = png_header(d.view_of(), options)?
+                has_ihdr = true
+                if hdr.interlace { return .None }
+            },
+            0x504c5445u32 => { // PLTE
+                if palette.len() != 0u64 || trns.len() != 0u64 || n == 0u64 || n > 768u64 || n % 3u64 != 0u64
+                    || hdr.color == 0u8 || hdr.color == 4u8 || (hdr.color == 3u8 && n / 3u64 > (1u64 << hdr.depth)) {
+                    fail .MalformedInput { detail: "invalid PNG PLTE" }
+                }
+                palette = png_io_read_chunk_bytes(fd, file_size, mut file_pos, mut io_buf, mut io_pos, kind, n)?
+            },
+            0x74524e53u32 => { // tRNS
+                let valid = match hdr.color {
+                    0u8 => n == 2u64,
+                    2u8 => n == 6u64,
+                    3u8 => n > 0u64 && n <= palette.len() / 3u64,
+                    _ => false,
+                }
+                if trns.len() != 0u64 || !valid { fail .MalformedInput { detail: "invalid PNG tRNS" } }
+                trns = png_io_read_chunk_bytes(fd, file_size, mut file_pos, mut io_buf, mut io_pos, kind, n)?
+            },
+            0x69434350u32 => { // iCCP
+                if iccp || palette.len() > 0u64 { fail .MalformedInput { detail: "misplaced PNG iCCP" } }
+                iccp = true
+                if options.preserve_metadata {
+                    if n > PROFILE_LIMIT + 128u64 { fail .LimitExceeded { detail: "PNG iCCP exceeds limit" } }
+                    let d = png_io_read_chunk_bytes(fd, file_size, mut file_pos, mut io_buf, mut io_pos, kind, n)?
+                    metadata.icc = png_profile(d.view_of())?
+                } else {
+                    png_io_skip_chunk_crc(fd, file_size, mut file_pos, mut io_buf, mut io_pos, kind, n)?
+                }
+            },
+            0x65584966u32 => { // eXIf
+                if exif { fail .MalformedInput { detail: "duplicate PNG eXIf" } }
+                exif = true
+                if options.preserve_metadata {
+                    if n > PROFILE_LIMIT { fail .LimitExceeded { detail: "PNG EXIF exceeds limit" } }
+                    metadata.exif = png_io_read_chunk_bytes(fd, file_size, mut file_pos, mut io_buf, mut io_pos, kind, n)?
+                } else {
+                    png_io_skip_chunk_crc(fd, file_size, mut file_pos, mut io_buf, mut io_pos, kind, n)?
+                }
+            },
+            0x49444154u32 => { // First IDAT
+                if hdr.color == 3u8 && palette.len() == 0u64 {
+                    fail .MalformedInput { detail: "misplaced PNG IDAT" }
+                }
+                let gray = hdr.color == 0u8 || hdr.color == 4u8
+                let alpha = hdr.color >= 4u8 || trns.len() != 0u64
+                let layout: heme.core.ChannelLayout = if gray {
+                    if alpha { .GrayAlpha } else { .Gray }
+                } else {
+                    if alpha { .Rgba } else { .Rgb }
+                }
+                let cs: heme.core.ColorSpace = if gray { .GraySrgb } else { .Srgb }
+                let format: heme.core.PixelFormat = if hdr.depth == 16u64 { .U16 } else { .U8 }
+                let meta = heme.core.ImageMeta.new(hdr.w.to_u32(), hdr.h.to_u32(), format, cs, layout)?
+                if meta.total_samples() > heme.core.MAX_BUFFER_SAMPLES {
+                    fail .LimitExceeded { detail: "PNG sample count" }
+                }
+                attach_profile(mut meta, mut metadata)
+                let row_bytes = (hdr.w * png_channels(hdr.color) * hdr.depth + 7u64) / 8u64
+                let bpp = (hdr.depth * png_channels(hdr.color) + 7u64) / 8u64
+                let expected_raw = hdr.h * (row_bytes + 1u64)
+                let fast_u8 = hdr.depth == 8u64 && hdr.color != 3u8 && trns.len() == 0u64
+                return .Some(PngStreamReader {
+                    hdr,
+                    meta,
+                    metadata: move metadata,
+                    options,
+                    palette: move palette,
+                    trns: move trns,
+                    row_bytes,
+                    bpp,
+                    expected_raw,
+                    fast_u8,
+                    file_size,
+                    file_pos,
+                    io_buf: move io_buf,
+                    io_pos,
+                    idat_rem: n,
+                    idat_crc: std.hash.crc32(b"IDAT"),
+                    idat_closed: false,
+                    has_exif: exif,
+                    next_chunk_len: 0u64,
+                    next_chunk_kind: 0u32,
+                    has_pending_chunk: false,
+                    zlib: ZlibStream.new(expected_raw),
+                    decoded_y: 0u64,
+                    prev_row: Vec.filled<u8>(row_bytes, 0u8),
+                    cur_row: Vec.filled<u8>(row_bytes, 0u8),
+                    finished: false,
+                    failed: false,
+                })
+            },
+            0x49454e44u32 => {
+                fail .MalformedInput { detail: "invalid PNG IEND" }
+            },
+            _ => {
+                if (kind & 0x20000000u32) == 0u32 {
+                    fail .UnsupportedFormat { detail: "unknown critical PNG chunk" }
+                }
+                png_io_skip_chunk_crc(fd, file_size, mut file_pos, mut io_buf, mut io_pos, kind, n)?
+            },
+        }
+    }
+}
+
+// Advance across finished IDAT chunks until either `r.idat_rem > 0` or the
+// contiguous IDAT sequence ends (`r.idat_closed = true`).
+priv fn png_stream_next_idat(mut r: PngStreamReader, fd: std.os.Fd) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError, heme.core.HemeError } {
+    while !r.idat_closed && r.idat_rem == 0u64 {
+        let stored = png_io_read_u32_be(fd, r.file_size, mut r.file_pos, mut r.io_buf, mut r.io_pos)?
+        if stored != r.idat_crc {
+            fail .MalformedInput { detail: "PNG CRC mismatch" }
+        }
+        let avail_total = (r.io_buf.len() - r.io_pos) + (r.file_size - r.file_pos)
+        if avail_total < 12u64 {
+            fail .MalformedInput { detail: "missing PNG IEND" }
+        }
+        let n = png_io_read_u32_be(fd, r.file_size, mut r.file_pos, mut r.io_buf, mut r.io_pos)?.to_u64()
+        let kind = png_io_read_u32_be(fd, r.file_size, mut r.file_pos, mut r.io_buf, mut r.io_pos)?
+        let after = (r.io_buf.len() - r.io_pos) + (r.file_size - r.file_pos)
+        if n > 0x7fffffffu64 || n + 4u64 > after {
+            fail .MalformedInput { detail: "PNG chunk length" }
+        }
+        if kind == 0x49444154u32 {
+            r.idat_rem = n
+            r.idat_crc = std.hash.crc32(b"IDAT")
+        } else {
+            r.idat_closed = true
+            r.next_chunk_len = n
+            r.next_chunk_kind = kind
+            r.has_pending_chunk = true
+            return false
+        }
+    }
+    !r.idat_closed
+}
+
+// Ensure at least `want` uncompressed bytes are queued in `r.zlib`.
+priv fn png_stream_fill_zlib(mut r: PngStreamReader, fd: std.os.Fd, want: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError, heme.core.HemeError } {
+    while r.zlib.avail() < want {
+        if r.zlib.is_finished() {
+            fail .MalformedInput { detail: "short PNG scanlines" }
+        }
+        if !png_stream_next_idat(mut r, fd)? {
+            // Try one final pass in case all remaining bytes are in the bit buffer.
+            let empty: [u8] = b""
+            let pos = 0u64
+            let status = r.zlib.inflate(empty, mut pos, want)?
+            if r.zlib.avail() >= want { return }
+            if status == .Finished || status == .NeedInput {
+                fail .MalformedInput { detail: "short PNG scanlines" }
+            }
+            continue
+        }
+        let avail_io = r.io_buf.len() - r.io_pos
+        if avail_io == 0u64 {
+            png_io_refill(fd, r.file_size, mut r.file_pos, mut r.io_buf, mut r.io_pos, 1u64)?
+            avail_io = r.io_buf.len() - r.io_pos
+        }
+        let feed = std.num.min(r.idat_rem, avail_io)
+        let slice = r.io_buf.view_of()[r.io_pos..r.io_pos + feed]
+        let consumed = 0u64
+        let status = r.zlib.inflate(slice, mut consumed, want)?
+        if consumed > 0u64 {
+            r.idat_crc = std.hash.crc32_from(r.idat_crc, slice[0..consumed])
+            r.io_pos += consumed
+            r.idat_rem -= consumed
+        }
+        if status == .Finished {
+            if r.zlib.has_trailing() || r.idat_rem > 0u64 {
+                fail .MalformedInput { detail: "trailing data in PNG zlib stream" }
+            }
+            if r.zlib.avail() >= want { return }
+            fail .MalformedInput { detail: "short PNG scanlines" }
+        }
+    }
+}
+
+// Decode a single unfiltered scanline (general path: 1/2/4/16-bit, palette, or tRNS)
+// into a destination TileBuffer at row `tile_y`, slicing `[x0 .. x0 + width)`.
+priv fn png_decode_row_slice(
+    mut tile: heme.core.TileBuffer, hdr: PngHeader, tile_y: u64, x0: u64, width: u64,
+    row: [u8], palette: [u8], trns: [u8],
+) fails { heme.core.HemeError } {
+    let ch = tile.channels.to_u64()
+    let n = png_channels(hdr.color)
+    let key_mask = 65535u16 >> (16u64 - hdr.depth).to_u16()
+    for i in 0u64..width {
+        let sx = x0 + i
+        let p = tile_y * tile.stride_elems + i * ch
+        if hdr.color == 3u8 {
+            let index = png_unpack(row, sx, hdr.depth).to_u64()
+            if index * 3u64 >= palette.len() { fail .MalformedInput { detail: "PNG palette index" } }
+            for k in 0u64..3u64 { tile.u8_data[p + k] = palette[index * 3u64 + k] }
+            if ch == 4u64 { tile.u8_data[p + 3u64] = if index < trns.len() { trns[index] } else { 255u8 } }
+        } else {
+            let transparent = trns.len() > 0u64
+            for k in 0u64..n {
+                let v = png_unpack(row, sx * n + k, hdr.depth)
+                if transparent && v != (trns.load_u16_be(2u64 * k) & key_mask) { transparent = false }
+                if hdr.depth == 16u64 { tile.u16_data[p + k] = v }
+                else if hdr.depth == 8u64 { tile.u8_data[p + k] = v.to_u8() }
+                else { tile.u8_data[p + k] = (v * 255u16 / ((1u16 << hdr.depth.to_u16()) - 1u16)).to_u8() }
+            }
+            if ch > n {
+                if hdr.depth == 16u64 { tile.u16_data[p + n] = if transparent { 0u16 } else { 65535u16 } }
+                else { tile.u8_data[p + n] = if transparent { 0u8 } else { 255u8 } }
+            }
+        }
+    }
+}
+
+// Skip `count` rows while maintaining exact PNG filter prediction state in `r.prev_row`.
+priv fn png_stream_skip_rows(mut r: PngStreamReader, fd: std.os.Fd, count: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError, heme.core.HemeError } {
+    let stride = r.row_bytes + 1u64
+    let batch_max = std.num.max(1u64, 65536u64 / stride)
+    let rem = count
+    while rem > 0u64 {
+        let take = std.num.min(rem, batch_max)
+        png_stream_fill_zlib(mut r, fd, take * stride)?
+        for _ in 0u64..take {
+            let raw = r.zlib.peek()
+            let filter = raw[0]
+            if filter > 4u8 { fail .MalformedInput { detail: "invalid PNG filter" } }
+            let is_first = r.decoded_y == 0u64
+            png_unfilter_direct(raw[1..stride], r.prev_row.view_of(), mut r.cur_row.view_of_mut(),
+                r.row_bytes, r.bpp, filter, is_first)
+            r.zlib.consume(stride)
+            let _ = std.slice.copy_from(mut r.prev_row.view_of_mut(), r.cur_row.view_of())
+            r.decoded_y += 1u64
+        }
+        rem -= take
+    }
+}
+
+/// Pull a window in nondecreasing top-edge order, reusing overlapping rows
+/// directly from `prior` with zero duplicate window allocation.
+pub fn PngStreamReader.read_window(
+    mut r: PngStreamReader, fd: std.os.Fd, rect: heme.core.TileRect, move prior: heme.core.TileBuffer,
+) -> heme.core.TileBuffer needs { std.sys.Fs } fails { std.sys.IoError, heme.core.HemeError } {
+    let m = r.meta
+    if !m.bounds().contains_rect(rect) {
+        fail .InvalidRect { x: rect.x, y: rect.y, w: rect.w, h: rect.h }
+    }
+    if rect.is_empty() { return heme.core.TileBuffer.zeros(rect, m.format, m.channels())? }
+    if r.failed { fail .MalformedInput { detail: "PNG stream already failed" } }
+
+    let y0 = rect.y.to_u64()
+    let y1 = rect.bottom().to_u64()
+    let ch = m.channels().to_u64()
+    let dst_row_elems = rect.w.to_u64() * ch
+    let total_elems = dst_row_elems * rect.h.to_u64()
+
+    let overlap_rows = 0u64
+    if y0 < r.decoded_y {
+        // Overlapping halo rows must be present in `prior`.
+        let p_rect = prior.rect
+        if p_rect.is_empty() || prior.format != m.format || prior.channels != m.channels()
+            || p_rect.y > rect.y || p_rect.bottom() < std.num.min(rect.bottom(), r.decoded_y.to_i64())
+            || p_rect.x > rect.x || p_rect.right() < rect.right() {
+            fail .InvalidParameter { detail: "backward PNG window without prior overlap" }
+        }
+        overlap_rows = std.num.min(y1, r.decoded_y) - y0
+    }
+
+    r.failed = true
+
+    // Prepare destination buffer in-place inside `prior` when possible.
+    let tile = if m.format == .U8 {
+        let buf = move prior.u8_data
+        if overlap_rows > 0u64 {
+            let src_y_off = (rect.y - prior.rect.y).to_u64()
+            let src_x_off = (rect.x - prior.rect.x).to_u64() * ch
+            let src_stride = prior.stride_elems
+            if src_stride == dst_row_elems && src_x_off == 0u64 {
+                buf.copy_within(0u64, src_y_off * src_stride, overlap_rows * dst_row_elems)
+            } else {
+                for j in 0u64..overlap_rows {
+                    let s = (src_y_off + j) * src_stride + src_x_off
+                    let d = j * dst_row_elems
+                    buf.copy_within(d, s, dst_row_elems)
+                }
+            }
+        }
+        buf.resize_u8(total_elems, 0u8)
+        heme.core.TileBuffer.from_u8(rect, m.channels(), move buf)?
+    } else {
+        let buf = move prior.u16_data
+        if overlap_rows > 0u64 {
+            let src_y_off = (rect.y - prior.rect.y).to_u64()
+            let src_x_off = (rect.x - prior.rect.x).to_u64() * ch
+            let src_stride = prior.stride_elems
+            for j in 0u64..overlap_rows {
+                let s = (src_y_off + j) * src_stride + src_x_off
+                let d = j * dst_row_elems
+                for k in 0u64..dst_row_elems {
+                    buf[d + k] = buf[s + k]
+                }
+            }
+        }
+        if buf.len() < total_elems {
+            buf.reserve(total_elems - buf.len())
+            while buf.len() < total_elems { buf.push(0u16) }
+        } else {
+            buf.truncate(total_elems)
+        }
+        heme.core.TileBuffer.from_u16(rect, m.channels(), move buf)?
+    }
+
+    if y0 > r.decoded_y {
+        png_stream_skip_rows(mut r, fd, y0 - r.decoded_y)?
+    }
+
+    let new_rows = if y1 > r.decoded_y { y1 - r.decoded_y } else { 0u64 }
+    let stride = r.row_bytes + 1u64
+    let batch_max = std.num.max(1u64, 65536u64 / stride)
+    let full_width_fast = r.fast_u8 && rect.x == 0i64 && rect.w == m.width
+    let dst_row_idx = overlap_rows
+    let rem = new_rows
+
+    if full_width_fast {
+        let row_w = r.row_bytes
+        let bpp = r.bpp
+        while rem > 0u64 {
+            let take = std.num.min(rem, batch_max)
+            png_stream_fill_zlib(mut r, fd, take * stride)?
+            for _ in 0u64..take {
+                let raw = r.zlib.peek()
+                let filter = raw[0]
+                if filter > 4u8 { fail .MalformedInput { detail: "invalid PNG filter" } }
+                let is_first = r.decoded_y == 0u64
+                let dst_off = dst_row_idx * row_w
+                if dst_row_idx == overlap_rows {
+                    let prev_slice = r.prev_row.view_of()
+                    if bpp == 3u64 {
+                        png_unfilter_direct(raw[1..stride], prev_slice,
+                            mut tile.u8_data.slice_mut(dst_off, dst_off + row_w), row_w, 3u64, filter, is_first)
+                    } else if bpp == 4u64 {
+                        png_unfilter_direct(raw[1..stride], prev_slice,
+                            mut tile.u8_data.slice_mut(dst_off, dst_off + row_w), row_w, 4u64, filter, is_first)
+                    } else {
+                        png_unfilter_direct(raw[1..stride], prev_slice,
+                            mut tile.u8_data.slice_mut(dst_off, dst_off + row_w), row_w, bpp, filter, is_first)
+                    }
+                } else {
+                    let prev_off = dst_off - row_w
+                    let pair = tile.u8_data.slice_mut(prev_off, dst_off + row_w)
+                    if bpp == 3u64 {
+                        png_unfilter_pair(raw[1..stride], mut pair, row_w, 3u64, filter)
+                    } else if bpp == 4u64 {
+                        png_unfilter_pair(raw[1..stride], mut pair, row_w, 4u64, filter)
+                    } else {
+                        png_unfilter_pair(raw[1..stride], mut pair, row_w, bpp, filter)
+                    }
+                }
+                r.zlib.consume(stride)
+                r.decoded_y += 1u64
+                dst_row_idx += 1u64
+            }
+            rem -= take
+        }
+        if new_rows > 0u64 {
+            let last_off = (dst_row_idx - 1u64) * row_w
+            let _ = std.slice.copy_from(mut r.prev_row.view_of_mut(), tile.u8_data.view_of()[last_off..last_off + row_w])
+        }
+    } else {
+        while rem > 0u64 {
+            let take = std.num.min(rem, batch_max)
+            png_stream_fill_zlib(mut r, fd, take * stride)?
+            for _ in 0u64..take {
+                let raw = r.zlib.peek()
+                let filter = raw[0]
+                if filter > 4u8 { fail .MalformedInput { detail: "invalid PNG filter" } }
+                let is_first = r.decoded_y == 0u64
+                png_unfilter_direct(raw[1..stride], r.prev_row.view_of(), mut r.cur_row.view_of_mut(),
+                    r.row_bytes, r.bpp, filter, is_first)
+                r.zlib.consume(stride)
+                if r.fast_u8 {
+                    let sx = rect.x.to_u64() * ch
+                    let dst_off = dst_row_idx * dst_row_elems
+                    let _ = std.slice.copy_from(
+                        mut tile.u8_data.slice_mut(dst_off, dst_off + dst_row_elems),
+                        r.cur_row.view_of()[sx..sx + dst_row_elems],
+                    )
+                } else {
+                    png_decode_row_slice(mut tile, r.hdr, dst_row_idx, rect.x.to_u64(), rect.w.to_u64(),
+                        r.cur_row.view_of(), r.palette.view_of(), r.trns.view_of())?
+                }
+                let _ = std.slice.copy_from(mut r.prev_row.view_of_mut(), r.cur_row.view_of())
+                r.decoded_y += 1u64
+                dst_row_idx += 1u64
+            }
+            rem -= take
+        }
+    }
+
+    r.failed = false
+    move tile
+}
+
+// Unfilter `src[0..width]` into `pair[width..2*width]` using `pair[0..width]`
+// as the previous unfiltered row (avoids aliasing slices on the same Vec).
+@inline(always)
+@overflow(wrap)
+priv fn png_unfilter_pair(src: [u8], mut pair: [u8], width: u64, bpp: u64, filter: u8) {
+    if filter == 0u8 {
+        let _ = std.slice.copy_from(mut pair[width..width + width], src[0..width])
+        return
+    }
+    if filter == 2u8 {
+        let i = 0u64
+        while i + 16u64 <= width {
+            let v = std.simd.u8x16.load_slice(src, i) + std.simd.u8x16.load_slice(pair, i)
+            std.simd.u8x16.store_slice(v, mut pair, width + i)
+            i += 16u64
+        }
+        while i < width {
+            pair[width + i] = src[i] + pair[i]
+            i += 1u64
+        }
+        return
+    }
+    if filter == 1u8 {
+        for i in 0u64..bpp { pair[width + i] = src[i] }
+        for i in bpp..width { pair[width + i] = src[i] + pair[width + i - bpp] }
+        return
+    }
+    for i in 0u64..bpp { pair[width + i] = src[i] + png_predict(filter, 0u8, pair[i], 0u8) }
+    if filter == 3u8 {
+        for i in bpp..width {
+            pair[width + i] = src[i] + ((pair[width + i - bpp].to_u16() + pair[i].to_u16()) >> 1u16).to_u8()
+        }
+    } else {
+        for i in bpp..width {
+            pair[width + i] = src[i] + png_predict(4u8, pair[width + i - bpp], pair[i], pair[i - bpp])
+        }
+    }
+}
+
+/// Verify remaining unread scanlines, zlib Adler-32 trailer, IDAT/ancillary
+/// chunk CRCs, post-IDAT eXIf, and exact IEND EOF. Returns finalized metadata.
+pub fn PngStreamReader.finish(move r: PngStreamReader, fd: std.os.Fd) -> ImageMetadata
+    needs { std.sys.Fs } fails { std.sys.IoError, heme.core.HemeError } {
+    if r.failed { fail .MalformedInput { detail: "PNG stream already failed" } }
+    if r.finished { return move r.metadata }
+
+    // Drain any unread rows so every scanline filter byte and total length is checked.
+    if r.decoded_y < r.hdr.h {
+        png_stream_skip_rows(mut r, fd, r.hdr.h - r.decoded_y)?
+    }
+
+    // Complete zlib stream (Adler-32 trailer) across remaining IDAT bytes.
+    while !r.zlib.is_finished() {
+        if !png_stream_next_idat(mut r, fd)? {
+            let empty: [u8] = b""
+            let pos = 0u64
+            let status = r.zlib.inflate(empty, mut pos, 0u64)?
+            if status != .Finished {
+                fail .MalformedInput { detail: "truncated PNG zlib trailer" }
+            }
+            break
+        }
+        let avail_io = r.io_buf.len() - r.io_pos
+        if avail_io == 0u64 {
+            png_io_refill(fd, r.file_size, mut r.file_pos, mut r.io_buf, mut r.io_pos, 1u64)?
+            avail_io = r.io_buf.len() - r.io_pos
+        }
+        let feed = std.num.min(r.idat_rem, avail_io)
+        let slice = r.io_buf.view_of()[r.io_pos..r.io_pos + feed]
+        let consumed = 0u64
+        let status = r.zlib.inflate(slice, mut consumed, 0u64)?
+        if consumed > 0u64 {
+            r.idat_crc = std.hash.crc32_from(r.idat_crc, slice[0..consumed])
+            r.io_pos += consumed
+            r.idat_rem -= consumed
+        }
+        if r.zlib.avail() > 0u64 {
+            fail .MalformedInput { detail: "overlong PNG zlib stream" }
+        }
+        if status == .Finished { break }
+    }
+    if r.zlib.total_decoded() != r.expected_raw || r.zlib.avail() != 0u64 {
+        fail .MalformedInput { detail: "short PNG scanlines" }
+    }
+    if r.zlib.has_trailing() || r.idat_rem > 0u64 {
+        fail .MalformedInput { detail: "trailing data in PNG zlib stream" }
+    }
+
+    // Finish any zero-length trailing IDAT chunks and verify their CRCs.
+    while png_stream_next_idat(mut r, fd)? {
+        if r.idat_rem > 0u64 {
+            fail .MalformedInput { detail: "trailing data in PNG IDAT stream" }
+        }
+    }
+
+    // Validate all post-IDAT chunks through IEND and reject trailing file bytes.
+    loop {
+        let n = 0u64
+        let kind = 0u32
+        if r.has_pending_chunk {
+            n = r.next_chunk_len
+            kind = r.next_chunk_kind
+            r.has_pending_chunk = false
+        } else {
+            let avail_total = (r.io_buf.len() - r.io_pos) + (r.file_size - r.file_pos)
+            if avail_total < 12u64 {
+                fail .MalformedInput { detail: "missing PNG IEND" }
+            }
+            n = png_io_read_u32_be(fd, r.file_size, mut r.file_pos, mut r.io_buf, mut r.io_pos)?.to_u64()
+            kind = png_io_read_u32_be(fd, r.file_size, mut r.file_pos, mut r.io_buf, mut r.io_pos)?
+            let after = (r.io_buf.len() - r.io_pos) + (r.file_size - r.file_pos)
+            if n > 0x7fffffffu64 || n + 4u64 > after {
+                fail .MalformedInput { detail: "PNG chunk length" }
+            }
+        }
+        match kind {
+            0x49484452u32 => fail .MalformedInput { detail: "repeated PNG IHDR" },
+            0x504c5445u32 => fail .MalformedInput { detail: "invalid PNG PLTE" },
+            0x74524e53u32 => fail .MalformedInput { detail: "invalid PNG tRNS" },
+            0x69434350u32 => fail .MalformedInput { detail: "misplaced PNG iCCP" },
+            0x49444154u32 => fail .MalformedInput { detail: "misplaced PNG IDAT" },
+            0x65584966u32 => { // post-IDAT eXIf
+                if r.has_exif { fail .MalformedInput { detail: "duplicate PNG eXIf" } }
+                r.has_exif = true
+                if r.options.preserve_metadata {
+                    if n > PROFILE_LIMIT { fail .LimitExceeded { detail: "PNG EXIF exceeds limit" } }
+                    r.metadata.exif = png_io_read_chunk_bytes(fd, r.file_size, mut r.file_pos, mut r.io_buf, mut r.io_pos, kind, n)?
+                    r.metadata.orientation = parse_exif_orientation(r.metadata.exif.view_of())
+                } else {
+                    png_io_skip_chunk_crc(fd, r.file_size, mut r.file_pos, mut r.io_buf, mut r.io_pos, kind, n)?
+                }
+            },
+            0x49454e44u32 => { // IEND
+                if n != 0u64 { fail .MalformedInput { detail: "invalid PNG IEND" } }
+                png_io_skip_chunk_crc(fd, r.file_size, mut r.file_pos, mut r.io_buf, mut r.io_pos, kind, 0u64)?
+                let leftover = (r.io_buf.len() - r.io_pos) + (r.file_size - r.file_pos)
+                if leftover != 0u64 { fail .MalformedInput { detail: "invalid PNG IEND" } }
+                r.finished = true
+                return move r.metadata
+            },
+            _ => {
+                if (kind & 0x20000000u32) == 0u32 {
+                    fail .UnsupportedFormat { detail: "unknown critical PNG chunk" }
+                }
+                png_io_skip_chunk_crc(fd, r.file_size, mut r.file_pos, mut r.io_buf, mut r.io_pos, kind, n)?
+            },
+        }
+    }
+}
+
 priv fn png_chunk(mut out: Vec<u8>, tag: [u8], bytes: [u8]) {
     out.push_u32_be(bytes.len().to_u32())
     let start = out.len()

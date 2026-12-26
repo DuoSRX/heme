@@ -966,3 +966,254 @@ test "JPEG streaming writer cannot finalize a partially written band" {
         assert !closed
     }
 }
+
+priv fn zlib_stream_all(compressed: [u8], max_out: u64, chunk: u64) -> Vec<u8> fails { heme.core.HemeError } {
+    let z = ZlibStream.new(max_out)
+    let out: Vec<u8> = []
+    let pos = 0u64
+    while !z.is_finished() {
+        let end = std.num.min(compressed.len(), pos + chunk)
+        let slice = compressed[pos..end]
+        let used = 0u64
+        let status = z.inflate(slice, mut used, 1024u64)?
+        pos += used
+        if z.avail() > 0u64 {
+            out.push_bytes(z.peek())
+            z.consume(z.avail())
+        }
+        if status == .NeedInput && pos == compressed.len() {
+            fail .MalformedInput { detail: "truncated test stream" }
+        }
+    }
+    if z.has_trailing() || pos != compressed.len() {
+        fail .MalformedInput { detail: "trailing test stream" }
+    }
+    out
+}
+
+priv fn png_split_idats(png: [u8], piece: u64, insert_empty: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(png[0..8])
+    let p = 8u64
+    let idat_payload: Vec<u8> = []
+    let emitted = false
+    while p + 12u64 <= png.len() {
+        let n = png.load_u32_be(p).to_u64()
+        let kind = png.load_u32_be(p + 4u64)
+        let body = png[p + 8u64..p + 8u64 + n]
+        if kind == 0x49444154u32 {
+            idat_payload.push_bytes(body)
+        } else {
+            if !emitted && idat_payload.len() > 0u64 {
+                emitted = true
+                if insert_empty { png_chunk(mut out, b"IDAT", b"") }
+                let off = 0u64
+                while off < idat_payload.len() {
+                    let take = std.num.min(piece, idat_payload.len() - off)
+                    png_chunk(mut out, b"IDAT", idat_payload.view_of()[off..off + take])
+                    off += take
+                }
+                if insert_empty { png_chunk(mut out, b"IDAT", b"") }
+            }
+            png_chunk(mut out, png[p + 4u64..p + 8u64], body)
+        }
+        p += 12u64 + n
+    }
+    out
+}
+
+test "ZlibStream inflates stored, fixed, dynamic and long-window streams at 1-byte granularity" {
+    // 96 KiB payload exercising literals, short/long LZ77 matches (> 32 KiB history) and RLE.
+    let src = Vec.with_capacity<u8>(98304u64)
+    for i in 0u64..98304u64 {
+        let b = if i % 4096u64 < 64u64 {
+            42u8
+        } else if i >= 33000u64 && i < 66000u64 && (i % 512u64) < 128u64 {
+            src[i - 32000u64]
+        } else {
+            ((i * 131u64 + (i >> 7u64) * 37u64) & 255u64).to_u8()
+        }
+        src.push(b)
+    }
+    for level in [0u8, 1u8, 6u8, 9u8] {
+        let comp = std.compress.deflate.deflate_zlib_level(src.view_of(), level)
+        for chunk in [1u64, 7u64, 65536u64] {
+            let dec = zlib_stream_all(comp.view_of(), src.len(), chunk)?
+            assert dec == src
+        }
+        // Reject corrupted Adler-32.
+        let bad_adler = comp.clone()
+        let last = bad_adler.len() - 1u64
+        bad_adler[last] = bad_adler[last] ^ 1u8
+        let res_adler: Option<Vec<u8>> = try zlib_stream_all(bad_adler.view_of(), src.len(), 37u64)
+        assert res_adler is .None
+        // Reject overlong stream.
+        let res_over: Option<Vec<u8>> = try zlib_stream_all(comp.view_of(), src.len() - 1u64, 1024u64)
+        assert res_over is .None
+        // Reject trailing byte.
+        let extra = comp.clone()
+        extra.push(0u8)
+        let res_extra: Option<Vec<u8>> = try zlib_stream_all(extra.view_of(), src.len(), 1024u64)
+        assert res_extra is .None
+    }
+}
+
+test "PngStreamReader matches decode_png across color types, 16-bit, split IDATs and overlapping windows" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let opts = DecodeOptions {}
+        let enc = EncodeOptions { compression_level: 6u8 }
+        // Non-PNG returns .None.
+        std.sys.Fs.write("notpng.bin", b"hello world 12345")?
+        {
+            let fd = std.sys.Fs.open("notpng.bin", .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            assert PngStreamReader.probe_fd(fd, opts)? is .None
+        }
+        // Interlaced Adam7 PNG returns .None cleanly.
+        let adam_img = jpeg_stream_pattern(37u32, 29u32, .Rgb)?
+        let adam_bytes = encode_png(adam_img, ImageMetadata.empty(), EncodeOptions { progressive: true })?
+        std.sys.Fs.write("adam7.png", adam_bytes)?
+        {
+            let fd = std.sys.Fs.open("adam7.png", .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            assert PngStreamReader.probe_fd(fd, opts)? is .None
+        }
+        // Test Gray, GrayAlpha, RGB, RGBA in U8 and U16 plus split IDATs with empty IDATs.
+        let configs: [(heme.core.ChannelLayout, heme.core.PixelFormat, u64)] = [
+            (.Gray, .U8, 7u64),
+            (.GrayAlpha, .U8, 19u64),
+            (.Rgb, .U8, 13u64),
+            (.Rgba, .U8, 257u64),
+            (.Rgb, .U16, 41u64),
+            (.Rgba, .U16, 65536u64),
+        ]
+        for cfg in configs {
+            let layout = cfg.0
+            let fmt = cfg.1
+            let piece = cfg.2
+            let cs = if layout == .Gray || layout == .GrayAlpha { heme.core.ColorSpace.GraySrgb } else { heme.core.ColorSpace.Srgb }
+            let m = heme.core.ImageMeta.new(73u32, 61u32, fmt, cs, layout)?
+            let img = heme.core.RasterImage.zeros(m)?
+            for i in 0u64..img.tile.sample_len() {
+                if fmt == .U8 { img.tile.u8_data[i] = ((i * 53u64 + (i / 17u64) * 19u64) & 255u64).to_u8() }
+                else { img.tile.u16_data[i] = ((i * 797u64 + 13u64) & 65535u64).to_u16() }
+            }
+            let raw_png = encode_png(img, ImageMetadata.empty(), enc)?
+            let split_png = png_split_idats(raw_png.view_of(), piece, true)
+            let expected = decode_png(split_png.view_of(), opts)?
+            std.sys.Fs.write("case.png", split_png)?
+            let fd = std.sys.Fs.open("case.png", .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let .Some(reader) = PngStreamReader.probe_fd(fd, opts)? else {
+                fail heme.core.HemeError.InvalidSource { id: 0u32 }
+            }
+            assert reader.meta() == expected.image.meta
+            // Pull overlapping halo windows (16 rows with 5-row overlap) and verify every pixel.
+            let prior = heme.core.TileBuffer.zeros(heme.core.TileRect.empty(), fmt, m.channels())?
+            let y = 0i64
+            while y < 61i64 {
+                let h = std.num.min(16i64, 61i64 - y).to_u32()
+                let rect = heme.core.TileRect { x: 0i64, y, w: 73u32, h }
+                let tile = reader.read_window(fd, rect, move prior)?
+                for ry in 0u64..h.to_u64() {
+                    for rx in 0u64..73u64 {
+                        for c in 0u8..m.channels() {
+                            if fmt == .U8 {
+                                assert tile.u8_data[ry * tile.stride_elems + rx * m.channels().to_u64() + c.to_u64()]
+                                    == expected.image.tile.u8_data[(y.to_u64() + ry) * expected.image.tile.stride_elems + rx * m.channels().to_u64() + c.to_u64()]
+                            } else {
+                                assert tile.u16_data[ry * tile.stride_elems + rx * m.channels().to_u64() + c.to_u64()]
+                                    == expected.image.tile.u16_data[(y.to_u64() + ry) * expected.image.tile.stride_elems + rx * m.channels().to_u64() + c.to_u64()]
+                            }
+                        }
+                    }
+                }
+                prior = move tile
+                y += 11i64
+            }
+            let _ = PngStreamReader.finish(move reader, fd)?
+        }
+        // Palette PNG with sub-width crop and skipped top rows.
+        let pm = heme.core.ImageMeta.rgba_u8(48u32, 32u32)?
+        let pimg = heme.core.RasterImage.zeros(pm)?
+        for y in 0u64..32u64 {
+            for x in 0u64..48u64 {
+                let idx = (x + y) % 4u64
+                let off = (y * 48u64 + x) * 4u64
+                pimg.tile.u8_data[off] = (idx * 60u64).to_u8()
+                pimg.tile.u8_data[off + 1u64] = (255u64 - idx * 50u64).to_u8()
+                pimg.tile.u8_data[off + 2u64] = (idx * 40u64 + 20u64).to_u8()
+                pimg.tile.u8_data[off + 3u64] = if idx == 0u64 { 0u8 } else { 255u8 }
+            }
+        }
+        let pbytes = encode_png(pimg, ImageMetadata.empty(), enc)?
+        let pexpected = decode_png(pbytes.view_of(), opts)?
+        std.sys.Fs.write("pal.png", pbytes)?
+        let fd = std.sys.Fs.open("pal.png", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let .Some(preader) = PngStreamReader.probe_fd(fd, opts)? else {
+            fail heme.core.HemeError.InvalidSource { id: 0u32 }
+        }
+        let crop = heme.core.TileRect { x: 10i64, y: 9i64, w: 20u32, h: 12u32 }
+        let ptile = preader.read_window(fd, crop, heme.core.TileBuffer.zeros(heme.core.TileRect.empty(), .U8, 4u8)?)?
+        for ry in 0u64..12u64 {
+            for rx in 0u64..20u64 {
+                for c in 0u64..4u64 {
+                    assert ptile.u8_data[ry * ptile.stride_elems + rx * 4u64 + c]
+                        == pexpected.image.tile.u8_data[(9u64 + ry) * pexpected.image.tile.stride_elems + (10u64 + rx) * 4u64 + c]
+                }
+            }
+        }
+        let _ = PngStreamReader.finish(move preader, fd)?
+    }
+}
+
+test "PngStreamReader rejects corrupt CRC, trailing bytes and bad tail even after early crop" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let opts = DecodeOptions {}
+        let img = jpeg_stream_pattern(40u32, 32u32, .Rgb)?
+        let valid = encode_png(img, ImageMetadata.empty(), EncodeOptions { compression_level: 6u8 })?
+        let split = png_split_idats(valid.view_of(), 64u64, false)
+
+        // 1. Trailing byte after IEND must fail finish() even when only rows 0..4 were pulled.
+        let trailing = split.clone()
+        trailing.push(0x99u8)
+        std.sys.Fs.write("trail.png", trailing)?
+        {
+            let fd = std.sys.Fs.open("trail.png", .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let .Some(r) = PngStreamReader.probe_fd(fd, opts)? else { fail heme.core.HemeError.InvalidSource { id: 0u32 } }
+            let _ = r.read_window(fd, heme.core.TileRect { x: 0i64, y: 0i64, w: 40u32, h: 4u32 },
+                heme.core.TileBuffer.zeros(heme.core.TileRect.empty(), .U8, 3u8)?)?
+            let failed = try {
+                let _ = PngStreamReader.finish(move r, fd)?
+                false
+            } catch {
+                heme.core.HemeError.MalformedInput { .. } => true,
+                _ => ?,
+            }
+            assert failed
+        }
+
+        // 2. Corrupted final IDAT CRC must fail finish() after early crop.
+        let bad_crc = split.clone()
+        let iend_pos = bad_crc.len() - 12u64
+        bad_crc[iend_pos - 1u64] = bad_crc[iend_pos - 1u64] ^ 0xffu8
+        std.sys.Fs.write("badcrc.png", bad_crc)?
+        {
+            let fd = std.sys.Fs.open("badcrc.png", .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let .Some(r) = PngStreamReader.probe_fd(fd, opts)? else { fail heme.core.HemeError.InvalidSource { id: 0u32 } }
+            let _ = r.read_window(fd, heme.core.TileRect { x: 0i64, y: 0i64, w: 40u32, h: 4u32 },
+                heme.core.TileBuffer.zeros(heme.core.TileRect.empty(), .U8, 3u8)?)?
+            let failed = try {
+                let _ = PngStreamReader.finish(move r, fd)?
+                false
+            } catch {
+                heme.core.HemeError.MalformedInput { .. } => true,
+                _ => ?,
+            }
+            assert failed
+        }
+    }
+}

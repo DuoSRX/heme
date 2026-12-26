@@ -12,7 +12,7 @@ A clean-room, **zero-`unsafe`**, **zero-GC**, **zero-C-dependency** demand-drive
 |---|---|---|
 | `heme.core` | `pkg/core/` | `PixelFormat` (`U8`/`U16`/`F32`), `ColorSpace`, `TileRect`/`Halo`, `BorderMode`, flat-slice `TileBuffer`, arena-indexed lazy `Pipeline` DAG (supports diamond graphs), and parallel `par_for_chunks_mut` strip/tile pull scheduler |
 | `heme.ops` | `pkg/ops/` | ~40 `sharp`-parity streaming ops: linear-light separable resize (`BoxShrink` + `Lanczos3`/`Lanczos2`/`Mitchell`/`Bicubic`/`Bilinear`/`Box`/`Nearest`), crop, extend, flip/flop, 90° & affine rotate, trim, Gaussian blur (`blur_linear`), unsharp mask, 20 Porter-Duff & photo blend modes, levels/gamma/modulate/grayscale/threshold/negate/normalize, EXIF auto-orient, ICC v2/v4 (sRGB / Display-P3 / AdobeRGB) & CMYK→sRGB + 22 `pkg/verify` differential seam proof properties |
-| `heme.codecs` | `pkg/codecs/` | 7 pure-Blood codecs with zero C: **PNG** (Adam7, 1/2/4/8/16-bit, palette/`tRNS`, `iCCP`/`eXIf` via `std.compress.deflate` + hardware `std.hash.crc32`), **JPEG** (baseline + progressive + **1/2, 1/4, 1/8 DCT shrink-on-load** inside IDCT + EXIF/ICC), **WebP** (VP8L lossless + VP8 lossy intra-frame + `ALPH`), **GIF** (LZW + animated + median-cut quantization/dithering), **TIFF** (II/MM, strips/tiles, LZW/Deflate/PackBits, Predictor=2, 8/16-bit), **QOI**, and **BMP** |
+| `heme.codecs` | `pkg/codecs/` | 7 pure-Blood codecs with zero C: **PNG** (incremental `Fd`-backed streaming RFC 1950/1951 zlib inflater + scanline reader, Adam7, 1/2/4/8/16-bit, palette/`tRNS`, `iCCP`/`eXIf` + hardware `std.hash.crc32`), **JPEG** (streaming MCU-row reader + parallel `DRI` strip writer + baseline/progressive + **1/2, 1/4, 1/8 DCT shrink-on-load** + EXIF/ICC), **WebP** (VP8L lossless + VP8 lossy intra-frame + `ALPH`), **GIF** (LZW + animated + median-cut quantization/dithering), **TIFF** (streaming `pread` scanline reader + strip writer, II/MM, strips/tiles, LZW/Deflate/PackBits, Predictor=2, 8/16-bit), **QOI**, and **BMP** |
 | `heme.cli` | `pkg/cli/` | Single-binary `heme` CLI (`info`, `convert`, `resize`, `pipeline`, `bench`, `serve`) with batch processing, automatic JPEG DCT shrink-on-load, and `imgproxy`-style HTTP CDN via Blood's `pkg/http` |
 | `heme.wasm` | `pkg/wasm/` | Compact **674 KiB** pure-Blood `wasm32-unknown-unknown` `--emit cdylib` module (zero host imports) + PSNR/SSIM telemetry + zero-dep ES module bridge (`pkg/wasm/web/heme-wasm.js`) |
 | `heme.workbench` | `pkg/workbench/` | Dark crimson/obsidian Live Pipeline & Split-Wipe Workbench (`pkg/ui` native desktop app + `--headless-render` + self-contained Wasm browser playground in `pkg/workbench/web/`) |
@@ -25,7 +25,7 @@ A clean-room, **zero-`unsafe`**, **zero-GC**, **zero-C-dependency** demand-drive
 Ensure Blood `0.0.23` is on your `PATH` (`export PATH="$HOME/.blood/bin:$PATH"`):
 
 ```sh
-# Typecheck, run all 183 release tests (including 100k+ pkg/verify seam trials), and lint
+# Typecheck, run all 222 release tests (including 100k+ pkg/verify seam trials), and lint
 blood check && blood test --release && blood lint
 
 # Build the release `heme` CLI binary
@@ -59,17 +59,17 @@ Measured via [`bench/compare.py`](bench/compare.py) against Homebrew **`libvips 
 
 | Workload | `heme` Initial | **`heme` Final (Pure Blood)** | `libvips 8.19` (C) | `ImageMagick 7.1` | Apple `sips` |
 |---|---:|---:|---:|---:|---:|
-| **vips-bench TIFF 5000²** (crop→0.9× Lanczos3→sharpen) | 521.6 ms · 421.8 MiB | **158.4 ms · 43.7 MiB** | 269.4 ms · 65.2 MiB | 1583.5 ms · 798.6 MiB | — |
-| **vips-bench JPEG 5000²** (crop→0.9× Lanczos3→sharpen, q90) | 1445.7 ms · 380.9 MiB | **266.6 ms · 66.2 MiB** | 347.6 ms · 72.3 MiB | 1807.9 ms · 903.5 MiB | — |
-| **CDN JPEG Thumb 4000×3000→400×300** (shrink-on-load, q85) | 130.2 ms · 13.5 MiB | **39.8 ms · 16.5 MiB** | 79.8 ms · 34.5 MiB | 44.1 ms · 23.0 MiB | 50.3 ms · 18.3 MiB |
-| **PNG Resize 2048²→1024²** (Lanczos3, level 6) | 117.9 ms · 125.7 MiB | **59.6 ms** · 44.7 MiB | 113.2 ms · **36.5 MiB** | 230.0 ms · 105.5 MiB | 95.4 ms · 46.3 MiB |
-| **PNG→WebP Lossy Resize 2048²→1024²** (q85) | 125.3 ms · 125.5 MiB | **103.2 ms** · 42.0 MiB (**116.2 KiB**) | 140.0 ms · **40.1 MiB** (**116.2 KiB**) | 148.3 ms · 101.3 MiB (116.4 KiB) | — |
-| **Pure Compute TIFF 2048²** (Rotate90→GaussBlur σ=2.0) | 92.6 ms · 110.0 MiB | **26.7 ms · 22.0 MiB** | 61.4 ms · 41.4 MiB | 1791.5 ms · 107.4 MiB | — |
+| **vips-bench TIFF 5000²** (crop→0.9× Lanczos3→sharpen) | 521.6 ms · 421.8 MiB | **162.2 ms · 43.7 MiB** | 266.9 ms · 65.2 MiB | 1572.3 ms · 798.6 MiB | — |
+| **vips-bench JPEG 5000²** (crop→0.9× Lanczos3→sharpen, q90) | 1445.7 ms · 380.9 MiB | **263.3 ms · 66.4 MiB** | 346.6 ms · 72.2 MiB | 1813.1 ms · 903.5 MiB | — |
+| **CDN JPEG Thumb 4000×3000→400×300** (shrink-on-load, q85) | 130.2 ms · 13.5 MiB | **39.4 ms · 16.4 MiB** | 79.6 ms · 34.4 MiB | 43.2 ms · 23.0 MiB | 50.8 ms · 18.3 MiB |
+| **PNG Resize 2048²→1024²** (Lanczos3, level 6) | 117.9 ms · 125.7 MiB | **64.1 ms · 31.0 MiB** | 111.5 ms · 36.4 MiB | 228.9 ms · 105.5 MiB | 94.3 ms · 46.3 MiB |
+| **PNG→WebP Lossy Resize 2048²→1024²** (q85) | 125.3 ms · 125.5 MiB | **92.3 ms · 26.5 MiB** (**116.2 KiB**) | 139.4 ms · 40.1 MiB (**116.2 KiB**) | 147.9 ms · 101.3 MiB (116.4 KiB) | — |
+| **Pure Compute TIFF 2048²** (Rotate90→GaussBlur σ=2.0) | 92.6 ms · 110.0 MiB | **29.3 ms · 22.5 MiB** | 60.2 ms · 41.5 MiB | 1788.8 ms · 107.4 MiB | — |
 
 **Honest notes:**
-- `heme` wins **6/6 workloads on wall-clock latency** (1.30×–2.30× faster than `libvips 8.19`) and **4/6 on Peak RSS**, beating `libvips` on **both** official 5000² `vips-bench` workloads (TIFF: `43.7 MiB` vs `65.2 MiB`; JPEG: `66.2 MiB` vs `72.3 MiB`), CDN thumbnailing (`16.5 MiB` vs `34.5 MiB`), and pure compute (`22.0 MiB` vs `41.4 MiB`).
-- `libvips` still edges out Heme on Peak RSS for PNG-input workloads (`36.5 MiB` vs `44.7 MiB` on PNG resize; `40.1 MiB` vs `42.0 MiB` on PNG→WebP) because `libvips` streams `libpng` scanlines directly while Heme inflates the 2048² PNG in-place before tiling.
+- `heme` wins **6/6 workloads on wall-clock latency** (1.32×–2.06× faster than `libvips 8.19`) and **6/6 workloads on OS Peak RSS** (8%–52% less memory than `libvips 8.19`), including streaming scanline PNG, JPEG, and TIFF decode directly from disk.
 - `heme`'s PNG output is 43% smaller than `libvips` (`1584 KiB` vs `2769 KiB`), and lossy WebP `q=85` matches `libwebp` output size (`116.2 KiB` vs `116.2 KiB`, `34.87 dB` RGB PSNR).
+- Interlaced Adam7 PNGs and multi-pass/transpose steps (e.g. `rotate`, `flip`, `orient`) fall back cleanly to in-memory decoding; non-interlaced PNG output encoding still materializes the output raster in memory rather than streaming DEFLATE blocks out to disk.
 
 Reproduce on your own machine:
 ```sh
@@ -82,7 +82,7 @@ python3 bench/compare.py --heme /tmp/heme --vips-driver /tmp/vips-driver --runs 
 
 ## Verification Highlights
 - **Zero `unsafe`**, **zero C sources**, **zero lint findings** across all 7 workspace packages.
-- **183/183 workspace tests passing** in release mode, including **22 `pkg/verify` differential seam & boundary properties** (100,480 trials/run; 1.88M trials in release sweep; ThreadSanitizer clean).
+- **222/222 workspace tests passing** in release mode, including **22 `pkg/verify` differential seam & boundary properties** (100,480 trials/run; 1.88M trials in release sweep; ThreadSanitizer clean).
 - **Adversarial codec verification:** 540M+ hostile inputs fuzzed across PNG/JPEG/QOI/BMP/EXIF + 525k across WebP/GIF/TIFF with **0 traps**; byte-exact interop verified against `libpng` (624/624), `libwebp` (3,000/3,000), `libjpeg-turbo` (702/702 within ±3 across 1/2, 1/4, 1/8 DCT shrink-on-load), `libtiff`, and Pillow.
 
 See [CONVENTIONS.md](CONVENTIONS.md) for Blood `v0.0.23` idioms and workflow guidelines.

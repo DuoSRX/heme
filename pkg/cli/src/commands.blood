@@ -117,47 +117,79 @@ priv fn write_image(input: str, output: str, job: Job) needs { std.sys.Fs, std.t
             }
         },
         .None => {
-            let data = read_input(fd)?
-            let detected = heme.codecs.sniff_format(data)
-            let destination = if job.format is .Some { job.format } else { detected }
-            let want_stream_jpeg = detected == .Some(.Jpeg) && can_stream_jpeg_steps(job.steps)
-            if want_stream_jpeg {
-                let plan = shrink_plan(data, job.steps)
-                let opened = heme.codecs.JpegStreamReader.open(move data, heme.codecs.DecodeOptions {
-                    shrink_factor: plan.0, max_pixels: job.max_pixels,
-                })?
-                match move opened {
-                    .Ok(reader) => {
-                        let meta = reader.meta()
-                        if meta.total_bytes() >= 4194304u64 && (destination == .Some(.Jpeg) || destination == .Some(.Tiff)) {
-                            target = plan.1
-                            let source = pipe.add_windowed_source(meta)?
-                            let metadata = reader.metadata()
-                            if job.format is .None { format = .Jpeg }
-                            FileGraph {
-                                pipe: move pipe, source, root: source, metadata: move metadata,
-                                layout: .None, jpeg: .Some(move reader),
-                            }
-                        } else {
-                            // Small image (e.g. 1/8 shrink thumbnail): pull full window cleanly
-                            let metadata = reader.metadata()
-                            let full_tile = reader.read_window(meta.bounds())?
-                            heme.codecs.JpegStreamReader.finish(move reader)?
-                            target = plan.1
-                            let source = pipe.add_raster(heme.core.RasterImage { meta, tile: move full_tile })?
-                            if job.format is .None { format = .Jpeg }
-                            FileGraph {
-                                pipe: move pipe, source, root: source, metadata: move metadata,
-                                layout: .None, jpeg: .None,
-                            }
+            let png_probe: Option<heme.codecs.PngStreamReader> = if can_stream_jpeg_steps(job.steps) {
+                heme.codecs.PngStreamReader.probe_fd(fd, heme.codecs.DecodeOptions { max_pixels: job.max_pixels })?
+            } else {
+                .None
+            }
+            match move png_probe {
+                .Some(png) => {
+                    let meta = png.meta()
+                    let metadata = png.metadata()
+                    let source = pipe.add_windowed_source(meta)?
+                    if job.format is .None { format = .Png }
+                    FileGraph {
+                        pipe: move pipe, source, root: source, metadata: move metadata,
+                        layout: .None, jpeg: .None, png: .Some(move png),
+                    }
+                },
+                .None => {
+                    let data = read_input(fd)?
+                    let detected = heme.codecs.sniff_format(data)
+                    let destination = if job.format is .Some { job.format } else { detected }
+                    let want_stream_jpeg = detected == .Some(.Jpeg) && can_stream_jpeg_steps(job.steps)
+                    if want_stream_jpeg {
+                        let plan = shrink_plan(data, job.steps)
+                        let opened = heme.codecs.JpegStreamReader.open(move data, heme.codecs.DecodeOptions {
+                            shrink_factor: plan.0, max_pixels: job.max_pixels,
+                        })?
+                        match move opened {
+                            .Ok(reader) => {
+                                let meta = reader.meta()
+                                if meta.total_bytes() >= 4194304u64 && (destination == .Some(.Jpeg) || destination == .Some(.Tiff)) {
+                                    target = plan.1
+                                    let source = pipe.add_windowed_source(meta)?
+                                    let metadata = reader.metadata()
+                                    if job.format is .None { format = .Jpeg }
+                                    FileGraph {
+                                        pipe: move pipe, source, root: source, metadata: move metadata,
+                                        layout: .None, jpeg: .Some(move reader),
+                                    }
+                                } else {
+                                    // Small image (e.g. 1/8 shrink thumbnail): pull full window cleanly
+                                    let metadata = reader.metadata()
+                                    let full_tile = reader.read_window(meta.bounds())?
+                                    heme.codecs.JpegStreamReader.finish(move reader)?
+                                    target = plan.1
+                                    let source = pipe.add_raster(heme.core.RasterImage { meta, tile: move full_tile })?
+                                    if job.format is .None { format = .Jpeg }
+                                    FileGraph {
+                                        pipe: move pipe, source, root: source, metadata: move metadata,
+                                        layout: .None, jpeg: .None,
+                                    }
+                                }
+                            },
+                            .Err(fallback_data) => {
+                                if destination != .Some(.Tiff) && destination != .Some(.Jpeg) {
+                                    let product = transform(move fallback_data, job)?
+                                    return std.sys.Fs.write_atomic(output, product.bytes)?
+                                }
+                                let decoded = decode_owned(move fallback_data, job)?
+                                target = decoded.1
+                                if job.format is .None { format = decoded.0.format }
+                                let source = pipe.add_raster(move decoded.0.image)?
+                                FileGraph {
+                                    pipe: move pipe, source, root: source, metadata: move decoded.0.metadata,
+                                    layout: .None, jpeg: .None,
+                                }
+                            },
                         }
-                    },
-                    .Err(fallback_data) => {
+                    } else {
                         if destination != .Some(.Tiff) && destination != .Some(.Jpeg) {
-                            let product = transform(move fallback_data, job)?
+                            let product = transform(move data, job)?
                             return std.sys.Fs.write_atomic(output, product.bytes)?
                         }
-                        let decoded = decode_owned(move fallback_data, job)?
+                        let decoded = decode_owned(move data, job)?
                         target = decoded.1
                         if job.format is .None { format = decoded.0.format }
                         let source = pipe.add_raster(move decoded.0.image)?
@@ -165,21 +197,8 @@ priv fn write_image(input: str, output: str, job: Job) needs { std.sys.Fs, std.t
                             pipe: move pipe, source, root: source, metadata: move decoded.0.metadata,
                             layout: .None, jpeg: .None,
                         }
-                    },
-                }
-            } else {
-                if destination != .Some(.Tiff) && destination != .Some(.Jpeg) {
-                    let product = transform(move data, job)?
-                    return std.sys.Fs.write_atomic(output, product.bytes)?
-                }
-                let decoded = decode_owned(move data, job)?
-                target = decoded.1
-                if job.format is .None { format = decoded.0.format }
-                let source = pipe.add_raster(move decoded.0.image)?
-                FileGraph {
-                    pipe: move pipe, source, root: source, metadata: move decoded.0.metadata,
-                    layout: .None, jpeg: .None,
-                }
+                    }
+                },
             }
         },
     }
@@ -195,7 +214,7 @@ priv fn write_image(input: str, output: str, job: Job) needs { std.sys.Fs, std.t
         return write_jpeg_file(mut graph, fd, output, job)?
     }
     let image = render_to_raster(mut graph, fd, job)?
-    finish_jpeg_source(mut graph)?
+    finish_sources(mut graph, fd)?
     let bytes = heme.codecs.encode_image_parallel(image, format, graph.metadata, job.encode)?
     std.sys.Fs.write_atomic(output, bytes)?
 }

@@ -272,3 +272,52 @@ test "TIFF stream covers gray, alpha, 16-bit fallback and single-strip output" {
         }
     }
 }
+
+test "PNG streaming CLI matches in-memory decode across resize, WebP, TIFF and interlaced fallback" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let src_img = pattern(128)?
+        let md = heme.codecs.ImageMetadata.empty()
+        let png_bytes = heme.codecs.encode_png(src_img, md, heme.codecs.EncodeOptions { compression_level: 6u8 })?
+        let in_png = temp.join("in.png")?
+        let out_png = temp.join("out.png")?
+        let out_webp = temp.join("out.webp")?
+        let out_tif = temp.join("out.tif")?
+        std.sys.Fs.write(in_png, png_bytes)?
+
+        let resize_job = Job {
+            steps: [.Scale(Resize { width: 64u32, height: 64u32, fit: .Contain, kernel: .Lanczos3 })],
+            format: .Some(.Png),
+        }
+        write_image(in_png, out_png, resize_job)?
+        let expected_png = transform(png_bytes.clone(), resize_job)?
+        assert std.sys.Fs.read(out_png)? == expected_png.bytes
+
+        let webp_job = Job {
+            steps: [.Scale(Resize { width: 64u32, height: 64u32, fit: .Contain, kernel: .Lanczos3 })],
+            format: .Some(.Webp),
+        }
+        write_image(in_png, out_webp, webp_job)?
+        let expected_webp = transform(png_bytes.clone(), webp_job)?
+        assert std.sys.Fs.read(out_webp)? == expected_webp.bytes
+
+        let tif_job = Job {
+            steps: [.Crop(heme.core.TileRect { x: 12i64, y: 18i64, w: 60u32, h: 52u32 })],
+            format: .Some(.Tiff),
+            encode: heme.codecs.EncodeOptions { compression_level: 0u8 },
+        }
+        write_image(in_png, out_tif, tif_job)?
+        let expected_tif = transform(png_bytes.clone(), tif_job)?
+        assert heme.codecs.decode_tiff(std.sys.Fs.read(out_tif)?, heme.codecs.DecodeOptions {})?.image
+            == heme.codecs.decode_tiff(expected_tif.bytes, heme.codecs.DecodeOptions {})?.image
+
+        // Interlaced Adam7 PNG falls back transparently and produces identical output.
+        let adam_bytes = heme.codecs.encode_png(src_img, md, heme.codecs.EncodeOptions { progressive: true })?
+        let in_adam = temp.join("adam7.png")?
+        let out_adam = temp.join("adam7_out.png")?
+        std.sys.Fs.write(in_adam, adam_bytes)?
+        write_image(in_adam, out_adam, resize_job)?
+        assert std.sys.Fs.read(out_adam)? == expected_png.bytes
+    }
+}
