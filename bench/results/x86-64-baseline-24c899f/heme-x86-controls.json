@@ -1,0 +1,946 @@
+{
+  "synthetic": {
+    "vips_bench_jpeg_5000": {
+      "heme": {
+        "ms": [
+          312.35724299995127,
+          314.4550970000637,
+          310.7655149999573,
+          314.2350880000322,
+          307.9633519998879
+        ],
+        "rss_bytes": [
+          84135936,
+          83890176,
+          83832832,
+          84713472,
+          84348928
+        ],
+        "cmd": [
+          "/tmp/heme",
+          "pipeline",
+          "/tmp/heme-bench-fixtures/photo_5000.jpg",
+          "/home/duosrx/heme-x86.lq4R5nVc/observed/controls/synthetic-vips_bench_jpeg_5000-heme.jpg",
+          "--ops",
+          "crop:100,100,4800,4800,resize:4320x4320:force:lanczos3,sharpen:1.0:0.8",
+          "--quality",
+          "90"
+        ],
+        "warmup_ms": 309.1441520000444,
+        "median_ms": 312.35724299995127,
+        "peak_rss_mib": 80.23828125,
+        "output_bytes": 4643788,
+        "sha256": "a0a4363126c4b525fa36c32079cec614fa3b996ae827ccd47d20145e213bb70c",
+        "path": "observed/controls/synthetic-vips_bench_jpeg_5000-heme.jpg"
+      },
+      "turbo": {
+        "ms": [
+          369.1052720000698,
+          373.49541200001113,
+          378.1974909998098,
+          378.36397000000943,
+          369.4701609999811
+        ],
+        "rss_bytes": [
+          168660992,
+          170168320,
+          162758656,
+          163188736,
+          183590912
+        ],
+        "cmd": [
+          "/tmp/vips-driver",
+          "vips-bench-jpg",
+          "/tmp/heme-bench-fixtures/photo_5000.jpg",
+          "/home/duosrx/heme-x86.lq4R5nVc/observed/controls/synthetic-vips_bench_jpeg_5000-turbo.jpg"
+        ],
+        "warmup_ms": 376.0371070000019,
+        "median_ms": 373.49541200001113,
+        "peak_rss_mib": 160.84765625,
+        "output_bytes": 3821871,
+        "sha256": "566c26ccbd9c9e592272d0afcc2f4b6fb4b2634567e184e0179c569d701f98b5",
+        "path": "observed/controls/synthetic-vips_bench_jpeg_5000-turbo.jpg"
+      },
+      "mozjpeg": {
+        "ms": [
+          373.1880729999375,
+          379.9763869999424,
+          370.5868389999978,
+          411.30676600005245,
+          385.53689400009716
+        ],
+        "rss_bytes": [
+          160157696,
+          164352000,
+          174272512,
+          163270656,
+          188592128
+        ],
+        "cmd": [
+          "/tmp/vips-driver",
+          "vips-bench-jpg",
+          "/tmp/heme-bench-fixtures/photo_5000.jpg",
+          "/home/duosrx/heme-x86.lq4R5nVc/observed/controls/synthetic-vips_bench_jpeg_5000-mozjpeg.jpg"
+        ],
+        "warmup_ms": 400.51755000013145,
+        "median_ms": 379.9763869999424,
+        "peak_rss_mib": 156.73828125,
+        "output_bytes": 3821871,
+        "sha256": "566c26ccbd9c9e592272d0afcc2f4b6fb4b2634567e184e0179c569d701f98b5",
+        "path": "observed/controls/synthetic-vips_bench_jpeg_5000-mozjpeg.jpg"
+      }
+    },
+    "cdn_thumb_4000x3000": {
+      "heme": {
+        "ms": [
+          48.500818000093204,
+          37.606623000101536,
+          40.086958000074446,
+          37.542604000009305,
+          40.69500700006756,
+          43.678968999984136,
+          38.94889000002877,
+          38.17041199999949,
+          38.5319110000637,
+          37.56583399990632,
+          36.71016600014809,
+          36.49030600013248
+        ],
+        "rss_bytes": [
+          14848000,
+          14827520,
+          14647296,
+          14356480,
+          14585856,
+          14716928,
+          14479360,
+          14680064,
+          14712832,
+          14503936,
+          14540800,
+          14536704
+        ],
+        "cmd": [
+          "/tmp/heme",
+          "resize",
+          "/tmp/heme-bench-fixtures/photo_4000x3000.jpg",
+          "/home/duosrx/heme-x86.lq4R5nVc/observed/controls/synthetic-cdn_thumb_4000x3000-heme.jpg",
+          "--width",
+          "400",
+          "--height",
+          "300",
+          "--kernel",
+          "lanczos3",
+          "--quality",
+          "85"
+        ],
+        "warmup_ms": 39.885028999833594,
+        "median_ms": 38.351161500031594,
+        "peak_rss_mib": 13.939453125,
+        "output_bytes": 22773,
+        "sha256": "80e51aa9152fd73a206207c4a936d73fd0b0720e0fb210743e529c5cf5daf752",
+        "path": "observed/controls/synthetic-cdn_thumb_4000x3000-heme.jpg"
+      },
+      "turbo": {
+        "ms": [
+          64.06506200005424,
+          65.69174900005237,
+          73.34690200013938,
+          64.22386200006258,
+          67.92334400006439,
+          64.15151300006983,
+          64.68637200009653,
+          64.83786999979202,
+          64.91570100001809,
+          63.1336649998957,
+          65.38311000008434,
+          63.82002299983469
+        ],
+        "rss_bytes": [
+          40943616,
+          41320448,
+          41013248,
+          39866368,
+          41095168,
+          40972288,
+          40960000,
+          39612416,
+          41447424,
+          41058304,
+          41054208,
+          40976384
+        ],
+        "cmd": [
+          "vipsthumbnail",
+          "/tmp/heme-bench-fixtures/photo_4000x3000.jpg",
+          "-s",
+          "400x300",
+          "-o",
+          "/home/duosrx/heme-x86.lq4R5nVc/observed/controls/synthetic-cdn_thumb_4000x3000-turbo.jpg[Q=85]"
+        ],
+        "warmup_ms": 64.07838199993421,
+        "median_ms": 64.76212099994427,
+        "peak_rss_mib": 39.095703125,
+        "output_bytes": 23273,
+        "sha256": "fce8e90302a16bef4dcb362cc4194f8454656a86d6f3e6e8b7fbfbfc4d881a32",
+        "path": "observed/controls/synthetic-cdn_thumb_4000x3000-turbo.jpg"
+      },
+      "mozjpeg": {
+        "ms": [
+          64.21218200011936,
+          69.121480999911,
+          69.38432000015382,
+          65.36532999984956,
+          64.98935100012204,
+          64.41459100005886,
+          64.98108200003117,
+          66.48188700000901,
+          66.6958470001191,
+          65.42625900010535,
+          64.85753200013278,
+          65.06547100002535
+        ],
+        "rss_bytes": [
+          39456768,
+          41422848,
+          41000960,
+          41070592,
+          39665664,
+          41046016,
+          40980480,
+          40808448,
+          40898560,
+          40816640,
+          40902656,
+          40759296
+        ],
+        "cmd": [
+          "vipsthumbnail",
+          "/tmp/heme-bench-fixtures/photo_4000x3000.jpg",
+          "-s",
+          "400x300",
+          "-o",
+          "/home/duosrx/heme-x86.lq4R5nVc/observed/controls/synthetic-cdn_thumb_4000x3000-mozjpeg.jpg[Q=85]"
+        ],
+        "warmup_ms": 66.7941859999246,
+        "median_ms": 65.21540049993746,
+        "peak_rss_mib": 39.005859375,
+        "output_bytes": 23273,
+        "sha256": "fce8e90302a16bef4dcb362cc4194f8454656a86d6f3e6e8b7fbfbfc4d881a32",
+        "path": "observed/controls/synthetic-cdn_thumb_4000x3000-mozjpeg.jpg"
+      },
+      "ImageMagick": {
+        "ms": [
+          48.28755900007309,
+          50.316102999886425,
+          62.044594000099096,
+          55.61013200008347,
+          50.243494999904215,
+          48.07594499993684,
+          48.75495800001772,
+          49.5256070000778,
+          49.25803600008294,
+          48.59146800004055,
+          48.44097899990629,
+          47.80173000017385
+        ],
+        "rss_bytes": [
+          21270528,
+          21139456,
+          20803584,
+          21245952,
+          21270528,
+          21250048,
+          21131264,
+          21172224,
+          21139456,
+          21159936,
+          20942848,
+          21270528
+        ],
+        "cmd": [
+          "magick",
+          "-define",
+          "jpeg:size=400x300",
+          "/tmp/heme-bench-fixtures/photo_4000x3000.jpg",
+          "-filter",
+          "Lanczos",
+          "-resize",
+          "400x300!",
+          "-sampling-factor",
+          "4:2:0",
+          "-quality",
+          "85",
+          "/home/duosrx/heme-x86.lq4R5nVc/observed/controls/synthetic-cdn_thumb_4000x3000-ImageMagick.jpg"
+        ],
+        "warmup_ms": 53.02254699995501,
+        "median_ms": 49.00649700005033,
+        "peak_rss_mib": 20.185546875,
+        "output_bytes": 21950,
+        "sha256": "27e75c3455b8d42855a8f9d6a09c2f1a5a3681e1d0cc1409f906472a7ab1b396",
+        "path": "observed/controls/synthetic-cdn_thumb_4000x3000-ImageMagick.jpg"
+      },
+      "vips_direct_4": {
+        "ms": [
+          61.30122000013216,
+          62.20304799990117,
+          63.886931000070035,
+          62.61858600009873,
+          63.25615400010065,
+          61.917217999962304,
+          62.527687000056176,
+          62.735865999911766,
+          61.36548900008165,
+          62.182437000046775,
+          61.63115799995467,
+          61.48828899995351
+        ],
+        "rss_bytes": [
+          36773888,
+          37834752,
+          37109760,
+          37859328,
+          37859328,
+          37892096,
+          38039552,
+          37736448,
+          37920768,
+          37777408,
+          37707776,
+          37847040
+        ],
+        "cmd": [
+          "/tmp/heme-thumb-control",
+          "4",
+          "/tmp/heme-bench-fixtures/photo_4000x3000.jpg",
+          "/home/duosrx/heme-x86.lq4R5nVc/observed/controls/synthetic-cdn_thumb_4000x3000-vips_direct_4.jpg"
+        ],
+        "warmup_ms": 62.374367000074926,
+        "median_ms": 62.192742499973974,
+        "peak_rss_mib": 36.087890625,
+        "output_bytes": 23273,
+        "sha256": "fce8e90302a16bef4dcb362cc4194f8454656a86d6f3e6e8b7fbfbfc4d881a32",
+        "path": "observed/controls/synthetic-cdn_thumb_4000x3000-vips_direct_4.jpg"
+      },
+      "vips_direct_8": {
+        "ms": [
+          50.03474600016489,
+          50.130866000017704,
+          55.02562299989222,
+          51.75305200009461,
+          49.563635999902544,
+          50.59809399995174,
+          50.01051500016729,
+          50.53731400016659,
+          51.09149300005811,
+          49.93470500016883,
+          49.91624500007674,
+          49.68809600018176
+        ],
+        "rss_bytes": [
+          28086272,
+          28131328,
+          27791360,
+          28147712,
+          27860992,
+          27787264,
+          28246016,
+          28213248,
+          27758592,
+          27795456,
+          28147712,
+          27987968
+        ],
+        "cmd": [
+          "/tmp/heme-thumb-control",
+          "8",
+          "/tmp/heme-bench-fixtures/photo_4000x3000.jpg",
+          "/home/duosrx/heme-x86.lq4R5nVc/observed/controls/synthetic-cdn_thumb_4000x3000-vips_direct_8.jpg"
+        ],
+        "warmup_ms": 49.98216500007402,
+        "median_ms": 50.082806000091296,
+        "peak_rss_mib": 26.73828125,
+        "output_bytes": 22898,
+        "sha256": "241eff872cd366f9971b43a751b1059d424e866b37622ab696a04e8c6362cffa",
+        "path": "observed/controls/synthetic-cdn_thumb_4000x3000-vips_direct_8.jpg"
+      }
+    },
+    "progressive_jpeg_5000": {
+      "heme": {
+        "ms": [
+          327.596536999863,
+          317.6739800001087,
+          313.43376699987857,
+          321.85486699995636,
+          334.4591780000883
+        ],
+        "rss_bytes": [
+          102797312,
+          93704192,
+          102993920,
+          102715392,
+          103170048
+        ],
+        "cmd": [
+          "/tmp/heme",
+          "pipeline",
+          "/tmp/heme-bench-fixtures/photo_5000.jpg",
+          "/home/duosrx/heme-x86.lq4R5nVc/observed/controls/synthetic-progressive_jpeg_5000-heme.jpg",
+          "--ops",
+          "crop:100,100,4800,4800,resize:4320x4320:force:lanczos3,sharpen:1.0:0.8",
+          "--progressive",
+          "--quality",
+          "90"
+        ],
+        "warmup_ms": 317.12689100004354,
+        "median_ms": 321.85486699995636,
+        "peak_rss_mib": 98.03515625,
+        "output_bytes": 4264472,
+        "sha256": "433de62e72d8d1426a44cf547a908f9bfaba58efdfbf41ea77b6f198978639f3",
+        "path": "observed/controls/synthetic-progressive_jpeg_5000-heme.jpg"
+      },
+      "turbo": {
+        "ms": [
+          605.9369960000822,
+          623.012504999906,
+          610.8649800000876,
+          603.4789169998476,
+          604.3454850000671
+        ],
+        "rss_bytes": [
+          208998400,
+          222351360,
+          215642112,
+          213397504,
+          207585280
+        ],
+        "cmd": [
+          "/tmp/vips-driver",
+          "progressive-jpg",
+          "/tmp/heme-bench-fixtures/photo_5000.jpg",
+          "/home/duosrx/heme-x86.lq4R5nVc/observed/controls/synthetic-progressive_jpeg_5000-turbo.jpg"
+        ],
+        "warmup_ms": 605.1156680000531,
+        "median_ms": 605.9369960000822,
+        "peak_rss_mib": 203.51171875,
+        "output_bytes": 3540443,
+        "sha256": "1622eb6c6bc6a3641083ed9514fd99ea074ce35846a37230ba5e7ebe080ef732",
+        "path": "observed/controls/synthetic-progressive_jpeg_5000-turbo.jpg"
+      },
+      "mozjpeg": {
+        "ms": [
+          616.2426729999879,
+          632.0228859999588,
+          622.9322320000392,
+          612.0443270001488,
+          632.2092489999704
+        ],
+        "rss_bytes": [
+          286703616,
+          275165184,
+          267026432,
+          296828928,
+          268156928
+        ],
+        "cmd": [
+          "/tmp/vips-driver",
+          "progressive-jpg",
+          "/tmp/heme-bench-fixtures/photo_5000.jpg",
+          "/home/duosrx/heme-x86.lq4R5nVc/observed/controls/synthetic-progressive_jpeg_5000-mozjpeg.jpg"
+        ],
+        "warmup_ms": 611.3521540000875,
+        "median_ms": 622.9322320000392,
+        "peak_rss_mib": 262.41796875,
+        "output_bytes": 3540443,
+        "sha256": "1622eb6c6bc6a3641083ed9514fd99ea074ce35846a37230ba5e7ebe080ef732",
+        "path": "observed/controls/synthetic-progressive_jpeg_5000-mozjpeg.jpg"
+      }
+    }
+  },
+  "public": {
+    "vips_bench_jpeg_5000": {
+      "heme": {
+        "ms": [
+          299.1172690001349,
+          294.3618710000919,
+          307.31719799996426
+        ],
+        "rss_bytes": [
+          84230144,
+          84750336,
+          84705280
+        ],
+        "cmd": [
+          "/tmp/heme",
+          "pipeline",
+          "/tmp/heme-public-corpus/photo_5000.jpg",
+          "/home/duosrx/heme-x86.lq4R5nVc/observed/controls/public-vips_bench_jpeg_5000-heme.jpg",
+          "--ops",
+          "crop:100,100,4800,4800,resize:4320x4320:force:lanczos3,sharpen:1.0:0.8",
+          "--quality",
+          "90"
+        ],
+        "warmup_ms": 300.5972159999146,
+        "median_ms": 299.1172690001349,
+        "peak_rss_mib": 80.78125,
+        "output_bytes": 6699541,
+        "sha256": "4a971c3e304728e664c8194fe0022a8362871f0cbaec695a7c356a7f92bf3a1e",
+        "path": "observed/controls/public-vips_bench_jpeg_5000-heme.jpg"
+      },
+      "turbo": {
+        "ms": [
+          366.0125839999182,
+          387.2860029998719,
+          364.2922559999988
+        ],
+        "rss_bytes": [
+          158044160,
+          186638336,
+          162967552
+        ],
+        "cmd": [
+          "/tmp/vips-driver",
+          "vips-bench-jpg",
+          "/tmp/heme-public-corpus/photo_5000.jpg",
+          "/home/duosrx/heme-x86.lq4R5nVc/observed/controls/public-vips_bench_jpeg_5000-turbo.jpg"
+        ],
+        "warmup_ms": 385.42449999999917,
+        "median_ms": 366.0125839999182,
+        "peak_rss_mib": 155.41796875,
+        "output_bytes": 7044119,
+        "sha256": "05214419576777da78f01ae24cdf590aeaa80fb15d13df48aef6c99867f75d36",
+        "path": "observed/controls/public-vips_bench_jpeg_5000-turbo.jpg"
+      },
+      "mozjpeg": {
+        "ms": [
+          369.98600600009013,
+          371.7540520001421,
+          380.1502790001905
+        ],
+        "rss_bytes": [
+          165478400,
+          164384768,
+          168452096
+        ],
+        "cmd": [
+          "/tmp/vips-driver",
+          "vips-bench-jpg",
+          "/tmp/heme-public-corpus/photo_5000.jpg",
+          "/home/duosrx/heme-x86.lq4R5nVc/observed/controls/public-vips_bench_jpeg_5000-mozjpeg.jpg"
+        ],
+        "warmup_ms": 373.4624169999279,
+        "median_ms": 371.7540520001421,
+        "peak_rss_mib": 157.8125,
+        "output_bytes": 7044119,
+        "sha256": "05214419576777da78f01ae24cdf590aeaa80fb15d13df48aef6c99867f75d36",
+        "path": "observed/controls/public-vips_bench_jpeg_5000-mozjpeg.jpg"
+      }
+    },
+    "cdn_thumb_4000x3000": {
+      "heme": {
+        "ms": [
+          44.13648800004921,
+          44.83157599997867,
+          44.27744800000255,
+          49.46600499988563,
+          44.58612700000231,
+          44.24932799997805,
+          46.20530300007886,
+          47.72550000006959,
+          45.39287499983402,
+          46.29147200012085,
+          44.37314699998751,
+          44.99301600003491
+        ],
+        "rss_bytes": [
+          15777792,
+          16068608,
+          15962112,
+          16158720,
+          15958016,
+          16060416,
+          15532032,
+          15556608,
+          15925248,
+          15962112,
+          15683584,
+          15896576
+        ],
+        "cmd": [
+          "/tmp/heme",
+          "resize",
+          "/tmp/heme-public-corpus/photo_4000x3000.jpg",
+          "/home/duosrx/heme-x86.lq4R5nVc/observed/controls/public-cdn_thumb_4000x3000-heme.jpg",
+          "--width",
+          "400",
+          "--height",
+          "300",
+          "--kernel",
+          "lanczos3",
+          "--quality",
+          "85"
+        ],
+        "warmup_ms": 45.17809499998293,
+        "median_ms": 44.91229600000679,
+        "peak_rss_mib": 15.203125,
+        "output_bytes": 34582,
+        "sha256": "0d179ae10ed5eb705eaaa2de52b38a7027dde77defa7582f070af318c81f059c",
+        "path": "observed/controls/public-cdn_thumb_4000x3000-heme.jpg"
+      },
+      "turbo": {
+        "ms": [
+          70.18126799994207,
+          69.25362900005894,
+          70.72981600003914,
+          72.03892300003645,
+          71.47790399994847,
+          70.17753700006324,
+          69.78014900005292,
+          70.76583100001699,
+          74.60864799986666,
+          73.57561999992868,
+          70.00289699999485,
+          70.77389599999151
+        ],
+        "rss_bytes": [
+          42184704,
+          42221568,
+          42139648,
+          40972288,
+          41918464,
+          42258432,
+          42496000,
+          42303488,
+          41013248,
+          42082304,
+          40972288,
+          42295296
+        ],
+        "cmd": [
+          "vipsthumbnail",
+          "/tmp/heme-public-corpus/photo_4000x3000.jpg",
+          "-s",
+          "400x300",
+          "-o",
+          "/home/duosrx/heme-x86.lq4R5nVc/observed/controls/public-cdn_thumb_4000x3000-turbo.jpg[Q=85]"
+        ],
+        "warmup_ms": 71.19002599984015,
+        "median_ms": 70.74782350002806,
+        "peak_rss_mib": 40.208984375,
+        "output_bytes": 39274,
+        "sha256": "ecaedd41aa93e027cc550c0ce1596380682a6a534037828f2578d91b08cd6aa1",
+        "path": "observed/controls/public-cdn_thumb_4000x3000-turbo.jpg"
+      },
+      "mozjpeg": {
+        "ms": [
+          72.13218300012159,
+          71.8265440000323,
+          70.36169800016978,
+          70.38452699998743,
+          69.99562800001513,
+          70.95851500002937,
+          78.00482000016018,
+          71.2453999999525,
+          68.92188100005114,
+          73.48408999996536,
+          70.09537699991597,
+          74.6515680000357
+        ],
+        "rss_bytes": [
+          42631168,
+          42430464,
+          42209280,
+          40910848,
+          42315776,
+          42160128,
+          40767488,
+          42369024,
+          41099264,
+          42389504,
+          42086400,
+          42373120
+        ],
+        "cmd": [
+          "vipsthumbnail",
+          "/tmp/heme-public-corpus/photo_4000x3000.jpg",
+          "-s",
+          "400x300",
+          "-o",
+          "/home/duosrx/heme-x86.lq4R5nVc/observed/controls/public-cdn_thumb_4000x3000-mozjpeg.jpg[Q=85]"
+        ],
+        "warmup_ms": 72.58158200011167,
+        "median_ms": 71.10195749999093,
+        "peak_rss_mib": 40.3046875,
+        "output_bytes": 39274,
+        "sha256": "ecaedd41aa93e027cc550c0ce1596380682a6a534037828f2578d91b08cd6aa1",
+        "path": "observed/controls/public-cdn_thumb_4000x3000-mozjpeg.jpg"
+      },
+      "ImageMagick": {
+        "ms": [
+          53.9366450000216,
+          54.35704399997121,
+          53.92083499987166,
+          54.780002999905264,
+          53.61182599995118,
+          53.856225000117774,
+          62.529525999934776,
+          55.05375200004892,
+          55.93654099993728,
+          57.260456999983944,
+          56.279659999972864,
+          58.09511500001463
+        ],
+        "rss_bytes": [
+          22482944,
+          22495232,
+          22568960,
+          22437888,
+          22519808,
+          22401024,
+          22511616,
+          22368256,
+          22503424,
+          22454272,
+          22482944,
+          22437888
+        ],
+        "cmd": [
+          "magick",
+          "-define",
+          "jpeg:size=400x300",
+          "/tmp/heme-public-corpus/photo_4000x3000.jpg",
+          "-filter",
+          "Lanczos",
+          "-resize",
+          "400x300!",
+          "-sampling-factor",
+          "4:2:0",
+          "-quality",
+          "85",
+          "/home/duosrx/heme-x86.lq4R5nVc/observed/controls/public-cdn_thumb_4000x3000-ImageMagick.jpg"
+        ],
+        "warmup_ms": 62.712233999945965,
+        "median_ms": 54.91687749997709,
+        "peak_rss_mib": 21.44140625,
+        "output_bytes": 37769,
+        "sha256": "db2350cf24b18133a696c049ad73fd2daa5e90c397156fa77898e85e47339d22",
+        "path": "observed/controls/public-cdn_thumb_4000x3000-ImageMagick.jpg"
+      },
+      "vips_direct_4": {
+        "ms": [
+          67.78985400001147,
+          67.59593400010999,
+          67.4213330000839,
+          69.00063000011869,
+          68.05323300000055,
+          67.1030350001729,
+          69.66825800009246,
+          69.61947900003906,
+          68.14884300001722,
+          69.86212800006797,
+          69.95056800019483,
+          69.22755000005054
+        ],
+        "rss_bytes": [
+          38772736,
+          39178240,
+          39284736,
+          39202816,
+          38084608,
+          39174144,
+          39333888,
+          39301120,
+          39292928,
+          39153664,
+          38916096,
+          39149568
+        ],
+        "cmd": [
+          "/tmp/heme-thumb-control",
+          "4",
+          "/tmp/heme-public-corpus/photo_4000x3000.jpg",
+          "/home/duosrx/heme-x86.lq4R5nVc/observed/controls/public-cdn_thumb_4000x3000-vips_direct_4.jpg"
+        ],
+        "warmup_ms": 67.46678400008932,
+        "median_ms": 68.57473650006796,
+        "peak_rss_mib": 37.361328125,
+        "output_bytes": 39274,
+        "sha256": "ecaedd41aa93e027cc550c0ce1596380682a6a534037828f2578d91b08cd6aa1",
+        "path": "observed/controls/public-cdn_thumb_4000x3000-vips_direct_4.jpg"
+      },
+      "vips_direct_8": {
+        "ms": [
+          55.43910100004723,
+          56.121709999843006,
+          55.31262200020137,
+          54.1320940001242,
+          55.343141999856016,
+          55.35339099992598,
+          56.71590800011472,
+          56.53362899988679,
+          54.307364999885976,
+          53.43783600005736,
+          55.53748100010125,
+          55.2871419999974
+        ],
+        "rss_bytes": [
+          29454336,
+          29503488,
+          29196288,
+          29425664,
+          29302784,
+          29425664,
+          29265920,
+          29310976,
+          29319168,
+          28880896,
+          29278208,
+          29425664
+        ],
+        "cmd": [
+          "/tmp/heme-thumb-control",
+          "8",
+          "/tmp/heme-public-corpus/photo_4000x3000.jpg",
+          "/home/duosrx/heme-x86.lq4R5nVc/observed/controls/public-cdn_thumb_4000x3000-vips_direct_8.jpg"
+        ],
+        "warmup_ms": 54.41217400016285,
+        "median_ms": 55.348266499891,
+        "peak_rss_mib": 27.95703125,
+        "output_bytes": 38220,
+        "sha256": "41bceaebb8f2ee64d60bfd16a1d7252484d3ab37807af7a907f1436bdf3841f6",
+        "path": "observed/controls/public-cdn_thumb_4000x3000-vips_direct_8.jpg"
+      }
+    },
+    "progressive_jpeg_5000": {
+      "heme": {
+        "ms": [
+          309.7817689999829,
+          320.6223150000369,
+          314.2981089999921
+        ],
+        "rss_bytes": [
+          103964672,
+          113414144,
+          113201152
+        ],
+        "cmd": [
+          "/tmp/heme",
+          "pipeline",
+          "/tmp/heme-public-corpus/photo_5000.jpg",
+          "/home/duosrx/heme-x86.lq4R5nVc/observed/controls/public-progressive_jpeg_5000-heme.jpg",
+          "--ops",
+          "crop:100,100,4800,4800,resize:4320x4320:force:lanczos3,sharpen:1.0:0.8",
+          "--progressive",
+          "--quality",
+          "90"
+        ],
+        "warmup_ms": 320.9297070000048,
+        "median_ms": 314.2981089999921,
+        "peak_rss_mib": 107.95703125,
+        "output_bytes": 6156298,
+        "sha256": "18e51f4dab6cc09ec065062096225987445178d30f9cda407297a83e550d5392",
+        "path": "observed/controls/public-progressive_jpeg_5000-heme.jpg"
+      },
+      "turbo": {
+        "ms": [
+          686.8100639999284,
+          695.4029539999738,
+          672.2430869999698
+        ],
+        "rss_bytes": [
+          226992128,
+          215044096,
+          216870912
+        ],
+        "cmd": [
+          "/tmp/vips-driver",
+          "progressive-jpg",
+          "/tmp/heme-public-corpus/photo_5000.jpg",
+          "/home/duosrx/heme-x86.lq4R5nVc/observed/controls/public-progressive_jpeg_5000-turbo.jpg"
+        ],
+        "warmup_ms": 693.3918479999193,
+        "median_ms": 686.8100639999284,
+        "peak_rss_mib": 206.82421875,
+        "output_bytes": 6402313,
+        "sha256": "c78f14f81dffada5f7d328d9a0f5284c1996700a835d419b1a88a6f46f35b54f",
+        "path": "observed/controls/public-progressive_jpeg_5000-turbo.jpg"
+      },
+      "mozjpeg": {
+        "ms": [
+          702.4787580000975,
+          695.8361430001787,
+          703.0776669998886
+        ],
+        "rss_bytes": [
+          276447232,
+          264359936,
+          270815232
+        ],
+        "cmd": [
+          "/tmp/vips-driver",
+          "progressive-jpg",
+          "/tmp/heme-public-corpus/photo_5000.jpg",
+          "/home/duosrx/heme-x86.lq4R5nVc/observed/controls/public-progressive_jpeg_5000-mozjpeg.jpg"
+        ],
+        "warmup_ms": 693.6802789998637,
+        "median_ms": 702.4787580000975,
+        "peak_rss_mib": 258.26953125,
+        "output_bytes": 6402313,
+        "sha256": "c78f14f81dffada5f7d328d9a0f5284c1996700a835d419b1a88a6f46f35b54f",
+        "path": "observed/controls/public-progressive_jpeg_5000-mozjpeg.jpg"
+      }
+    }
+  },
+  "true_ms": [
+    1.6906559999370074,
+    1.8398560000605357,
+    1.698605999990832,
+    1.8011760000717913,
+    1.6565060000175436,
+    1.650835999953415,
+    1.7344260002118972,
+    1.6556059999857098,
+    1.6674060000241298,
+    1.742766000006668,
+    1.816606000147658,
+    1.6585959999702027,
+    1.6549169999962032,
+    1.7357870001433184,
+    1.6660670000874234,
+    1.740286000085689,
+    1.6506560000379977,
+    1.785855999969499,
+    1.8485660000351345,
+    1.7034459999649698,
+    1.9837350000670995,
+    1.8154659999254363,
+    1.979135000055976,
+    1.665267000134918,
+    1.7328369999631832,
+    1.7219859998931497,
+    1.7613959998925566,
+    1.7653160000463686,
+    1.8099359999723674,
+    1.805006000040521,
+    1.6768660000252567,
+    1.9492849999096507,
+    1.658445999964897,
+    1.8487259999346861,
+    1.7070859998966625,
+    1.7120459999659943,
+    1.6774169998825528,
+    1.9123559998206474,
+    1.7021660000864358,
+    1.7101160001402604,
+    1.9342460000189021,
+    1.6995470000438218,
+    1.7839060001278995,
+    1.779604999910589,
+    1.8902059998708864,
+    1.6747859999668435,
+    1.701285999843094,
+    1.6741560000355094,
+    1.721556999882523,
+    1.8036459998711507
+  ]
+}

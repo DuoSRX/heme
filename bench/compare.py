@@ -9,7 +9,7 @@ Methodology:
   so it gets its full zero-disk-intermediate fused pipeline advantage.
 - ImageMagick gets `-define jpeg:size=...` on thumbnailing so it gets fair DCT shrink-on-load.
 - Interleaved round-robin execution (1 warmup + N timed runs) to cancel thermal/cache drift.
-- External wall-clock time (time.perf_counter) AND external OS peak RSS (/usr/bin/time -l).
+- External wall-clock time (time.perf_counter) AND external OS peak RSS (/usr/bin/time -l on macOS, -v on Linux).
 - Untimed quality against an independent NumPy Lanczos3 reference in sRGB.
 - Output dimension & file-size validation on every single run.
 """
@@ -19,6 +19,7 @@ import hashlib
 import json
 import math
 import re
+import shutil
 import statistics
 import subprocess
 import sys
@@ -28,8 +29,9 @@ from pathlib import Path
 
 
 def run_timed(cmd, env=None):
-    """Run command under /usr/bin/time -l to capture exact OS wall time and peak RSS (bytes)."""
-    wrapped = ["/usr/bin/time", "-l"] + cmd
+    """Measure wall time in milliseconds and OS peak RSS in bytes."""
+    linux = sys.platform.startswith("linux")
+    wrapped = ["/usr/bin/time", "-v" if linux else "-l"] + cmd
     t0 = time.perf_counter()
     proc = subprocess.run(
         wrapped,
@@ -44,6 +46,12 @@ def run_timed(cmd, env=None):
             f"Command failed ({proc.returncode}): {' '.join(cmd)}\n"
             f"stdout: {proc.stdout}\nstderr: {proc.stderr}"
         )
+    if linux:
+        # GNU time reports KiB despite labelling the field "kbytes".
+        m = re.search(r"Maximum resident set size \(kbytes\):\s+(\d+)", proc.stderr)
+        if not m:
+            raise RuntimeError("Expected GNU /usr/bin/time -v peak RSS statistics")
+        return dt_ms, int(m.group(1)) * 1024
     # macOS `/usr/bin/time -l` prints "<bytes>  maximum resident set size"
     m = re.search(r"(\d+)\s+maximum resident set size", proc.stderr)
     if not m:
@@ -221,7 +229,7 @@ def workloads(args, directory, out_dir):
             ("libvips", vips, v),
             ("ImageMagick", [*im, src, *magick, str(m)], m),
         ]
-        if sips:
+        if sips and shutil.which("sips") is not None:
             options = ["-s", "format", "jpeg", "-s", "formatOptions", "85"] if thumb else ["-s", "format", "png"]
             tools.append(("sips", ["sips", "-z", str(dims[1]), str(dims[0]), *options, src, "--out", str(s)], s))
         cases.append(dict(id=key, title=title, source=source, expected_dims=dims, tools=tools, quality=quality))
