@@ -1,0 +1,59 @@
+namespace heme.bench
+
+priv fn fixed(x: f64) -> str { std.text.fmt_f64_fixed(x, 3) }
+
+priv fn mib(bytes: Option<u64>) -> str {
+    match bytes {
+        .Some(n) => std.text.fmt_f64_fixed(n.to_f64() / 1048576.0, 2),
+        .None => "n/a",
+    }
+}
+
+priv fn table(mut output: str, rows: Vec<Vec<str>>) {
+    let widths = std.text.column_widths(rows)
+    output.push("\n")
+    for row in rows { std.text.push_row(mut output, row, widths) }
+}
+
+priv fn tables(r: Report) -> str {
+    let out = "Heme  ${r.size}x${r.size} RGB  |  ${r.strip_height} rows/strip  |  ${r.threads} render workers\n"
+    let rows: Vec<Vec<str>> = [
+        ["vips-bench", "Output", "Decode ms", "Render ms", "Encode ms", "Total ms", "MP/s", "Bytes", "Peak MiB"],
+    ]
+    for p in r.pipelines {
+        let t = p.timing
+        rows.push([t.name.clone(), "${t.width}x${t.height}", fixed(p.decode_ms), fixed(p.render_ms),
+            fixed(p.encode_ms), fixed(t.elapsed_ms), fixed(t.mpx_per_s), "${p.output_bytes}", mib(t.peak_rss_bytes)])
+    }
+    table(mut out, rows)
+    if r.thumbnail is .Some(t) {
+        table(mut out, [
+            ["JPEG thumbnail", "1x ms", "8x ms", "Speedup", "PSNR dB", "SSIM"],
+            ["${t.width}x${t.height}", fixed(t.shrink1_ms), fixed(t.shrink8_ms), "${fixed(t.speedup)}x",
+                fixed(t.psnr_db), fixed(t.ssim)],
+        ])
+    }
+    if !r.codecs.is_empty() {
+        rows = [["Codec", "Encode ms", "Decode ms", "Bytes", "Raw/encoded", "PSNR dB", "SSIM"]]
+        for c in r.codecs {
+            rows.push([c.name.clone(), fixed(c.encode_ms), fixed(c.decode_ms), "${c.output_bytes}",
+                "${fixed(c.compression_ratio)}x", fixed(c.psnr_db), fixed(c.ssim)])
+        }
+        table(mut out, rows)
+    }
+    if !r.operations.is_empty() {
+        rows = [["Operation", "Output", "ms", "MP/s", "Chunks", "Strip bytes", "Peak MiB"]]
+        for op in r.operations {
+            rows.push([op.name.clone(), "${op.width}x${op.height}", fixed(op.elapsed_ms), fixed(op.mpx_per_s),
+                "${op.chunks_rendered}", "${op.peak_strip_bytes}", mib(op.peak_rss_bytes)])
+        }
+        table(mut out, rows)
+    }
+    if !r.comparisons.is_empty() {
+        rows = [["External JPEG pipeline (includes process and file I/O)", "ms"]]
+        for c in r.comparisons { rows.push([c.name.clone(), fixed(c.elapsed_ms)]) }
+        table(mut out, rows)
+    }
+    out.push("\nMP/s counts output pixels. Process peak RSS (cumulative) ${mib(r.peak_rss_bytes)} MiB.\n")
+    out
+}

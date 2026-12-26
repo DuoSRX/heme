@@ -1,0 +1,239 @@
+namespace heme.bench
+
+// A fine checkerboard and diagonal detail on slower RGB ramps. Work in
+// integer coordinates so every size has the same reproducible top-left crop.
+priv fn fixture(size: u32) -> heme.core.RasterImage fails { heme.core.HemeError } {
+    let img = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(size, size)?)?
+    let data = img.tile.u8_data.view_of_mut()
+    for y in 0u64..size.to_u64() {
+        for x in 0u64..size.to_u64() {
+            let i = (y * size.to_u64() + x) * 3
+            let detail = (((x / 3) ^ (y / 3)) & 1) * 40 + ((x * 7 + y * 11) & 15)
+            data[i] = ((x + y / 2) % 200 + detail).to_u8()
+            data[i + 1] = ((y + x / 3) % 200 + detail).to_u8()
+            data[i + 2] = (((x ^ y) * 3) % 200 + detail).to_u8()
+        }
+    }
+    img
+}
+
+priv fn ms(ns: u64) -> f64 { ns.to_f64() / 1000000.0 }
+
+priv fn scaled(n: u32) -> u32 { (n * 9 + 5) / 10 }
+
+priv fn encode(
+    img: heme.core.RasterImage, format: heme.codecs.CodecFormat, options: heme.codecs.EncodeOptions,
+) -> Vec<u8> fails { heme.core.HemeError } {
+    heme.codecs.encode_image(img, format, heme.codecs.ImageMetadata.empty(), options)?
+}
+
+@derive(std.Json)
+priv struct Measurement {
+    name: str,
+    width: u32,
+    height: u32,
+    elapsed_ms: f64,
+    mpx_per_s: f64,
+    chunks_rendered: u64,
+    peak_strip_bytes: u64,
+    peak_rss_bytes: Option<u64>,
+}
+
+// Throughput counts output pixels. The strip size describes the largest
+// output chunk. RSS is the process high-water mark, including earlier rows.
+priv fn measurement(
+    name: str, meta: heme.core.ImageMeta, stats: heme.core.RenderStats, ns: u64,
+) -> Measurement {
+    Measurement {
+        name: name.clone(), width: meta.width, height: meta.height, elapsed_ms: ms(ns),
+        mpx_per_s: stats.total_pixels.to_f64() * 1000.0 / ns.to_f64(),
+        chunks_rendered: stats.chunks_rendered, peak_strip_bytes: stats.peak_chunk_bytes,
+        peak_rss_bytes: std.perf.peak_rss_bytes(),
+    }
+}
+
+@derive(std.Json)
+priv struct PipelineResult {
+    timing: Measurement,
+    input_bytes: u64,
+    output_bytes: u64,
+    decode_ms: f64,
+    render_ms: f64,
+    encode_ms: f64,
+}
+
+priv fn linear_rgb(
+    mut pipe: heme.core.Pipeline, input: heme.core.NodeId,
+) -> heme.core.NodeId fails { heme.core.HemeError } {
+    let fp = pipe.add_cast(input, .F32)?
+    pipe.add_convert_color(fp, .LinearSrgb)?
+}
+
+priv fn srgb8(
+    mut pipe: heme.core.Pipeline, input: heme.core.NodeId,
+) -> heme.core.NodeId fails { heme.core.HemeError } {
+    let srgb = pipe.add_convert_color(input, .Srgb)?
+    pipe.add_cast(srgb, .U8)?
+}
+
+// This workload always starts with an opaque RGB fixture. Keep both filters
+// in linear f32 and quantize just once at the output boundary.
+priv fn vips_pipeline(
+    name: str, bytes: [u8], options: heme.codecs.EncodeOptions, config: heme.core.RenderConfig,
+) -> PipelineResult needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let start = std.perf.now_ns()
+    let decoded = heme.codecs.decode_image(bytes, heme.codecs.DecodeOptions {})?
+    let decoded_at = std.perf.now_ns()
+    let meta = decoded.image.meta
+    if meta.width <= 200 || meta.height <= 200 {
+        fail .InvalidDimensions { width: meta.width, height: meta.height }
+    }
+    let pipe = heme.core.Pipeline.new()
+    let src = pipe.add_raster(move decoded.image)?
+    let rect = heme.core.TileRect { x: 100, y: 100, w: meta.width - 200, h: meta.height - 200 }
+    let cropped = pipe.add_crop(src, rect)?
+    let linear = linear_rgb(mut pipe, cropped)?
+    let resized = pipe.add_resize(linear, scaled(rect.w), scaled(rect.h), .Lanczos3)?
+    let sharp = pipe.add_unsharp_mask(resized, 1.0f32, 0.8f32, 0.0f32)?
+    let root = srgb8(mut pipe, sharp)?
+    let result = heme.core.render_full(heme.ops.FullBackend.new(), pipe, root, config)?
+    let rendered_at = std.perf.now_ns()
+    let output = encode(result.0, decoded.format, options)?
+    let end = std.perf.now_ns()
+    PipelineResult {
+        timing: measurement(name, result.0.meta, result.1, end - start),
+        input_bytes: bytes.len(), output_bytes: output.len(),
+        decode_ms: ms(decoded_at - start), render_ms: ms(rendered_at - decoded_at),
+        encode_ms: ms(end - rendered_at),
+    }
+}
+
+@derive(Copy, std.Json)
+priv struct Thumbnail {
+    width: u32,
+    height: u32,
+    shrink1_ms: f64,
+    shrink8_ms: f64,
+    speedup: f64,
+    psnr_db: f64,
+    ssim: f64,
+}
+
+priv fn thumbnail(
+    jpeg: [u8], factor: u32, config: heme.core.RenderConfig,
+) -> (heme.core.RasterImage, u64) needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let start = std.perf.now_ns()
+    let decoded = heme.codecs.decode_jpeg(jpeg, heme.codecs.DecodeOptions { shrink_factor: factor })?
+    let pipe = heme.core.Pipeline.new()
+    let src = pipe.add_raster(move decoded.image)?
+    let root = heme.ops.resize_linear(mut pipe, src, 400, 400, .Lanczos3)?
+    let result = heme.core.render_full(heme.ops.FullBackend.new(), pipe, root, config)?
+    (move result.0, std.perf.now_ns() - start)
+}
+
+priv fn thumbnails(
+    jpeg: [u8], config: heme.core.RenderConfig,
+) -> Thumbnail needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let full = thumbnail(jpeg, 1, config)?
+    let reduced = thumbnail(jpeg, 8, config)?
+    let q = heme.wasm.compute_psnr_ssim(full.0, reduced.0)
+    Thumbnail {
+        width: reduced.0.meta.width, height: reduced.0.meta.height,
+        shrink1_ms: ms(full.1), shrink8_ms: ms(reduced.1),
+        speedup: full.1.to_f64() / reduced.1.to_f64(), psnr_db: q.psnr_db, ssim: q.ssim,
+    }
+}
+
+@derive(std.Json)
+priv struct CodecResult {
+    name: str,
+    encode_ms: f64,
+    decode_ms: f64,
+    output_bytes: u64,
+    compression_ratio: f64,
+    psnr_db: f64,
+    ssim: f64,
+}
+
+priv fn codec_row(
+    img: heme.core.RasterImage, name: str, format: heme.codecs.CodecFormat, options: heme.codecs.EncodeOptions,
+) -> CodecResult fails { heme.core.HemeError } {
+    let start = std.perf.now_ns()
+    let bytes = encode(img, format, options)?
+    let encoded_at = std.perf.now_ns()
+    let decoded = heme.codecs.decode_image(bytes, heme.codecs.DecodeOptions {})?
+    let end = std.perf.now_ns()
+    let q = heme.wasm.compute_psnr_ssim(img, decoded.image)
+    CodecResult {
+        name: name.clone(), encode_ms: ms(encoded_at - start), decode_ms: ms(end - encoded_at),
+        output_bytes: bytes.len(), compression_ratio: img.meta.total_bytes().to_f64() / bytes.len().to_f64(),
+        psnr_db: q.psnr_db, ssim: q.ssim,
+    }
+}
+
+priv fn codecs(img: heme.core.RasterImage) -> Vec<CodecResult> fails { heme.core.HemeError } {
+    let options = heme.codecs.EncodeOptions { quality: 90 }
+    [
+        codec_row(img, "PNG", .Png, options)?,
+        codec_row(img, "JPEG q90", .Jpeg, options)?,
+        codec_row(img, "WebP VP8L", .Webp, heme.codecs.EncodeOptions { lossless: true })?,
+        codec_row(img, "WebP VP8 q90", .Webp, options)?,
+        codec_row(img, "GIF", .Gif, options)?,
+        codec_row(img, "TIFF Deflate", .Tiff, options)?,
+        codec_row(img, "QOI", .Qoi, options)?,
+        codec_row(img, "BMP", .Bmp, options)?,
+    ]
+}
+
+@derive(Copy)
+priv enum Filter { Lanczos3, Gaussian, Unsharp }
+
+priv fn filter_node(
+    mut pipe: heme.core.Pipeline, src: heme.core.NodeId, filter: Filter,
+) -> heme.core.NodeId fails { heme.core.HemeError } {
+    let meta = pipe.meta_of(src)?
+    let linear = linear_rgb(mut pipe, src)?
+    let filtered = match filter {
+        .Lanczos3 => pipe.add_resize(linear, scaled(meta.width), scaled(meta.height), .Lanczos3)?,
+        .Gaussian => pipe.add_gaussian_blur(linear, 1.0f32, .ClampEdge)?,
+        .Unsharp => pipe.add_unsharp_mask(linear, 1.0f32, 0.8f32, 0.0f32)?,
+    }
+    srgb8(mut pipe, filtered)?
+}
+
+priv fn op_row(
+    name: str, pipe: heme.core.Pipeline, root: heme.core.NodeId, config: heme.core.RenderConfig,
+) -> Measurement needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let result = heme.core.render_full(heme.ops.FullBackend.new(), pipe, root, config)?
+    measurement(name, result.0.meta, result.1, result.1.elapsed_ns)
+}
+
+priv fn operations(
+    move img: heme.core.RasterImage, config: heme.core.RenderConfig,
+) -> Vec<Measurement> needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let rows: Vec<Measurement> = []
+    let pipe = heme.core.Pipeline.new()
+    let src = pipe.add_raster(move img)?
+    let resize = filter_node(mut pipe, src, .Lanczos3)?
+    rows.push(op_row("Lanczos3 0.9x", pipe, resize, config)?)
+    let blur = filter_node(mut pipe, src, .Gaussian)?
+    rows.push(op_row("Gaussian sigma 1", pipe, blur, config)?)
+    let sharp = filter_node(mut pipe, src, .Unsharp)?
+    rows.push(op_row("Unsharp 1/0.8", pipe, sharp, config)?)
+    let modes: Vec<heme.core.BlendMode> = [
+        .Clear, .Source, .Over, .In, .Out, .Atop, .Dest, .DestOver, .DestIn, .DestOut,
+        .DestAtop, .Xor, .Add, .Saturate, .Multiply, .Screen, .Overlay, .Darken, .Lighten, .Difference,
+    ]
+    for mode in modes {
+        // Offset the shared raster so the two operands have distinct samples.
+        let blend = pipe.add_blend(src, src, mode, 1, 0, 0.6f32)?
+        rows.push(op_row("$mode".replace("BlendMode.", "Blend "), pipe, blend, config)?)
+    }
+    let rotate = heme.ops.add_rotate_deg(mut pipe, src, 15.0f32, .Bicubic, [0.0f32, 0.0f32, 0.0f32, 0.0f32])?
+    rows.push(op_row("Affine 15 deg", pipe, rotate, config)?)
+    let linear = linear_rgb(mut pipe, src)?
+    let p3 = pipe.add_convert_color(linear, .DisplayP3)?
+    let output = pipe.add_cast(p3, .U8)?
+    rows.push(op_row("sRGB-linear-P3", pipe, output, config)?)
+    rows
+}
