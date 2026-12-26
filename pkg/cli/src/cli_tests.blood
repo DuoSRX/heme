@@ -578,3 +578,35 @@ test "response cache concurrent fills of the same key publish one stable entry" 
         for id in 1022u64..1026u64 { assert lookup_width(cache, id) == .Some(id.to_u32()) }
     }
 }
+
+test "jxl convert info sharpen_lab pipeline and http negotiation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let src = "${temp.path()}/in.png"
+        let out_jxl = "${temp.path()}/out.jxl"
+        let out_lab = "${temp.path()}/lab.png"
+        let png = heme.codecs.encode_png(pattern(48)?, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
+        std.sys.Fs.write_atomic(src, png)?
+        let _ = run(["convert", src.clone(), out_jxl.clone(), "--quality", "85"])?
+        let jxl_bytes = std.sys.Fs.read(out_jxl)?
+        assert heme.codecs.sniff_format(jxl_bytes) == .Some(.Jxl)
+        let jxl_dec = heme.codecs.decode_image(jxl_bytes, heme.codecs.DecodeOptions {})?
+        assert jxl_dec.format == .Jxl && jxl_dec.image.meta.width == 48 && jxl_dec.image.meta.height == 48
+        let info_json = run(["info", out_jxl.clone(), "--json"])?
+        assert info_json.contains("\"format\":\"jxl\"")
+        let _ = run(["pipeline", src.clone(), out_lab.clone(), "--ops", "resize:32x32,sharpen_lab:1.0:0.8"])?
+        let lab_dec = heme.codecs.decode_image(std.sys.Fs.read(out_lab)?, heme.codecs.DecodeOptions {})?
+        assert lab_dec.image.meta.width == 32 && lab_dec.image.meta.height == 32
+        let root = std.sys.Fs.resolve(temp.path())?
+        provide { Images(Server { root, cache_bytes: 4194304 }) } {
+            let url = "/rs:fit:24:24/q:85/f:auto/plain/in.png"
+            let res = http.call(.Get, url, "Accept: image/jxl,image/webp")
+            assert res.status == 200 && res.content_type == "image/jxl"
+            assert res.header("X-Heme-Cache") == .Some("MISS")
+            assert res.body is .Bytes(body) && heme.codecs.sniff_format(body) == .Some(.Jxl)
+            let hit = http.call(.Get, url, "Accept: image/jxl,image/webp")
+            assert hit.status == 200 && hit.content_type == "image/jxl" && hit.header("X-Heme-Cache") == .Some("HIT")
+        }
+    }
+}

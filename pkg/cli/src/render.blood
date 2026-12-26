@@ -136,6 +136,7 @@ priv fn apply_step(
         .Trim(t) => heme.ops.add_trim(mut pipe, input, t)?,
         .Levels(lo, hi) => heme.ops.add_levels(mut pipe, input, lo, hi, 1.0f32)?,
         .SmartCrop(_, _, _, _) => fail .InvalidParameter { detail: "smartcrop requires materialized frame stage" },
+        .SharpenLab(_, _, _) => fail .InvalidParameter { detail: "sharpen_lab requires materialized frame stage" },
     }
 }
 
@@ -181,7 +182,7 @@ priv fn render_stage(
 
 priv fn has_smartcrop(steps: Vec<Step>) -> bool {
     for step in steps {
-        if step is .SmartCrop { return true }
+        if step is .SmartCrop | .SharpenLab { return true }
     }
     false
 }
@@ -210,6 +211,14 @@ priv fn render_image(
                 sc_steps.push(.Scale(Resize { width: w, height: h, fit: .Force, kernel }))
             }
             cur = render_stage(move cur, mut metadata, .None, sc_steps, job)?
+            first = .None
+        } else if step is .SharpenLab(sigma, amount, threshold) {
+            if !pending.is_empty() {
+                cur = render_stage(move cur, mut metadata, first, pending, job)?
+                pending = []
+                first = .None
+            }
+            cur = heme.ops.sharpen_lab_parallel(cur, sigma, amount, threshold)
             first = .None
         } else {
             pending.push(step)
@@ -296,7 +305,7 @@ priv fn render_config(job: Job) -> heme.core.RenderConfig {
 priv fn can_stream_jpeg_steps(steps: Vec<Step>) -> bool {
     for step in steps {
         match step {
-            .Flip | .Rotate(_) | .Orient | .Trim(_) | .Normalize | .SmartCrop(_, _, _, _) => return false,
+            .Flip | .Rotate(_) | .Orient | .Trim(_) | .Normalize | .SmartCrop(_, _, _, _) | .SharpenLab(_, _, _) => return false,
             _ => {},
         }
     }

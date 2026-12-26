@@ -322,8 +322,7 @@ priv fn jxl_decode(data: [u8], options: DecodeOptions) -> DecodedImage needs { J
         }
     }
     if options.preserve_metadata { file.metadata.orientation = h.meta.orientation }
-    // The coordinator replaces this temporary tag with .Jxl at registration.
-    DecodedImage { image: move image, metadata: move file.metadata, format: .Png }
+    DecodedImage { image: move image, metadata: move file.metadata, format: .Jxl }
 }
 
 pub fn decode_jxl(data: [u8], options: DecodeOptions) -> DecodedImage fails { heme.core.HemeError } {

@@ -22,6 +22,7 @@ priv enum Step {
     Extend(heme.core.Halo, heme.core.BorderMode),
     Blur(f32),
     Sharpen(f32, f32, f32),
+    SharpenLab(f32, f32, f32),
     Gamma(f32),
     Modulate(f32, f32, f32),
     Grayscale,
@@ -151,6 +152,11 @@ priv fn parse_step(s: str) -> Step fails { heme.core.HemeError } {
             let amount = if n > 2 { real(p[2])? } else { 1.0f32 }
             let threshold = if n > 3 { real(p[3])? } else { 0.0f32 }
             return .Sharpen(real(p[1])?, amount, threshold)
+        }
+        if (name == "sharpen_lab" || name == "shlab") && n <= 4 {
+            let amount = if n > 2 { real(p[2])? } else { 1.0f32 }
+            let threshold = if n > 3 { real(p[3])? } else { 0.0f32 }
+            return .SharpenLab(real(p[1])?, amount, threshold)
         }
         let a = p[1].split(",")
         if name == "extend" && a.len() == 4 && n <= 3 {

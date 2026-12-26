@@ -12,6 +12,7 @@ pub enum CodecFormat {
     Bmp,
     Svg,
     Avif,
+    Jxl,
 }
 
 /// Shared decode options across all codecs.
@@ -130,6 +131,9 @@ pub fn sniff_format(data: [u8]) -> Option<CodecFormat> {
     if n >= 2u64 && data[0u64] == 0x42u8 && data[1u64] == 0x4Du8 {
         return .Some(.Bmp)
     }
+    if is_jxl(data) {
+        return .Some(.Jxl)
+    }
     if sniff_avif(data) {
         return .Some(.Avif)
     }
@@ -174,6 +178,7 @@ pub fn decode_image(data: [u8], options: DecodeOptions) -> DecodedImage fails { 
         .Bmp => decode_bmp(data, options)?,
         .Svg => decode_svg(data, options)?,
         .Avif => decode_avif(data, options)?,
+        .Jxl => decode_jxl(data, options)?,
     }
 }
 
@@ -202,6 +207,7 @@ pub fn encode_image(
         .Bmp => encode_bmp(image)?,
         .Svg => fail .UnsupportedFormat { detail: "encoding to SVG is not supported" },
         .Avif => encode_avif(image, metadata, options)?,
+        .Jxl => encode_jxl(image, metadata, options)?,
     }
 }
 
@@ -216,6 +222,7 @@ pub fn decode_image_parallel(data: [u8], options: DecodeOptions) -> DecodedImage
         .Webp => decode_webp_parallel(data, options)?,
         .Svg => decode_svg_parallel(data, options)?,
         .Avif => decode_avif_parallel(data, options)?,
+        .Jxl => decode_jxl_parallel(data, options)?,
         _ => decode_image(data, options)?,
     }
 }
@@ -239,6 +246,7 @@ pub fn encode_image_parallel(
         },
         .Jpeg => encode_jpeg_parallel(image, metadata, options)?,
         .Avif => encode_avif_parallel(image, metadata, options)?,
+        .Jxl => encode_jxl_parallel(image, metadata, options)?,
         _ => encode_image(image, format, metadata, options)?,
     }
 }
@@ -268,6 +276,7 @@ pub fn format_from_name(raw: str) -> Option<CodecFormat> {
         "bmp" => .Some(.Bmp),
         "svg" => .Some(.Svg),
         "avif" => .Some(.Avif),
+        "jxl" => .Some(.Jxl),
         _ => .None,
     }
 }
@@ -304,6 +313,7 @@ pub fn CodecFormat.mime_type(fmt: CodecFormat) -> str {
         .Bmp => "image/bmp",
         .Svg => "image/svg+xml",
         .Avif => "image/avif",
+        .Jxl => "image/jxl",
     }
 }
 
@@ -319,5 +329,6 @@ pub fn CodecFormat.extension(fmt: CodecFormat) -> str {
         .Bmp => "bmp",
         .Svg => "svg",
         .Avif => "avif",
+        .Jxl => "jxl",
     }
 }

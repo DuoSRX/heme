@@ -4,6 +4,14 @@ All notable changes to Heme are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Heme adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Pure-Blood JPEG XL (`JXL`) codec (`pkg/codecs`):** ISO/IEC 18181 bare codestream and ISOBMFF container (`JXL `/`jxlc`/`jxlp`/`Exif`/`brob`) support with Modular lossless and VarDCT lossy decode & encode, 8/16-bit RGB/RGBA/Grayscale, multi-group parallel execution, CLI (`--format jxl`), `heme info`, and `Accept: image/jxl` negotiation in `heme serve`.
+- **Full ICC v2/v4 3D CLUT engine & perceptual color spaces (`pkg/ops`):** Matrix/TRC (`curv`/`para`) and 3D/4D CLUT (`mft1`/`mft2`/`mAB`/`mBA`) execution with rendering intents, black-point compensation, and CMYK → sRGB transforms; `Oklab`/`Oklch`, `CIELAB`/`LCh`, `CIE XYZ`, `HSV`, `scRGB`, DeltaE (`ΔE76`, `CIEDE2000`, `Oklab`), and Lab-lightness sharpening (`sharpen_lab` / `shlab` in CLI and HTTP).
+- **Rich metadata module (`pkg/codecs`):** Arbitrary EXIF IFD0/ExifIFD/GPS/Interop tag reading and editing across all 12 TIFF field types, XMP (`XmpPacket`), IPTC-IIM (`IptcDocument` + Photoshop `8BIM`), PNG `tEXt`/`zTXt`/`iTXt`, and GIF Comment Extensions.
+- **Non-seekable stream I/O & `heme serve` LRU cache (`pkg/core`, `pkg/cli`):** Bounded `BufferedByteSource`/`BufferedByteSink` sequential byte streams and thread-safe O(1) memory-capped LRU response cache in `heme serve` (`--cache-mb`, default 64 MiB, `X-Heme-Cache: HIT|MISS|BYPASS`).
+
 ## [0.1.0] - 2026-12-26
 
 ### Added
