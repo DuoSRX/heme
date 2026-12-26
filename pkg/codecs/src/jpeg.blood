@@ -1805,6 +1805,42 @@ pub fn JpegStreamReader.read_window(mut r: JpegStreamReader, rect: heme.core.Til
     heme.core.TileBuffer.from_u8(rect, m.channels(), move reuse)?
 }
 
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum JpegSubsampling {
+    Yuv420,
+    Yuv422,
+    Yuv444,
+    Gray,
+}
+
+/// Explicit sampling is independent of quality and input channel count.
+/// Gray uses BT.601 luma. Color modes encode neutral chroma for gray input.
+@derive(Copy, Eq, Show)
+pub struct JpegEncodeConfig {
+    pub quality: u8 = 85u8,
+    pub subsampling: JpegSubsampling = .Yuv420,
+    pub progressive: bool = false,
+    pub trellis: bool = false,
+    pub overshoot_deringing: bool = false,
+    pub strip_metadata: bool = false,
+    pub parallel: bool = true,
+}
+
+priv fn jpeg_sampling(mode: JpegSubsampling) -> (u64, u64) {
+    match mode {
+        .Yuv420 => (2u64, 2u64),
+        .Yuv422 => (2u64, 1u64),
+        .Yuv444 | .Gray => (1u64, 1u64),
+    }
+}
+
+priv fn jpeg_config(meta: heme.core.ImageMeta, options: EncodeOptions) -> JpegEncodeConfig {
+    let subsampling: JpegSubsampling = if meta.channels() < 3 { .Gray }
+        else if options.quality < 95 { .Yuv420 } else { .Yuv444 }
+    JpegEncodeConfig { quality: options.quality, subsampling, progressive: options.progressive,
+        strip_metadata: options.strip_metadata }
+}
+
 // Annex K default quantization and Huffman tables.
 priv const JPEG_QY: [u8; 64] = [
     16,11,10,16,24,40,51,61,
@@ -2011,8 +2047,9 @@ priv fn jpeg_forward(a: [f32; 8]) -> [f32; 8] {
     [e0 + e1, d0 + q + hi, e2 + e3, d0 - q - lo, e0 - e1, d0 - q + lo, e2 - e3, d0 + q - hi]
 }
 
+@inline(always)
 @overflow(wrap)
-priv fn jpeg_fdct(src: [f32], start: u64, stride: u64, inv_q: [f32; 64], mut block: [i32; 64]) {
+priv fn jpeg_transform(src: [f32], start: u64, stride: u64, inv_q: [f32; 64], mut coeff: [f32; 64]) {
     let tmp = [0.0f32; 64]
     for y in 0..8u64 {
         let row = [0.0f32; 8]
@@ -2026,8 +2063,164 @@ priv fn jpeg_fdct(src: [f32], start: u64, stride: u64, inv_q: [f32; 64], mut blo
         let freq = jpeg_forward(col)
         for v in 0..8u64 {
             let k = v * 8 + u
-            block[k] = std.f32.round(freq[v] * inv_q[k]).to_i32()
+            coeff[k] = freq[v] * inv_q[k]
         }
+    }
+}
+
+priv fn jpeg_fdct(src: [f32], start: u64, stride: u64, inv_q: [f32; 64], mut block: [i32; 64]) {
+    let coeff = [0.0f32; 64]
+    jpeg_transform(src, start, stride, inv_q, mut coeff)
+    for k in 0..64u64 { block[k] = std.f32.round(coeff[k]).to_i32() }
+}
+
+priv struct JpegTrellis {
+    weight: [f32; 64] = [0.0f32; 64],
+    rate: [u8; 1024] = [0u8; 1024],
+}
+
+priv fn jpeg_trellis_table(counts: [u8], values: [u8]) -> JpegTrellis {
+    let table = JpegTrellis {}
+    // Estimate with Annex K before the image histograms are known. Fold
+    // the magnitude bits and every preceding ZRL into a single lookup.
+    let pos = 0u64
+    for i in 0..16u64 {
+        for _ in 0..counts[i].to_u64() {
+            let symbol = values[pos]
+            table.rate[symbol.to_u64()] = i.to_u8() + 1 + (symbol & 15)
+            pos += 1
+        }
+    }
+    for i in 256..1024u64 { table.rate[i] = table.rate[i - 256] + table.rate[240] }
+    table
+}
+
+// Losing the only variation in a flat block is more visible than the same
+// squared error in texture. Measure AC energy in quantizer units.
+priv fn jpeg_activity_weight(coeff: [f32; 64]) -> f32 {
+    let energy = 0.0f32
+    for i in 1..64u64 { energy += coeff[i] * coeff[i] }
+    1.0f32 + 40.0f32 / (4.0f32 + energy)
+}
+
+// A node represents the cheapest prefix ending in a nonzero at position k.
+// Zeroing every AC coefficient is the common distortion baseline. Skipping
+// any number of zeros therefore only costs the run portion of the next edge.
+@derive(Copy)
+priv struct JpegPath {
+    cost: f32 = 0.0f32,
+    minimum: f32 = 0.0f32,
+    k: u8 = 0,
+    parent: u8 = 0,
+    level: i16 = 0,
+}
+
+@overflow(wrap)
+priv fn jpeg_trellis(coeff: [f32; 64], table: JpegTrellis, mut block: [i32; 64]) {
+    block = [0i32; 64]
+    block[0] = std.f32.round(coeff[0]).to_i32()
+    let path = [JpegPath {}; 64]
+    let adjust = jpeg_activity_weight(coeff)
+    let last = 0u64
+    let best = 0u64
+    let eob = table.rate[0].to_f32()
+    let finish = eob
+    for k in 1..64u64 {
+        let c = coeff[JPEG_ZIG[k].to_u64()]
+        let a = std.f32.abs(c)
+        if a < 0.5f32 { continue }
+        // Within one category every amplitude has the same rate. The
+        // nearest level and the tops of smaller categories suffice.
+        let level = std.num.min(1023u32, (a + 0.5f32).to_u32())
+        let size = 32u32 - level.leading_zeros()
+        let node = JpegPath { k: k.to_u8(), cost: std.f32.MAX }
+        while size != 0 {
+            // (a - level)^2 - a^2, in units of lambda. Smaller levels
+            // cannot improve distortion and cost at least a (0,1) symbol.
+            let d = adjust * level.to_f32() * (level.to_f32() - 2.0f32 * a) * table.weight[k]
+            let lower = d + table.rate[size.to_u64()].to_f32()
+            if d + table.rate[1].to_f32() + path[last].minimum >= node.cost { break }
+            let i = last
+            loop {
+                let run = k - path[i].k.to_u64() - 1
+                let cost = path[i].cost + d + table.rate[run * 16 + size.to_u64()].to_f32()
+                if cost < node.cost {
+                    node.cost = cost
+                    node.parent = i.to_u8()
+                    node.level = level.to_i16()
+                }
+                if i == 0 { break }
+                i -= 1
+                // Even a zero-run symbol cannot improve this prefix.
+                if path[i].minimum + lower >= node.cost { break }
+            }
+            size -= 1
+            level = (1u32 << size) - 1
+        }
+        if c < 0.0f32 { node.level = -node.level }
+        node.minimum = std.f32.min(node.cost, path[last].minimum)
+        last += 1
+        path[last] = node
+        let total = node.cost + (if k == 63 { 0.0f32 } else { eob })
+        if total < finish {
+            finish = total
+            best = last
+        }
+    }
+    while best != 0 {
+        let node = path[best]
+        block[JPEG_ZIG[node.k.to_u64()].to_u64()] = node.level.to_i32()
+        best = node.parent.to_u64()
+    }
+}
+
+// Fit a parabola to each clipped run. At a block boundary mirror the
+// parabola so its derivative vanishes, as in the DCT's even extension.
+// Use the larger of the row and column lifts, never their sum.
+@overflow(wrap)
+priv fn jpeg_arcs(samples: [f32], start: u64, step: u64, limit: f32, mut lift: [f32; 64], base: u64, inc: u64) {
+    let i = 0u64
+    while i < 8 {
+        let value = samples[start + i * step]
+        let first = i
+        i += 1
+        if value > -127.999f32 && value < 126.999f32 { continue }
+        let sign = if value > 0.0f32 { 1.0f32 } else { -1.0f32 }
+        while i < 8 && std.f32.abs(samples[start + i * step] - value) < 0.001f32 { i += 1 }
+        if i - first < 2 || i - first == 8 { continue }
+        let left = if first == 0 { 0.0f32 } else { sign * (value - samples[start + (first - 1) * step]) }
+        let right = if i == 8 { 0.0f32 } else { sign * (value - samples[start + i * step]) }
+        let n = (i - first).to_f32()
+        let extent = if first == 0 || i == 8 { 2.0f32 * n } else { n }
+        let peak = std.f32.min(limit, 0.25f32 * extent * std.f32.max(left, right))
+        for j in first..i {
+            let x = ((j - first).to_f32() + 0.5f32 + (if first == 0 { n } else { 0.0f32 })) / extent
+            let amount = 4.0f32 * peak * x * (1.0f32 - x)
+            let at = base + j * inc
+            if amount > std.f32.abs(lift[at]) { lift[at] = sign * amount }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn jpeg_dering(mut ys: [f32; 256], start: u64, stride: u64, limit: f32) {
+    let lo = 127.0f32
+    let hi = -128.0f32
+    for y in 0..8u64 {
+        for x in 0..8u64 {
+            let value = ys[start + y * stride + x]
+            lo = std.f32.min(lo, value)
+            hi = std.f32.max(hi, value)
+        }
+    }
+    if (lo > -127.999f32 && hi < 126.999f32) || hi - lo < 0.001f32 { return }
+    let lift = [0.0f32; 64]
+    for i in 0..8u64 {
+        jpeg_arcs(ys, start + i * stride, 1, limit, mut lift, i * 8, 1)
+        jpeg_arcs(ys, start + i, stride, limit, mut lift, i, 8)
+    }
+    for y in 0..8u64 {
+        for x in 0..8u64 { ys[start + y * stride + x] += lift[y * 8 + x] }
     }
 }
 
@@ -2046,24 +2239,23 @@ priv fn jpeg_chroma(mut cb: [f32; 64], mut cr: [f32; 64], i: u64, r: f32, g: f32
 // the linear chroma matrix saves three Cb/Cr conversions per 2x2 group.
 @inline(always)
 @overflow(wrap)
-priv fn jpeg_mcu(image: heme.core.RasterImage, left: u64, top: u64, size: u64,
+priv fn jpeg_mcu(image: heme.core.RasterImage, left: u64, top: u64, h: u64, v: u64,
     mut ys: [f32; 256], mut cb: [f32; 64], mut cr: [f32; 64]) {
     let width = image.meta.width.to_u64()
     let height = image.meta.height.to_u64()
     let stride = image.tile.stride_elems
     let src = image.tile.u8_data.view_of()
-    let direct = image.meta.format == .U8 && image.meta.layout == .Rgb && left + size <= width && top + size <= height
-    let step = size / 8
-    let scale = if step == 1 { 1.0f32 } else { 0.25f32 }
+    let direct = image.meta.format == .U8 && image.meta.layout == .Rgb && left + 8 * h <= width && top + 8 * v <= height
+    let scale = 1.0f32 / (h * v).to_f32()
     for y in 0..8u64 {
         for x in 0..8u64 {
             let r = 0.0f32
             let g = 0.0f32
             let b = 0.0f32
-            for dy in 0..step {
-                for dx in 0..step {
-                    let sx = x * step + dx
-                    let sy = y * step + dy
+            for dy in 0..v {
+                for dx in 0..h {
+                    let sx = x * h + dx
+                    let sy = y * v + dy
                     let c = if direct {
                         let at = (top + sy) * stride + (left + sx) * 3
                         [src[at], src[at + 1], src[at + 2], 255u8]
@@ -2071,7 +2263,7 @@ priv fn jpeg_mcu(image: heme.core.RasterImage, left: u64, top: u64, size: u64,
                         // Repeat the visible edge and convert depth/alpha only as needed.
                         raster_rgba_straight(image, std.num.min(left + sx, width - 1), std.num.min(top + sy, height - 1))
                     }
-                    ys[sy * size + sx] = jpeg_luma(c[0].to_f32(), c[1].to_f32(), c[2].to_f32())
+                    ys[sy * 8 * h + sx] = jpeg_luma(c[0].to_f32(), c[1].to_f32(), c[2].to_f32())
                     r += c[0].to_f32()
                     g += c[1].to_f32()
                     b += c[2].to_f32()
@@ -2082,6 +2274,102 @@ priv fn jpeg_mcu(image: heme.core.RasterImage, left: u64, top: u64, size: u64,
     }
 }
 
+// Only a small, deterministic sample is needed to price AC bits. Store
+// unquantized, orthonormal DCT coefficients, independent of the final DQT.
+priv struct JpegTrials {
+    y: Vec<[f32; 64]> = [],
+    c: Vec<[f32; 64]> = [],
+}
+
+priv fn jpeg_trials(image: heme.core.RasterImage, config: JpegEncodeConfig) -> JpegTrials {
+    if !config.trellis { return JpegTrials {} }
+    let (h, v) = jpeg_sampling(config.subsampling)
+    let cols = jpeg_ceil(image.meta.width.to_u64(), h * 8)
+    let mcus = cols * jpeg_ceil(image.meta.height.to_u64(), v * 8)
+    let count = std.num.min(128u64, mcus)
+    let trials = JpegTrials { y: Vec.with_capacity<[f32; 64]>(count) }
+    if config.subsampling != .Gray { trials.c.reserve(count) }
+    let unit = [0.0f32; 64]
+    for k in 0..64u64 { unit[k] = 0.125f32 / (JPEG_AAN[k % 8] * JPEG_AAN[k / 8]) }
+    let rng = std.rand.seeded(419)
+    for i in 0..count {
+        // Stratify across the frame without always picking the same column.
+        let m = (i * mcus + rng.next() % mcus) / count
+        let ys = [0.0f32; 256]
+        let cb = [0.0f32; 64]
+        let cr = [0.0f32; 64]
+        jpeg_mcu(image, (m % cols) * h * 8, (m / cols) * v * 8, h, v, mut ys, mut cb, mut cr)
+        let coeff = [0.0f32; 64]
+        let first = (i % h) * 8 + ((i / h) % v) * 128
+        jpeg_transform(ys, first, h * 8, unit, mut coeff)
+        trials.y.push(coeff)
+        if config.subsampling != .Gray {
+            if i % 2 == 0 { jpeg_transform(cb, 0, 8, unit, mut coeff) }
+            else { jpeg_transform(cr, 0, 8, unit, mut coeff) }
+            trials.c.push(coeff)
+        }
+    }
+    trials
+}
+
+priv fn jpeg_set_lambda(mut table: JpegTrellis, q: [u8], lambda: f32) {
+    // The transform divides c by q. Multiply squared residuals by q^2
+    // to restore spatial squared error, then divide by lambda to get bits.
+    for k in 1..64u64 { table.weight[k] = q[k].to_f32() * q[k].to_f32() / lambda }
+}
+
+// Choose the strongest rate penalty within the distortion budget of the
+// requested quality. Parseval's identity avoids trial entropy coding and
+// IDCT. DC stays on the ordinary quality curve and cancels in the comparison.
+priv fn jpeg_tune(mut q: [u8], mut inv_q: [f32; 64], mut trials: [[f32; 64]], chroma: bool) -> JpegTrellis {
+    let table = if chroma { jpeg_trellis_table(JPEG_AC_C, JPEG_VALUES_C) }
+        else { jpeg_trellis_table(JPEG_AC_Y, JPEG_VALUES_Y) }
+    let target = 0.0f32
+    for block in trials {
+        for k in 1..64u64 {
+            let step = q[k].to_f32()
+            let c = block[JPEG_ZIG[k].to_u64()]
+            let diff = c - std.f32.round(c / step) * step
+            target += diff * diff
+        }
+    }
+    // Annex K's large high-frequency steps throw away detail even where a
+    // coefficient is cheap to send. Use a narrower range and let the run
+    // costs decide what to discard. Keep fine steps on smooth gradients.
+    let dc = q[0].to_f32()
+    let rms = std.f32.sqrt(target / (63 * trials.len()).to_f32())
+    let floor = std.num.max(1u8, (std.f32.min(1.8f32 * dc, 2.3f32 * rms) + 0.5f32).to_u8())
+    let limit = ((if chroma { 3.6f32 } else { 2.8f32 }) * dc + 0.5f32).to_u8()
+    for k in 1..64u64 {
+        let at = JPEG_ZIG[k].to_u64()
+        let step = std.num.clamp(q[k], floor, limit)
+        inv_q[at] = 0.125f32 / (step.to_f32() * JPEG_AAN[at % 8] * JPEG_AAN[at / 8])
+        q[k] = step
+        for block in mut trials { block[at] /= step.to_f32() }
+    }
+    // Allow for the amplification of chroma error by the RGB matrix.
+    if chroma { target *= 0.94f32 }
+    let lo = 0.001f32
+    let hi = 6.0f32 * dc * dc
+    for _ in 0..7u64 {
+        let mid = (lo + hi) * 0.5f32
+        jpeg_set_lambda(mut table, q, mid)
+        let error = 0.0f32
+        for block in trials {
+            let levels = [0i32; 64]
+            jpeg_trellis(block, table, mut levels)
+            for k in 1..64u64 {
+                let at = JPEG_ZIG[k].to_u64()
+                let diff = (block[at] - levels[at].to_f32()) * q[k].to_f32()
+                error += diff * diff
+            }
+        }
+        if error <= target { lo = mid } else { hi = mid }
+    }
+    jpeg_set_lambda(mut table, q, lo)
+    table
+}
+
 priv const JPEG_PARALLEL_PIXELS: u64 = 131072
 
 priv struct JpegEncoder {
@@ -2089,7 +2377,10 @@ priv struct JpegEncoder {
     progressive: bool,
     y_cols: u64,
     y_rows: u64,
-    sampling: u64,
+    h: u64,
+    v: u64,
+    dering: f32,
+    trellis: Vec<JpegTrellis>,
     cols: u64,
     rows: u64,
     band_rows: u64,
@@ -2116,18 +2407,19 @@ priv enum JpegRestarts {
 }
 
 priv fn jpeg_header(mut out: Vec<u8>, meta: heme.core.ImageMeta, metadata: ImageMetadata,
-    options: EncodeOptions, restarts: JpegRestarts) -> JpegEncoder fails { heme.core.HemeError } {
+    config: JpegEncodeConfig, restarts: JpegRestarts, move trials: JpegTrials = JpegTrials {})
+    -> JpegEncoder fails { heme.core.HemeError } {
     let width = meta.width
     let height = meta.height
     if width > 65535 || height > 65535 { fail .InvalidDimensions { width, height } }
-    let color = meta.channels() >= 3
+    let color = config.subsampling != .Gray
     let count = if color { 3u64 } else { 1u64 }
-    let sampling = if color && options.quality < 95 { 2u64 } else { 1u64 }
-    let cols = jpeg_ceil(width.to_u64(), 8 * sampling)
-    let rows = jpeg_ceil(height.to_u64(), 8 * sampling)
+    let (h, v) = jpeg_sampling(config.subsampling)
+    let cols = jpeg_ceil(width.to_u64(), 8 * h)
+    let rows = jpeg_ceil(height.to_u64(), 8 * v)
     let band_rows = match restarts {
         .None => {
-            if !options.progressive { out.reserve(width.to_u64() * height.to_u64() / 4 + 4096) }
+            if !config.progressive { out.reserve(width.to_u64() * height.to_u64() / 4 + 4096) }
             rows
         },
         .Parallel(workers) => jpeg_band_rows(cols, rows, workers),
@@ -2136,11 +2428,17 @@ priv fn jpeg_header(mut out: Vec<u8>, meta: heme.core.ImageMeta, metadata: Image
     out.push_u16_be(0xffd8)
     let jfif: [u8; 14] = [74, 70, 73, 70, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0]
     jpeg_segment(mut out, 0xe0, jfif)
-    if !options.strip_metadata { jpeg_metadata(mut out, metadata)? }
+    if !config.strip_metadata { jpeg_metadata(mut out, metadata)? }
     let dqt: Vec<u8> = []
-    let qy = jpeg_quantizer(mut dqt, 0, JPEG_QY, options.quality)
+    let qy = jpeg_quantizer(mut dqt, 0, JPEG_QY, config.quality)
     let qc = [0.0f32; 64]
-    if color { qc = jpeg_quantizer(mut dqt, 1, JPEG_QC, options.quality) }
+    if color { qc = jpeg_quantizer(mut dqt, 1, JPEG_QC, config.quality) }
+    let dering = if config.overshoot_deringing { std.f32.min(20.0f32, 2.0f32 * dqt[1].to_f32()) } else { 0.0f32 }
+    let trellis: Vec<JpegTrellis> = []
+    if config.trellis {
+        trellis.push(jpeg_tune(mut dqt.slice_mut(1, 65), mut qy, mut trials.y.view_of_mut(), false))
+        if color { trellis.push(jpeg_tune(mut dqt.slice_mut(66, 130), mut qc, mut trials.c.view_of_mut(), true)) }
+    }
     jpeg_segment(mut out, 0xdb, dqt)
     let sof: Vec<u8> = [8]
     sof.push_u16_be(height.to_u16())
@@ -2148,23 +2446,27 @@ priv fn jpeg_header(mut out: Vec<u8>, meta: heme.core.ImageMeta, metadata: Image
     sof.push(count.to_u8())
     for i in 0..count {
         sof.push(i.to_u8() + 1)
-        sof.push(if i == 0 { (sampling * 17).to_u8() } else { 17u8 })
+        sof.push(if i == 0 { (h * 16 + v).to_u8() } else { 17u8 })
         sof.push(if i == 0 { 0u8 } else { 1u8 })
     }
     let y_cols = jpeg_ceil(width.to_u64(), 8)
     let y_rows = jpeg_ceil(height.to_u64(), 8)
-    if options.progressive {
-        let blocks = cols * rows * (sampling * sampling + (if color { 2u64 } else { 0u64 }))
+    if config.progressive || config.trellis {
+        let blocks = cols * rows * (h * v + (if color { 2u64 } else { 0u64 }))
         if blocks * 64 > heme.core.MAX_BUFFER_SAMPLES {
             fail .LimitExceeded { detail: "JPEG planes exceed sample limit" }
         }
-        jpeg_segment(mut out, 0xc2, sof)
-        if y_cols * y_rows > JPEG_PROG_INTERVAL {
+        jpeg_segment(mut out, if config.progressive { 0xc2u8 } else { 0xc0u8 }, sof)
+        let interval = jpeg_scan_interval(config.trellis)
+        if config.progressive && y_cols * y_rows > interval {
             out.push_u16_be(0xffdd)
             out.push_u16_be(4)
-            out.push_u16_be(JPEG_PROG_INTERVAL.to_u16())
+            out.push_u16_be(interval.to_u16())
         }
-        return JpegEncoder { color, progressive: true, y_cols, y_rows, sampling, cols, rows, band_rows,
+        // A fixed restart cadence lets optimized baseline workers count and
+        // emit the same DC deltas independently of the available pool width.
+        if !config.progressive { band_rows = std.num.max(1u64, 512 / cols) }
+        return JpegEncoder { color, progressive: config.progressive, y_cols, y_rows, h, v, dering, trellis, cols, rows, band_rows,
             qy, qc, dy: [], ay: [], dc: [], ac: [] }
     }
     jpeg_segment(mut out, 0xc0, sof)
@@ -2177,38 +2479,65 @@ priv fn jpeg_header(mut out: Vec<u8>, meta: heme.core.ImageMeta, metadata: Image
         dc = jpeg_codes(mut dht, 1, JPEG_DC_C, JPEG_DC)
         ac = jpeg_codes(mut dht, 17, JPEG_AC_C, JPEG_VALUES_C)
     }
+    jpeg_baseline_header(mut out, dht, color, if restarts is .None { 0u64 } else { cols * band_rows })
+    JpegEncoder { color, progressive: false, y_cols, y_rows, h, v, dering, trellis, cols, rows, band_rows,
+        qy, qc, dy, ay, dc, ac }
+}
+
+priv fn jpeg_baseline_header(mut out: Vec<u8>, dht: [u8], color: bool, interval: u64) {
     jpeg_segment(mut out, 0xc4, dht)
-    // The 16-bit DRI counts MCUs, including the partial MCU at the right edge.
-    if !(restarts is .None) {
+    if interval != 0 {
         out.push_u16_be(0xffdd)
         out.push_u16_be(4)
-        out.push_u16_be((cols * band_rows).to_u16())
+        out.push_u16_be(interval.to_u16())
     }
-    let sos: Vec<u8> = [count.to_u8(), 1, 0]
+    let sos: Vec<u8> = [if color { 3u8 } else { 1u8 }, 1, 0]
     if color { sos.push_u32_be(0x02110311) }
     sos.push_u24_be(0x003f00)
     jpeg_segment(mut out, 0xda, sos)
-    JpegEncoder { color, progressive: false, y_cols, y_rows, sampling, cols, rows, band_rows, qy, qc, dy, ay, dc, ac }
 }
 
-// Both frame types use exactly the same transform and quantization.
-// The first one or four slots hold Y in MCU order, the last two Cb/Cr.
+priv fn jpeg_quantize_block(src: [f32], start: u64, stride: u64, inv_q: [f32; 64],
+    trellis: [JpegTrellis], slot: u64, mut block: [i32; 64]) {
+    if trellis.len() == 0 {
+        jpeg_fdct(src, start, stride, inv_q, mut block)
+    } else {
+        let coeff = [0.0f32; 64]
+        jpeg_transform(src, start, stride, inv_q, mut coeff)
+        jpeg_trellis(coeff, trellis[slot], mut block)
+    }
+}
+
+// The first one, two or four slots hold Y in MCU order, the last two Cb/Cr.
+// Specialize the three common sample footprints so the inner loops unroll.
 @overflow(wrap)
 priv fn jpeg_quantize_mcu(image: heme.core.RasterImage, enc: JpegEncoder, mx: u64, my: u64,
     mut blocks: [[i32; 64]; 6]) {
     let ys = [0.0f32; 256]
     let cb = [0.0f32; 64]
     let cr = [0.0f32; 64]
-    if enc.sampling == 2 {
-        jpeg_mcu(image, mx * 16, my * 16, 16, mut ys, mut cb, mut cr)
-        for i in 0..4u64 { jpeg_fdct(ys, (i / 2) * 128 + (i % 2) * 8, 16, enc.qy, mut blocks[i]) }
+    if enc.v == 2 {
+        jpeg_mcu(image, mx * 16, my * 16, 2, 2, mut ys, mut cb, mut cr)
+    } else if enc.h == 2 {
+        jpeg_mcu(image, mx * 16, my * 8, 2, 1, mut ys, mut cb, mut cr)
     } else {
-        jpeg_mcu(image, mx * 8, my * 8, 8, mut ys, mut cb, mut cr)
-        jpeg_fdct(ys, 0, 8, enc.qy, mut blocks[0])
+        jpeg_mcu(image, mx * 8, my * 8, 1, 1, mut ys, mut cb, mut cr)
+    }
+    let stride = enc.h * 8
+    for i in 0..enc.h * enc.v {
+        let start = (i / 2) * 128 + (i % 2) * 8
+        if enc.dering != 0.0f32 { jpeg_dering(mut ys, start, stride, enc.dering) }
+        jpeg_quantize_block(ys, start, stride, enc.qy, enc.trellis, 0, mut blocks[i])
+        if enc.dering != 0.0f32 {
+            // Extended sample values must still fit the 8-bit JPEG DC
+            // difference (11 bits) and AC magnitude (10 bits) categories.
+            blocks[i][0] = std.num.clamp(blocks[i][0], -1024, 1023)
+            for k in 1..64u64 { blocks[i][k] = std.num.clamp(blocks[i][k], -1023, 1023) }
+        }
     }
     if enc.color {
-        jpeg_fdct(cb, 0, 8, enc.qc, mut blocks[4])
-        jpeg_fdct(cr, 0, 8, enc.qc, mut blocks[5])
+        jpeg_quantize_block(cb, 0, 8, enc.qc, enc.trellis, 1, mut blocks[4])
+        jpeg_quantize_block(cr, 0, 8, enc.qc, enc.trellis, 1, mut blocks[5])
     }
 }
 
@@ -2219,7 +2548,7 @@ priv fn jpeg_encode_rows(mut out: Vec<u8>, image: heme.core.RasterImage, enc: Jp
     for my in first..end {
         for mx in 0..enc.cols {
             jpeg_quantize_mcu(image, enc, mx, my, mut blocks)
-            for i in 0..enc.sampling * enc.sampling {
+            for i in 0..enc.h * enc.v {
                 jpeg_write_block(mut out, mut pending, blocks[i], enc.dy, enc.ay, mut predictors[0])
             }
             if enc.color {
@@ -2330,17 +2659,16 @@ priv fn jpeg_spectral_block(mut row: JpegSpectralRow, at: u64, block: [i32; 64])
 
 @overflow(wrap)
 priv fn jpeg_spectral_row(mut row: JpegSpectralRow, image: heme.core.RasterImage, enc: JpegEncoder, my: u64) {
-    let s = enc.sampling
-    let chroma = enc.cols * s * s
+    let chroma = enc.cols * enc.h * enc.v
     let count = if enc.color { chroma + 2 * enc.cols } else { chroma }
     row.blocks = Vec.filled<JpegSpectralBlock>(count, JpegSpectralBlock {})
     row.values = Vec.with_capacity<i16>(count * 16)
     let blocks = [[0i32; 64]; 6]
     for mx in 0..enc.cols {
         jpeg_quantize_mcu(image, enc, mx, my, mut blocks)
-        for by in 0..s {
-            for bx in 0..s {
-                jpeg_spectral_block(mut row, (by * enc.cols + mx) * s + bx, blocks[by * s + bx])
+        for by in 0..enc.v {
+            for bx in 0..enc.h {
+                jpeg_spectral_block(mut row, (by * enc.cols + mx) * enc.h + bx, blocks[by * enc.h + bx])
             }
         }
         if enc.color {
@@ -2368,10 +2696,29 @@ priv struct JpegPass {
     low: u8,
 }
 
-// The first two complete AC diagonals give a quick luma preview. Send
-// the next three at the same precision, then refine both bands together.
-// The sparser high frequencies have their own table and need only one pass.
-priv fn jpeg_script(color: bool) -> Vec<JpegPass> {
+priv fn jpeg_script(enc: JpegEncoder) -> Vec<JpegPass> {
+    let color = enc.color
+    // With the trellis many AC amplitudes are already one. Send their
+    // signs in a single spectral pass instead of a separate refinement.
+    if !enc.trellis.is_empty() {
+        let bands: Vec<JpegPass> = [
+            JpegPass { component: 0, start: 0, end: 0, high: 0, low: 0 },
+            JpegPass { component: 1, start: 1, end: 5, high: 0, low: 0 },
+        ]
+        if color {
+            for component in [2u8, 3] {
+                bands.push(JpegPass { component, start: 1, end: 63, high: 0, low: 0 })
+            }
+        }
+        // Keep the two low diagonals in the preview. Mid and high
+        // frequencies have different run distributions and get separate DHTs.
+        bands.push(JpegPass { component: 1, start: 6, end: 24, high: 0, low: 0 })
+        bands.push(JpegPass { component: 1, start: 25, end: 63, high: 0, low: 0 })
+        return bands
+    }
+    // The first two complete AC diagonals give a quick luma preview. Send
+    // the next three at the same precision, then refine both bands together.
+    // The sparser high frequencies have their own table and need only one pass.
     let script: Vec<JpegPass> = [
         JpegPass { component: 0, start: 0, end: 0, high: 0, low: 1 },
         JpegPass { component: 1, start: 1, end: 5, high: 0, low: 1 },
@@ -2444,17 +2791,16 @@ priv fn jpeg_dc_value(mut state: JpegEntropy, codes: [JpegCode], pass: JpegPass,
 priv fn jpeg_dc_pass(mut state: JpegEntropy, codes: [JpegCode], pass: JpegPass,
     rows: [JpegSpectralRow], enc: JpegEncoder, first: u64, end: u64) {
     let predictors = [0i32; 3]
-    let s = enc.sampling
-    let chroma = enc.cols * s * s
+    let chroma = enc.cols * enc.h * enc.v
     let m = first
     while m < end {
         let row = m / enc.cols
         let blocks = rows[row].blocks.view_of()
         let limit = std.num.min(end - row * enc.cols, enc.cols)
         for x in m % enc.cols..limit {
-            for by in 0..s {
-                for bx in 0..s {
-                    let at = (by * enc.cols + x) * s + bx
+            for by in 0..enc.v {
+                for bx in 0..enc.h {
+                    let at = (by * enc.cols + x) * enc.h + bx
                     jpeg_dc_value(mut state, codes, pass, blocks[at].dc, 0, mut predictors)
                 }
             }
@@ -2561,17 +2907,17 @@ priv fn jpeg_ac_block(mut state: JpegEntropy, codes: [JpegCode], pass: JpegPass,
 priv fn jpeg_ac_pass(mut state: JpegEntropy, codes: [JpegCode], pass: JpegPass,
     rows: [JpegSpectralRow], enc: JpegEncoder, first: u64, end: u64) {
     let y = pass.component == 1
-    let s = if y { enc.sampling } else { 1u64 }
+    let v = if y { enc.v } else { 1u64 }
     let cols = if y { enc.y_cols } else { enc.cols }
-    let base = if y { 0u64 } else { (enc.sampling * enc.sampling + pass.component.to_u64() - 2) * enc.cols }
+    let base = if y { 0u64 } else { (enc.h * enc.v + pass.component.to_u64() - 2) * enc.cols }
     let band = (std.u64.MAX << pass.start.to_u64()) & (std.u64.MAX >> (63 - pass.end.to_u64()))
     let m = first
     while m < end {
         let by = m / cols
-        let offset = base + (by % s) * enc.cols * s
+        let offset = base + (by % v) * enc.cols * enc.h
         let limit = std.num.min(end - by * cols, cols)
-        let blocks = rows[by / s].blocks.view_of()
-        let values = rows[by / s].values.view_of()
+        let blocks = rows[by / v].blocks.view_of()
+        let values = rows[by / v].values.view_of()
         for x in m % cols..limit {
             jpeg_ac_block(mut state, codes, pass, values, blocks[offset + x], band)
         }
@@ -2582,23 +2928,29 @@ priv fn jpeg_ac_pass(mut state: JpegEntropy, codes: [JpegCode], pass: JpegPass,
 
 // Independent entropy intervals share one optimal table for each scan.
 // Fixed boundaries keep serial, threaded and strip output byte-identical.
-priv const JPEG_PROG_INTERVAL: u64 = 32768
+// Fewer scans in the trellis script mean more work per pass. Split those
+// passes more finely to keep several workers busy on mid-sized frames.
+priv fn jpeg_scan_interval(trellis: bool) -> u64 {
+    if trellis { 4096u64 } else { 32768u64 }
+}
 
 @derive(Copy)
 priv struct JpegPart {
     scan: u64,
+    index: u64,
     first: u64,
     end: u64,
 }
 
 priv fn jpeg_parts(script: [JpegPass], enc: JpegEncoder) -> Vec<JpegPart> {
     let parts: Vec<JpegPart> = []
+    let interval = jpeg_scan_interval(!enc.trellis.is_empty())
     for scan in 0..script.len() {
         let total = if script[scan].component == 1 { enc.y_cols * enc.y_rows } else { enc.cols * enc.rows }
         let first = 0u64
         while first < total {
-            let end = std.num.min(first + JPEG_PROG_INTERVAL, total)
-            parts.push(JpegPart { scan, first, end })
+            let end = std.num.min(first + interval, total)
+            parts.push(JpegPart { scan, index: first / interval, first, end })
             first = end
         }
     }
@@ -2672,7 +3024,7 @@ priv fn jpeg_scan_outputs(script: [JpegPass], enc: JpegEncoder, parts: [JpegPart
 priv fn jpeg_write_part(part: JpegPart, pass: JpegPass, codes: [JpegCode],
     rows: [JpegSpectralRow], enc: JpegEncoder) -> Vec<u8> {
     let state = JpegEntropy {}
-    if part.first != 0 { state.bytes.push_u16_be(0xffd0 + ((part.first / JPEG_PROG_INTERVAL - 1) % 8).to_u16()) }
+    if part.index != 0 { state.bytes.push_u16_be(0xffd0 + ((part.index - 1) % 8).to_u16()) }
     if pass.component == 0 {
         jpeg_dc_pass(mut state, codes, pass, rows, enc, part.first, part.end)
     } else {
@@ -2684,7 +3036,7 @@ priv fn jpeg_write_part(part: JpegPart, pass: JpegPass, codes: [JpegCode],
 
 priv fn jpeg_progressive_parallel(rows: [JpegSpectralRow], enc: JpegEncoder) -> Vec<JpegScanOutput>
     needs { std.tasks.Tasks } {
-    let script = jpeg_script(enc.color)
+    let script = jpeg_script(enc)
     let parts = jpeg_parts(script, enc)
     let counts = Vec.filled<[u32; 256]>(parts.len(), [0u32; 256])
     std.tasks.par_for_chunks_mut(mut counts.view_of_mut(), 1, { i, mut chunk =>
@@ -2699,20 +3051,20 @@ priv fn jpeg_progressive_parallel(rows: [JpegSpectralRow], enc: JpegEncoder) -> 
     })
     for i in 0..parts.len() {
         let part = parts[i]
-        scans[part.scan].data[part.first / JPEG_PROG_INTERVAL] = std.mem.take(mut data[i])
+        scans[part.scan].data[part.index] = std.mem.take(mut data[i])
     }
     scans
 }
 
 priv fn jpeg_progressive_serial(rows: [JpegSpectralRow], enc: JpegEncoder) -> Vec<JpegScanOutput> {
-    let script = jpeg_script(enc.color)
+    let script = jpeg_script(enc)
     let parts = jpeg_parts(script, enc)
     let counts = Vec.with_capacity<[u32; 256]>(parts.len())
     for part in parts { counts.push(jpeg_count_part(part, script[part.scan], rows, enc)) }
     let scans = jpeg_scan_outputs(script, enc, parts, counts)
     for part in parts {
         let bytes = jpeg_write_part(part, script[part.scan], scans[part.scan].codes, rows, enc)
-        scans[part.scan].data[part.first / JPEG_PROG_INTERVAL] = move bytes
+        scans[part.scan].data[part.index] = move bytes
     }
     scans
 }
@@ -2730,10 +3082,117 @@ priv fn jpeg_join_scans(mut out: Vec<u8>, scans: [JpegScanOutput]) {
     }
 }
 
+// Optimized sequential scans reuse the sparse progressive representation.
+// Count and emit in the same MCU order with identical predictor resets.
+priv struct JpegHistogram {
+    dc: [[u32; 16]; 2] = [[0u32; 16]; 2],
+    ac: [[u32; 256]; 2] = [[0u32; 256]; 2],
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn jpeg_baseline_block(mut out: Vec<u8>, mut pending: JpegCode, mut freq: JpegHistogram,
+    info: JpegSpectralBlock, values: [i16], mut prev: i32, slot: u64, dc: Vec<JpegCode>, ac: Vec<JpegCode>) {
+    let count = dc.is_empty()
+    let delta = info.dc.to_i32() - prev
+    prev = info.dc.to_i32()
+    if count { freq.dc[slot][32 - std.i32.abs(delta).to_u32().leading_zeros().to_u64()] += 1 }
+    else { jpeg_number(mut out, mut pending, dc, 0, delta) }
+    let k = 1u64
+    let at = info.offset.to_u64()
+    let mask = info.present[0]
+    while mask != 0 {
+        let pos = mask.trailing_zeros()
+        let run = pos - k
+        while run >= 16 {
+            if count { freq.ac[slot][240] += 1 }
+            else { jpeg_emit(mut out, mut pending, ac[240]) }
+            run -= 16
+        }
+        let value = values[at].to_i32()
+        if count {
+            let size = 32u32 - std.i32.abs(value).to_u32().leading_zeros()
+            freq.ac[slot][run * 16 + size.to_u64()] += 1
+        } else {
+            jpeg_number(mut out, mut pending, ac, run, value)
+        }
+        mask &= mask - 1
+        k = pos + 1
+        at += 1
+    }
+    if k < 64 {
+        if count { freq.ac[slot][0] += 1 }
+        else { jpeg_emit(mut out, mut pending, ac[0]) }
+    }
+}
+
+@overflow(wrap)
+priv fn jpeg_baseline_band(mut out: Vec<u8>, mut freq: JpegHistogram, rows: [JpegSpectralRow],
+    enc: JpegEncoder, band: u64) {
+    let predictors = [0i32; 3]
+    let pending = JpegCode { word: 0, len: 0 }
+    let chroma = enc.cols * enc.h * enc.v
+    let first = enc.band_rows * band
+    let end = std.num.min(first + enc.band_rows, enc.rows)
+    if !enc.dy.is_empty() { out.reserve((end - first) * chroma * 16) }
+    for y in first..end {
+        let blocks = rows[y].blocks.view_of()
+        let values = rows[y].values.view_of()
+        for x in 0..enc.cols {
+            for by in 0..enc.v {
+                for bx in 0..enc.h {
+                    let at = (by * enc.cols + x) * enc.h + bx
+                    jpeg_baseline_block(mut out, mut pending, mut freq, blocks[at], values,
+                        mut predictors[0], 0, enc.dy, enc.ay)
+                }
+            }
+            if enc.color {
+                for c in 0..2u64 {
+                    jpeg_baseline_block(mut out, mut pending, mut freq, blocks[chroma + c * enc.cols + x],
+                        values, mut predictors[c + 1], 1, enc.dc, enc.ac)
+                }
+            }
+        }
+    }
+    if !enc.dy.is_empty() { jpeg_pad(mut out, mut pending) }
+}
+
+priv fn jpeg_optimize_baseline(mut out: Vec<u8>, rows: [JpegSpectralRow], move enc: JpegEncoder, workers: u64)
+    -> Vec<Vec<u8>> needs { std.tasks.Tasks } {
+    let n = jpeg_ceil(enc.rows, enc.band_rows)
+    let counts = std.tasks.for_n_bounded(n, workers, { i =>
+        let freq = JpegHistogram {}
+        let bytes: Vec<u8> = []
+        jpeg_baseline_band(mut bytes, mut freq, rows, enc, i)
+        freq
+    })
+    let freq = JpegHistogram {}
+    for part in counts {
+        for slot in 0..2u64 {
+            for k in 0..16u64 { freq.dc[slot][k] += part.dc[slot][k] }
+            for k in 0..256u64 { freq.ac[slot][k] += part.ac[slot][k] }
+        }
+    }
+    let dht: Vec<u8> = []
+    enc.dy = jpeg_optimal(mut dht, 0, freq.dc[0])
+    enc.ay = jpeg_optimal(mut dht, 16, freq.ac[0])
+    if enc.color {
+        enc.dc = jpeg_optimal(mut dht, 1, freq.dc[1])
+        enc.ac = jpeg_optimal(mut dht, 17, freq.ac[1])
+    }
+    jpeg_baseline_header(mut out, dht, enc.color, if n > 1 { enc.band_rows * enc.cols } else { 0u64 })
+    std.tasks.for_n_bounded(n, workers, { i =>
+        let bytes: Vec<u8> = []
+        let unused = JpegHistogram {}
+        jpeg_baseline_band(mut bytes, mut unused, rows, enc, i)
+        bytes
+    })
+}
+
 pub fn encode_jpeg(image: heme.core.RasterImage, metadata: ImageMetadata, options: EncodeOptions) -> Vec<u8> fails { heme.core.HemeError } {
     check_raster(image)?
     let out: Vec<u8> = []
-    let enc = jpeg_header(mut out, image.meta, metadata, options, .None)?
+    let enc = jpeg_header(mut out, image.meta, metadata, jpeg_config(image.meta, options), .None)?
     if enc.progressive {
         let rows = Vec.filled<JpegSpectralRow>(enc.rows, JpegSpectralRow {})
         for i in 0..enc.rows { jpeg_spectral_row(mut rows[i], image, enc, i) }
@@ -2750,29 +3209,52 @@ pub fn encode_jpeg(image: heme.core.RasterImage, metadata: ImageMetadata, option
 /// join in wire order regardless of scheduling.
 pub fn encode_jpeg_parallel(image: heme.core.RasterImage, metadata: ImageMetadata, options: EncodeOptions) -> Vec<u8>
     needs { std.tasks.Tasks } fails { heme.core.HemeError } {
-    let workers = std.tasks.Tasks.width()
-    let width = image.meta.width.to_u64()
-    if workers <= 1 || width * image.meta.height.to_u64() < JPEG_PARALLEL_PIXELS {
-        return encode_jpeg(image, metadata, options)?
-    }
+    encode_jpeg_with_config(image, metadata, jpeg_config(image.meta, options))?
+}
+
+/// Select sampling, scan format and optional rate-distortion optimization.
+/// Provide std.tasks.PoolTasks at the application root. With parallel
+/// disabled, both the transform and entropy passes run on the caller.
+pub fn encode_jpeg_with_config(image: heme.core.RasterImage, metadata: ImageMetadata, config: JpegEncodeConfig)
+    -> Vec<u8> needs { std.tasks.Tasks } fails { heme.core.HemeError } {
     check_raster(image)?
+    let width = image.meta.width.to_u64()
+    let workers = if config.parallel && width * image.meta.height.to_u64() >= JPEG_PARALLEL_PIXELS {
+        std.num.max(1u64, std.tasks.Tasks.width())
+    } else { 1u64 }
+    let restarts: JpegRestarts = if workers == 1 { .None } else { .Parallel(workers) }
     let out: Vec<u8> = []
-    let enc = jpeg_header(mut out, image.meta, metadata, options, .Parallel(workers))?
-    if enc.progressive {
+    let enc = jpeg_header(mut out, image.meta, metadata, config, restarts, jpeg_trials(image, config))?
+    if enc.progressive || config.trellis {
         let rows = Vec.filled<JpegSpectralRow>(enc.rows, JpegSpectralRow {})
-        jpeg_spectral_rows(mut rows.view_of_mut(), image, enc)
-        jpeg_join_scans(mut out, jpeg_progressive_parallel(rows, enc))
-        out.push_u16_be(0xffd9)
-        return out
+        if workers > 1 { jpeg_spectral_rows(mut rows.view_of_mut(), image, enc) }
+        else { for i in 0..enc.rows { jpeg_spectral_row(mut rows[i], image, enc, i) } }
+        if enc.progressive {
+            let scans = if workers > 1 { jpeg_progressive_parallel(rows, enc) } else { jpeg_progressive_serial(rows, enc) }
+            jpeg_join_scans(mut out, scans)
+        } else {
+            let bands = jpeg_optimize_baseline(mut out, rows, move enc, workers)
+            jpeg_join_bands(mut out, bands)
+        }
+    } else if workers == 1 {
+        jpeg_encode_rows(mut out, image, enc, 0, enc.rows)
+    } else {
+        let count = jpeg_ceil(enc.rows, enc.band_rows)
+        let bands = std.tasks.for_n_bounded(count, workers, { i =>
+            let first = i * enc.band_rows
+            let end = std.num.min(first + enc.band_rows, enc.rows)
+            let bytes = Vec.with_capacity<u8>((end - first) * 8 * enc.v * width / 4 + 1024)
+            jpeg_encode_rows(mut bytes, image, enc, first, end)
+            bytes
+        })
+        jpeg_join_bands(mut out, bands)
     }
-    let count = jpeg_ceil(enc.rows, enc.band_rows)
-    let bands = std.tasks.for_n_bounded(count, workers, { i =>
-        let first = i * enc.band_rows
-        let end = std.num.min(first + enc.band_rows, enc.rows)
-        let bytes = Vec.with_capacity<u8>((end - first) * 8 * enc.sampling * width / 4 + 1024)
-        jpeg_encode_rows(mut bytes, image, enc, first, end)
-        bytes
-    })
+    out.push_u16_be(0xffd9)
+    out
+}
+
+priv fn jpeg_join_bands(mut out: Vec<u8>, bands: [Vec<u8>]) {
+    let count = bands.len()
     let size = 2 * count
     for band in bands { size += band.len() }
     out.reserve(size)
@@ -2780,8 +3262,6 @@ pub fn encode_jpeg_parallel(image: heme.core.RasterImage, metadata: ImageMetadat
         if i != 0 { out.push_u16_be(0xffd0 + ((i - 1) % 8).to_u16()) }
         out.append_copy(bands[i])
     }
-    out.push_u16_be(0xffd9)
-    out
 }
 
 /// Baseline strips produce one restart interval per MCU row. Progressive
@@ -2809,9 +3289,9 @@ pub fn JpegStreamWriter.start(fd: std.os.Fd, meta: heme.core.ImageMeta, metadata
     }
     if band_rows == 0 { fail .InvalidParameter { detail: "zero JPEG band height" } }
     let header: Vec<u8> = []
-    let enc = jpeg_header(mut header, meta, metadata, options, .EachRow)?
+    let enc = jpeg_header(mut header, meta, metadata, jpeg_config(meta, options), .EachRow)?
     // A band is a whole number of MCU rows, except at the bottom edge.
-    let mcu = 8 * enc.sampling
+    let mcu = 8 * enc.v
     let row = mcu * meta.row_bytes()
     let limit = std.num.max(1u64, 4194304 / row)
     let count = std.num.clamp(band_rows.to_u64() / mcu, 1, std.num.min(enc.rows, limit))
@@ -2839,7 +3319,7 @@ priv fn jpeg_flush_band(mut w: JpegStreamWriter, fd: std.os.Fd)
     let meta = w.meta
     meta.height = (w.pixels.len() / meta.row_bytes()).to_u32()
     let image = heme.core.RasterImage.from_u8(meta, std.mem.take(mut w.pixels))?
-    let count = jpeg_ceil(meta.height.to_u64(), 8 * w.enc.sampling)
+    let count = jpeg_ceil(meta.height.to_u64(), 8 * w.enc.v)
     if w.enc.progressive {
         jpeg_spectral_rows(mut w.spectral.slice_mut(w.emitted, w.emitted + count), image, w.enc)
     } else {
@@ -2868,7 +3348,7 @@ pub fn JpegStreamWriter.write_strip(mut w: JpegStreamWriter, fd: std.os.Fd, stri
         || stride < row || stride > heme.core.MAX_BUFFER_SAMPLES || strip.u8_data.len() < (h - 1) * stride + row {
         fail .InvalidParameter { detail: "invalid or out-of-order JPEG strip" }
     }
-    let capacity = w.intervals.len() * 8 * w.enc.sampling
+    let capacity = w.intervals.len() * 8 * w.enc.v
     let y = 0u64
     while y < h {
         let count = std.num.min(h - y, capacity - w.pixels.len() / row)
