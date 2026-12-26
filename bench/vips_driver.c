@@ -11,55 +11,62 @@ static void die(const char *msg) {
 
 int main(int argc, char **argv) {
     if (VIPS_INIT(argv[0])) die("VIPS_INIT");
-    if (argc < 4) {
-        fprintf(stderr, "usage: vips_driver <vips-bench-tif|vips-bench-jpg|png-resize|webp-resize|compute-tif> <in> <out>\n");
+    if (argc != 4) {
+        fprintf(stderr, "usage: vips_driver <vips-bench-tif|vips-bench-jpg|vips-bench-png|"
+                "progressive-jpg|png-resize|webp-resize|webp-lossless|gif-resize|"
+                "svg-render|compute-tif> <in> <out>\n");
         vips_shutdown();
         return 2;
     }
     const char *mode = argv[1];
     const char *in_path = argv[2];
     const char *out_path = argv[3];
+    VipsImage *in = NULL, *t1 = NULL, *t2 = NULL, *t3 = NULL;
 
-    VipsImage *in = NULL;
-    VipsImage *t1 = NULL;
-    VipsImage *t2 = NULL;
-    VipsImage *t3 = NULL;
-
-    if (strcmp(mode, "vips-bench-tif") == 0) {
-        if (!(in = vips_image_new_from_file(in_path, "access", VIPS_ACCESS_SEQUENTIAL, NULL))) die("load");
-        if (vips_crop(in, &t1, 100, 100, in->Xsize - 200, in->Ysize - 200, NULL)) die("crop");
-        if (vips_resize(t1, &t2, 0.9, "kernel", VIPS_KERNEL_LANCZOS3, NULL)) die("resize");
-        if (vips_sharpen(t2, &t3, "sigma", 1.0, NULL)) die("sharpen");
-        if (vips_tiffsave(t3, out_path, "compression", VIPS_FOREIGN_TIFF_COMPRESSION_NONE, NULL)) die("save");
-    } else if (strcmp(mode, "vips-bench-jpg") == 0) {
-        if (!(in = vips_image_new_from_file(in_path, "access", VIPS_ACCESS_SEQUENTIAL, NULL))) die("load");
-        if (vips_crop(in, &t1, 100, 100, in->Xsize - 200, in->Ysize - 200, NULL)) die("crop");
-        if (vips_resize(t1, &t2, 0.9, "kernel", VIPS_KERNEL_LANCZOS3, NULL)) die("resize");
-        if (vips_sharpen(t2, &t3, "sigma", 1.0, NULL)) die("sharpen");
-        if (vips_jpegsave(t3, out_path, "Q", 90, NULL)) die("save");
-    } else if (strcmp(mode, "png-resize") == 0) {
-        if (!(in = vips_image_new_from_file(in_path, "access", VIPS_ACCESS_SEQUENTIAL, NULL))) die("load");
-        if (vips_resize(in, &t1, 0.5, "kernel", VIPS_KERNEL_LANCZOS3, NULL)) die("resize");
-        if (vips_pngsave(t1, out_path, "compression", 6, NULL)) die("save");
-    } else if (strcmp(mode, "webp-resize") == 0) {
-        if (!(in = vips_image_new_from_file(in_path, "access", VIPS_ACCESS_SEQUENTIAL, NULL))) die("load");
-        if (vips_resize(in, &t1, 0.5, "kernel", VIPS_KERNEL_LANCZOS3, NULL)) die("resize");
-        if (vips_webpsave(t1, out_path, "Q", 85, NULL)) die("save");
+    if (strcmp(mode, "svg-render") == 0) {
+        if (vips_svgload(in_path, &in, "access", VIPS_ACCESS_SEQUENTIAL, NULL)) die("svgload");
+        if (vips_pngsave(in, out_path, "compression", 6, NULL)) die("save");
     } else if (strcmp(mode, "compute-tif") == 0) {
         if (!(in = vips_image_new_from_file(in_path, "access", VIPS_ACCESS_RANDOM, NULL))) die("load");
         if (vips_rot(in, &t1, VIPS_ANGLE_D90, NULL)) die("rot");
         if (vips_gaussblur(t1, &t2, 2.0, NULL)) die("blur");
         if (vips_tiffsave(t2, out_path, "compression", VIPS_FOREIGN_TIFF_COMPRESSION_NONE, NULL)) die("save");
     } else {
-        fprintf(stderr, "unknown mode: %s\n", mode);
-        vips_shutdown();
-        return 2;
+        if (!(in = vips_image_new_from_file(in_path, "access", VIPS_ACCESS_SEQUENTIAL, NULL))) die("load");
+        if (strcmp(mode, "vips-bench-tif") == 0 || strcmp(mode, "vips-bench-jpg") == 0 ||
+            strcmp(mode, "vips-bench-png") == 0 || strcmp(mode, "progressive-jpg") == 0) {
+            if (vips_crop(in, &t1, 100, 100, in->Xsize - 200, in->Ysize - 200, NULL)) die("crop");
+            if (vips_resize(t1, &t2, 0.9, "kernel", VIPS_KERNEL_LANCZOS3, NULL)) die("resize");
+            if (vips_sharpen(t2, &t3, "sigma", 1.0, NULL)) die("sharpen");
+            if (strcmp(mode, "vips-bench-tif") == 0) {
+                if (vips_tiffsave(t3, out_path, "compression", VIPS_FOREIGN_TIFF_COMPRESSION_NONE, NULL)) die("save");
+            } else if (strcmp(mode, "vips-bench-png") == 0) {
+                if (vips_pngsave(t3, out_path, "compression", 6, NULL)) die("save");
+            } else if (strcmp(mode, "progressive-jpg") == 0) {
+                if (vips_jpegsave(t3, out_path, "Q", 90, "interlace", TRUE, "optimize_coding", TRUE, NULL)) die("save");
+            } else if (vips_jpegsave(t3, out_path, "Q", 90, NULL)) die("save");
+        } else {
+            if (vips_resize(in, &t1, 0.5, "kernel", VIPS_KERNEL_LANCZOS3, NULL)) die("resize");
+            if (strcmp(mode, "png-resize") == 0) {
+                if (vips_pngsave(t1, out_path, "compression", 6, NULL)) die("save");
+            } else if (strcmp(mode, "webp-resize") == 0) {
+                if (vips_webpsave(t1, out_path, "Q", 85, NULL)) die("save");
+            } else if (strcmp(mode, "webp-lossless") == 0) {
+                if (vips_webpsave(t1, out_path, "lossless", TRUE, NULL)) die("save");
+            } else if (strcmp(mode, "gif-resize") == 0) {
+                if (vips_gifsave(t1, out_path, "bitdepth", 8, NULL)) die("save");
+            } else {
+                fprintf(stderr, "unknown mode: %s\n", mode);
+                vips_shutdown();
+                return 2;
+            }
+        }
     }
 
     if (t3) g_object_unref(t3);
     if (t2) g_object_unref(t2);
     if (t1) g_object_unref(t1);
-    if (in) g_object_unref(in);
+    g_object_unref(in);
     vips_shutdown();
     return 0;
 }
