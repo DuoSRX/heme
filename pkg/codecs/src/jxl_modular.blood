@@ -1,0 +1,490 @@
+namespace heme.codecs
+
+priv fn jxl_signed(v: u64) -> i64 {
+    if (v & 1) != 0 { -1 - (v >> 1).to_i64() } else { (v >> 1).to_i64() }
+}
+
+@derive(Copy)
+priv struct JxlNode {
+    property: u64 = 0,
+    threshold: i64 = 0,
+    child: u64 = 0,
+    pred: u64 = 0,
+    mul: i64 = 1,
+    offset: i64 = 0,
+}
+
+priv struct JxlMa {
+    nodes: Vec<JxlNode>,
+    code: JxlCode,
+    weighted: bool,
+}
+
+priv fn jxl_tree(d: [u8], mut r: JxlBits) -> JxlMa fails { heme.core.HemeError } {
+    let code = jxl_code(d, mut r, 6, 0)?
+    let s = jxl_begin(d, mut r, code)
+    let nodes: Vec<JxlNode> = []
+    let size = 1u64
+    let leaves = 0u64
+    let weighted = false
+    while nodes.len() < size {
+        if size > 65535 || r.bad { fail jxl_bad("MA tree size") }
+        let prop = jxl_read(d, mut r, code, mut s, 1, 0)
+        if prop == 0 {
+            let pred = jxl_read(d, mut r, code, mut s, 2, 0)
+            let offset = jxl_signed(jxl_read(d, mut r, code, mut s, 3, 0))
+            let log = jxl_read(d, mut r, code, mut s, 4, 0)
+            let bits = 1 + jxl_read(d, mut r, code, mut s, 5, 0)
+            if pred > 13 || log > 30 || (bits << log) > 2147483647 { fail jxl_bad("MA predictor") }
+            nodes.push(JxlNode { pred, child: leaves, mul: (bits << log).to_i64(), offset })
+            weighted = weighted || pred == 6
+            leaves += 1
+        } else {
+            let threshold = jxl_signed(jxl_read(d, mut r, code, mut s, 0, 0))
+            nodes.push(JxlNode { property: prop, threshold, child: size })
+            weighted = weighted || prop == 16
+            size += 2
+        }
+    }
+    jxl_end(r, code, s)?
+    JxlMa { nodes: move nodes, code: jxl_code(d, mut r, leaves, 0)?, weighted }
+}
+
+priv struct JxlPlane {
+    sx: u64 = 0,
+    sy: u64 = 0,
+    w: u64,
+    h: u64,
+    v: Vec<i32>,
+}
+
+priv fn jxl_planes(w: u64, h: u64, n: u64) -> Vec<JxlPlane> {
+    let out: Vec<JxlPlane> = []
+    for _ in 0..n { out.push(JxlPlane { w, h, v: [] }) }
+    out
+}
+
+@derive(Copy)
+priv struct JxlTransform {
+    kind: u64,
+    start: u64,
+    count: u64 = 0,
+    param: u64 = 0,
+    deltas: u64 = 0,
+    pred: u64 = 0,
+}
+
+priv struct JxlMod {
+    planes: Vec<JxlPlane>,
+    tr: Vec<JxlTransform>,
+    wp: [i64; 11],
+    global: bool,
+    meta: u64 = 0,
+}
+
+priv fn jxl_channel(d: [u8], mut r: JxlBits) -> u64 {
+    match jxl_get(d, mut r, 2) {
+        0 => jxl_get(d, mut r, 3), 1 => 8 + jxl_get(d, mut r, 6),
+        2 => 72 + jxl_get(d, mut r, 10), _ => 1096 + jxl_get(d, mut r, 13),
+    }
+}
+
+priv fn jxl_mod_header(d: [u8], mut r: JxlBits, move planes: Vec<JxlPlane>) -> JxlMod fails { heme.core.HemeError } {
+    let m = JxlMod { planes: move planes, tr: [], wp: [16, 10, 7, 7, 7, 0, 0, 13, 12, 12, 12], global: jxl_get(d, mut r, 1) != 0 }
+    if jxl_get(d, mut r, 1) == 0 {
+        for i in 0..11u64 { m.wp[i] = jxl_get(d, mut r, if i < 7 { 5 } else { 4 }).to_i64() }
+    }
+    let n = match jxl_get(d, mut r, 2) { 0 => 0u64, 1 => 1, 2 => 2 + jxl_get(d, mut r, 4), _ => 18 + jxl_get(d, mut r, 8) }
+    if n > 64 { fail .LimitExceeded { detail: "JXL transform count" } }
+    for _ in 0..n {
+        let kind = jxl_get(d, mut r, 2)
+        if kind == 2 { jxl_squeeze(d, mut r, mut m)?
+            continue
+        }
+        let start = jxl_channel(d, mut r)
+        if start >= m.planes.len() || start < m.meta { fail jxl_bad("transform channel") }
+        let t = JxlTransform { kind, start }
+        if kind == 0 {
+            t.param = match jxl_get(d, mut r, 2) { 0 => 6, 1 => jxl_get(d, mut r, 2), 2 => 2 + jxl_get(d, mut r, 4), _ => 10 + jxl_get(d, mut r, 6) }
+            t.count = 3
+            if t.param >= 42 { fail jxl_bad("RCT index") }
+        } else if kind == 1 {
+            t.count = match jxl_get(d, mut r, 2) { 0 => 1, 1 => 3, 2 => 4, _ => 1 + jxl_get(d, mut r, 13) }
+            t.param = match jxl_get(d, mut r, 2) { 0 => jxl_get(d, mut r, 8), 1 => 256 + jxl_get(d, mut r, 10), 2 => 1280 + jxl_get(d, mut r, 12), _ => 5376 + jxl_get(d, mut r, 16) }
+            t.deltas = match jxl_get(d, mut r, 2) { 0 => 0, 1 => 1 + jxl_get(d, mut r, 8), 2 => 257 + jxl_get(d, mut r, 10), _ => 1281 + jxl_get(d, mut r, 16) }
+            t.param += t.deltas
+            t.pred = jxl_get(d, mut r, 4)
+            if t.count > 4 || t.pred > 13 || m.meta >= 16 { fail jxl_bad("palette size") }
+        } else { fail jxl_bad("unknown transform") }
+        if start + t.count > m.planes.len() { fail jxl_bad("transform extent") }
+        for i in start + 1..start + t.count {
+            if m.planes[i].w != m.planes[start].w || m.planes[i].h != m.planes[start].h { fail jxl_bad("transform dimensions") }
+        }
+        if kind == 1 {
+            for _ in 1..t.count { let _ = m.planes.remove(start + 1) ?? fail jxl_bad("palette channel") }
+            m.planes.insert(0, JxlPlane { w: t.param, h: t.count, v: [] }) ?? fail jxl_bad("palette insertion")
+            m.meta += 1
+        }
+        m.tr.push(t)
+    }
+    if r.bad { fail jxl_bad("Modular header") }
+    m
+}
+
+@derive(Copy)
+priv struct JxlNeighbors {
+    w: i64, n: i64, nw: i64, ne: i64, nn: i64, ww: i64, nee: i64,
+}
+
+@inline
+priv fn jxl_neighbors(v: [i32], w: u64, x: u64, i: u64) -> JxlNeighbors {
+    let west = if x != 0 { v[i - 1].to_i64() } else if i >= w { v[i - w].to_i64() } else { 0i64 }
+    let n = if i >= w { v[i - w].to_i64() } else { west }
+    let ne = if i >= w && x + 1 < w { v[i - w + 1].to_i64() } else { n }
+    JxlNeighbors { w: west, n, ne, nw: if i >= w && x != 0 { v[i - w - 1].to_i64() } else { n },
+        nn: if i >= w * 2 { v[i - 2 * w].to_i64() } else { n },
+        ww: if x >= 2 { v[i - 2].to_i64() } else { west },
+        nee: if i >= w && x + 2 < w { v[i - w + 2].to_i64() } else { ne } }
+}
+
+priv fn jxl_predict(a: JxlNeighbors, pred: u64, sc: i64) -> i64 {
+    match pred {
+        0 => 0, 1 => a.w, 2 => a.n, 3 => (a.w + a.n) / 2,
+        4 => if std.i64.abs(a.n - a.nw) < std.i64.abs(a.w - a.nw) { a.w } else { a.n },
+        5 => jxl_gradient(a.w, a.n, a.nw), 6 => (sc + 3) >> 3,
+        7 => a.ne, 8 => a.nw, 9 => a.ww, 10 => (a.w + a.nw) / 2,
+        11 => (a.n + a.nw) / 2, 12 => (a.n + a.ne) / 2,
+        _ => (6 * a.n - 2 * a.nn + 7 * a.w + a.ww + a.nee + 3 * a.ne + 8) / 16,
+    }
+}
+
+priv struct JxlWeighted {
+    errors: Vec<[i64; 5]>,
+    sub: [i64; 4],
+    value: i64 = 0,
+    max_error: i64 = 0,
+}
+
+priv fn jxl_weighted(width: u64, active: bool) -> JxlWeighted {
+    JxlWeighted { errors: Vec.filled<[i64; 5]>(if active { 2 * width } else { 0u64 }, [0; 5]), sub: [0; 4] }
+}
+
+// Signed prediction error and absolute sub-predictor errors use two
+// alternating scanlines. The eastern edge duplicates the north accumulator.
+@overflow(wrap)
+priv fn jxl_wp_predict(mut sc: JxlWeighted, wp: [i64; 11], a: JxlNeighbors, width: u64, i: u64) {
+    let x = i % width
+    let row = (i / width % 2) * width
+    let north = width - row + x
+    let west = if x > 0 { row + x - 1 } else { row }
+    let nw = if x > 0 { north - 1 } else { north }
+    let ne = if x + 1 < width { north + 1 } else { north }
+    let ew = if x == 0 { 0i64 } else { sc.errors[west][0] }
+    let en = sc.errors[north][0]
+    let enw = sc.errors[nw][0]
+    let ene = sc.errors[ne][0]
+    sc.max_error = ew
+    for err in [en, enw, ene] {
+        if std.i64.abs(err) > std.i64.abs(sc.max_error) { sc.max_error = err }
+    }
+    sc.sub[0] = (a.w + a.ne - a.n) * 8
+    sc.sub[1] = a.n * 8 - (((ew + en + ene) * wp[0]) >> 5)
+    sc.sub[2] = a.w * 8 - (((ew + en + enw) * wp[1]) >> 5)
+    sc.sub[3] = a.n * 8 - ((enw * wp[2] + en * wp[3] + ene * wp[4] + (a.nn - a.n) * 8 * wp[5] + (a.nw - a.w) * 8 * wp[6]) >> 5)
+    let weights = [0i64; 4]
+    let sum = 0i64
+    for j in 0..4u64 {
+        let k = j + 1
+        let e = sc.errors[north][k] + sc.errors[nw][k] + sc.errors[ne][k]
+        if x > 0 {
+            e += sc.errors[west][k]
+            if x + 1 == width { e += sc.errors[west][k] }
+        }
+        if x > 1 { e += sc.errors[west - 1][k] }
+        let total = e.to_u32().to_u64()
+        let shift = 63 - std.num.max(1u64, (total + 1) >> 5).leading_zeros()
+        weights[j] = 4 + ((wp[7 + j] * (16777216 / (1 + (total >> shift).to_i64()))) >> shift.to_i64())
+        sum += weights[j]
+    }
+    let shift = 63 - (sum.to_u64() >> 4).leading_zeros()
+    sum = 0
+    let v = 0i64
+    for j in 0..4u64 {
+        let weight = weights[j] >> shift.to_i64()
+        sum += weight
+        v += weight * sc.sub[j]
+    }
+    sc.value = ((v + sum / 2 - 1) * (16777216 / sum)) >> 24
+    if ((en ^ ew) | (en ^ enw)) <= 0 {
+        sc.value = std.num.clamp(sc.value, 8 * std.num.min(a.ne, std.num.min(a.n, a.w)), 8 * std.num.max(a.ne, std.num.max(a.n, a.w)))
+    }
+}
+
+priv fn jxl_wp_record(mut sc: JxlWeighted, i: u64, sample: i64) {
+    let p = i % sc.errors.len()
+    sc.errors[p][0] = (sc.value - 8 * sample).to_i32().to_i64()
+    for k in 0..4u64 { sc.errors[p][k + 1] = (std.i64.abs(sc.sub[k] - 8 * sample) + 3) >> 3 }
+}
+
+priv fn jxl_extra(planes: Vec<JxlPlane>, c: u64, i: u64, x: u64, prop: u64) -> i64 {
+    let left = prop / 4
+    let j = c
+    while j > 0 {
+        j -= 1
+        if planes[j].w != planes[c].w || planes[j].h != planes[c].h { continue }
+        if left == 0 {
+            let v = planes[j].v[i].to_i64()
+            if prop % 4 >= 2 {
+                let a = jxl_neighbors(planes[j].v.view_of(), planes[j].w, x, i)
+                v -= jxl_gradient(a.w, a.n, a.nw)
+            }
+            return if prop % 2 == 0 { std.i64.abs(v) } else { v }
+        }
+        left -= 1
+    }
+    0
+}
+
+priv fn jxl_mod_pixels(d: [u8], mut r: JxlBits, mut m: JxlMod, count: u64, stream: u64, ma: JxlMa) fails { heme.core.HemeError } {
+    if count > m.planes.len() { fail jxl_bad("Modular channel count") }
+    let s = jxl_begin(d, mut r, ma.code)
+    let stride = 0u64
+    for c in 0..count { stride = std.num.max(stride, m.planes[c].w) }
+    for c in 0..count {
+        let w = m.planes[c].w
+        let h = m.planes[c].h
+        if w == 0 || h == 0 { continue }
+        let out = Vec.with_capacity<i32>(w * h)
+        let sc = jxl_weighted(w, ma.weighted)
+        for y in 0..h {
+            let prev = 0i64
+            for x in 0..w {
+                let i = y * w + x
+                let a = jxl_neighbors(out.view_of(), w, x, i)
+                if ma.weighted { jxl_wp_predict(mut sc, m.wp, a, w, i) }
+                let props: [i64; 16] = [c.to_i64(), stream.to_i64(), y.to_i64(), x.to_i64(), std.i64.abs(a.n), std.i64.abs(a.w),
+                    a.n, a.w, a.w - prev, a.w + a.n - a.nw, a.w - a.nw, a.nw - a.n, a.n - a.ne, a.n - a.nn, a.w - a.ww, sc.max_error]
+                prev = props[9]
+                let node = ma.nodes[0]
+                let depth = 0u64
+                while node.property > 0 {
+                    let p = node.property - 1
+                    let pv = if p < 16 { props[p] } else { jxl_extra(m.planes, c, i, x, p - 16) }
+                    node = ma.nodes[if pv > node.threshold { node.child } else { node.child + 1 }]
+                    depth += 1
+                    if depth > 256 { fail jxl_bad("MA depth") }
+                }
+                let diff = jxl_signed(jxl_read(d, mut r, ma.code, mut s, node.child, stride))
+                if r.bad { fail jxl_bad("truncated modular samples") }
+                let v = (jxl_predict(a, node.pred, sc.value) + node.offset + diff * node.mul).to_i32()
+                out.push(v)
+                if ma.weighted { jxl_wp_record(mut sc, i, v.to_i64()) }
+            }
+        }
+        m.planes[c].v = move out
+    }
+    jxl_end(r, ma.code, s)?
+}
+
+priv fn jxl_mod_read(d: [u8], mut r: JxlBits, mut m: JxlMod, count: u64, stream: u64, global: Option<JxlMa>) fails { heme.core.HemeError } {
+    if m.global {
+        let .Some(ma) = global else { fail jxl_bad("missing global MA tree") }
+        jxl_mod_pixels(d, mut r, mut m, count, stream, ma)?
+    } else {
+        let ma = jxl_tree(d, mut r)?
+        jxl_mod_pixels(d, mut r, mut m, count, stream, ma)?
+    }
+}
+
+priv fn jxl_rct(mut p: Vec<JxlPlane>, t: JxlTransform) {
+    let k = t.start
+    let kind = t.param % 7
+    let perm = t.param / 7
+    let order: [[u64; 3]; 6] = [[0, 1, 2], [2, 0, 1], [1, 2, 0], [0, 2, 1], [1, 0, 2], [2, 1, 0]]
+    for i in 0..p[k].v.len() {
+        let a = p[k].v[i].to_i64()
+        let b = p[k + 1].v[i].to_i64()
+        let c = p[k + 2].v[i].to_i64()
+        let v: [i64; 3] = [a, b, c]
+        if kind == 6 {
+            let tmp = a - (c >> 1)
+            let blue = tmp - (b >> 1)
+            v = [blue + b, tmp + c, blue]
+        } else {
+            if kind % 2 != 0 { v[2] += a }
+            if kind / 2 == 1 { v[1] += a }
+            if kind / 2 == 2 { v[1] += (a + v[2]) >> 1 }
+        }
+        for j in 0..3u64 { p[k + j].v[i] = v[order[perm][j]].to_i32() }
+    }
+}
+
+priv fn jxl_palette_value(table: JxlPlane, index: i64, c: u64, depth: u64) -> i64 {
+    if index < 0 {
+        if c >= 3 { return 0 }
+        let delta: [[i64; 3]; 72] = [
+    [0, 0, 0], [4, 4, 4], [11, 0, 0], [0, 0, -13], [0, -12, 0], [-10, -10, -10],
+    [-18, -18, -18], [-27, -27, -27], [-18, -18, 0], [0, 0, -32], [-32, 0, 0], [-37, -37, -37],
+    [0, -32, -32], [24, 24, 45], [50, 50, 50], [-45, -24, -24], [-24, -45, -45], [0, -24, -24],
+    [-34, -34, 0], [-24, 0, -24], [-45, -45, -24], [64, 64, 64], [-32, 0, -32], [0, -32, 0],
+    [-32, 0, 32], [-24, -45, -24], [45, 24, 45], [24, -24, -45], [-45, -24, 24], [80, 80, 80],
+    [64, 0, 0], [0, 0, -64], [0, -64, -64], [-24, -24, 45], [96, 96, 96], [64, 64, 0],
+    [45, -24, -24], [34, -34, 0], [112, 112, 112], [24, -45, -45], [45, 45, -24], [0, -32, 32],
+    [24, -24, 45], [0, 96, 96], [45, -24, 24], [24, -45, -24], [-24, -45, 24], [0, -64, 0],
+    [96, 0, 0], [128, 128, 128], [64, 0, 64], [144, 144, 144], [96, 96, 0], [-36, -36, 36],
+    [45, -24, -45], [45, -45, -24], [0, 0, -96], [0, 128, 128], [0, 96, 0], [45, 24, -45],
+    [-128, 0, 0], [24, -45, 24], [-45, 24, -45], [64, 0, -64], [64, -64, -64], [96, 0, 96],
+    [45, -45, 24], [24, 45, -45], [64, 64, -64], [128, 128, 0], [0, 0, -128], [-24, 45, -45],
+        ]
+        let k = (-index - 1).to_u64() % 143
+        let value = delta[(k + 1) / 2][c] * (1i64 << (std.num.max(depth, 8u64) - 8).to_i64())
+        return if k % 2 == 0 { -value } else { value }
+    }
+    if index.to_u64() < table.w { return table.v[c * table.w + index.to_u64()].to_i64() }
+    let k = index.to_u64() - table.w
+    let maxval = (1u64 << depth) - 1
+    if k < 64 { return (((k >> (2 * c)) & 3) * maxval / 4 + (1u64 << (std.num.max(depth, 3u64) - 3))).to_i64() }
+    k -= 64
+    for _ in 0..c { k /= 5 }
+    ((k % 5) * maxval / 4).to_i64()
+}
+
+// Palette transforms prepend one metadata plane, in reverse transform order.
+priv fn jxl_take_palette(mut planes: Vec<JxlPlane>) -> JxlPlane fails { heme.core.HemeError } {
+    planes.remove(0) ?? fail jxl_bad("missing palette")
+}
+
+priv fn jxl_inverse(mut m: JxlMod, depth: u64) fails { heme.core.HemeError } {
+    let k = m.tr.len()
+    while k > 0 {
+        k -= 1
+        let t = m.tr[k]
+        if t.kind >= 2 { jxl_unsqueeze(mut m.planes, t)?
+            continue
+        }
+        if t.kind == 0 { jxl_rct(mut m.planes, t)
+            continue
+        }
+        let table = jxl_take_palette(mut m.planes)?
+        let index = m.planes.remove(t.start) ?? fail jxl_bad("missing indices")
+        for c in 0..t.count {
+            let v = Vec.with_capacity<i32>(index.v.len())
+            let sc = jxl_weighted(index.w, t.pred == 6)
+            for i in 0..index.v.len() {
+                let idx = index.v[i].to_i64()
+                let val = jxl_palette_value(table, idx, c, depth)
+                if t.pred != 0 && (idx < t.deltas.to_i64() || t.pred == 6) {
+                    let a = jxl_neighbors(v.view_of(), index.w, i % index.w, i)
+                    if t.pred == 6 { jxl_wp_predict(mut sc, m.wp, a, index.w, i) }
+                    if idx < t.deltas.to_i64() { val += jxl_predict(a, t.pred, sc.value) }
+                    if t.pred == 6 { jxl_wp_record(mut sc, i, val.to_i32().to_i64()) }
+                }
+                v.push(val.to_i32())
+            }
+            m.planes.insert(t.start + c, JxlPlane { w: index.w, h: index.h, v: move v }) ?? fail jxl_bad("palette output")
+        }
+    }
+}
+
+priv fn jxl_local(d: [u8], mut r: JxlBits, move planes: Vec<JxlPlane>, stream: u64, global: Option<JxlMa>, depth: u64) -> Vec<JxlPlane> fails { heme.core.HemeError } {
+    let m = jxl_mod_header(d, mut r, move planes)?
+    let n = m.planes.len()
+    jxl_mod_read(d, mut r, mut m, n, stream, global)?
+    jxl_inverse(mut m, depth)?
+    m.planes
+}
+
+priv fn jxl_split(mut m: JxlMod, start: u64, count: u64, horizontal: bool, in_place: bool) fails { heme.core.HemeError } {
+    if count == 0 || start + count > m.planes.len() || m.planes.len() + count > 128 || m.tr.len() >= 128 {
+        fail jxl_bad("squeeze channels")
+    }
+    if start < m.meta {
+        if !in_place || start + count > m.meta { fail jxl_bad("squeeze metadata") }
+        m.meta += count
+    }
+    let at = if in_place { start + count } else { m.planes.len() }
+    for i in 0..count {
+        let w = m.planes[start + i].w
+        let h = m.planes[start + i].h
+        if w == 0 || h == 0 { fail jxl_bad("empty squeeze input") }
+        if horizontal { m.planes[start + i].w = (w + 1) / 2 } else { m.planes[start + i].h = (h + 1) / 2 }
+        if horizontal { m.planes[start + i].sx += 1 } else { m.planes[start + i].sy += 1 }
+        let residual = JxlPlane { sx: m.planes[start + i].sx, sy: m.planes[start + i].sy, w: if horizontal { w / 2 } else { w }, h: if horizontal { h } else { h / 2 }, v: [] }
+        m.planes.insert(at + i, move residual) ?? fail jxl_bad("squeeze insertion")
+    }
+    m.tr.push(JxlTransform { kind: if horizontal { 2 } else { 3 }, start, count, param: at })
+}
+
+priv fn jxl_squeeze(d: [u8], mut r: JxlBits, mut m: JxlMod) fails { heme.core.HemeError } {
+    let n = match jxl_get(d, mut r, 2) { 0 => 0u64, 1 => 1 + jxl_get(d, mut r, 4), 2 => 9 + jxl_get(d, mut r, 6), _ => 41 + jxl_get(d, mut r, 8) }
+    if n > 0 {
+        for _ in 0..n {
+            let horizontal = jxl_get(d, mut r, 1) != 0
+            let in_place = jxl_get(d, mut r, 1) != 0
+            let start = jxl_channel(d, mut r)
+            let count = match jxl_get(d, mut r, 2) { 0 => 1u64, 1 => 2, 2 => 3, _ => 4 + jxl_get(d, mut r, 4) }
+            jxl_split(mut m, start, count, horizontal, in_place)?
+        }
+        return
+    }
+    let start = m.meta
+    if start >= m.planes.len() { fail jxl_bad("missing squeeze input") }
+    let count = m.planes.len() - start
+    let w = m.planes[start].w
+    let h = m.planes[start].h
+    if count >= 3 && m.planes[start + 1].w == w && m.planes[start + 1].h == h {
+        jxl_split(mut m, start + 1, 2, true, false)?
+        jxl_split(mut m, start + 1, 2, false, false)?
+    }
+    if h >= w && h > 8 { jxl_split(mut m, start, count, false, true)?
+        h = (h + 1) / 2
+    }
+    while w > 8 || h > 8 {
+        if w > 8 { jxl_split(mut m, start, count, true, true)?
+            w = (w + 1) / 2
+        }
+        if h > 8 { jxl_split(mut m, start, count, false, true)?
+            h = (h + 1) / 2
+        }
+    }
+}
+
+priv fn jxl_tendency(a: i64, b: i64, c: i64) -> i64 {
+    if (a < b && c < b) || (a > b && c > b) { return 0 }
+    let sign = if a >= c { 1i64 } else { -1i64 }
+    let near = std.i64.abs(a - b)
+    let far = std.i64.abs(b - c)
+    let v = (4 * near + 3 * far + 6) / 12
+    sign * std.num.min(v, std.num.min(2 * near + 1, 2 * far))
+}
+
+priv fn jxl_unsqueeze(mut planes: Vec<JxlPlane>, t: JxlTransform) fails { heme.core.HemeError } {
+    for c in t.start..t.start + t.count {
+        let diff = planes.remove(t.param) ?? fail jxl_bad("squeeze residual")
+        let horiz = t.kind == 2
+        let w = planes[c].w + if horiz { diff.w } else { 0u64 }
+        let h = planes[c].h + if horiz { 0u64 } else { diff.h }
+        let lines = if horiz { h } else { w }
+        let len = if horiz { w } else { h }
+        let stride = if horiz { 1u64 } else { w }
+        let out = Vec.filled<i32>(w * h, 0)
+        for line in 0..lines {
+            let dst = if horiz { line * w } else { line }
+            let low = if horiz { line * planes[c].w } else { line }
+            let high = if horiz { line * diff.w } else { line }
+            let last = planes[c].v[low].to_i64()
+            for j in 0..len / 2 {
+                let k = low + j * stride
+                let avg = planes[c].v[k].to_i64()
+                let next = if 2 * j + 2 < len { planes[c].v[k + stride].to_i64() } else { avg }
+                let delta = diff.v[high + j * stride].to_i64() + jxl_tendency(last, avg, next)
+                let first = avg + delta / 2
+                last = first - delta
+                out[dst + stride * (2 * j)] = first.to_i32()
+                out[dst + stride * (2 * j + 1)] = last.to_i32()
+            }
+            if len % 2 != 0 { out[dst + stride * (len - 1)] = planes[c].v[low + stride * (len / 2)] }
+        }
+        planes[c] = JxlPlane { w, h, v: move out }
+    }
+}

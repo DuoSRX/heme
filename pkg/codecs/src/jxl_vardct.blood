@@ -1,0 +1,472 @@
+namespace heme.codecs
+
+priv fn jxl_half(d: [u8], mut r: JxlBits) -> f32 fails { heme.core.HemeError } {
+    let bits = jxl_get(d, mut r, 16)
+    let e = (bits >> 10) & 31
+    if e == 31 { fail jxl_bad("nonfinite half") }
+    let m = (bits & 1023).to_f32()
+    let v = if e == 0 { m / 16777216.0f32 } else { (1024.0f32 + m) * std.f32.exp2(e.to_f32() - 25.0f32) }
+    if bits >= 32768 { -v } else { v }
+}
+
+priv struct JxlQuant {
+    lf: [f32; 3],
+    scale: u64,
+    dc: u64,
+    corr: [f32; 2],
+    factor: f32,
+    dc_corr: [f32; 2],
+    thresholds: Vec<Vec<i64>>,
+    map: Vec<u8>,
+    clusters: u64,
+    bands: Vec<Vec<f32>>,
+}
+
+priv fn jxl_quant(d: [u8], mut r: JxlBits) -> JxlQuant fails { heme.core.HemeError } {
+    let q = JxlQuant { lf: [0.03125, 0.25, 0.5], scale: 0, dc: 0, corr: [0.0, 1.0], factor: 84.0,
+        dc_corr: [0.0, 1.0], thresholds: [[], [], [], []], map: [], clusters: 15, bands: [] }
+    if jxl_get(d, mut r, 1) == 0 {
+        for c in 0..3u64 {
+            q.lf[c] = jxl_half(d, mut r)?
+            if q.lf[c] <= 0.0f32 { fail jxl_bad("LF scale") }
+        }
+    }
+    q.scale = match jxl_get(d, mut r, 2) {
+        0 => 1 + jxl_get(d, mut r, 11), 1 => 2049 + jxl_get(d, mut r, 11),
+        2 => 4097 + jxl_get(d, mut r, 12), _ => 8193 + jxl_get(d, mut r, 16),
+    }
+    q.dc = match jxl_get(d, mut r, 2) {
+        0 => 16, 1 => 1 + jxl_get(d, mut r, 5), 2 => 1 + jxl_get(d, mut r, 8), _ => 1 + jxl_get(d, mut r, 16),
+    }
+    if jxl_get(d, mut r, 1) != 0 {
+        q.map = [0,1,2,2,3,3,4,5,6,6,6,6,6, 7,8,9,9,10,11,12,13,14,14,14,14,14, 7,8,9,9,10,11,12,13,14,14,14,14,14]
+    } else {
+        let len = 39u64
+        for c in 0..4u64 {
+            let n = jxl_get(d, mut r, 4)
+            len *= n + 1
+            for _ in 0..n {
+                let selector = jxl_get(d, mut r, 2)
+                if c == 3 {
+                    let v = match selector { 0 => jxl_get(d, mut r, 2), 1 => 4 + jxl_get(d, mut r, 3),
+                        2 => 12 + jxl_get(d, mut r, 5), _ => 44 + jxl_get(d, mut r, 8) }
+                    q.thresholds[c].push(v.to_i64() + 1)
+                } else {
+                    let v = match selector { 0 => jxl_get(d, mut r, 4), 1 => 16 + jxl_get(d, mut r, 8),
+                        2 => 272 + jxl_get(d, mut r, 16), _ => 65808 + jxl_get(d, mut r, 32) }
+                    q.thresholds[c].push(jxl_signed(v))
+                }
+            }
+        }
+        if len > 2496 { fail jxl_bad("HF context count") }
+        q.map = jxl_clusters(d, mut r, len, 0)?
+        q.clusters = 0
+        for v in q.map { q.clusters = std.num.max(q.clusters, v.to_u64() + 1) }
+    }
+    if jxl_get(d, mut r, 1) == 0 {
+        let factor = match jxl_get(d, mut r, 2) { 0 => 84u64, 1 => 256, 2 => 2 + jxl_get(d, mut r, 8), _ => 258 + jxl_get(d, mut r, 16) }
+        q.factor = factor.to_f32()
+        for c in 0..2u64 { q.corr[c] = jxl_half(d, mut r)? }
+        for c in 0..2u64 { q.dc_corr[c] = q.corr[c] + (jxl_get(d, mut r, 8).to_f32() - 128.0f32) / q.factor }
+    }
+    q
+}
+
+@derive(Copy)
+priv struct JxlBlock {
+    kind: u64 = 255,
+    w: u64 = 1,
+    h: u64 = 1,
+    order: u64 = 0,
+    mul: u64 = 0,
+}
+
+priv struct JxlLf {
+    w: u64,
+    h: u64,
+    data: Vec<JxlPlane>,
+    info: Vec<JxlPlane>,
+    blocks: Vec<JxlBlock>,
+    precision: u64,
+}
+
+priv fn jxl_block_size(order: u64) -> [u64; 2] {
+    let sizes: [[u64; 2]; 13] = [[8,8],[8,8],[16,16],[32,32],[16,8],[32,8],[32,16],[64,64],[64,32],[128,128],[128,64],[256,256],[256,128]]
+    sizes[order]
+}
+
+priv fn jxl_block(kind: u64, mul: u64) -> JxlBlock fails { heme.core.HemeError } {
+    let ids: [u64; 27] = [0,1,1,1,2,3,4,4,5,5,6,6,1,1,1,1,1,1,7,8,8,9,10,10,11,12,12]
+    if kind >= ids.len() || mul == 0 || mul > 2147483647 { fail jxl_bad("invalid VarDCT block") }
+    let order = ids[kind]
+    let dims = jxl_block_size(order)
+    let flip = kind == 6 || kind == 8 || kind == 10 || kind == 19 || kind == 22 || kind == 25
+    JxlBlock { kind, order, mul, w: dims[if flip { 1u64 } else { 0u64 }] / 8, h: dims[if flip { 0u64 } else { 1u64 }] / 8 }
+}
+
+priv fn jxl_lf(d: [u8], mut r: JxlBits, w: u64, h: u64, index: u64, nlf: u64, depth: u64, ma: Option<JxlMa>, f: JxlFrame, mut alpha: JxlMod, parts: Vec<JxlPart>) -> JxlLf fails { heme.core.HemeError } {
+    let external = (f.flags & 32) != 0
+    let precision = if external { 0u64 } else { jxl_get(d, mut r, 2) }
+    let dc = if external { [] } else { jxl_local(d, mut r, jxl_planes(w, h, 3), 1 + index, ma, depth)? }
+    jxl_low_parts(d, mut r, mut alpha, f, parts, index, ma, depth)?
+    let n = 1 + jxl_get(d, mut r, 64 - (w * h - 1).leading_zeros())
+    if n > w * h { fail jxl_bad("too many VarDCT blocks") }
+    let specs = jxl_planes((w + 7) / 8, (h + 7) / 8, 2)
+    specs.push(JxlPlane { w: n, h: 2, v: [] })
+    specs.push(JxlPlane { w, h, v: [] })
+    let info = jxl_local(d, mut r, move specs, 1 + 2 * nlf + index, ma, depth)?
+    let blocks = Vec.filled<JxlBlock>(w * h, JxlBlock {})
+    let j = 0u64
+    for i in 0..w * h {
+        if blocks[i].mul != 0 { continue }
+        if j >= n { fail jxl_bad("missing VarDCT block") }
+        let b = jxl_block(info[2].v[j].to_u64(), (1 + info[2].v[n + j].to_i64()).to_u64())?
+        let x = i % w
+        let y = i / w
+        if x + b.w > w || y + b.h > h || x % 32 + b.w > 32 || y % 32 + b.h > 32 { fail jxl_bad("VarDCT block extent") }
+        for dy in 0..b.h {
+            for dx in 0..b.w {
+                let k = i + dy * w + dx
+                if blocks[k].mul != 0 { fail jxl_bad("overlapping VarDCT blocks") }
+                blocks[k].mul = b.mul
+            }
+        }
+        blocks[i] = b
+        j += 1
+    }
+    if j != n { fail jxl_bad("unused VarDCT blocks") }
+    JxlLf { w, h, data: move dc, info: move info, blocks: move blocks, precision }
+}
+
+priv fn jxl_natural(order: u64) -> Vec<u64> {
+    let size = jxl_block_size(order)
+    let w = size[0]
+    let h = size[1]
+    let scale = w / h
+    let out = Vec.with_capacity<u64>(w * h)
+    for y in 0..h / 8 { for x in 0..w / 8 { out.push(y * w + x) } }
+    for diag in 0..2 * w - 1 {
+        let start = if diag < w { 0u64 } else { diag + 1 - w }
+        for k in start..=diag - start {
+            let x = if diag % 2 == 0 { k } else { diag - k }
+            let y = diag - x
+            if y % scale != 0 || (x < w / 8 && y < w / 8) { continue }
+            out.push(y / scale * w + x)
+        }
+    }
+    out
+}
+
+// Lehmer digits select the next live position. A binary sum tree keeps
+// removal logarithmic for large DCT orders and frame tables.
+priv fn jxl_permute(d: [u8], mut r: JxlBits, code: JxlCode, mut state: JxlState, natural: Vec<u64>, skip: u64) -> Vec<u64> fails { heme.core.HemeError } {
+    let n = natural.len()
+    let end = jxl_read(d, mut r, code, mut state, std.num.min(7u64, 64 - n.leading_zeros()), 0)
+    if end > n - skip { fail jxl_bad("permutation length") }
+    let size = 1u64 << (64 - (n - 1).leading_zeros())
+    let tree = Vec.filled<u64>(2 * size, 0)
+    for i in skip..n { tree[size + i] = 1 }
+    let i = size
+    while i > 1 { i -= 1
+        tree[i] = tree[2 * i] + tree[2 * i + 1]
+    }
+    let out = Vec.with_capacity<u64>(n)
+    for k in 0..skip { out.push(natural[k]) }
+    let last = 0u64
+    for _ in 0..end {
+        last = jxl_read(d, mut r, code, mut state, std.num.min(7u64, 64 - last.leading_zeros()), 0)
+        if last >= tree[1] { fail jxl_bad("permutation rank") }
+        let rank = last
+        let pos = 1u64
+        while pos < size {
+            tree[pos] -= 1
+            pos *= 2
+            if rank >= tree[pos] { rank -= tree[pos]
+                pos += 1
+            }
+        }
+        tree[pos] = 0
+        out.push(natural[pos - size])
+    }
+    for k in skip..n { if tree[size + k] != 0 { out.push(natural[k]) } }
+    out
+}
+
+priv struct JxlPass {
+    orders: Vec<Vec<u64>>,
+    presets: u64,
+    code: JxlCode,
+}
+
+priv fn jxl_hf_global(d: [u8], mut r: JxlBits, mut q: JxlQuant, f: JxlFrame, used: [bool]) -> Vec<JxlPass> fails { heme.core.HemeError } {
+    if jxl_get(d, mut r, 1) == 0 {
+        // The seventeen matrix sets include separate AFV and small DCT sets.
+        for _ in 0..17u64 {
+            let mode = jxl_get(d, mut r, 3)
+            if mode == 0 { for _ in 0..3u64 { q.bands.push([]) } }
+            else if mode == 6 {
+                let n = 1 + jxl_get(d, mut r, 4)
+                for _ in 0..3u64 {
+                    let bands: Vec<f32> = [jxl_half(d, mut r)? * 64.0f32]
+                    if bands[0] <= 0.0f32 { fail jxl_bad("invalid initial quantization weight") }
+                    let product = bands[0]
+                    for _ in 1..n {
+                        let delta = jxl_half(d, mut r)?
+                        product *= jxl_weight_ratio(delta)
+                        if product < 0.00000001f32 || product > 100000000.0f32 { fail jxl_bad("invalid quantization weight") }
+                        bands.push(delta)
+                    }
+                    q.bands.push(move bands)
+                }
+            } else { fail .UnsupportedFormat { detail: "JXL custom quantization mode $mode" } }
+        }
+    }
+    let groups = f.groups
+    let presets = 1 + jxl_get(d, mut r, 64 - (groups - 1).leading_zeros())
+    if presets > groups { fail jxl_bad("HF preset count") }
+    let passes: Vec<JxlPass> = []
+    if f.passes * 495 * presets * q.clusters > 16777216 { fail .LimitExceeded { detail: "JXL HF contexts" } }
+    for _ in 0..f.passes { passes.push(jxl_read_pass(d, mut r, q, presets, used)?) }
+    passes
+}
+
+priv fn jxl_read_pass(d: [u8], mut r: JxlBits, q: JxlQuant, presets: u64, used: [bool]) -> JxlPass fails { heme.core.HemeError } {
+    let mask = match jxl_get(d, mut r, 2) { 0 => 95u64, 1 => 19, 2 => 0, _ => jxl_get(d, mut r, 13) }
+    let orders: Vec<Vec<u64>> = []
+    for i in 0..13u64 {
+        let natural: Vec<u64> = if used[i] || ((mask >> i) & 1) != 0 { jxl_natural(i) } else { [] }
+        for _ in 0..3u64 { orders.push(natural.clone()) }
+    }
+    if mask != 0 {
+        let code = jxl_code(d, mut r, 8, 0)?
+        let state = jxl_begin(d, mut r, code)
+        for i in 0..39u64 {
+            if ((mask >> (i / 3)) & 1) != 0 {
+                let order = jxl_permute(d, mut r, code, mut state, orders[i], orders[i].len() / 64)?
+                orders[i] = move order
+            }
+        }
+        jxl_end(r, code, state)?
+    }
+    JxlPass { orders: move orders, presets, code: jxl_code(d, mut r, 495 * presets * q.clusters, 0)? }
+}
+
+priv fn jxl_context(q: JxlQuant, lf: JxlLf, idx: u64, b: JxlBlock, c: u64) -> u64 {
+    let k = c * 13 + b.order
+    let channels: [u64; 3] = [1, 0, 2]
+    for j in [3u64, 0, 2, 1] {
+        k *= q.thresholds[j].len() + 1
+        if j != 3 && lf.data.len() == 0 { continue }
+        let value = if j == 3 { b.mul.to_i64() } else { lf.data[channels[j]].v[idx].to_i64() }
+        for t in q.thresholds[j] { if value > t { k += 1 } }
+    }
+    q.map[k].to_u64()
+}
+
+priv fn jxl_coefficients(d: [u8], mut r: JxlBits, pass: JxlPass, q: JxlQuant, lf: JxlLf, gx: u64, gy: u64) -> Vec<i32> fails { heme.core.HemeError } {
+    let preset = jxl_get(d, mut r, 64 - (pass.presets - 1).leading_zeros())
+    if preset >= pass.presets { fail jxl_bad("HF preset") }
+    let base = preset * q.clusters * 495
+    let s = jxl_begin(d, mut r, pass.code)
+    let above = [[0u64; 32]; 3]
+    let width = std.num.min(lf.w - gx, 32u64)
+    let height = std.num.min(lf.h - gy, 32u64)
+    let coeff = Vec.filled<i32>(width * height * 192, 0)
+    let pos = 0u64
+    for y in 0..height {
+        for x in 0..width {
+            let i = (gy + y) * lf.w + gx + x
+            let b = lf.blocks[i]
+            if b.kind == 255 { continue }
+            let area = b.w * b.h
+            for j in 0..3u64 {
+                let c = if j < 2 { 1 - j } else { j }
+                let ctx = jxl_context(q, lf, i, b, j)
+                let pred = if x == 0 && y == 0 { 32u64 } else if x == 0 { above[c][x] }
+                    else if y == 0 { above[c][x - 1] } else { (above[c][x] + above[c][x - 1] + 1) / 2 }
+                let hctx = if pred < 8 { pred } else { 4 + pred / 2 }
+                let left = jxl_read(d, mut r, pass.code, mut s, base + ctx + hctx * q.clusters, 0)
+                if left > 63 * area { fail jxl_bad("HF nonzero count") }
+                for k in x..x + b.w { above[c][k] = (left + area - 1) / area }
+                let prev = if left <= 4 * area { 1u64 } else { 0u64 }
+                let k = area
+                while left > 0 {
+                    if k >= 64 * area { fail jxl_bad("HF coefficient run") }
+                    let context = jxl_hf_context((left - 1) / area, k / area - 1, prev)
+                    if context >= 458 { fail jxl_bad("HF context") }
+                    let token = jxl_read(d, mut r, pass.code, mut s, base + 37 * q.clusters + ctx * 458 + context, 0)
+                    prev = 0
+                    if token != 0 {
+                        let at = pass.orders[3 * b.order + c][k]
+                        coeff[pos + c * area * 64 + at] = jxl_signed(token).to_i32()
+                        left -= 1
+                        prev = 1
+                    }
+                    k += 1
+                }
+            }
+            pos += area * 192
+        }
+    }
+    jxl_end(r, pass.code, s)?
+    coeff
+}
+
+priv fn jxl_section(d: [u8], f: JxlFrame, idx: u64, mut r: JxlBits) fails { heme.core.HemeError } {
+    if f.offsets.len() == 1 { return }
+    jxl_align(d, mut r)?
+    if r.pos != f.ends[idx - 1] * 8 { fail jxl_bad("JXL section $idx length") }
+    r.pos = f.offsets[idx] * 8
+}
+
+priv struct JxlShared {
+    lf: JxlLf,
+    pass: Vec<JxlPass>,
+    parts: Vec<JxlPart>,
+    q: JxlQuant,
+    setup: JxlRender,
+    ma: Option<JxlMa>,
+}
+
+priv struct JxlDecodedGroup {
+    pixels: Vec<f32>,
+    alpha: Vec<JxlPlane>,
+}
+
+priv fn jxl_pass_group(d: [u8], h: JxlHeader, f: JxlFrame, shared: JxlShared, idx: u64, start: u64) -> JxlDecodedGroup fails { heme.core.HemeError } {
+    let gx = idx % f.cols * 32
+    let gy = idx / f.cols * 32
+    let coeff: Vec<i32> = []
+    let alpha: Vec<JxlPlane> = []
+    for p in 0..f.passes {
+        let joined = f.offsets.len() == 1
+        let k = if joined { 0u64 } else { 2 + f.lf + idx + p * f.groups }
+        let r = JxlBits { pos: if joined { start } else { f.offsets[k] * 8 } }
+        let part = jxl_coefficients(d, mut r, shared.pass[p], shared.q, shared.lf, gx, gy)?
+        if p == 0 && f.shifts[p] == 0 { coeff = move part }
+        else {
+            if p == 0 { coeff = Vec.filled<i32>(part.len(), 0) }
+            let scale = 1i64 << f.shifts[p].to_i64()
+            for i in 0..part.len() { coeff[i] = (coeff[i].to_i64() + part[i].to_i64() * scale).to_i32() }
+        }
+        let planes = jxl_part_planes(f, shared.parts, p, idx)
+        if planes.len() > 0 {
+            let local = jxl_local(d, mut r, move planes, 18 + 3 * f.lf + idx + p * f.groups, shared.ma, h.depth)?
+            alpha.append_move(move local)
+        }
+        jxl_align(d, mut r)?
+        if r.pos != f.ends[k] * 8 { fail jxl_bad("VarDCT group length") }
+    }
+    let pixels = jxl_render_group(shared.lf, shared.q, shared.setup, coeff.view_of(), gx, gy)
+    JxlDecodedGroup { pixels: move pixels, alpha: move alpha }
+}
+
+// Stitch LF groups before adaptive smoothing, retaining the extra precision
+// of each group in a common fixed-point representation.
+priv fn jxl_lf_groups(d: [u8], mut r: JxlBits, f: JxlFrame, bw: u64, bh: u64, depth: u64, ma: Option<JxlMa>, mut alpha: JxlMod, parts: Vec<JxlPart>) -> JxlLf fails { heme.core.HemeError } {
+    if f.lf == 1 {
+        let lf = jxl_lf(d, mut r, bw, bh, 0, 1, depth, ma, f, mut alpha, parts)?
+        jxl_section(d, f, 2, mut r)?
+        return lf
+    }
+    let data = jxl_planes(bw, bh, 3)
+    let info = jxl_planes((bw + 7) / 8, (bh + 7) / 8, 2)
+    info.push(JxlPlane { w: 0, h: 0, v: [] })
+    info.push(JxlPlane { w: bw, h: bh, v: [] })
+    let blocks = Vec.filled<JxlBlock>(bw * bh, JxlBlock {})
+    if (f.flags & 32) != 0 { data = [] }
+    else { for c in 0..3u64 { data[c].v = Vec.filled<i32>(bw * bh, 0) } }
+    for c in [0u64,1,3] { info[c].v = Vec.filled<i32>(info[c].w * info[c].h, 0) }
+    let cols = (bw + 255) / 256
+    for idx in 0..f.lf {
+        let x0 = idx % cols * 256
+        let y0 = idx / cols * 256
+        let lf = jxl_lf(d, mut r, std.num.min(bw - x0, 256u64), std.num.min(bh - y0, 256u64), idx, f.lf, depth, ma, f, mut alpha, parts)?
+        jxl_section(d, f, 2 + idx, mut r)?
+        for y in 0..lf.h {
+            for x in 0..lf.w {
+                let dst = (y0 + y) * bw + x0 + x
+                let src = y * lf.w + x
+                blocks[dst] = lf.blocks[src]
+                info[3].v[dst] = lf.info[3].v[src]
+                for c in 0..data.len() { data[c].v[dst] = (lf.data[c].v[src].to_i64() * (1i64 << (3 - lf.precision).to_i64())).to_i32() }
+            }
+        }
+        for c in 0..2u64 {
+            for y in 0..lf.info[c].h {
+                for x in 0..lf.info[c].w {
+                    let dst = (y0 / 8 + y) * info[c].w + x0 / 8 + x
+                    info[c].v[dst] = lf.info[c].v[y * lf.info[c].w + x]
+                }
+            }
+        }
+    }
+    JxlLf { w: bw, h: bh, data: move data, info: move info, blocks: move blocks, precision: 3 }
+}
+
+priv fn jxl_vardct(d: [u8], h: JxlHeader, f: JxlFrame, mut reference: Vec<f32>) -> Vec<JxlPlane> needs { JxlDecoding } fails { heme.core.HemeError } {
+    if !h.xyb { fail .UnsupportedFormat { detail: "JXL non-XYB VarDCT" } }
+    let width = h.meta.width.to_u64()
+    let height = h.meta.height.to_u64()
+    let bw = (width + 7) / 8
+    let bh = (height + 7) / 8
+    let n = bw * bh * 64
+    if n > 33554432 { fail .LimitExceeded { detail: "JXL VarDCT workspace" } }
+    let r = JxlBits { pos: f.offsets[0] * 8 }
+    let q = jxl_quant(d, mut r)?
+    let ma: Option<JxlMa> = if jxl_get(d, mut r, 1) == 1 { .Some(jxl_tree(d, mut r)?) } else { .None }
+    let alpha = JxlMod { planes: [], tr: [], wp: [0; 11], global: false }
+    let parts: Vec<JxlPart> = []
+    if h.alpha > 0 {
+        let m = jxl_mod_header(d, mut r, jxl_planes(width, height, 1))?
+        let count = jxl_global_count(m, f)?
+        jxl_mod_read(d, mut r, mut m, count, 0, ma)?
+        parts = jxl_plan(m, count, f)?
+        alpha = move m
+    }
+    jxl_section(d, f, 1, mut r)?
+    let lf = jxl_lf_groups(d, mut r, f, bw, bh, h.depth, ma, mut alpha, parts)?
+    let used = [false; 13]
+    for b in lf.blocks { used[b.order] = true }
+    let pass = jxl_hf_global(d, mut r, mut q, f, used)?
+    jxl_section(d, f, 2 + f.lf, mut r)?
+    if (f.flags & 32) != 0 && reference.len() != 3 * bw * bh { fail jxl_bad("LF reference dimensions") }
+    let setup = jxl_render_setup(lf, f, q, reference)
+    let shared = JxlShared { parts: move parts, lf: move lf, pass: move pass, q: move q, setup: move setup, ma: move ma }
+    let groups = JxlDecoding.passes(d, h, f, shared, r.pos)?
+    // Restoration reflects at the visible image boundary, inside the last
+    // padded transform block on either axis.
+    let xyb = Vec.filled<f32>(width * height * 3, 0.0)
+    for idx in 0..f.groups {
+        let gx = idx % f.cols * 32
+        let gy = idx / f.cols * 32
+        let w = std.num.min(bw - gx, 32u64) * 8
+        let rows = std.num.min(bh - gy, 32u64) * 8
+        let pixels = groups[idx].pixels.view_of()
+        for c in 0..3u64 {
+            for y in 0..std.num.min(rows, height - gy * 8) {
+                let dst = (height * c + gy * 8 + y) * width + gx * 8
+                let src = (rows * c + y) * w
+                for x in 0..std.num.min(w, width - gx * 8) { xyb[dst + x] = pixels[src + x] }
+            }
+        }
+        jxl_part_join(mut alpha, f, shared.parts, groups[idx].alpha, false, idx)?
+    }
+    let filtered = jxl_restore(move xyb, f, shared.lf, shared.q, width, height)?
+    if f.level != 0 {
+        reference = move filtered
+        return []
+    }
+    let result = jxl_to_samples(filtered.view_of(), width, width * height, h)
+    if h.alpha > 0 {
+        jxl_inverse(mut alpha, h.depth)?
+        result.push(alpha.planes.remove(0) ?? fail jxl_bad("alpha output"))
+    }
+    result
+}
+
+priv fn jxl_hf_context(left: u64, k: u64, prev: u64) -> u64 {
+    let freq: [u64; 63] = [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,15,16,16,17,17,18,18,19,19,20,20,21,21,22,22,23,23,23,23,24,24,24,24,25,25,25,25,26,26,26,26,27,27,27,27,28,28,28,28,29,29,29,29,30,30,30,30]
+    let nz: [u64; 63] = [0,31,62,62,93,93,93,93,123,123,123,123,152,152,152,152,152,152,152,152,180,180,180,180,180,180,180,180,180,180,180,180,206,206,206,206,206,206,206,206,206,206,206,206,206,206,206,206,206,206,206,206,206,206,206,206,206,206,206,206,206,206,206]
+    (nz[left] + freq[k]) * 2 + prev
+}

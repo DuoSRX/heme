@@ -1,0 +1,264 @@
+namespace heme.codecs
+
+// RFC 7932 metadata streams. Brotli and JPEG XL share the prefix tree
+// representation, including the repeat codes for runs of code lengths.
+priv struct JxlBrotliSwitch {
+    kinds: u64,
+    current: u64 = 0,
+    prior: u64 = 1,
+    left: u64 = 0,
+    types: JxlTable,
+    lengths: JxlTable,
+}
+
+priv fn jxl_br_length(d: [u8], mut r: JxlBits, table: JxlTable) -> u64 {
+    let base: [u64; 26] = [1,5,9,13,17,25,33,41,49,65,81,97,113,145,177,209,241,305,369,497,753,1265,2289,4337,8433,16625]
+    let bits: [u64; 26] = [2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,6,6,7,8,9,10,11,12,13,24]
+    let i = jxl_read_prefix(d, mut r, table)
+    base[i] + jxl_get(d, mut r, bits[i])
+}
+
+priv fn jxl_br_switch(d: [u8], mut r: JxlBits) -> JxlBrotliSwitch fails { heme.core.HemeError } {
+    let kinds = 1 + jxl_var(d, mut r, 3)
+    let s = JxlBrotliSwitch { kinds, types: jxl_single(0), lengths: jxl_single(0) }
+    if kinds > 1 {
+        s.types = jxl_prefix(d, mut r, kinds + 2)?
+        s.lengths = jxl_prefix(d, mut r, 26)?
+        s.left = jxl_br_length(d, mut r, s.lengths)
+    }
+    s
+}
+
+priv fn jxl_br_next(d: [u8], mut r: JxlBits, mut s: JxlBrotliSwitch) -> u64 {
+    if s.kinds == 1 { return 0 }
+    if s.left == 0 {
+        let kind = jxl_read_prefix(d, mut r, s.types)
+        let next = if kind == 0 { s.prior } else if kind == 1 { (s.current + 1) % s.kinds } else { kind - 2 }
+        s.prior = s.current
+        s.current = next
+        s.left = jxl_br_length(d, mut r, s.lengths)
+    }
+    s.left -= 1
+    s.current
+}
+
+priv fn jxl_br_map(d: [u8], mut r: JxlBits, n: u64, count: u64) -> Vec<u64> fails { heme.core.HemeError } {
+    let map = Vec.filled<u64>(n, 0)
+    if count == 1 { return map }
+    let runs = if jxl_get(d, mut r, 1) == 1 { 1 + jxl_get(d, mut r, 4) } else { 0u64 }
+    let tree = jxl_prefix(d, mut r, count + runs)?
+    let i = 0u64
+    while i < n {
+        let v = jxl_read_prefix(d, mut r, tree)
+        if v != 0 && v <= runs { i += (1u64 << v) + jxl_get(d, mut r, v) }
+        else {
+            if v > runs { map[i] = v - runs }
+            i += 1
+        }
+    }
+    if i != n { fail jxl_bad("Brotli context run") }
+    if jxl_get(d, mut r, 1) == 1 {
+        let order = [0u64; 256]
+        for j in 0..256u64 { order[j] = j }
+        for j in 0..n {
+            let at = map[j]
+            map[j] = order[at]
+            while at > 0 { order[at] = order[at - 1]
+                at -= 1
+            }
+            order[0] = map[j]
+        }
+    }
+    map
+}
+
+priv fn jxl_br_signed(v: u64) -> u64 {
+    if v == 0 { 0 } else if v < 16 { 1 } else if v < 64 { 2 } else if v < 128 { 3 }
+    else if v < 192 { 4 } else if v < 240 { 5 } else if v < 255 { 6 } else { 7 }
+}
+
+priv fn jxl_br_context(out: Vec<u8>, mode: u64) -> u64 {
+    let n = out.len()
+    let a = if n > 0 { out[n - 1].to_u64() } else { 0u64 }
+    let b = if n > 1 { out[n - 2].to_u64() } else { 0u64 }
+    if mode == 0 { return a & 63 }
+    if mode == 1 { return a >> 2 }
+    if mode == 3 { return 8 * jxl_br_signed(a) + jxl_br_signed(b) }
+    let first: [u64; 128] = [
+        0,0,0,0,0,0,0,0,0,4,4,0,0,4,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+        8,12,16,12,12,20,12,16,24,28,12,12,32,12,36,12, 44,44,44,44,44,44,44,44,44,44,32,32,24,40,28,12,
+        12,48,52,52,52,48,52,52,52,48,52,52,52,52,52,48, 52,52,52,52,52,48,52,52,52,52,52,24,12,28,12,12,
+        12,56,60,60,60,56,60,60,60,56,60,60,60,60,60,56, 60,60,60,60,60,56,60,60,60,60,60,24,12,28,12,0]
+    let hi = if a < 128 { first[a] } else if a < 192 { a & 1 } else { 2 + (a & 1) }
+    let lo = if b <= 32 || (b >= 127 && b < 224) { 0u64 } else if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || b >= 224 { 2u64 }
+        else if b >= 97 && b <= 122 { 3u64 } else { 1u64 }
+    hi | lo
+}
+
+priv fn jxl_br_distance(d: [u8], mut r: JxlBits, code: u64, recent: [u64; 4], postfix: u64, direct: u64) -> u64 fails { heme.core.HemeError } {
+    if code < 4 { return recent[code] }
+    if code < 16 {
+        let n = recent[(code - 4) / 6]
+        let delta = 1 + ((code - 4) % 6) / 2
+        if code % 2 != 0 { return n + delta }
+        if n <= delta { fail jxl_bad("Brotli short distance") }
+        return n - delta
+    }
+    if code < 16 + direct { return code - 15 }
+    let v = code - 16 - direct
+    let high = v >> postfix
+    let bits = 1 + high / 2
+    let offset = ((2 + (high & 1)) << bits) - 4
+    ((offset + jxl_get(d, mut r, bits)) << postfix) + (v & ((1u64 << postfix) - 1)) + direct + 1
+}
+
+priv fn jxl_br_block(d: [u8], mut r: JxlBits, mut out: Vec<u8>, end: u64, window: u64, mut recent: [u64; 4], mut dictionary: Vec<u8>) fails { heme.core.HemeError } {
+    let lit = jxl_br_switch(d, mut r)?
+    let cmd = jxl_br_switch(d, mut r)?
+    let dist = jxl_br_switch(d, mut r)?
+    let postfix = jxl_get(d, mut r, 2)
+    let direct = jxl_get(d, mut r, 4) << postfix
+    let modes = [0u64; 256]
+    for i in 0..lit.kinds { modes[i] = jxl_get(d, mut r, 2) }
+    let nl = 1 + jxl_var(d, mut r, 3)
+    let literals = jxl_br_map(d, mut r, 64 * lit.kinds, nl)?
+    let nd = 1 + jxl_var(d, mut r, 3)
+    let distances = jxl_br_map(d, mut r, 4 * dist.kinds, nd)?
+    let trees: Vec<JxlTable> = []
+    let budget = 0u64
+    for i in 0..nl + cmd.kinds + nd {
+        let size = if i < nl { 256u64 } else if i < nl + cmd.kinds { 704u64 } else { 16 + direct + (48u64 << postfix) }
+        let t = jxl_prefix(d, mut r, size)?
+        budget += t.entries.len()
+        if budget > 1048576 || r.bad { fail jxl_bad("Brotli tables") }
+        trees.push(move t)
+    }
+    let insert_base: [u64; 24] = [0,1,2,3,4,5,6,8,10,14,18,26,34,50,66,98,130,194,322,578,1090,2114,6210,22594]
+    let insert_bits: [u64; 24] = [0,0,0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,7,8,9,10,12,14,24]
+    let copy_base: [u64; 24] = [2,3,4,5,6,7,8,9,10,12,14,18,22,30,38,54,70,102,134,198,326,582,1094,2118]
+    let copy_bits: [u64; 24] = [0,0,0,0,0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,7,8,9,10,24]
+    let ins: [u64; 11] = [0,0,0,0,8,8,0,16,8,16,16]
+    let cp: [u64; 11] = [0,8,0,8,0,8,16,0,16,8,16]
+    while out.len() < end && !r.bad {
+        let k = jxl_br_next(d, mut r, mut cmd)
+        let sym = jxl_read_prefix(d, mut r, trees[nl + k])
+        let ic = ins[sym / 64] + (sym / 8) % 8
+        let cc = cp[sym / 64] + sym % 8
+        let count = insert_base[ic] + jxl_get(d, mut r, insert_bits[ic])
+        let len = copy_base[cc] + jxl_get(d, mut r, copy_bits[cc])
+        if count > end - out.len() { fail jxl_bad("Brotli literals") }
+        for _ in 0..count {
+            let l = jxl_br_next(d, mut r, mut lit)
+            let ctx = if nl == 1 { 0u64 } else { literals[l * 64 + jxl_br_context(out, modes[l])] }
+            out.push(jxl_read_prefix(d, mut r, trees[ctx]).to_u8())
+            if r.bad { fail jxl_bad("truncated Brotli literals") }
+        }
+        if out.len() == end { break }
+        let code = 0u64
+        if sym >= 128 {
+            let b = jxl_br_next(d, mut r, mut dist)
+            let ctx = distances[4 * b + std.num.min(len - 2, 3u64)]
+            code = jxl_read_prefix(d, mut r, trees[nl + cmd.kinds + ctx])
+        }
+        let back = jxl_br_distance(d, mut r, code, recent, postfix, direct)?
+        let limit = std.num.min(window, out.len())
+        if back > limit {
+            if dictionary.len() == 0 { dictionary = jxl_br_dictionary()? }
+            let before = out.len()
+            jxl_br_word(dictionary.view_of(), mut out, len, back - limit - 1)?
+            if out.len() > end || out.len() == before { fail jxl_bad("Brotli dictionary output") }
+            continue
+        }
+        if len > end - out.len() { fail jxl_bad("Brotli copy length") }
+        if code != 0 { recent = [back,recent[0],recent[1],recent[2]] }
+        for _ in 0..len { out.push(out[out.len() - back]) }
+    }
+    if r.bad { fail jxl_bad("truncated Brotli stream") }
+}
+
+priv fn jxl_brob(d: [u8]) -> Vec<u8> fails { heme.core.HemeError } {
+    let r = JxlBits {}
+    let log = 16u64
+    if jxl_get(d, mut r, 1) != 0 {
+        log = 17 + jxl_get(d, mut r, 3)
+        if log == 17 {
+            let k = jxl_get(d, mut r, 3)
+            if k == 1 { fail jxl_bad("Brotli window") }
+            if k > 1 { log = k + 8 }
+        }
+    }
+    let window = (1u64 << log) - 16
+    let out: Vec<u8> = []
+    let recent: [u64; 4] = [4,11,15,16]
+    let dictionary: Vec<u8> = []
+    let last = false
+    let blocks = 0u64
+    while !last && !r.bad {
+        blocks += 1
+        if blocks > 4096 { fail .LimitExceeded { detail: "JXL Brotli block count" } }
+        last = jxl_get(d, mut r, 1) != 0
+        if last && jxl_get(d, mut r, 1) != 0 { break }
+        let nibbles = jxl_get(d, mut r, 2) + 4
+        if nibbles == 7 {
+            if jxl_get(d, mut r, 1) != 0 { fail jxl_bad("Brotli reserved bit") }
+            let nb = jxl_get(d, mut r, 2)
+            let skip = if nb == 0 { 0u64 } else { 1 + jxl_get(d, mut r, nb * 8) }
+            jxl_align(d, mut r)?
+            r.pos += skip * 8
+            if r.pos > d.len() * 8 { fail jxl_bad("short Brotli metadata") }
+            continue
+        }
+        let n = 1 + jxl_get(d, mut r, 4 * nibbles)
+        let end = out.len() + n
+        if end > PROFILE_LIMIT { fail .LimitExceeded { detail: "JXL compressed EXIF" } }
+        if !last && jxl_get(d, mut r, 1) != 0 {
+            jxl_align(d, mut r)?
+            let p = r.pos / 8
+            if p + n > d.len() { fail jxl_bad("short raw Brotli block") }
+            for b in d[p..p + n] { out.push(b) }
+            r.pos += 8 * n
+        } else { jxl_br_block(d, mut r, mut out, end, window, mut recent, mut dictionary)? }
+    }
+    jxl_align(d, mut r)?
+    if r.pos != 8 * d.len() { fail jxl_bad("trailing Brotli data") }
+    out
+}
+
+priv fn jxl_br_word(dict: [u8], mut out: Vec<u8>, len: u64, id: u64) fails { heme.core.HemeError } {
+    let bits: [u64; 25] = [0,0,0,0,10,10,11,11,10,10,10,10,10,9,9,8,7,7,8,7,7,6,6,5,5]
+    if len < 4 || len > 24 { fail jxl_bad("Brotli word length") }
+    let transform = id >> bits[len]
+    if transform >= 121 { fail jxl_bad("Brotli word transform") }
+    let base = len * (id & ((1u64 << bits[len]) - 1))
+    for i in 4..len { base += i << bits[i] }
+    let pos = 122784 + JXL_BR_OFFSETS[transform]
+    while dict[pos] != 0 { out.push(dict[pos])
+        pos += 1
+    }
+    let op = dict[pos + 1].to_u64()
+    pos += 2
+    let start = if op >= 3 && op <= 11 { std.num.min(len, op - 2) } else { 0u64 }
+    let end = if op >= 12 { len - std.num.min(len, op - 11) } else { len }
+    let first = out.len()
+    for i in start..end { out.push(dict[base + i]) }
+    if op == 1 || op == 2 {
+        let i = first
+        while i < out.len() {
+            let c = out[i]
+            if c < 192 {
+                if c >= 97 && c <= 122 { out[i] ^= 32 }
+                i += 1
+            } else if c < 224 {
+                if i + 1 < out.len() { out[i + 1] ^= 32 }
+                i += 2
+            } else {
+                if i + 2 < out.len() { out[i + 2] ^= 5 }
+                i += 3
+            }
+            if op == 1 { break }
+        }
+    }
+    while dict[pos] != 0 { out.push(dict[pos])
+        pos += 1
+    }
+}

@@ -1,0 +1,244 @@
+namespace heme.codecs
+
+priv fn jxl_dc(lf: JxlLf, q: JxlQuant, smooth: bool) -> Vec<f32> {
+    let n = lf.w * lf.h
+    let dc = Vec.filled<f32>(n * 3, 0.0)
+    let steps = [0.0f32; 3]
+    for c in 0..3u64 {
+        let j = if c == 2 { c } else { 1 - c }
+        steps[c] = 512.0f32 * q.lf[c] / (q.scale * q.dc).to_f32()
+        let scale = steps[c] / (1u64 << lf.precision).to_f32()
+        for i in 0..n { dc[c * n + i] = lf.data[j].v[i].to_f32() * scale }
+    }
+    for i in 0..n {
+        let y = dc[n + i]
+        dc[i] += q.dc_corr[0] * y
+        dc[n * 2 + i] += q.dc_corr[1] * y
+    }
+    if !smooth || lf.w < 3 || lf.h < 3 { return dc }
+    let w = lf.w
+    let out = dc.clone()
+    for y in 1..lf.h - 1 {
+        for x in 1..w - 1 {
+            let gap = 0.5f32
+            let delta = [0.0f32; 3]
+            for c in 0..3u64 {
+                let i = n * c + y * w + x
+                let edge = dc[i - 1] + dc[i + 1] + dc[i - w] + dc[i + w]
+                let corner = dc[i - w - 1] + dc[i - w + 1] + dc[i + w - 1] + dc[i + w + 1]
+                delta[c] = dc[i] * 0.052262735f32 + edge * 0.2034514f32 + corner * 0.03348292f32 - dc[i]
+                gap = std.f32.max(gap, std.f32.abs(delta[c]) / steps[c])
+            }
+            let scale = std.f32.max(3.0f32 - 4.0f32 * gap, 0.0f32)
+            for c in 0..3u64 { out[n * c + y * w + x] += scale * delta[c] }
+        }
+    }
+    out
+}
+
+priv struct JxlRender {
+    dc: Vec<f32>,
+    weights: Vec<Vec<f32>>,
+    basis: Vec<Vec<f32>>,
+    maxarea: u64,
+}
+
+priv fn jxl_render_setup(lf: JxlLf, f: JxlFrame, q: JxlQuant, reference: Vec<f32>) -> JxlRender {
+    let weights: Vec<Vec<f32>> = []
+    for _ in 0..27u64 { weights.push([]) }
+    let dim = 8u64
+    let area = 64u64
+    for b in lf.blocks {
+        if b.kind == 255 || weights[b.kind].len() > 0 { continue }
+        weights[b.kind] = jxl_weights(b, f, q)
+        dim = std.num.max(dim, 8 * std.num.max(b.w, b.h))
+        area = std.num.max(area, b.w * b.h * 64)
+    }
+    let dc = if (f.flags & 32) != 0 { reference.clone() } else { jxl_dc(lf, q, (f.flags & 128) == 0) }
+    JxlRender { dc: move dc, weights: move weights, basis: jxl_cosines(dim), maxarea: area }
+}
+
+priv fn jxl_render_group(lf: JxlLf, q: JxlQuant, setup: JxlRender, coeff: [i32], gx: u64, gy: u64) -> Vec<f32> {
+    let width = std.num.min(lf.w - gx, 32u64)
+    let height = std.num.min(lf.h - gy, 32u64)
+    let n = width * height * 64
+    let out = Vec.filled<f32>(n * 3, 0.0)
+    let block = Vec.filled<f32>(setup.maxarea * 3, 0.0)
+    let tmp = Vec.filled<f32>(setup.maxarea, 0.0)
+    let bias: [f32; 3] = [0.9453499267, 0.9299455011, 0.9500648967]
+    let pos = 0u64
+    for y in 0..height {
+        for x in 0..width {
+            let idx = (gy + y) * lf.w + gx + x
+            let b = lf.blocks[idx]
+            if b.kind == 255 { continue }
+            let size = b.w * b.h * 64
+            let w = b.w * 8
+            let h = b.h * 8
+            let inv = 1.0f32 / b.mul.to_f32()
+            let tr = h >= w && b.order != 1
+            let weights = setup.weights[b.kind].view_of()
+            for c in 0..3u64 {
+                for i in 0..size {
+                    let z = coeff[pos + c * size + i].to_f32()
+                    let v = if std.f32.abs(z) <= 1.0f32 { z * bias[c] } else { z - 0.145f32 / z }
+                    let k = if tr { i % h * w + i / h } else { i }
+                    block[c * size + k] = v * weights[c * size + i] * inv
+                }
+            }
+            pos += size * 3
+            for j in 0..h {
+                for i in 0..w {
+                    let k = j * w + i
+                    let corr = ((gy + y + j / 8) / 8) * lf.info[0].w + (gx + x + i / 8) / 8
+                    let luma = block[k + size]
+                    block[k] += (q.corr[0] + lf.info[0].v[corr].to_f32() / q.factor) * luma
+                    block[2 * size + k] += (q.corr[1] + lf.info[1].v[corr].to_f32() / q.factor) * luma
+                }
+            }
+            for c in 0..3u64 {
+                let plane = block.slice_mut(c * size, (c + 1) * size)
+                jxl_dc_block(mut plane, setup.dc.view_of(), c * lf.w * lf.h + idx, lf.w, b, setup.basis)
+                if b.order == 1 { jxl_special(mut plane, b.kind, setup.basis) }
+                else { jxl_idct(mut plane, mut tmp.view_of_mut(), w, h, setup.basis) }
+                for j in 0..h {
+                    let start = n * c + (y * 8 + j) * width * 8 + x * 8
+                    for i in 0..w { out[start + i] = plane[j * w + i] }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn jxl_rgb(x: f32, y: f32, b: f32) -> [f32; 3] {
+    let l = y + x + 0.1559542f32
+    let m = y - x + 0.1559542f32
+    let s = b + 0.1559542f32
+    l = l * l * l - 0.0037930733f32
+    m = m * m * m - 0.0037930733f32
+    s = s * s * s - 0.0037930733f32
+    [11.031567f32 * l - 9.866944f32 * m - 0.164623f32 * s,
+        -3.2541474f32 * l + 4.4187704f32 * m - 0.164623f32 * s,
+        -3.6588514f32 * l + 2.712923f32 * m + 1.9459282f32 * s]
+}
+
+priv fn jxl_to_samples(xyb: [f32], stride: u64, n: u64, h: JxlHeader) -> Vec<JxlPlane> {
+    let w = h.meta.width.to_u64()
+    let height = h.meta.height.to_u64()
+    let colors = if h.meta.channels() < 3 { 1u64 } else { 3u64 }
+    let out = jxl_planes(w, height, colors)
+    let maxval = ((1u64 << h.depth) - 1).to_f32()
+    for c in 0..colors { out[c].v = Vec.with_capacity<i32>(w * height) }
+    for y in 0..height {
+        for x in 0..w {
+            let i = y * stride + x
+            let rgb = jxl_rgb(xyb[i], xyb[n + i], xyb[n * 2 + i])
+            for c in 0..colors {
+                let v = rgb[c]
+                if !h.meta.color_space.is_linear() {
+                    v = if v <= 0.0031308f32 { 12.92f32 * v } else { 1.055f32 * std.f32.pow(v, 1.0f32 / 2.4f32) - 0.055f32 }
+                }
+                out[c].v.push((v * maxval + 0.5f32).to_i32())
+            }
+        }
+    }
+    out
+}
+
+priv fn jxl_gabor(src: [f32], mut out: [f32], w: u64, h: u64) {
+    let side = 0.115169525f32
+    let diag = 0.061248592f32
+    let norm = 1.0f32 / (1.0f32 + 4.0f32 * (side + diag))
+    for c in 0..3u64 {
+        for y in 0..h {
+            let row = (c * h + y) * w
+            let top = if y == 0 { row } else { row - w }
+            let bot = if y + 1 == h { row } else { row + w }
+            for x in 0..w {
+                let l = if x == 0 { x } else { x - 1 }
+                let r = if x + 1 == w { x } else { x + 1 }
+                let sides = src[row + l] + src[row + r] + src[top + x] + src[bot + x]
+                let corners = src[top + l] + src[top + r] + src[bot + l] + src[bot + r]
+                out[row + x] = (src[row + x] + side * sides + diag * corners) * norm
+            }
+        }
+    }
+}
+
+@inline
+priv fn jxl_mirror(x: i64, size: i64) -> u64 {
+    if size == 1 { return 0 }
+    if size == 2 { return if ((x + 4) % 4) == 1 || ((x + 4) % 4) == 2 { 1 } else { 0 } }
+    if x < 0 { (-1 - x).to_u64() } else if x >= size { (2 * size - x - 1).to_u64() } else { x.to_u64() }
+}
+
+priv fn jxl_epf(src: [f32], mut out: [f32], sigma: [f32], w: u64, h: u64, step: u64) {
+    let n = w * h
+    let dx: [i64; 12] = [0,0,-1,1,0,-1,1,-2,2,-1,1,0]
+    let dy: [i64; 12] = [-1,1,0,0,-2,-1,-1,0,0,1,1,2]
+    let kernel = if step == 0 { 12u64 } else { 4u64 }
+    let taps = if step == 2 { 1u64 } else { 5u64 }
+    let mult: [f32; 3] = [0.9,1.0,6.5]
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x
+            let s = sigma[y / 8 * ((w + 7) / 8) + x / 8]
+            if s < 0.3f32 {
+                for c in 0..3u64 { out[c * n + i] = src[c * n + i] }
+                continue
+            }
+            let scale = 1.93309524f32 * mult[step] / s
+            if x % 8 == 0 || x % 8 == 7 || y % 8 == 0 || y % 8 == 7 { scale *= 0.666666667f32 }
+            let sum: [f32; 3] = [src[i], src[n + i], src[2 * n + i]]
+            let total = 1.0f32
+            let mid = [i; 5]
+            for j in 1..taps {
+                mid[j] = jxl_mirror(y.to_i64() + dy[j - 1], h.to_i64()) * w + jxl_mirror(x.to_i64() + dx[j - 1], w.to_i64())
+            }
+            for k in 0..kernel {
+                let xx = x.to_i64() + dx[k]
+                let yy = y.to_i64() + dy[k]
+                let near = jxl_mirror(yy, h.to_i64()) * w + jxl_mirror(xx, w.to_i64())
+                let sad = [0.0f32; 3]
+                for j in 0..taps {
+                    let at = if j == 0 { near } else {
+                        jxl_mirror(yy + dy[j - 1], h.to_i64()) * w + jxl_mirror(xx + dx[j - 1], w.to_i64())
+                    }
+                    for c in 0..3u64 { sad[c] += std.f32.abs(src[c * n + mid[j]] - src[c * n + at]) }
+                }
+                let weight = std.f32.max(0.0f32, 1.0f32 - scale * (40.0f32 * sad[0] + 5.0f32 * sad[1] + 3.5f32 * sad[2]))
+                total += weight
+                for c in 0..3u64 { sum[c] += weight * src[c * n + near] }
+            }
+            for c in 0..3u64 { out[c * n + i] = sum[c] / total }
+        }
+    }
+}
+
+priv fn jxl_restore(move pixels: Vec<f32>, f: JxlFrame, lf: JxlLf, q: JxlQuant, w: u64, h: u64) -> Vec<f32> fails { heme.core.HemeError } {
+    if !f.gab && f.epf == 0 { return pixels }
+    let scratch = Vec.filled<f32>(pixels.len(), 0.0)
+    if f.gab {
+        jxl_gabor(pixels.view_of(), mut scratch.view_of_mut(), w, h)
+        let prev = move pixels
+        pixels = move scratch
+        scratch = move prev
+    }
+    if f.epf != 0 {
+        let sigma = Vec.with_capacity<f32>(lf.blocks.len())
+        for i in 0..lf.blocks.len() {
+            let sharp = lf.info[3].v[i]
+            if sharp < 0 || sharp > 7 { fail jxl_bad("EPF sharpness") }
+            sigma.push(0.46f32 * 65536.0f32 / q.scale.to_f32() / lf.blocks[i].mul.to_f32() * sharp.to_f32() / 7.0f32)
+        }
+        for step in 0..3u64 {
+            if (step == 0 && f.epf < 3) || (step == 2 && f.epf < 2) { continue }
+            jxl_epf(pixels.view_of(), mut scratch.view_of_mut(), sigma.view_of(), w, h, step)
+            let prev = move pixels
+            pixels = move scratch
+            scratch = move prev
+        }
+    }
+    pixels
+}

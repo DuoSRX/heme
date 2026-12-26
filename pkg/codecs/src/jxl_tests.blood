@@ -1,0 +1,288 @@
+namespace heme.codecs
+
+// cjxl 0.13.0, default effort, 7x13 webp_pattern pixels at distances
+// zero (Modular), one and two (XYB VarDCT).
+priv fn jxl_vectors() -> Vec<Vec<u8>> {
+    [
+        [
+            255, 10, 96, 0, 12, 128, 160, 184, 17, 8, 0, 1, 0, 100, 0, 75, 40, 36, 198, 121,
+            20, 20, 36, 137, 163, 52, 208, 233, 255, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ],
+        [
+            255, 10, 96, 0, 12, 128, 72, 8, 0, 1, 0, 176, 2, 75, 40, 52, 22, 62, 119, 94,
+            103, 127, 173, 160, 160, 160, 160, 224, 136, 70, 81, 80, 48, 50, 50, 210, 244, 24, 25, 27,
+            197, 24, 27, 35, 16, 25, 27, 17, 131, 101, 69, 17, 99, 35, 98, 136, 204, 24, 21, 99,
+            140, 136, 140, 140, 140, 140, 97, 108, 140, 177, 49, 198, 150, 132, 148, 24, 156, 141, 97, 12,
+            66, 12, 196, 94, 32, 180, 128, 75, 41, 225, 128, 25, 77, 192, 201, 178, 237, 180, 66, 219,
+            196, 32, 182, 99, 210, 108, 219, 39, 209, 182, 200, 141, 109, 94, 101, 155, 120, 83, 8, 36,
+            131, 71, 215, 48, 253, 210, 166, 11, 19, 93, 97, 77, 39, 0, 144, 218, 3, 0, 0, 0,
+            0, 34, 1, 24, 25, 164, 128, 81, 248, 3, 27, 208, 146, 245, 202, 36, 18, 137, 238, 56,
+            68, 34, 145, 8, 28, 95, 48, 192, 160, 103, 137, 16, 218, 128, 151, 11, 12, 52, 144, 205,
+            13, 240, 26, 16, 2,
+        ],
+        [
+            255, 10, 96, 0, 12, 128, 149, 8, 0, 16, 0, 232, 2, 75, 40, 176, 109, 188, 141, 183,
+            229, 153, 111, 251, 10, 91, 42, 40, 40, 40, 40, 40, 56, 162, 129, 21, 35, 35, 133, 136,
+            145, 2, 41, 49, 50, 42, 58, 58, 34, 134, 145, 209, 49, 70, 126, 73, 112, 138, 46, 244,
+            30, 99, 68, 137, 136, 24, 28, 148, 174, 192, 45, 198, 24, 21, 163, 98, 163, 34, 46, 32,
+            90, 0, 64, 139, 162, 72, 231, 242, 96, 189, 86, 198, 223, 173, 249, 95, 170, 242, 175, 19,
+            200, 114, 86, 116, 101, 217, 16, 209, 107, 48, 178, 111, 0, 33, 134, 22, 32, 56, 235, 7,
+            16, 8, 52, 152, 32, 24, 160, 84, 65, 136, 4, 104, 120, 147, 44, 28, 59, 196, 8, 154,
+            190, 69, 147, 86, 16, 254, 193, 198, 194, 230, 103, 155, 78, 124, 190, 250, 231, 163, 136, 255,
+            63, 253, 241, 83, 217, 37, 62, 65, 131, 102, 104, 45, 35, 165, 43, 137, 89, 7, 42, 22,
+            130, 184, 84, 8, 250, 126, 170, 247, 59, 143, 31, 15, 112, 92, 4, 104, 252, 128, 0,
+        ],
+        [
+            255, 10, 96, 0, 12, 128, 164, 184, 17, 0, 19, 136, 2, 0, 144, 0, 181, 159, 224, 37,
+            140, 205, 246, 194, 32, 33, 225, 160, 1, 73, 54, 225, 195, 130, 225, 28, 42, 73, 36, 67,
+            220, 237, 93, 8, 0, 186, 239, 102, 170, 8, 129, 0,
+        ],
+        [
+            255, 10, 96, 0, 12, 12, 0, 19, 136, 2, 0, 176, 0, 181, 159, 224, 37, 140, 205, 246,
+            194, 32, 33, 225, 4, 60, 183, 2, 127, 115, 252, 231, 100, 71, 174, 219, 176, 193, 20, 80,
+            73, 34, 5, 197, 206, 251, 72, 24, 216, 253, 95, 177, 64, 0, 154, 155, 22,
+        ],
+        [
+            255, 10, 96, 0, 12, 128, 157, 0, 76, 128, 40, 0, 112, 1, 181, 159, 224, 37, 140, 205,
+            246, 92, 40, 24, 36, 68, 140, 88, 233, 24, 35, 99, 112, 48, 6, 129, 49, 24, 142, 49,
+            70, 70, 70, 198, 224, 100, 12, 14, 206, 63, 252, 171, 0, 194, 255, 0, 234, 142, 252, 255,
+            255, 255, 255, 63, 240, 192, 255, 255, 255, 255, 127, 99, 176, 232, 152, 240, 192, 128, 39, 192,
+            7, 53, 64, 128, 38, 0, 0, 131, 1, 0, 168, 36, 145, 2, 156, 183, 69, 194, 193, 247,
+            159, 66, 3, 128, 89, 44,
+        ],
+        [
+            255, 10, 96, 0, 12, 128, 164, 184, 17, 1, 132, 0, 211, 79, 242, 18, 198, 102, 123, 97,
+            144, 144, 112, 192, 24, 151, 205, 55, 103, 12, 7, 67, 25, 84, 146, 72, 194, 24, 215, 30,
+            0, 188, 95, 34, 0,
+        ],
+        [
+            255, 10, 96, 0, 12, 12, 1, 148, 0, 211, 79, 242, 18, 198, 102, 123, 97, 144, 144, 112,
+            0, 59, 118, 153, 52, 103, 28, 205, 142, 219, 48, 84, 101, 128, 74, 18, 103, 176, 99, 131,
+            170, 244, 67, 16, 199, 0,
+        ],
+        [
+            255, 10, 96, 0, 12, 128, 157, 1, 80, 1, 211, 79, 242, 18, 198, 102, 123, 46, 20, 12,
+            18, 34, 70, 172, 114, 140, 145, 49, 24, 100, 12, 66, 140, 145, 49, 70, 43, 6, 107, 198,
+            24, 57, 255, 240, 175, 2, 80, 255, 3, 52, 10, 240, 255, 255, 255, 255, 255, 192, 189, 255,
+            255, 255, 255, 255, 205, 130, 98, 153, 192, 0, 131, 105, 192, 6, 24, 64, 40, 19, 0, 128,
+            65, 0, 0, 149, 36, 206, 80, 189, 88, 29, 188, 63, 104, 13,
+        ],
+    ]
+}
+
+priv fn jxl_check_pixels(src: heme.core.RasterImage, got: heme.core.RasterImage, exact: bool) {
+    assert got.meta == src.meta
+    if exact { assert got == src
+        return
+    }
+    let err = 0i64
+    let ch = src.meta.channels().to_u64()
+    for i in 0..src.tile.u8_data.len() {
+        let delta = src.tile.u8_data[i].to_i64() - got.tile.u8_data[i].to_i64()
+        if ch % 2 == 0 && i % ch == ch - 1 { assert delta == 0 }
+        err += delta * delta
+    }
+    assert err < 144 * src.tile.u8_data.len().to_i64()
+}
+
+test "JXL cjxl grayscale RGB and alpha vectors and truncated sections" {
+    let files = jxl_vectors()
+    for i in 0..files.len() {
+        let channels: [u8; 3] = [1, 3, 4]
+        let src = webp_pattern(7, 13, channels[i % 3])?
+        let bytes = files[i].view_of()
+        assert is_jxl(bytes)
+        assert probe_jxl(bytes)?.meta == src.meta
+        let decoded = decode_jxl(bytes, DecodeOptions {})?
+        jxl_check_pixels(src, decoded.image, i < 3)
+        for j in 0..bytes.len() { assert (try decode_jxl(bytes[..j], DecodeOptions {})).is_err() }
+    }
+}
+
+test "JXL parallel group boundaries, odd dimensions, lossless and XYB" {
+    provide { std.tasks.PoolTasks } {
+        for size in [(1u32,1u32),(7,13),(64,64),(129,97),(257,17),(513,269),(2051,9)] {
+            for c in 1..=4u8 {
+                let image = webp_pattern(size.0, size.1, c)?
+                for q in [85u8,100] {
+                    let opt = EncodeOptions { quality: q }
+                    let file = encode_jxl(image, ImageMetadata.empty(), opt)?
+                    let parallel = encode_jxl_parallel(image, ImageMetadata.empty(), opt)?
+                    assert file == parallel
+                    assert probe_jxl(file.view_of())?.meta == image.meta
+                    let decoded = decode_jxl(file.view_of(), DecodeOptions {})?
+                    assert decode_jxl_parallel(file.view_of(), DecodeOptions {})? == decoded
+                    jxl_check_pixels(image, decoded.image, q == 100)
+                    if q == 100 {
+                        assert encode_jxl(image, ImageMetadata.empty(), EncodeOptions { lossless: true })? == file
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "JXL 16-bit linear light, alpha precision and metadata retention" {
+    let meta = heme.core.ImageMeta.new(17, 19, .U16, .LinearSrgb, .Rgba)?
+    let image = heme.core.RasterImage.zeros(meta)?
+    for i in 0..meta.total_samples() { image.tile.u16_data[i] = (i * 6131 + 97).to_u16() }
+    let md = ImageMetadata { icc: [], exif: build_exif_orientation(.Rotate90), orientation: .Rotate90 }
+    let bytes = encode_jxl(image, md, EncodeOptions { lossless: true })?
+    let got = decode_jxl(bytes.view_of(), DecodeOptions {})?
+    assert got.image.tile == image.tile && got.metadata == md
+    assert got.image.meta.orientation == .Rotate90 && got.image.meta.color_space == .LinearSrgb
+    assert probe_jxl(bytes.view_of())?.bit_depth == 16
+    assert decode_jxl(bytes.view_of(), DecodeOptions { preserve_metadata: false })?.metadata == ImageMetadata.empty()
+    let stripped = encode_jxl(image, md, EncodeOptions { quality: 100, strip_metadata: true })?
+    assert stripped.view_of().starts_with(b"\xff\x0a")
+    assert decode_jxl(stripped.view_of(), DecodeOptions {})?.image == image
+    for i in 0..350u64 { md.icc.push((i * 171).to_u8()) }
+    let profiled = encode_jxl(image, md, EncodeOptions { lossless: true })?
+    assert probe_jxl(profiled.view_of())?.has_icc
+    let read = decode_jxl(profiled.view_of(), DecodeOptions {})?
+    assert read.metadata == md && read.image.tile == image.tile
+    let no_profile = decode_jxl(profiled.view_of(), DecodeOptions { preserve_metadata: false })?
+    assert no_profile.metadata == ImageMetadata.empty()
+}
+
+test "JXL multipart container, extended boxes and invalid order" {
+    let image = webp_pattern(7, 13, 3)?
+    let stream = encode_jxl(image, ImageMetadata.empty(), EncodeOptions { lossless: true })?
+    let bytes: Vec<u8> = b"\x00\x00\x00\x0cJXL \r\n\x87\n\x00\x00\x00\x14ftypjxl \x00\x00\x00\x00jxl "
+    for i in 0..12u64 { assert !is_jxl(bytes.view_of()[..i]) }
+    bytes.push_u32_be(1)
+    bytes.push_u32_be(0x786d6c20)
+    bytes.push_u64_be(20)
+    bytes.push_u32_be(0x3c782f3e)
+    bytes.push_u32_be(19)
+    bytes.push_u32_be(0x6a786c70)
+    bytes.push_u32_be(0)
+    for i in 0..7u64 { bytes.push(stream[i]) }
+    assert (try probe_jxl(bytes.view_of())).is_err()
+    bytes.push_u32_be(0)
+    bytes.push_u32_be(0x6a786c70)
+    let seq = bytes.len()
+    bytes.push_u32_be(0x80000001)
+    for i in 7..stream.len() { bytes.push(stream[i]) }
+    assert decode_jxl(bytes.view_of(), DecodeOptions {})?.image == image
+    bytes[seq + 3] = 2
+    assert (try probe_jxl(bytes.view_of())).is_err()
+    bytes[seq + 3] = 1
+    bytes[40] = 255
+    assert (try decode_jxl(bytes.view_of(), DecodeOptions {})).is_err()
+}
+
+test "JXL limits, incorrect descriptors and malformed signatures" {
+    let image = webp_pattern(129, 97, 3)?
+    let file = encode_jxl(image, ImageMetadata.empty(), EncodeOptions {})?
+    for opt in [DecodeOptions { max_width: 128 }, DecodeOptions { max_height: 96 }, DecodeOptions { max_pixels: 12512 }] {
+        assert (try decode_jxl(file.view_of(), opt)).is_err()
+    }
+    image.tile.stride_elems = 1
+    assert (try encode_jxl(image, ImageMetadata.empty(), EncodeOptions {})).is_err()
+    assert !is_jxl(b"\xff") && !is_jxl(b"\xff\x0b")
+    assert (try probe_jxl(b"\xff\x0a")).is_err()
+    assert (try decode_jxl(b"\x00\x00\x00\x0cJXL \r\n\x87\n", DecodeOptions {})).is_err()
+}
+
+test "JXL entropy and transform mutations remain bounded" {
+    let files = jxl_vectors()
+    files.push(jxl_ramp())
+    let src = webp_pattern(13, 17, 4)?
+    let md = ImageMetadata { icc: b"tiny", exif: build_exif_orientation(.Normal) }
+    files.push(encode_jxl(src, md, EncodeOptions { lossless: true })?)
+    files.push(encode_jxl(src, ImageMetadata.empty(), EncodeOptions {})?)
+    let limits = DecodeOptions { max_width: 64, max_height: 64, max_pixels: 4096 }
+    verify.property(seed: 18181, trials: 3000, name: "JXL bounded mutation") { mut t =>
+        let bytes = files[t.pick(files.len())].clone()
+        ext_audit_mutate(mut t, mut bytes)
+        let _ = try probe_jxl(bytes.view_of())
+        if (try decode_jxl(bytes.view_of(), limits)) is .Ok(decoded) {
+            audit_consistent(decoded.image) && decoded.image.meta.total_samples() <= 16384
+        } else { true }
+    }
+}
+
+test "JXL cjxl Brotli Exif, dictionary integrity and truncations" {
+    let packed: Vec<u8> = b"\x1b\x1d\x00\x00\x04\x9c\x63\x13\x41\xcc\x2f\xf1\xa9\x09\x1b\x70\x22\x01\x42\x1a\xe0\x22\x77\x80\x34\xa9\xf0\xdb\xd3\x17\xc0\x4e\x4e\x08"
+    let dict = jxl_br_dictionary()?
+    assert std.hash.crc32(dict.view_of()[..122784]) == 0x5136cb04
+    assert std.hash.crc32(dict.view_of()[122784..]) == 0x3d965f81
+    let raw = jxl_brob(packed.view_of())?
+    assert jxl_exif(raw.view_of())? == build_exif_orientation(.Rotate90)
+    for i in 0..packed.len() {
+        assert (try jxl_brob(packed.view_of()[..i])).is_err()
+    }
+    let image = webp_pattern(7, 13, 3)?
+    let md = ImageMetadata { orientation: .Rotate90, exif: [], icc: [] }
+    let stream = encode_jxl(image, md, EncodeOptions { lossless: true })?
+    let bytes: Vec<u8> = b"\x00\x00\x00\x0cJXL \r\n\x87\n\x00\x00\x00\x14ftypjxl \x00\x00\x00\x00jxl "
+    bytes.push_u32_be(46)
+    bytes.push_u32_be(0x62726f62)
+    bytes.push_u32_be(0x45786966)
+    bytes.append_copy(packed)
+    bytes.push_u32_be(0)
+    bytes.push_u32_be(0x6a786c63)
+    bytes.append_copy(stream)
+    let result = decode_jxl(bytes.view_of(), DecodeOptions {})?
+    assert result.metadata.exif == build_exif_orientation(.Rotate90)
+    assert result.metadata.orientation == .Rotate90
+    assert result.image.tile == image.tile
+}
+
+test "JXL squeeze reconstructs trailing samples on odd axes" {
+    for horizontal in [true, false] {
+        let m = JxlMod { planes: jxl_planes(if horizontal { 5 } else { 1 }, if horizontal { 1 } else { 5 }, 1),
+            tr: [], wp: [0; 11], global: false }
+        jxl_split(mut m, 0, 1, horizontal, true)?
+        m.planes[0].v = [5, 5, 99]
+        m.planes[1].v = [4, -2]
+        jxl_inverse(mut m, 8)?
+        // The second pair has a tendency of -5 before adding the residual.
+        let expected: Vec<i32> = [7, 3, 2, 9, 99]
+        assert m.planes.len() == 1 && m.planes[0].v == expected
+    }
+}
+
+// Encoded with cjxl -d 1 --progressive_dc=1 --progressive_ac from
+// 7 by 13 RGB samples (3 * i + i / 8) mod 256, with djxl reference pixels.
+priv fn jxl_ramp() -> Vec<u8> {
+    [
+        255, 10, 96, 0, 12, 128, 132, 226, 66, 10, 40, 24, 1, 0, 132, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 48, 0, 80, 0, 80, 74, 40, 176, 109, 248, 165, 3, 122, 113, 52, 192,
+        208, 4, 96, 192, 33, 225, 176, 101, 138, 157, 44, 223, 109, 2, 201, 13, 224, 67, 165, 96,
+        132, 40, 0, 52, 192, 0, 140, 192, 1, 36, 128, 15, 181, 159, 224, 37, 137, 80, 10, 73,
+        36, 105, 32, 136, 12, 135, 93, 1, 149, 36, 18, 130, 238, 198, 126, 32, 130, 144, 146, 68,
+        42, 196, 221, 242, 42, 0, 144, 66, 10, 228, 161, 237, 233, 72, 69, 93, 163, 40, 29, 99,
+        140, 241, 0, 78, 209, 136, 184, 207, 92, 1, 77, 124, 124, 183, 0, 35, 180, 112, 0, 253,
+        207, 1, 0, 216, 234, 127, 232, 112, 156, 200, 164, 191, 220, 230, 26, 63, 154, 63, 68, 173,
+        254, 65, 140, 111, 198, 126, 212, 165, 107, 212, 195, 28, 147, 155, 209, 4, 9, 146, 239, 198,
+        48, 203, 185, 195, 112, 46, 126, 225, 194, 116, 167, 136, 60, 57, 177, 52, 47, 158, 9, 8,
+        34,
+    ]
+}
+
+test "JXL progressive LF and AC passes filter at the visible image boundary" {
+    let file = jxl_ramp()
+    let expected: Vec<u8> = [
+        0, 2, 2, 5, 16, 16, 13, 23, 24, 17, 27, 27, 32, 38, 39, 41, 43, 44, 72, 54,
+        56, 63, 72, 72, 74, 83, 84, 82, 91, 92, 86, 95, 96, 100, 107, 108, 107, 113, 114, 126,
+        119, 120, 133, 144, 144, 137, 147, 147, 153, 163, 163, 157, 167, 167, 172, 178, 179, 188, 184, 186,
+        173, 199, 198, 204, 214, 214, 207, 216, 216, 213, 222, 223, 217, 227, 227, 232, 239, 240, 254, 237,
+        239, 248, 28, 66, 15, 17, 17, 17, 18, 19, 28, 29, 30, 31, 33, 34, 39, 48, 48, 57,
+        54, 55, 68, 60, 61, 78, 78, 79, 80, 79, 81, 90, 91, 90, 93, 94, 100, 102, 109, 120,
+        119, 127, 133, 139, 128, 129, 149, 148, 149, 150, 151, 151, 161, 162, 163, 163, 165, 177, 159, 169,
+        255, 182, 191, 192, 187, 193, 187, 205, 206, 206, 208, 209, 210, 221, 221, 223, 223, 224, 233, 228,
+        237, 238, 237, 246, 136, 1, 10, 0, 12, 16, 20, 21, 24, 28, 32, 35, 38, 40, 44, 47,
+        48, 51, 50, 63, 67, 61, 70, 74, 72, 78, 81, 85, 85, 88, 93, 95, 99, 103, 105, 107,
+        112, 116, 120, 124, 124, 128, 133, 142, 145, 150, 149, 152, 157, 155, 158, 163, 163, 167, 172, 174,
+        178, 183, 185, 189, 193, 194, 198, 203, 197, 201, 205, 209, 214, 218, 216, 219, 225, 224, 228, 233,
+        237, 241, 247, 245, 249, 254, 0, 3, 7, 4, 8, 13, 5, 9, 14, 16, 20, 24, 30, 33,
+        37, 47, 50, 54, 59, 61, 66, 62, 66, 70, 71, 74, 79,
+    ]
+    let image = decode_jxl(file.view_of(), DecodeOptions {})?.image
+    assert image.meta.width == 7 && image.meta.height == 13 && image.tile.u8_data.len() == expected.len()
+    for i in 0..expected.len() {
+        assert std.i64.abs(image.tile.u8_data[i].to_i64() - expected[i].to_i64()) <= 1
+    }
+}

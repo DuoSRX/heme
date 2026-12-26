@@ -1,0 +1,324 @@
+namespace heme.codecs
+
+priv struct JxlWriter {
+    data: Vec<u8>,
+    acc: u64 = 0,
+    bits: u64 = 0,
+}
+
+@inline
+priv fn jxl_put(mut w: JxlWriter, value: u64, n: u64) {
+    w.acc |= value << w.bits
+    w.bits += n
+    if w.bits >= 32 {
+        w.data.push_u32_le(w.acc.to_u32())
+        w.acc >>= 32
+        w.bits -= 32
+    }
+}
+
+priv fn jxl_flush(mut w: JxlWriter) {
+    while w.bits > 0 {
+        w.data.push(w.acc.to_u8())
+        w.acc >>= 8
+        w.bits = if w.bits > 8 { w.bits - 8 } else { 0u64 }
+    }
+}
+
+priv fn jxl_write_size(mut w: JxlWriter, v: u64) {
+    if v <= 512 { jxl_put(mut w, (v - 1) << 2, 11) }
+    else if v <= 8192 { jxl_put(mut w, ((v - 1) << 2) | 1, 15) }
+    else { jxl_put(mut w, ((v - 1) << 2) | 3, 32) }
+}
+
+priv fn jxl_write_depth(mut w: JxlWriter, wide: bool) {
+    if wide { jxl_put(mut w, 126, 9) } else { jxl_put(mut w, 0, 3) }
+}
+
+priv fn jxl_write_header(mut w: JxlWriter, m: heme.core.ImageMeta, orientation: u64, icc: bool, xyb: bool) {
+    jxl_put(mut w, 0xaff, 17)
+    jxl_write_size(mut w, m.height.to_u64())
+    jxl_put(mut w, 0, 3)
+    jxl_write_size(mut w, m.width.to_u64())
+    jxl_put(mut w, 0, 1)
+    if orientation != 1 { jxl_put(mut w, 1 + 2 * (orientation - 1), 7) }
+    else { jxl_put(mut w, 0, 1) }
+    let wide = m.format == .U16
+    jxl_write_depth(mut w, wide)
+    jxl_put(mut w, if wide { 0 } else { 1 }, 1)
+    if m.layout.has_alpha() {
+        jxl_put(mut w, 1, 2)
+        if wide || m.alpha == .Premultiplied {
+            jxl_put(mut w, 0, 3)
+            jxl_write_depth(mut w, wide)
+            jxl_put(mut w, if m.alpha == .Premultiplied { 16 } else { 0 }, 5)
+        } else { jxl_put(mut w, 1, 1) }
+    } else { jxl_put(mut w, 0, 2) }
+    jxl_put(mut w, if xyb { 1 } else { 0 }, 1)
+    let gray = m.channels() < 3
+    let linear = m.color_space.is_linear()
+    let p3 = m.color_space.to_gamma() == .DisplayP3
+    if icc { jxl_put(mut w, if gray { 6 } else { 2 }, 4) }
+    else if !gray && !linear && !p3 { jxl_put(mut w, 1, 1) }
+    else {
+        jxl_put(mut w, if gray { 20 } else { 16 }, 6)
+        if !gray {
+            if p3 { jxl_put(mut w, 38, 6) } else { jxl_put(mut w, 1, 2) }
+        }
+        jxl_put(mut w, if linear { 52 } else { 92 }, 7)
+        jxl_put(mut w, 1, 2)
+    }
+    if orientation != 1 { jxl_put(mut w, 1, 1) }
+    jxl_put(mut w, 4, 3)
+}
+
+priv fn jxl_write_toc(mut w: JxlWriter, n: u64) {
+    if n < 1024 { jxl_put(mut w, n << 2, 12) }
+    else if n < 17408 { jxl_put(mut w, 1 + ((n - 1024) << 2), 16) }
+    else { jxl_put(mut w, 2 + ((n - 17408) << 2), 24) }
+}
+
+priv fn jxl_alphabet(mut w: JxlWriter, n: u64) {
+    if n == 1 { jxl_put(mut w, 0, 1)
+        return
+    }
+    let e = 63 - (n - 1).leading_zeros()
+    jxl_put(mut w, 1 + 2 * e, 5)
+    jxl_put(mut w, n - 1 - (1u64 << e), e)
+}
+
+// A local one-leaf MA tree. All six tree contexts share the same binary
+// prefix code. The leaf selects gradient prediction with unit multiplier.
+priv fn jxl_write_tree(mut w: JxlWriter, rgb: bool) {
+    jxl_put(mut w, if rgb { 6 } else { 2 }, 4)
+    if rgb { jxl_put(mut w, 0, 9) }
+    jxl_put(mut w, 498, 9)
+    jxl_alphabet(mut w, 6)
+    jxl_put(mut w, 5, 4)
+    jxl_put(mut w, 40, 6)
+    jxl_put(mut w, 2, 5)
+}
+
+priv fn jxl_prefix_lengths(mut w: JxlWriter, lengths: [u8]) {
+    // Complete four-bit code over lengths 0..15, without repeat symbols.
+    jxl_put(mut w, 0, 2)
+    for i in 0..18u64 { jxl_put(mut w, if i == 6 || i == 8 { 0 } else { 1 }, 2) }
+    for n in lengths { jxl_put(mut w, std.u64.reverse_bits(n.to_u64()) >> 60, 4) }
+}
+
+priv fn jxl_write_samples(mut w: JxlWriter, values: [u32]) {
+    jxl_write_prefix(mut w, values, true)
+}
+
+priv fn jxl_write_prefix(mut w: JxlWriter, values: [u32], modular: bool) {
+    let hist = [0u32; 48]
+    let runs = 0u64
+    let i = 0u64
+    while i < values.len() {
+        let v = values[i]
+        let start = i
+        i += 1
+        while i < values.len() && values[i] == v { i += 1 }
+        let symbol = 32 - v.leading_zeros().to_u64()
+        if i - start >= 7 {
+            hist[symbol] += 1
+            hist[20 + 32 - (i - start - 4).to_u32().leading_zeros().to_u64()] += 1
+            runs += 1
+        } else { hist[symbol] += (i - start).to_u32() }
+    }
+    let lengths = [0u8; 48]
+    let codes = [0u32; 48]
+    let n = deflate_tree(hist, 15, mut lengths)
+    deflate_codes(lengths, mut codes)
+    if runs > 0 {
+        // LZ77 length tokens begin at 20. The distance histogram always
+        // yields special distance 1 (previous sample).
+        jxl_put(mut w, 7 + (12 << 3), 18)
+        jxl_put(mut w, 0, 6)
+        jxl_put(mut w, 19, 5)
+        jxl_put(mut w, 1, 9)
+        jxl_alphabet(mut w, n)
+        jxl_alphabet(mut w, if modular { 2 } else { 1 })
+    } else {
+        jxl_put(mut w, 2, 6)
+        jxl_alphabet(mut w, n)
+    }
+    jxl_prefix_lengths(mut w, lengths[0..n])
+    if runs > 0 && modular { jxl_put(mut w, 17, 5) }
+    i = 0
+    while i < values.len() {
+        let v = values[i].to_u64()
+        i += 1
+        let base = 0u64
+        if runs > 0 && i > 1 && values[i - 2].to_u64() == v {
+            let start = i - 1
+            let end = i
+            while end < values.len() && values[end].to_u64() == v { end += 1 }
+            if end - start >= 6 {
+                base = 20
+                v = end - start - 3
+                i = end
+            }
+        }
+        let e = 64 - v.leading_zeros()
+        let code = codes[base + e].to_u64()
+        jxl_put(mut w, code >> 8, code & 255)
+        if e > 1 { jxl_put(mut w, v - (1u64 << (e - 1)), e - 1) }
+    }
+}
+
+priv fn jxl_gradient(w: i64, n: i64, nw: i64) -> i64 {
+    std.num.clamp(w + n - nw, std.num.min(w, n), std.num.max(w, n))
+}
+
+priv fn jxl_encode_tile(image: heme.core.RasterImage, q: i64, idx: u64, single: bool) -> Vec<u8> {
+    let width = image.meta.width.to_u64()
+    let cols = (width + 255) / 256
+    let x0 = idx % cols * 256
+    let y0 = idx / cols * 256
+    let w = std.num.min(width - x0, 256u64)
+    let h = std.num.min(image.meta.height.to_u64() - y0, 256u64)
+    let ch = image.meta.channels().to_u64()
+    let count = w * h
+    let pixels = Vec.filled<i64>(count * ch, 0)
+    for y in 0..h {
+        for x in 0..w {
+            let p = (y + y0) * image.tile.stride_elems + (x + x0) * ch
+            let k = y * w + x
+            for c in 0..ch {
+                pixels[k + c * count] = if image.meta.format == .U16 { image.tile.u16_data[p + c].to_i64() }
+                    else { raster_byte(image.tile, p + c).to_i64() }
+            }
+            if ch >= 3 {
+                let co = pixels[k] - pixels[2 * count + k]
+                let tmp = pixels[2 * count + k] + (co >> 1)
+                let cg = pixels[count + k] - tmp
+                pixels[k] = tmp + (cg >> 1)
+                pixels[count + k] = co
+                pixels[2 * count + k] = cg
+            }
+        }
+    }
+    let residual = Vec.with_capacity<u32>(pixels.len())
+    for c in 0..ch {
+        let step = if q == 1 || (c + 1 == ch && ch % 2 == 0) { 1i64 } else if c == 0 { q } else { q * 2 }
+        for y in 0..h {
+            for x in 0..w {
+                let k = c * count + y * w + x
+                let v = pixels[k]
+                let pred = if y == 0 {
+                    if x == 0 { 0i64 } else { pixels[k - 1] }
+                } else if x == 0 { pixels[k - w] }
+                    else { jxl_gradient(pixels[k - 1], pixels[k - w], pixels[k - w - 1]) }
+                let diff = v - pred
+                let e = if step == 1 { diff } else { ((diff + if diff < 0 { -(step / 2) } else { step / 2 }) / step) * step }
+                pixels[k] = pred + e
+                residual.push(if e < 0 { (-2 * e - 1).to_u32() } else { (2 * e).to_u32() })
+            }
+        }
+    }
+    let out = JxlWriter { data: [] }
+    if single { jxl_put(mut out, 1, 2) }
+    jxl_write_tree(mut out, ch >= 3)
+    jxl_write_samples(mut out, residual.view_of())
+    jxl_flush(mut out)
+    out.data
+}
+
+priv service JxlEncoding {
+    fn tiles(image: heme.core.RasterImage, q: i64, n: u64) -> Vec<Vec<u8>>
+    fn forward(image: heme.core.RasterImage, p: JxlForward, n: u64) -> Vec<JxlEncodedGroup>
+}
+
+priv layer JxlSerial: JxlEncoding {
+    fn tiles(image: heme.core.RasterImage, q: i64, n: u64) -> Vec<Vec<u8>> {
+        let groups: Vec<Vec<u8>> = []
+        for i in 0..n { groups.push(jxl_encode_tile(image, q, i, n == 1)) }
+        groups
+    }
+    fn forward(image: heme.core.RasterImage, p: JxlForward, n: u64) -> Vec<JxlEncodedGroup> {
+        let result: Vec<JxlEncodedGroup> = []
+        for idx in 0..n { result.push(jxl_forward(image, p, idx)) }
+        result
+    }
+}
+
+priv layer JxlParallel: JxlEncoding needs { std.tasks.Tasks } {
+    fn tiles(image: heme.core.RasterImage, q: i64, n: u64) -> Vec<Vec<u8>> {
+        std.tasks.for_n_bounded(n, std.tasks.Tasks.width(), { i => jxl_encode_tile(image, q, i, n == 1) })
+    }
+    fn forward(image: heme.core.RasterImage, p: JxlForward, n: u64) -> Vec<JxlEncodedGroup> {
+        std.tasks.for_n_bounded(n, std.tasks.Tasks.width(), { i => jxl_forward(image, p, i) })
+    }
+}
+
+priv fn jxl_encode(image: heme.core.RasterImage, metadata: ImageMetadata, options: EncodeOptions) -> Vec<u8> needs { JxlEncoding } fails { heme.core.HemeError } {
+    check_raster(image)?
+    let m = image.meta
+    if m.total_samples() > 134217728 { fail .LimitExceeded { detail: "JXL sample budget" } }
+    let w = JxlWriter { data: [] }
+    let orientation = if options.strip_metadata { 1u64 } else { metadata.orientation.to_tag().to_u64() }
+    let icc = !options.strip_metadata && metadata.icc.len() != 0
+    let padded = ((m.width.to_u64() + 7) / 8) * ((m.height.to_u64() + 7) / 8) * 64
+    let vardct = !options.lossless && options.quality < 100 && padded <= 33554432
+        && !icc && m.color_space.to_gamma() != .DisplayP3
+    jxl_write_header(mut w, m, orientation, icc, vardct)
+    if icc { jxl_write_icc(mut w, metadata.icc.view_of())? }
+    jxl_flush(mut w)
+    if vardct { jxl_write_vardct(mut w, image, options.quality)? }
+    else { jxl_write_modular(mut w, image, options) }
+    jxl_wrap(move w, metadata, options)?
+}
+
+priv fn jxl_write_modular(mut w: JxlWriter, image: heme.core.RasterImage, options: EncodeOptions) needs { JxlEncoding } {
+    let m = image.meta
+    // Final, uncropped Modular frame, group size 256, replace blending.
+    jxl_put(mut w, 8, 9)
+    if m.layout.has_alpha() { jxl_put(mut w, 0, 2) }
+    jxl_put(mut w, 1, 7)
+    if m.layout.has_alpha() { jxl_put(mut w, 0, 2) }
+    jxl_put(mut w, 1, 12)
+    jxl_flush(mut w)
+    let width = m.width.to_u64()
+    let height = m.height.to_u64()
+    let n = ((width + 255) / 256) * ((height + 255) / 256)
+    let lf = ((width + 2047) / 2048) * ((height + 2047) / 2048)
+    let q = if options.lossless || options.quality >= 100 { 1i64 }
+        else { (2 + (100 - options.quality.to_i64()) / 7) * if m.format == .U16 { 257i64 } else { 1i64 } }
+    let groups = JxlEncoding.tiles(image, q, n)
+    let global = JxlWriter { data: [] }
+    if n > 1 {
+        jxl_put(mut global, 1, 2)
+        jxl_write_tree(mut global, false)
+        jxl_put(mut global, 2, 7)
+        jxl_flush(mut global)
+        jxl_write_toc(mut w, global.data.len())
+        for _ in 0..lf + 1 { jxl_write_toc(mut w, 0) }
+    }
+    for group in groups { jxl_write_toc(mut w, group.len()) }
+    jxl_flush(mut w)
+    w.data.append_move(move global.data)
+    for group in groups { w.data.append_copy(group) }
+}
+
+priv fn jxl_wrap(move w: JxlWriter, metadata: ImageMetadata, options: EncodeOptions) -> Vec<u8> fails { heme.core.HemeError } {
+    if options.strip_metadata || metadata.exif.len() == 0 { return w.data }
+    if metadata.exif.len() > PROFILE_LIMIT { fail .LimitExceeded { detail: "JXL Exif" } }
+    let out: Vec<u8> = b"\x00\x00\x00\x0cJXL \r\n\x87\n\x00\x00\x00\x14ftypjxl \x00\x00\x00\x00jxl "
+    out.push_u32_be(12 + metadata.exif.len().to_u32())
+    out.push_u32_be(0x45786966)
+    out.push_u32_be(exif_prefix(metadata.exif.view_of()).to_u32())
+    out.append_copy(metadata.exif)
+    out.push_u32_be(8 + w.data.len().to_u32())
+    out.push_u32_be(0x6a786c63)
+    out.append_move(move w.data)
+    out
+}
+
+pub fn encode_jxl(image: heme.core.RasterImage, metadata: ImageMetadata, options: EncodeOptions) -> Vec<u8> fails { heme.core.HemeError } {
+    provide { JxlSerial } { jxl_encode(image, metadata, options)? }
+}
+
+pub fn encode_jxl_parallel(image: heme.core.RasterImage, metadata: ImageMetadata, options: EncodeOptions) -> Vec<u8> needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    provide { JxlParallel } { jxl_encode(image, metadata, options)? }
+}

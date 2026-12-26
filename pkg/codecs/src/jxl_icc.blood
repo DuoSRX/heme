@@ -1,0 +1,197 @@
+namespace heme.codecs
+
+priv fn jxl_icc_byte(v: u8, second: bool) -> u64 {
+    if (v >= 65 && v <= 90) || (v >= 97 && v <= 122) { return 0 }
+    if (v >= 48 && v <= 57) || v == 44 || v == 46 { return 1 }
+    if second { return if v < 16 { 2u64 } else if v > 240 { 3u64 } else { 4u64 } }
+    if v <= 1 { return 2 + v.to_u64() }
+    if v < 16 { return 4 }
+    if v == 255 { return 6 }
+    if v > 240 { return 5 }
+    7
+}
+
+priv fn jxl_icc_header(v: [u8], i: u64, n: u64) -> u8 {
+    if i < 4 { return (n >> (8 * (3 - i))).to_u8() }
+    if i >= 12 && i <= 23 { let rgb: [u8] = b"mntrRGB XYZ "
+        return rgb[i - 12]
+    }
+    if i >= 36 && i <= 39 { let tag: [u8] = b"acsp"
+        return tag[i - 36]
+    }
+    if i >= 41 && i <= 43 {
+        if v[40] == 65 { return if i == 43 { 76u8 } else { 80u8 } }
+        if v[40] == 77 { let ms: [u8] = b"SFT"
+            return ms[i - 41]
+        }
+        if v[40] == 83 && i > 41 {
+            if v[41] == 71 { return if i == 42 { 73u8 } else { 32u8 } }
+            if v[41] == 85 { return if i == 42 { 78u8 } else { 87u8 } }
+        }
+    }
+    if i >= 80 && i < 84 { return v[i - 76] }
+    match i { 8 => 4, 70 => 246, 71 => 214, 73 => 1, 78 => 211, 79 => 45, _ => 0 }
+}
+
+priv fn jxl_icc_var(v: [u8], mut pos: u64) -> u64 fails { heme.core.HemeError } {
+    let out = 0u64
+    for i in 0..5u64 {
+        if pos >= v.len() { fail jxl_bad("ICC varint") }
+        let b = v[pos].to_u64()
+        pos += 1
+        out |= (b & 127) << (7 * i)
+        if b < 128 { return out }
+    }
+    fail jxl_bad("large ICC varint")
+}
+
+priv fn jxl_icc_tags(commands: [u8], mut cp: u64, data: [u8], mut dp: u64, mut out: Vec<u8>, size: u64) fails { heme.core.HemeError } {
+    let count = jxl_icc_var(commands, mut cp)?
+    if count == 0 { return }
+    let tags: [u8] = b"rTRCrXYZcprtwtptbkptrXYZgXYZbXYZkXYZrTRCgTRCbTRCkTRCchaddescchrmdmnddmddlumi"
+    if 132 + (count - 1) * 12 > size { fail jxl_bad("ICC tag count") }
+    out.push_u32_be((count - 1).to_u32())
+    let start = 128 + (count - 1) * 12
+    let length = 0u64
+    while cp < commands.len() {
+        let command = commands[cp].to_u64()
+        cp += 1
+        let id = command & 63
+        if id == 0 { break }
+        if id > 20 { fail jxl_bad("ICC tag") }
+        let tag = 0u32
+        if id == 1 {
+            if dp + 4 > data.len() { fail jxl_bad("ICC tag data") }
+            tag = data.load_u32_be(dp)
+            dp += 4
+        } else { tag = tags.load_u32_be(4 * (id - 2)) }
+        start = if (command & 64) == 0 { start + length } else { jxl_icc_var(commands, mut cp)? }
+        if (command & 128) != 0 { length = jxl_icc_var(commands, mut cp)? }
+        else if tag == 0x7258595a || tag == 0x6758595a || tag == 0x6258595a || tag == 0x6b58595a
+            || tag == 0x77747074 || tag == 0x626b7074 || tag == 0x6c756d69 { length = 20 }
+        let repeats = if id == 2 || id == 3 { 3u64 } else { 1u64 }
+        if out.len() + 12 * repeats > size || start + length > size { fail jxl_bad("ICC tag bounds") }
+        for j in 0..repeats {
+            let key = if j == 0 { tag } else if j == 1 { 0x67000000 | (tag & 0xffffff) } else { 0x62000000 | (tag & 0xffffff) }
+            out.push_u32_be(key)
+            out.push_u32_be(if id == 3 { (start + length * j).to_u32() } else { start.to_u32() })
+            out.push_u32_be(length.to_u32())
+        }
+    }
+}
+
+priv fn jxl_icc_expand(v: [u8]) -> Vec<u8> fails { heme.core.HemeError } {
+    let pos = 0u64
+    let size = jxl_icc_var(v, mut pos)?
+    let len = jxl_icc_var(v, mut pos)?
+    let header = std.num.min(size, 128u64)
+    if size == 0 || size > PROFILE_LIMIT || pos + len + header > v.len() { fail jxl_bad("ICC lengths") }
+    let commands = v[pos..pos + len]
+    let data = v[pos + len..]
+    let out = Vec.with_capacity<u8>(size)
+    for i in 0..header {
+        let pred = jxl_icc_header(out.view_of(), i, size)
+        out.push((data[i].to_u64() + pred.to_u64()).to_u8())
+    }
+    let cp = 0u64
+    let dp = header
+    if size > 128 { jxl_icc_tags(commands, mut cp, data, mut dp, mut out, size)? }
+    let kinds: [u8] = b"XYZ desctextmlucparacurvsf32gbd "
+    while cp < commands.len() {
+        let cmd = commands[cp].to_u64()
+        cp += 1
+        if cmd == 10 || (cmd >= 16 && cmd <= 23) {
+            if out.len() + 8 > size { fail jxl_bad("ICC type bounds") }
+            out.push_u32_be(if cmd == 10 { 0x58595a20u32 } else { kinds.load_u32_be(4 * (cmd - 16)) })
+            out.push_u32_be(0)
+            if cmd != 10 { continue }
+        } else if cmd < 1 || cmd > 4 { fail jxl_bad("ICC command") }
+        let width = if cmd == 2 { 2u64 } else if cmd == 3 { 4u64 } else { 1u64 }
+        let stride = 0u64
+        let order = 0u64
+        if cmd == 4 {
+            if cp >= commands.len() { fail jxl_bad("ICC predictor") }
+            let flags = commands[cp].to_u64()
+            cp += 1
+            width = (flags & 3) + 1
+            order = (flags >> 2) & 3
+            stride = if (flags & 16) == 0 { width } else { jxl_icc_var(commands, mut cp)? }
+            if width == 3 || order == 3 || stride < width || stride * 4 >= out.len() { fail jxl_bad("ICC stride") }
+        }
+        let n = if cmd == 10 { 12u64 } else { jxl_icc_var(commands, mut cp)? }
+        if dp + n > data.len() || out.len() + n > size { fail jxl_bad("ICC data bounds") }
+        let pred = 0u64
+        for i in 0..n {
+            let j = i % width
+            if cmd == 4 && j == 0 {
+                let prev = [0i64; 3]
+                for k in 0..=order {
+                    let off = out.len() - stride * (k + 1)
+                    for b in 0..width { prev[k] = prev[k] * 256 + out[off + b].to_i64() }
+                }
+                pred = (match order { 0 => prev[0], 1 => 2 * prev[0] - prev[1], _ => 3 * (prev[0] - prev[1]) + prev[2] }).to_u32().to_u64()
+            }
+            let p = dp + i / width + j * (n / width) + std.num.min(j, n % width)
+            out.push((data[p].to_u64() + (pred >> (8 * (width - 1 - j)))).to_u8())
+        }
+        dp += n
+    }
+    if out.len() != size || dp != data.len() { fail jxl_bad("ICC output size") }
+    out
+}
+
+priv fn jxl_read_icc(d: [u8], mut r: JxlBits) -> Vec<u8> fails { heme.core.HemeError } {
+    let size = jxl_uint(d, mut r)
+    if size > PROFILE_LIMIT + 65536 { fail .LimitExceeded { detail: "JXL ICC size" } }
+    let code = jxl_code(d, mut r, 41, 0)?
+    let state = jxl_begin(d, mut r, code)
+    let bytes = Vec.with_capacity<u8>(size)
+    for i in 0..size {
+        let ctx = if i <= 128 { 0u64 } else { 1 + jxl_icc_byte(bytes[i - 1], false) + 8 * jxl_icc_byte(bytes[i - 2], true) }
+        let b = jxl_read(d, mut r, code, mut state, ctx, 0)
+        if b > 255 || r.bad { fail jxl_bad("ICC byte") }
+        bytes.push(b.to_u8())
+    }
+    jxl_end(r, code, state)?
+    jxl_icc_expand(bytes.view_of())?
+}
+
+priv fn jxl_icc_push(mut out: Vec<u8>, n: u64) {
+    let v = n
+    while v >= 128 { out.push((v | 128).to_u8())
+        v >>= 7
+    }
+    out.push(v.to_u8())
+}
+
+priv fn jxl_write_icc(mut w: JxlWriter, icc: [u8]) fails { heme.core.HemeError } {
+    if icc.len() > PROFILE_LIMIT { fail .LimitExceeded { detail: "JXL ICC size" } }
+    let commands: Vec<u8> = []
+    if icc.len() > 128 {
+        commands.push(0)
+        commands.push(1)
+        jxl_icc_push(mut commands, icc.len() - 128)
+    }
+    let header: Vec<u8> = []
+    jxl_icc_push(mut header, icc.len())
+    jxl_icc_push(mut header, commands.len())
+    header.append_move(move commands)
+    let size = header.len() + icc.len()
+    jxl_put(mut w, 3 + ((size & 4095) << 2), 14)
+    size >>= 12
+    while size > 0 { jxl_put(mut w, 1 + 2 * (size & 255), 9)
+        size >>= 8
+    }
+    jxl_put(mut w, 0, 1)
+    jxl_put(mut w, 498, 9)
+    jxl_alphabet(mut w, 256)
+    // A single code-length symbol gives all 256 bytes eight-bit codes.
+    jxl_put(mut w, 0, 22)
+    jxl_put(mut w, 1, 2)
+    jxl_put(mut w, 0, 14)
+    for b in header { jxl_put(mut w, b.reverse_bits().to_u64(), 8) }
+    for i in 0..icc.len() {
+        let pred = if i < 128 { jxl_icc_header(icc, i, icc.len()).to_u64() } else { 0u64 }
+        jxl_put(mut w, (256 + icc[i].to_u64() - pred).to_u8().reverse_bits().to_u64(), 8)
+    }
+}

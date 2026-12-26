@@ -1,0 +1,342 @@
+namespace heme.codecs
+
+priv struct JxlFrame {
+    modular: bool = false,
+    group: u64 = 256,
+    flags: u64 = 0,
+    passes: u64 = 1,
+    shifts: [u64; 11] = [0; 11],
+    resolution: [u64; 3] = [0; 3],
+    level: u64 = 0,
+    xscale: u64 = 3,
+    bscale: u64 = 2,
+    gab: bool = true,
+    epf: u64 = 2,
+    cols: u64 = 0,
+    groups: u64 = 0,
+    lf: u64 = 0,
+    offsets: Vec<u64>,
+    ends: Vec<u64>,
+}
+
+priv fn jxl_frame(d: [u8], mut r: JxlBits, h: JxlHeader) -> JxlFrame fails { heme.core.HemeError } {
+    jxl_align(d, mut r)?
+    let f = JxlFrame { offsets: [], ends: [] }
+    if jxl_get(d, mut r, 1) == 0 {
+        let kind = jxl_get(d, mut r, 2)
+        if kind > 1 { fail .UnsupportedFormat { detail: "JXL nonregular frame" } }
+        f.modular = jxl_get(d, mut r, 1) != 0
+        f.flags = jxl_uint(d, mut r)
+        if (f.flags & 23) != 0 { fail .UnsupportedFormat { detail: "JXL frame features" } }
+        if !h.xyb && jxl_get(d, mut r, 1) != 0 { fail .UnsupportedFormat { detail: "JXL YCbCr" } }
+        if (f.flags & 32) == 0 && (jxl_get(d, mut r, 2) != 0 || (h.alpha > 0 && jxl_get(d, mut r, 2) != 0)) {
+            fail .UnsupportedFormat { detail: "JXL upsampling" }
+        }
+        if f.modular { f.group = 128u64 << jxl_get(d, mut r, 2) }
+        else if h.xyb {
+            f.xscale = jxl_get(d, mut r, 3)
+            f.bscale = jxl_get(d, mut r, 3)
+        }
+        f.passes = 1 + jxl_get(d, mut r, 2)
+        if f.passes == 4 { f.passes += jxl_get(d, mut r, 3) }
+        if f.passes > 1 {
+            let nd = jxl_get(d, mut r, 2)
+            if nd == 3 { nd += jxl_get(d, mut r, 1) }
+            if nd > f.passes { fail jxl_bad("invalid pass count") }
+            for i in 0..f.passes - 1 { f.shifts[i] = jxl_get(d, mut r, 2) }
+            let ds = [0u64; 4]
+            for i in 0..nd { ds[i] = jxl_get(d, mut r, 2) }
+            let top = 3u64
+            for i in 0..nd {
+                let last = jxl_get(d, mut r, 2)
+                if last == 3 { last = jxl_get(d, mut r, 3) }
+                if last >= f.passes || ds[i] > top { fail jxl_bad("invalid progressive pass") }
+                for j in ds[i]..top { f.resolution[j] = last }
+                top = ds[i]
+            }
+            for j in 0..top { f.resolution[j] = f.passes - 1 }
+        }
+        if kind == 1 { f.level = 1 + jxl_get(d, mut r, 2) }
+        else if jxl_get(d, mut r, 3) != 0 || (h.alpha > 0 && jxl_get(d, mut r, 2) != 0) || jxl_get(d, mut r, 1) == 0 {
+            fail .UnsupportedFormat { detail: "JXL crop, blending or multiple frames" }
+        }
+        jxl_name(d, mut r)
+        if jxl_get(d, mut r, 1) == 0 {
+            f.gab = jxl_get(d, mut r, 1) != 0
+            if f.gab && jxl_get(d, mut r, 1) != 0 { fail .UnsupportedFormat { detail: "JXL custom Gaborish" } }
+            f.epf = jxl_get(d, mut r, 2)
+            if f.epf != 0 && (f.modular || jxl_get(d, mut r, 3) != 0) { fail .UnsupportedFormat { detail: "JXL custom EPF" } }
+            if jxl_uint(d, mut r) != 0 { fail .UnsupportedFormat { detail: "JXL filter extensions" } }
+        }
+        if jxl_uint(d, mut r) != 0 { fail .UnsupportedFormat { detail: "JXL frame extensions" } }
+    }
+    let scale = 1u64 << (3 * f.level)
+    let w = (h.meta.width.to_u64() + scale - 1) / scale
+    let height = (h.meta.height.to_u64() + scale - 1) / scale
+    f.cols = (w + f.group - 1) / f.group
+    f.groups = f.cols * ((height + f.group - 1) / f.group)
+    let lfsize = f.group * 8
+    f.lf = ((w + lfsize - 1) / lfsize) * ((height + lfsize - 1) / lfsize)
+    let n = if f.groups * f.passes == 1 { 1u64 } else { f.groups * f.passes + f.lf + 2 }
+    if n > 65536 { fail .LimitExceeded { detail: "JXL TOC size" } }
+    let order = Vec.with_capacity<u64>(n)
+    for i in 0..n { order.push(i) }
+    if jxl_get(d, mut r, 1) != 0 {
+        let code = jxl_code(d, mut r, 8, 0)?
+        let state = jxl_begin(d, mut r, code)
+        order = jxl_permute(d, mut r, code, mut state, order, 0)?
+        jxl_end(r, code, state)?
+    }
+    let offsets = Vec.with_capacity<u64>(n + 1)
+    jxl_align(d, mut r)?
+    let total = 0u64
+    for _ in 0..n {
+        offsets.push(total)
+        total += match jxl_get(d, mut r, 2) {
+            0 => jxl_get(d, mut r, 10), 1 => 1024 + jxl_get(d, mut r, 14),
+            2 => 17408 + jxl_get(d, mut r, 22), _ => 4211712 + jxl_get(d, mut r, 30),
+        }
+    }
+    jxl_align(d, mut r)?
+    if r.pos / 8 + total > d.len() { fail jxl_bad("truncated frame data") }
+    offsets.push(total)
+    for i in order {
+        f.offsets.push(offsets[i] + r.pos / 8)
+        f.ends.push(offsets[i + 1] + r.pos / 8)
+    }
+    f
+}
+
+// Channels following the global prefix are coded at their own resolution.
+// Pass 11 denotes the LF groups, whose tiles span eight regular groups.
+@derive(Copy)
+priv struct JxlPart {
+    channel: u64, pass: u64,
+    w: u64, h: u64, gw: u64, gh: u64,
+}
+
+priv fn jxl_plan(m: JxlMod, count: u64, f: JxlFrame) -> Vec<JxlPart> fails { heme.core.HemeError } {
+    let parts: Vec<JxlPart> = []
+    for pass in 0..12u64 {
+        for c in count..m.planes.len() {
+            let p = m.planes[c]
+            let low = std.num.min(p.sx, p.sy)
+            let which = if low >= 3 { 11u64 } else { f.resolution[low] }
+            if which != pass { continue }
+            let span = if pass == 11 { 8 * f.group } else { f.group }
+            if std.num.max(p.sx, p.sy) > 63 - span.leading_zeros() { fail jxl_bad("invalid group resolution") }
+            parts.push(JxlPart { channel: c, pass, w: p.w, h: p.h, gw: span >> p.sx, gh: span >> p.sy })
+        }
+    }
+    parts
+}
+
+priv fn jxl_part_planes(f: JxlFrame, parts: Vec<JxlPart>, pass: u64, idx: u64) -> Vec<JxlPlane> {
+    let cols = if pass == 11 { (f.cols + 7) / 8 } else { f.cols }
+    let planes: Vec<JxlPlane> = []
+    for a in parts {
+        if a.pass != pass { continue }
+        let x = idx % cols * a.gw
+        let y = idx / cols * a.gh
+        let w = if x >= a.w { 0u64 } else { std.num.min(a.gw, a.w - x) }
+        let h = if y >= a.h { 0u64 } else { std.num.min(a.gh, a.h - y) }
+        planes.push(JxlPlane { w, h, v: [] })
+    }
+    planes
+}
+
+priv fn jxl_part_join(mut m: JxlMod, f: JxlFrame, parts: Vec<JxlPart>, planes: Vec<JxlPlane>, lf: bool, idx: u64) fails { heme.core.HemeError } {
+    let cols = if lf { (f.cols + 7) / 8 } else { f.cols }
+    let j = 0u64
+    for a in parts {
+        if (a.pass == 11) != lf { continue }
+        let x = idx % cols * a.gw
+        let y = idx / cols * a.gh
+        if j >= planes.len() { fail jxl_bad("missing group channel") }
+        let width = planes[j].w
+        let height = planes[j].h
+        if idx == 0 { m.planes[a.channel].v = Vec.filled<i32>(a.w * a.h, 0) }
+        if width != 0 && height != 0 {
+            if x + width > a.w || y + height > a.h || planes[j].v.len() != width * height { fail jxl_bad("group extent") }
+            let dst = m.planes[a.channel].v.view_of_mut()
+            let src = planes[j].v.view_of()
+            for row in 0..height {
+                for col in 0..width { dst[(y + row) * a.w + x + col] = src[row * width + col] }
+            }
+        }
+        j += 1
+    }
+    if j != planes.len() { fail jxl_bad("unexpected group channel") }
+}
+
+priv fn jxl_low_parts(d: [u8], mut r: JxlBits, mut m: JxlMod, f: JxlFrame, parts: Vec<JxlPart>, idx: u64, ma: Option<JxlMa>, depth: u64) fails { heme.core.HemeError } {
+    let planes = jxl_part_planes(f, parts, 11, idx)
+    if planes.len() == 0 { return }
+    let local = jxl_local(d, mut r, move planes, 1 + f.lf + idx, ma, depth)?
+    jxl_part_join(mut m, f, parts, local, true, idx)?
+}
+
+priv fn jxl_group(d: [u8], h: JxlHeader, f: JxlFrame, idx: u64, parts: Vec<JxlPart>, ma: Option<JxlMa>) -> Vec<JxlPlane> fails { heme.core.HemeError } {
+    let out: Vec<JxlPlane> = []
+    for pass in 0..f.passes {
+        let k = 2 + f.lf + idx + pass * f.groups
+        let bytes = d[f.offsets[k]..f.ends[k]]
+        let r = JxlBits {}
+        let planes = jxl_part_planes(f, parts, pass, idx)
+        if planes.len() > 0 {
+            let local = jxl_local(bytes, mut r, move planes, 18 + 3 * f.lf + idx + pass * f.groups, ma, h.depth)?
+            out.append_move(move local)
+        }
+        jxl_align(bytes, mut r)?
+        if r.pos != bytes.len() * 8 { fail jxl_bad("unused group data") }
+    }
+    out
+}
+
+priv service JxlDecoding {
+    fn groups(d: [u8], h: JxlHeader, f: JxlFrame, parts: Vec<JxlPart>, ma: Option<JxlMa>) -> Vec<Vec<JxlPlane>> fails { heme.core.HemeError }
+    fn passes(d: [u8], h: JxlHeader, f: JxlFrame, shared: JxlShared, start: u64) -> Vec<JxlDecodedGroup> fails { heme.core.HemeError }
+}
+
+priv layer JxlReadSerial: JxlDecoding {
+    fn groups(d: [u8], h: JxlHeader, f: JxlFrame, parts: Vec<JxlPart>, ma: Option<JxlMa>) -> Vec<Vec<JxlPlane>> fails { heme.core.HemeError } {
+        let out: Vec<Vec<JxlPlane>> = []
+        for i in 0..f.groups { out.push(jxl_group(d, h, f, i, parts, ma)?) }
+        out
+    }
+    fn passes(d: [u8], h: JxlHeader, f: JxlFrame, shared: JxlShared, start: u64) -> Vec<JxlDecodedGroup> fails { heme.core.HemeError } {
+        let result: Vec<JxlDecodedGroup> = []
+        for idx in 0..f.groups { result.push(jxl_pass_group(d, h, f, shared, idx, start)?) }
+        result
+    }
+}
+
+priv layer JxlReadParallel: JxlDecoding needs { std.tasks.Tasks } {
+    fn groups(d: [u8], h: JxlHeader, f: JxlFrame, parts: Vec<JxlPart>, ma: Option<JxlMa>) -> Vec<Vec<JxlPlane>> fails { heme.core.HemeError } {
+        std.tasks.all_n(f.groups, std.tasks.Tasks.width(), { i => try jxl_group(d, h, f, i, parts, ma) })?
+    }
+    fn passes(d: [u8], h: JxlHeader, f: JxlFrame, shared: JxlShared, start: u64) -> Vec<JxlDecodedGroup> fails { heme.core.HemeError } {
+        std.tasks.all_n(f.groups, std.tasks.Tasks.width(), { idx => try jxl_pass_group(d, h, f, shared, idx, start) })?
+    }
+}
+
+priv fn jxl_modular(d: [u8], h: JxlHeader, f: JxlFrame, mut reference: Vec<f32>) -> Vec<JxlPlane> needs { JxlDecoding } fails { heme.core.HemeError } {
+    if (f.flags & 32) != 0 { fail .UnsupportedFormat { detail: "JXL progressive Modular groups" } }
+    if f.epf > 0 || (!h.xyb && f.gab) { fail .UnsupportedFormat { detail: "JXL filtered Modular frame" } }
+    let bytes = d[f.offsets[0]..f.ends[0]]
+    let r = JxlBits {}
+    let weights: [f32; 3] = [0.03125,0.25,0.5]
+    if jxl_get(bytes, mut r, 1) == 0 {
+        for i in 0..3u64 {
+            weights[i] = jxl_half(bytes, mut r)?
+            if weights[i] <= 0.0f32 { fail jxl_bad("Modular dequantization") }
+        }
+    }
+    let ma: Option<JxlMa> = if jxl_get(bytes, mut r, 1) == 1 { .Some(jxl_tree(bytes, mut r)?) } else { .None }
+    let w = h.meta.width.to_u64()
+    let height = h.meta.height.to_u64()
+    let channels = if h.xyb { if h.alpha == 0 { 3u64 } else { 4u64 } } else { h.meta.channels().to_u64() }
+    if h.xyb && w * height > 33554432 { fail .LimitExceeded { detail: "JXL XYB workspace" } }
+    let m = jxl_mod_header(bytes, mut r, jxl_planes(w, height, channels))?
+    let count = jxl_global_count(m, f)?
+    jxl_mod_read(bytes, mut r, mut m, count, 0, ma)?
+    jxl_align(bytes, mut r)?
+    if r.pos != bytes.len() * 8 { fail jxl_bad("unused global data") }
+    if f.offsets.len() > 1 {
+        let parts = jxl_plan(m, count, f)?
+        for i in 0..f.lf {
+            let low = d[f.offsets[1 + i]..f.ends[1 + i]]
+            let bits = JxlBits {}
+            jxl_low_parts(low, mut bits, mut m, f, parts, i, ma, h.depth)?
+            jxl_align(low, mut bits)?
+            if bits.pos != low.len() * 8 { fail jxl_bad("unused LF group data") }
+        }
+        let groups = JxlDecoding.groups(d, h, f, parts, ma)?
+        for i in 0..f.groups { jxl_part_join(mut m, f, parts, groups[i], false, i)? }
+    }
+    jxl_inverse(mut m, h.depth)?
+    if h.xyb {
+        let n = w * height
+        let xyb = Vec.filled<f32>(3 * n, 0.0)
+        for i in 0..n {
+            let y = m.planes[0].v[i].to_f32()
+            xyb[i] = m.planes[1].v[i].to_f32() * weights[0] / 128.0f32
+            xyb[n + i] = y * weights[1] / 128.0f32
+            xyb[2 * n + i] = (m.planes[2].v[i].to_f32() + y) * weights[2] / 128.0f32
+        }
+        if f.gab {
+            let filtered = Vec.filled<f32>(3 * n, 0.0)
+            jxl_gabor(xyb.view_of(), mut filtered.view_of_mut(), w, height)
+            xyb = move filtered
+        }
+        if f.level != 0 {
+            reference = move xyb
+            return []
+        }
+        let result = jxl_to_samples(xyb.view_of(), w, n, h)
+        if h.alpha != 0 { result.push(m.planes.pop() ?? fail jxl_bad("Modular alpha")) }
+        return result
+    }
+    m.planes
+}
+
+priv fn jxl_decode(data: [u8], options: DecodeOptions) -> DecodedImage needs { JxlDecoding } fails { heme.core.HemeError } {
+    let file = jxl_unbox(data, options.preserve_metadata)?
+    let d = if file.stream.len() == 0 { data } else { file.stream.view_of() }
+    let r = JxlBits {}
+    let h = jxl_header(d, mut r, options)?
+    if h.icc { let icc = jxl_read_icc(d, mut r)?
+        if options.preserve_metadata { file.metadata.icc = move icc }
+    }
+    // A progressive DC frame supplies the next finer frame's LF planes.
+    let reference: Vec<f32> = []
+    let planes: Vec<JxlPlane> = []
+    let previous = 5u64
+    while previous > 0 {
+        let f = jxl_frame(d, mut r, h)?
+        if f.level >= previous || ((f.flags & 32) != 0 && (previous != f.level + 1 || reference.len() == 0)) {
+            fail jxl_bad("missing or misordered LF frame")
+        }
+        if f.level != 0 && !h.xyb { fail .UnsupportedFormat { detail: "JXL non-XYB LF frame" } }
+        let scaled = h
+        let scale = 1u32 << (f.level.to_u32() * 3)
+        scaled.meta.width = (h.meta.width + scale - 1) / scale
+        scaled.meta.height = (h.meta.height + scale - 1) / scale
+        planes = if f.modular { jxl_modular(d, scaled, f, mut reference)? } else { jxl_vardct(d, scaled, f, mut reference)? }
+        previous = f.level
+        for end in f.ends { r.pos = std.num.max(r.pos, end * 8) }
+    }
+    if planes.len() != h.meta.channels().to_u64() { fail jxl_bad("output channel count") }
+    let image = heme.core.RasterImage.zeros(h.meta)?
+    image.meta.icc = profile_kind(file.metadata.icc.view_of())
+    let ch = h.meta.channels().to_u64()
+    for c in 0..ch {
+        if planes[c].v.len() != h.meta.width.to_u64() * h.meta.height.to_u64() { fail jxl_bad("output dimensions") }
+        let depth = if c + 1 == ch && h.alpha > 0 { h.alpha } else { h.depth }
+        let maxval = (1i64 << depth.to_i64()) - 1
+        let out = if h.meta.format == .U8 { 255i64 } else { 65535i64 }
+        for i in 0..planes[c].v.len() {
+            let v = (std.num.clamp(planes[c].v[i].to_i64(), 0i64, maxval) * out + maxval / 2) / maxval
+            if h.meta.format == .U8 { image.tile.u8_data[i * ch + c] = v.to_u8() }
+            else { image.tile.u16_data[i * ch + c] = v.to_u16() }
+        }
+    }
+    if options.preserve_metadata { file.metadata.orientation = h.meta.orientation }
+    // The coordinator replaces this temporary tag with .Jxl at registration.
+    DecodedImage { image: move image, metadata: move file.metadata, format: .Png }
+}
+
+pub fn decode_jxl(data: [u8], options: DecodeOptions) -> DecodedImage fails { heme.core.HemeError } {
+    provide { JxlReadSerial } { jxl_decode(data, options)? }
+}
+
+pub fn decode_jxl_parallel(data: [u8], options: DecodeOptions) -> DecodedImage needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    provide { JxlReadParallel } { jxl_decode(data, options)? }
+}
+
+priv fn jxl_global_count(m: JxlMod, f: JxlFrame) -> u64 fails { heme.core.HemeError } {
+    let count = m.meta
+    while count < m.planes.len() && m.planes[count].w <= f.group && m.planes[count].h <= f.group { count += 1 }
+    if f.groups == 1 && count != m.planes.len() { fail jxl_bad("global channel extent") }
+    count
+}

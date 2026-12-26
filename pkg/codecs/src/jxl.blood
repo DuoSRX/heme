@@ -1,0 +1,249 @@
+namespace heme.codecs
+
+@derive(Copy)
+pub struct ProbeInfo {
+    pub meta: heme.core.ImageMeta,
+    pub width: u32,
+    pub height: u32,
+    pub bit_depth: u8,
+    pub has_icc: bool,
+}
+
+priv fn jxl_bad(detail: str) -> heme.core.HemeError {
+    .CodecError { format: "JXL", detail: detail.clone() }
+}
+
+pub fn is_jxl(data: [u8]) -> bool {
+    data.starts_with(b"\xff\x0a") || data.starts_with(b"\x00\x00\x00\x0cJXL \r\n\x87\n")
+}
+
+priv struct JxlFile {
+    stream: Vec<u8>,
+    metadata: ImageMetadata,
+}
+
+priv fn jxl_unbox(data: [u8], preserve: bool) -> JxlFile fails { heme.core.HemeError } {
+    if !is_jxl(data) { fail jxl_bad("bad signature") }
+    let file = JxlFile { stream: [], metadata: ImageMetadata.empty() }
+    if data.starts_with(b"\xff\x0a") { return file }
+    let p = 12u64
+    let index = 0u64
+    let done = false
+    while p < data.len() {
+        if data.len() - p < 8 { fail jxl_bad("short box") }
+        let size = data.load_u32_be(p).to_u64()
+        let tag = data.load_u32_be(p + 4)
+        let header = 8u64
+        if size == 1 {
+            if data.len() - p < 16 { fail jxl_bad("short extended size") }
+            size = data.load_u64_be(p + 8)
+            header = 16
+        } else if size == 0 { size = data.len() - p }
+        if size > data.len() - p || size < header { fail jxl_bad("invalid box size") }
+        let payload = data[p + header..p + size]
+        if p == 12 && (tag != 0x66747970 || payload.len() < 12 || !payload.starts_with(b"jxl ")) {
+            fail jxl_bad("missing jxl file type")
+        }
+        if tag == 0x6a786c63 || tag == 0x6a786c70 {
+            if done { fail jxl_bad("duplicate codestream") }
+            let start = 0u64
+            if tag == 0x6a786c70 {
+                if payload.len() < 4 { fail jxl_bad("short jxlp") }
+                let seq = payload.load_u32_be(0).to_u64()
+                if (seq & 0x7fffffff) != index { fail jxl_bad("jxlp sequence") }
+                done = seq >= 0x80000000
+                index += 1
+                start = 4
+            } else {
+                if index != 0 { fail jxl_bad("mixed jxlc and jxlp") }
+                done = true
+            }
+            if file.stream.len() + payload.len() - start > 536870912 { fail .LimitExceeded { detail: "JXL stream" } }
+            for byte in payload[start..] { file.stream.push(byte) }
+        } else if preserve && file.metadata.exif.len() == 0 {
+            if tag == 0x45786966 { file.metadata.exif = jxl_exif(payload)? }
+            else if tag == 0x62726f62 && payload.starts_with(b"Exif") {
+                let expanded = jxl_brob(payload[4..])?
+                file.metadata.exif = jxl_exif(expanded.view_of())?
+            }
+        }
+        // xml and unknown boxes have no representation in ImageMetadata.
+        p += size
+    }
+    if !done || !file.stream.view_of().starts_with(b"\xff\x0a") { fail jxl_bad("missing codestream") }
+    file
+}
+
+@derive(Copy)
+priv struct JxlBits {
+    pos: u64 = 0,
+    bad: bool = false,
+}
+
+@inline
+priv fn jxl_peek(d: [u8], p: u64) -> u64 {
+    let i = p >> 3
+    if i + 8 <= d.len() { return d.load_u64_le(i) >> (p & 7) }
+    let v = 0u64
+    for j in i..d.len() { v |= d[j].to_u64() << (8 * (j - i)) }
+    v >> (p & 7)
+}
+
+// Reads at most 32 bits. Failed reads are sticky and do not advance.
+@inline
+priv fn jxl_get(d: [u8], mut r: JxlBits, n: u64) -> u64 {
+    if r.pos + n > d.len() * 8 { r.bad = true
+        return 0
+    }
+    let v = jxl_peek(d, r.pos) & ((1u64 << n) - 1)
+    r.pos += n
+    v
+}
+
+priv fn jxl_align(d: [u8], mut r: JxlBits) fails { heme.core.HemeError } {
+    let n = (8 - r.pos % 8) % 8
+    if jxl_get(d, mut r, n) != 0 || r.bad { fail jxl_bad("truncated stream or invalid padding") }
+}
+
+priv fn jxl_enum(d: [u8], mut r: JxlBits) -> u64 {
+    match jxl_get(d, mut r, 2) { 0 => 0, 1 => 1, 2 => 2 + jxl_get(d, mut r, 4), _ => 18 + jxl_get(d, mut r, 6) }
+}
+
+priv fn jxl_uint(d: [u8], mut r: JxlBits) -> u64 {
+    let kind = jxl_get(d, mut r, 2)
+    if kind == 0 { return 0 }
+    if kind == 1 { return 1 + jxl_get(d, mut r, 4) }
+    if kind == 2 { return 17 + jxl_get(d, mut r, 8) }
+    let v = jxl_get(d, mut r, 12)
+    let shift = 12u64
+    while jxl_get(d, mut r, 1) != 0 {
+        if shift == 60 { return v | (jxl_get(d, mut r, 4) << 60) }
+        v |= jxl_get(d, mut r, 8) << shift
+        shift += 8
+    }
+    v
+}
+
+priv fn jxl_name(d: [u8], mut r: JxlBits) {
+    let n = match jxl_get(d, mut r, 2) { 0 => 0u64, 1 => jxl_get(d, mut r, 4), 2 => 16 + jxl_get(d, mut r, 5), _ => 48 + jxl_get(d, mut r, 10) }
+    r.pos += n * 8
+    if r.pos > d.len() * 8 { r.bad = true }
+}
+
+priv fn jxl_size(d: [u8], mut r: JxlBits) -> [u64; 2] {
+    let small = jxl_get(d, mut r, 1) != 0
+    let sizes: [u64; 4] = [9, 13, 18, 30]
+    let hbits = if small { 5u64 } else { sizes[jxl_get(d, mut r, 2)] }
+    let h = (1 + jxl_get(d, mut r, hbits)) * if small { 8u64 } else { 1u64 }
+    let ratio = jxl_get(d, mut r, 3)
+    let w = match ratio {
+        0 => {
+            let wbits = if small { 5u64 } else { sizes[jxl_get(d, mut r, 2)] }
+            (1 + jxl_get(d, mut r, wbits)) * if small { 8u64 } else { 1u64 }
+        },
+        1 => h, 2 => h * 6 / 5, 3 => h * 4 / 3, 4 => h * 3 / 2, 5 => h * 16 / 9, 6 => h * 5 / 4, _ => h * 2,
+    }
+    [w, h]
+}
+
+priv fn jxl_depth(d: [u8], mut r: JxlBits) -> u64 fails { heme.core.HemeError } {
+    if jxl_get(d, mut r, 1) != 0 { fail .UnsupportedFormat { detail: "JXL floating point" } }
+    let depth = match jxl_get(d, mut r, 2) { 0 => 8u64, 1 => 10, 2 => 12, _ => 1 + jxl_get(d, mut r, 6) }
+    if depth > 16 { fail .UnsupportedFormat { detail: "JXL bit depth" } }
+    depth
+}
+
+@derive(Copy)
+priv struct JxlHeader {
+    meta: heme.core.ImageMeta,
+    depth: u64,
+    alpha: u64,
+    xyb: bool,
+    icc: bool,
+}
+
+priv fn jxl_header(d: [u8], mut r: JxlBits, options: DecodeOptions) -> JxlHeader fails { heme.core.HemeError } {
+    if jxl_get(d, mut r, 16) != 0xaff { fail jxl_bad("codestream signature") }
+    let size = jxl_size(d, mut r)
+    validate_decode_dims(size[0].to_u32(), size[1].to_u32(), options, "JXL")?
+    let orientation = heme.core.ExifOrientation.Normal
+    let depth = 8u64
+    let alpha = 0u64
+    let associated = false
+    let xyb = true
+    let gray = false
+    let linear = false
+    let p3 = false
+    let icc = false
+    if jxl_get(d, mut r, 1) == 0 {
+        let extra = jxl_get(d, mut r, 1) != 0
+        if extra {
+            orientation = heme.core.ExifOrientation.from_tag((1 + jxl_get(d, mut r, 3)).to_u16())
+            if jxl_get(d, mut r, 1) != 0 { let _ = jxl_size(d, mut r) }
+            if jxl_get(d, mut r, 2) != 0 { fail .UnsupportedFormat { detail: "JXL preview or animation" } }
+        }
+        depth = jxl_depth(d, mut r)?
+        let _ = jxl_get(d, mut r, 1)
+        let ec = jxl_get(d, mut r, 2)
+        if ec > 1 { fail .UnsupportedFormat { detail: "JXL extra channels" } }
+        if ec == 1 {
+            alpha = 8
+            if jxl_get(d, mut r, 1) == 0 {
+                if jxl_enum(d, mut r) != 0 { fail .UnsupportedFormat { detail: "JXL non-alpha channel" } }
+                alpha = jxl_depth(d, mut r)?
+                if jxl_get(d, mut r, 2) != 0 { fail .UnsupportedFormat { detail: "JXL reduced alpha" } }
+                jxl_name(d, mut r)
+                associated = jxl_get(d, mut r, 1) != 0
+            }
+        }
+        xyb = jxl_get(d, mut r, 1) != 0
+        if jxl_get(d, mut r, 1) == 0 {
+            icc = jxl_get(d, mut r, 1) != 0
+            let cs = jxl_enum(d, mut r)
+            gray = cs == 1
+            if cs >= 2 && !icc { fail .UnsupportedFormat { detail: "JXL color space" } }
+            if !icc {
+                if jxl_enum(d, mut r) != 1 { fail .UnsupportedFormat { detail: "JXL white point" } }
+                if !gray {
+                    let prim = jxl_enum(d, mut r)
+                    p3 = prim == 11
+                    if prim != 1 && !p3 { fail .UnsupportedFormat { detail: "JXL primaries" } }
+                }
+                if jxl_get(d, mut r, 1) != 0 { fail .UnsupportedFormat { detail: "JXL custom gamma" } }
+                let tf = jxl_enum(d, mut r)
+                linear = tf == 8
+                if !linear && tf != 13 { fail .UnsupportedFormat { detail: "JXL transfer" } }
+                let _ = jxl_enum(d, mut r)
+            }
+        }
+        if extra && jxl_get(d, mut r, 1) == 0 { fail .UnsupportedFormat { detail: "JXL tone mapping" } }
+        if jxl_uint(d, mut r) != 0 { fail .UnsupportedFormat { detail: "JXL image extensions" } }
+    }
+    if jxl_get(d, mut r, 1) == 0 { fail .UnsupportedFormat { detail: "JXL custom transform" } }
+    if r.bad { fail jxl_bad("short header") }
+    let ch = if gray { 1u8 } else { 3u8 }
+    if alpha != 0 { ch += 1 }
+    let cs: heme.core.ColorSpace = if gray { .GraySrgb } else if p3 { .DisplayP3 } else { .Srgb }
+    let meta = heme.core.ImageMeta.new(size[0].to_u32(), size[1].to_u32(),
+        if depth > 8 || alpha > 8 { .U16 } else { .U8 }, if linear { cs.to_linear() } else { cs },
+        heme.core.ChannelLayout.from_channels(ch)?)?
+    if associated { meta.alpha = .Premultiplied }
+    meta.orientation = orientation
+    if meta.total_samples() > 134217728 { fail .LimitExceeded { detail: "JXL sample budget" } }
+    JxlHeader { meta, depth, alpha, xyb, icc }
+}
+
+pub fn probe_jxl(data: [u8]) -> ProbeInfo fails { heme.core.HemeError } {
+    let file = jxl_unbox(data, false)?
+    let r = JxlBits {}
+    let h = jxl_header(if file.stream.len() == 0 { data } else { file.stream.view_of() }, mut r, DecodeOptions {})?
+    ProbeInfo { meta: h.meta, width: h.meta.width, height: h.meta.height, bit_depth: h.depth.to_u8(), has_icc: h.icc }
+}
+
+priv fn jxl_exif(payload: [u8]) -> Vec<u8> fails { heme.core.HemeError } {
+    if payload.len() < 4 || payload.load_u32_be(0).to_u64() > payload.len() - 4 { fail jxl_bad("Exif offset") }
+    if payload.len() > PROFILE_LIMIT { fail .LimitExceeded { detail: "JXL Exif" } }
+    let exif: Vec<u8> = b"Exif\x00\x00"
+    for byte in payload[4 + payload.load_u32_be(0).to_u64()..] { exif.push(byte) }
+    exif
+}

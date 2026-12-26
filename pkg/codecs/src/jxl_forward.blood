@@ -1,0 +1,400 @@
+namespace heme.codecs
+
+priv struct JxlForward {
+    basis: Vec<f32>,
+    order: Vec<u64>,
+    weights: Vec<f32>,
+    linear: Vec<f32>,
+    scale: u64,
+    mul: u64,
+}
+
+priv struct JxlEncodedGroup {
+    dc: Vec<i32>,
+    multipliers: Vec<i32>,
+    tokens: Vec<u32>,
+    freq: [[u64; 32]; 8],
+    alpha: Vec<u32>,
+    w: u64,
+    h: u64,
+}
+
+priv fn jxl_forward_setup(quality: u8, m: heme.core.ImageMeta) -> JxlForward {
+    let basis = jxl_cosines(8)
+    let linear = Vec.with_capacity<f32>(256)
+    for i in 0..256u64 {
+        let v = i.to_f32() / 255.0f32
+        linear.push(if m.color_space.is_linear() { v } else if v <= 0.04045f32 { v / 12.92f32 }
+            else { std.f32.pow((v + 0.055f32) / 1.055f32, 2.4f32) })
+    }
+    let distance = std.f32.max(0.1f32, (100.0f32 - quality.to_f32()) / 15.0f32)
+    let scale = std.num.clamp((4096.0f32 / distance).to_u64(), 512u64, 40960u64)
+    let mul = 9u64
+    let weights = Vec.with_capacity<f32>(192)
+    let xscale: [f32; 3] = [0.64,1.0,1.0]
+    for c in 0..3u64 {
+        let bands = jxl_bands(0, c)
+        for i in 0..64u64 {
+            let weight = jxl_weight(bands.view_of(), i % 8, i / 8, 8, 8)
+            weights.push(weight * (scale * mul).to_f32() / (65536.0f32 * xscale[c]))
+        }
+    }
+    JxlForward { basis: basis[3].clone(), order: jxl_natural(0), weights: move weights, linear: move linear, scale, mul }
+}
+
+@inline
+priv fn jxl_pack(v: i64) -> u32 {
+    if v < 0 { (-2 * v - 1).to_u32() } else { (2 * v).to_u32() }
+}
+
+// The three input planes are X, Y and B-Y. The default chroma-from-luma
+// coefficients restore B after dequantization.
+priv fn jxl_forward_block(image: heme.core.RasterImage, p: JxlForward, x0: u64, y0: u64, mut v: [f32]) {
+    let ch = image.meta.channels().to_u64()
+    let gray = ch < 3
+    for y in 0..8u64 {
+        let row = std.num.min(y0 + y, image.meta.height.to_u64() - 1) * image.tile.stride_elems
+        for x in 0..8u64 {
+            let off = row + std.num.min(x0 + x, image.meta.width.to_u64() - 1) * ch
+            let rgb = [0.0f32; 3]
+            for c in 0..3u64 {
+                let j = if gray { off } else { off + c }
+                if image.meta.format == .U16 {
+                    let value = image.tile.u16_data[j].to_f32() / 65535.0f32
+                    rgb[c] = if image.meta.color_space.is_linear() { value } else if value <= 0.04045f32 { value / 12.92f32 }
+                        else { std.f32.pow((value + 0.055f32) / 1.055f32, 2.4f32) }
+                } else { rgb[c] = p.linear[raster_byte(image.tile, j).to_u64()] }
+            }
+            let l = std.f32.cbrt(0.3f32 * rgb[0] + 0.622f32 * rgb[1] + 0.078f32 * rgb[2] + 0.0037930733f32)
+            let m = std.f32.cbrt(0.23f32 * rgb[0] + 0.692f32 * rgb[1] + 0.078f32 * rgb[2] + 0.0037930733f32)
+            let s = std.f32.cbrt(0.24342269f32 * rgb[0] + 0.20476744f32 * rgb[1] + 0.55180987f32 * rgb[2] + 0.0037930733f32)
+            let i = y * 8 + x
+            v[i] = (l - m) * 0.5f32
+            v[64 + i] = (l + m) * 0.5f32 - 0.1559542f32
+            v[128 + i] = s - (l + m) * 0.5f32
+        }
+    }
+}
+
+priv fn jxl_token_class(ctx: u64) -> u64 {
+    if ctx < 74 { return ctx % 2 }
+    let c = (ctx - 74) / 458
+    let k = (ctx - 74) % 458
+    2 + c * 3 + if k < 62 { 0u64 } else if k < 246 { 1u64 } else { 2u64 }
+}
+
+@inline
+priv fn jxl_add_token(mut group: JxlEncodedGroup, cls: u64, value: u32) {
+    group.tokens.push((cls.to_u32() << 28) | value)
+    group.freq[cls][32 - value.leading_zeros().to_u64()] += 1
+}
+
+priv fn jxl_residuals(mut dst: Vec<u32>, plane: [i32], w: u64) {
+    for i in 0..plane.len() {
+        let a = jxl_neighbors(plane, w, i % w, i)
+        dst.push(jxl_pack(plane[i].to_i64() - jxl_gradient(a.w, a.n, a.nw)))
+    }
+}
+
+priv fn jxl_forward(image: heme.core.RasterImage, p: JxlForward, idx: u64) -> JxlEncodedGroup {
+    let width = image.meta.width.to_u64()
+    let cols = (width + 255) / 256
+    let gx = idx % cols * 256
+    let gy = idx / cols * 256
+    let w = std.num.min(width - gx, 256u64)
+    let h = std.num.min(image.meta.height.to_u64() - gy, 256u64)
+    let bw = (w + 7) / 8
+    let bh = (h + 7) / 8
+    let count = bw * bh
+    let g = JxlEncodedGroup { multipliers: Vec.with_capacity<i32>(count), dc: Vec.filled<i32>(3 * count, 0), tokens: Vec.with_capacity<u32>(count * 64),
+        freq: [[0; 32]; 8], alpha: [], w: bw, h: bh }
+    let dc_step: [f32; 3] = [1.0, 0.125, 0.0625]
+    let basis = p.basis.view_of()
+    for by in 0..bh {
+        for bx in 0..bw {
+            let v = [0.0f32; 192]
+            jxl_forward_block(image, p, gx + bx * 8, gy + by * 8, mut v)
+            // Small errors in saturated XYB components are amplified by
+            // the inverse opsin matrix, especially near a black primary.
+            let chroma = 0.0f32
+            for i in 0..64u64 {
+                chroma = std.f32.max(chroma, std.f32.max(8.0f32 * std.f32.abs(v[i]), std.f32.abs(v[128 + i])))
+            }
+            let boost = if chroma > 0.1f32 { 4u64 } else if chroma > 0.06f32 { 2u64 } else { 1u64 }
+            g.multipliers.push((p.mul * boost - 1).to_i32())
+            for j in 0..3u64 {
+                let c = if j == 2 { j } else { 1 - j }
+                let tmp = [0.0f32; 64]
+                for y in 0..8u64 {
+                    for k in 0..8u64 {
+                        let sum = 0.0f32
+                        for x in 0..8u64 { sum += v[64 * c + y * 8 + x] * basis[8 * x + k] }
+                        tmp[k * 8 + y] = sum
+                    }
+                }
+                let values = [0u32; 64]
+                let nonzero = 0u64
+                for k in 0..64u64 {
+                    let at = p.order[k]
+                    let sum = 0.0f32
+                    for y in 0..8u64 { sum += tmp[(at / 8) * 8 + y] * basis[y * 8 + at % 8] }
+                    if k == 0 {
+                        g.dc[j * count + by * bw + bx] = std.f32.round(sum * dc_step[c] * p.scale.to_f32() / 32.0f32).to_i32()
+                    } else {
+                        let z = sum * p.weights[64 * c + at] * boost.to_f32() / 64.0f32
+                        let q = if std.f32.abs(z) < 0.60f32 { 0i64 } else { std.f32.round(z).to_i64() }
+                        values[k] = jxl_pack(q)
+                        if q != 0 { nonzero += 1 }
+                    }
+                }
+                let cls = std.num.min(j, 1u64)
+                jxl_add_token(mut g, cls, nonzero.to_u32())
+                let prev = if nonzero <= 4 { 1u64 } else { 0u64 }
+                for k in 1..64u64 {
+                    if nonzero == 0 { break }
+                    let ctx = 74 + cls * 458 + jxl_hf_context(nonzero - 1, k - 1, prev)
+                    jxl_add_token(mut g, jxl_token_class(ctx), values[k])
+                    prev = 0
+                    if values[k] != 0 { nonzero -= 1
+                        prev = 1
+                    }
+                }
+            }
+        }
+    }
+    if image.meta.layout.has_alpha() {
+        let plane = Vec.with_capacity<i32>(w * h)
+        for y in 0..h {
+            for x in 0..w {
+                let i = (gy + y) * image.tile.stride_elems + (gx + x + 1) * image.meta.channels().to_u64() - 1
+                plane.push(if image.meta.format == .U16 { image.tile.u16_data[i].to_i32() } else { raster_byte(image.tile, i).to_i32() })
+            }
+        }
+        jxl_residuals(mut g.alpha, plane.view_of(), w)
+    }
+    g
+}
+
+// Normalize each histogram to 12 bits, assigning the rounding remainder to
+// its most frequent symbol. The highest log is implicit in the bitstream.
+priv struct JxlAnsEncoder {
+    freq: [u64; 32],
+    start: [u64; 32],
+    slots: Vec<u16>,
+}
+
+priv fn jxl_write_var(mut w: JxlWriter, v: u64) {
+    if v == 0 { jxl_put(mut w, 0, 1)
+        return
+    }
+    let e = 63 - v.leading_zeros()
+    jxl_put(mut w, 1 + 2 * e, 4)
+    jxl_put(mut w, v - (1u64 << e), e)
+}
+
+priv fn jxl_write_ans(mut w: JxlWriter, counts: [u64; 32]) -> JxlAnsEncoder fails { heme.core.HemeError } {
+    let total = 0u64
+    let peak = 0u64
+    let n = 0u64
+    let second = 0u64
+    let used = 0u64
+    for i in 0..32u64 {
+        total += counts[i]
+        if counts[i] > 0 { n = i + 1
+            used += 1
+        }
+        if counts[i] > counts[peak] { peak = i }
+    }
+    let freq = [0u64; 32]
+    let remain = 4096u64
+    let header = JxlWriter { data: [] }
+    for i in 0..n {
+        if i != peak && counts[i] > 0 {
+            freq[i] = std.num.max(1u64, counts[i] * 4096 / total)
+            remain -= freq[i]
+            second = i
+        }
+    }
+    freq[peak] = remain
+    if used <= 1 {
+        jxl_put(mut header, 1, 2)
+        jxl_write_var(mut header, peak)
+    } else if used == 2 {
+        jxl_put(mut header, 3, 2)
+        jxl_write_var(mut header, peak)
+        jxl_write_var(mut header, second)
+        jxl_put(mut header, remain, 12)
+    } else {
+        // Shift 13 stores every mantissa bit.
+        jxl_put(mut header, 220, 8)
+        jxl_write_var(mut header, n - 3)
+        let codes: [u64; 13] = [17,11,15,3,9,7,4,2,5,6,0,33,1]
+        let lengths: [u64; 13] = [5,4,4,4,4,4,3,3,3,3,3,6,7]
+        let omit = 0u64
+        let maxlog = 0u64
+        for i in 0..n {
+            let k = 64 - freq[i].leading_zeros()
+            jxl_put(mut header, codes[k], lengths[k])
+            if k > maxlog { maxlog = k
+                omit = i
+            }
+        }
+        for i in 0..n {
+            if i != omit && freq[i] > 1 {
+                let k = 63 - freq[i].leading_zeros()
+                jxl_put(mut header, freq[i] - (1u64 << k), k)
+            }
+        }
+    }
+    let bits = 8 * header.data.len() + header.bits
+    jxl_flush(mut header)
+    let r = JxlBits {}
+    let table = jxl_ans(header.data.view_of(), mut r, 5)?
+    if r.bad || r.pos != bits { fail jxl_bad("encoder distribution") }
+    for i in 0..header.data.len() { jxl_put(mut w, header.data[i].to_u64(), std.num.min(8u64, bits - 8 * i)) }
+    let start = [0u64; 32]
+    for i in 1..32u64 { start[i] = start[i - 1] + freq[i - 1] }
+    let slots = Vec.filled<u16>(4096, 0)
+    for i in 0..4096u64 {
+        let v = table.entries[i & table.mask].to_u64()
+        let offset = if table.mask == 0 { i } else { (v >> 8) & 4095 }
+        slots[start[v & 255] + offset] = i.to_u16()
+    }
+    JxlAnsEncoder { freq, start, slots: move slots }
+}
+
+priv fn jxl_write_tokens(mut w: JxlWriter, tables: Vec<JxlAnsEncoder>, tokens: [u32]) {
+    let state = 0x130000u64
+    let words = Vec.with_capacity<u32>(tokens.len())
+    let i = tokens.len()
+    while i > 0 {
+        i -= 1
+        let cls = tokens[i].to_u64() >> 28
+        let v = tokens[i].to_u64() & 0xfffffff
+        let symbol = 64 - v.leading_zeros()
+        let freq = tables[cls].freq[symbol]
+        if symbol > 1 { words.push((((symbol - 1) << 24) | (v - (1u64 << (symbol - 1)))).to_u32()) }
+        if (state >> 20) >= freq {
+            words.push((0x10000000 | (state & 65535)).to_u32())
+            state >>= 16
+        }
+        let k = tables[cls].start[symbol] + state % freq
+        state = ((state / freq) << 12) | tables[cls].slots[k].to_u64()
+    }
+    jxl_put(mut w, state, 32)
+    i = words.len()
+    while i > 0 {
+        i -= 1
+        let word = words[i].to_u64()
+        jxl_put(mut w, word & 0xffffff, word >> 24)
+    }
+}
+
+priv fn jxl_forward_lf(mut w: JxlWriter, groups: Vec<JxlEncodedGroup>, bw: u64, bh: u64, x0: u64, y0: u64, stride: u64) {
+    let blocks = bw * bh
+    let dc = Vec.filled<i32>(3 * blocks, 0)
+    let transforms = Vec.filled<i32>(2 * blocks, 0)
+    let cols = (bw + 31) / 32
+    for local in 0..cols * ((bh + 31) / 32) {
+        let gx = local % cols * 32
+        let gy = local / cols * 32
+        let idx = ((y0 + gy) / 32) * stride + (x0 + gx) / 32
+        let width = groups[idx].w
+        let height = groups[idx].h
+        for c in 0..3u64 {
+            for y in 0..height {
+                for x in 0..width {
+                    if c == 0 { transforms[blocks + (gy + y) * bw + gx + x] = groups[idx].multipliers[y * width + x] }
+                    dc[blocks * c + (gy + y) * bw + gx + x] = groups[idx].dc[(height * c + y) * width + x]
+                }
+            }
+        }
+    }
+    jxl_put(mut w, 1, 2)
+    jxl_write_tree(mut w, false)
+    let values = Vec.with_capacity<u32>(3 * blocks)
+    for c in 0..3u64 { jxl_residuals(mut values, dc.view_of()[c * blocks..(c + 1) * blocks], bw) }
+    jxl_write_samples(mut w, values.view_of())
+    jxl_put(mut w, blocks - 1, 64 - (blocks - 1).leading_zeros())
+    jxl_write_tree(mut w, false)
+    // Two correlation maps, a 2-row transform/multiplier plane and sharpness.
+    let corr = ((bw + 7) / 8) * ((bh + 7) / 8)
+    let info = Vec.filled<u32>(2 * corr, 0)
+    jxl_residuals(mut info, transforms.view_of(), blocks)
+    for _ in 0..blocks { info.push(0) }
+    jxl_write_samples(mut w, info.view_of())
+}
+
+priv fn jxl_finish_section(mut w: JxlWriter, mut sections: Vec<Vec<u8>>) {
+    jxl_flush(mut w)
+    sections.push(move w.data)
+    w.data = []
+}
+
+priv fn jxl_write_vardct(mut w: JxlWriter, image: heme.core.RasterImage, quality: u8) needs { JxlEncoding } fails { heme.core.HemeError } {
+    let alpha = image.meta.layout.has_alpha()
+    let bw = (image.meta.width.to_u64() + 7) / 8
+    let bh = (image.meta.height.to_u64() + 7) / 8
+    let n = ((bw + 31) / 32) * ((bh + 31) / 32)
+    let p = jxl_forward_setup(quality, image.meta)
+    let groups = JxlEncoding.forward(image, p, n)
+    // One pass, no upsampling, X/B quantization scales 4/2. The forward
+    // transform sees unfiltered input, so disable both restoration filters.
+    jxl_put(mut w, 0, 4)
+    jxl_put(mut w, 2 + (111 << 2), 10)
+    jxl_put(mut w, 0, if alpha { 4 } else { 2 })
+    jxl_put(mut w, 20, if alpha { 13 } else { 11 })
+    jxl_put(mut w, 1, 12)
+    jxl_flush(mut w)
+    let section = JxlWriter { data: [] }
+    let sections: Vec<Vec<u8>> = []
+    jxl_put(mut section, 1, 1)
+    if p.scale <= 2048 { jxl_put(mut section, (p.scale - 1) << 2, 13) }
+    else if p.scale <= 4096 { jxl_put(mut section, 1 + ((p.scale - 2049) << 2), 13) }
+    else if p.scale <= 8192 { jxl_put(mut section, 2 + ((p.scale - 4097) << 2), 14) }
+    else { jxl_put(mut section, 3 + ((p.scale - 8193) << 2), 18) }
+    // DC quantization 16, no LF or HF thresholds, two block contexts.
+    jxl_put(mut section, 0, 19)
+    jxl_put(mut section, 3, 3)
+    jxl_put(mut section, 0, 13)
+    jxl_put(mut section, 0x7ffffff, 28)
+    if alpha {
+        jxl_write_tree(mut section, false)
+        if n == 1 { jxl_write_samples(mut section, groups[0].alpha.view_of()) }
+        else { jxl_put(mut section, 2, 7) }
+    }
+    if n > 1 { jxl_finish_section(mut section, mut sections) }
+    for row in 0..(bh + 255) / 256 {
+        for col in 0..(bw + 255) / 256 {
+            let x = col * 256
+            let y = row * 256
+            jxl_forward_lf(mut section, groups, std.num.min(bw - x, 256u64), std.num.min(bh - y, 256u64), x, y, (bw + 31) / 32)
+            if n > 1 { jxl_finish_section(mut section, mut sections) }
+        }
+    }
+    // Default matrices and scan orders, one HF preset, eight clusters.
+    jxl_put(mut section, 1, 1 + 64 - (n - 1).leading_zeros())
+    jxl_put(mut section, 2, 5)
+    let map = Vec.with_capacity<u32>(990)
+    for ctx in 0..990u64 { map.push(jxl_token_class(ctx).to_u32()) }
+    jxl_write_prefix(mut section, map.view_of(), false)
+    jxl_put(mut section, 0, 27)
+    let tables: Vec<JxlAnsEncoder> = []
+    for c in 0..8u64 {
+        let counts = [0u64; 32]
+        for g in groups { for i in 0..32u64 { counts[i] += g.freq[c][i] } }
+        tables.push(jxl_write_ans(mut section, counts)?)
+    }
+    if n > 1 { jxl_finish_section(mut section, mut sections) }
+    for g in groups {
+        jxl_write_tokens(mut section, tables, g.tokens.view_of())
+        if n > 1 && alpha {
+            jxl_write_tree(mut section, false)
+            jxl_write_samples(mut section, g.alpha.view_of())
+        }
+        jxl_finish_section(mut section, mut sections)
+    }
+    for bytes in sections { jxl_write_toc(mut w, bytes.len()) }
+    jxl_flush(mut w)
+    for bytes in sections { w.data.append_copy(bytes) }
+}
