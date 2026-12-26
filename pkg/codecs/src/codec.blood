@@ -144,3 +144,111 @@ pub fn validate_decode_dims(
         fail .LimitExceeded { detail: "image pixel count exceeds decode options limit" }
     }
 }
+
+/// Auto-detect format via magic bytes and decode any supported pure-Blood codec.
+pub fn decode_image(data: [u8], options: DecodeOptions) -> DecodedImage fails { heme.core.HemeError } {
+    let fmt = match sniff_format(data) {
+        .Some(f) => f,
+        .None => fail .UnsupportedFormat { detail: "unrecognized image magic bytes" },
+    }
+    match fmt {
+        .Png => decode_png(data, options)?,
+        .Jpeg => decode_jpeg(data, options)?,
+        .Webp => decode_webp(data, options)?,
+        .Gif => decode_gif(data, options)?,
+        .Tiff => decode_tiff(data, options)?,
+        .Qoi => decode_qoi(data, options)?,
+        .Bmp => decode_bmp(data, options)?,
+    }
+}
+
+/// Encode a `RasterImage` into any supported pure-Blood codec format.
+pub fn encode_image(
+    image: heme.core.RasterImage,
+    format: CodecFormat,
+    metadata: ImageMetadata,
+    options: EncodeOptions,
+) -> Vec<u8> fails { heme.core.HemeError } {
+    match format {
+        .Png => encode_png(image, metadata, options)?,
+        .Jpeg => encode_jpeg(image, metadata, options)?,
+        .Webp => encode_webp(image, metadata, options)?,
+        .Gif => encode_gif(image, options)?,
+        .Tiff => encode_tiff(image, metadata, options)?,
+        .Qoi => encode_qoi(image)?,
+        .Bmp => encode_bmp(image)?,
+    }
+}
+
+/// Map a lowercase or mixed-case format name or file extension (with or without leading `.`) to `CodecFormat`.
+pub fn format_from_name(raw: str) -> Option<CodecFormat> {
+    let s = raw.trim()
+    let raw_b: [u8] = s
+    let start: u64 = if s.starts_with(".") { 1u64 } else { 0u64 }
+    let b = std.bytes.Bytes.with_capacity(raw_b.len() - start)
+    for i in start..raw_b.len() {
+        let ch = raw_b[i]
+        if ch >= 65u8 && ch <= 90u8 {
+            b.push_byte(ch + 32u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    let low = try { b.to_str()? } catch { std.Malformed { .. } => return .None }
+    match low {
+        "png" => .Some(.Png),
+        "jpg" | "jpeg" | "jpe" => .Some(.Jpeg),
+        "webp" => .Some(.Webp),
+        "gif" => .Some(.Gif),
+        "tif" | "tiff" => .Some(.Tiff),
+        "qoi" => .Some(.Qoi),
+        "bmp" => .Some(.Bmp),
+        _ => .None,
+    }
+}
+
+/// Infer format from a file path's extension.
+pub fn format_from_path(path: str) -> Option<CodecFormat> {
+    let raw_b: [u8] = path
+    let dot_idx: Option<u64> = .None
+    for i in 0..raw_b.len() {
+        let ch = raw_b[i]
+        if ch == 47u8 || ch == 92u8 {
+            dot_idx = .None
+        } else if ch == 46u8 {
+            dot_idx = .Some(i)
+        }
+    }
+    if dot_idx is .Some(pos) {
+        if pos + 1u64 < path.len() {
+            return format_from_name(path[(pos + 1u64)..path.len()])
+        }
+    }
+    .None
+}
+
+/// Canonical HTTP `Content-Type` MIME string for each format.
+pub fn CodecFormat.mime_type(fmt: CodecFormat) -> str {
+    match fmt {
+        .Png => "image/png",
+        .Jpeg => "image/jpeg",
+        .Webp => "image/webp",
+        .Gif => "image/gif",
+        .Tiff => "image/tiff",
+        .Qoi => "image/qoi",
+        .Bmp => "image/bmp",
+    }
+}
+
+/// Canonical lowercase extension (without dot) for each format.
+pub fn CodecFormat.extension(fmt: CodecFormat) -> str {
+    match fmt {
+        .Png => "png",
+        .Jpeg => "jpg",
+        .Webp => "webp",
+        .Gif => "gif",
+        .Tiff => "tiff",
+        .Qoi => "qoi",
+        .Bmp => "bmp",
+    }
+}
