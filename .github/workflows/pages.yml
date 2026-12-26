@@ -25,14 +25,21 @@ jobs:
           sudo apt-get update && sudo apt-get install -y lld
           curl -fsSL https://blood-lang.org/install.sh | sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Fetch Blood workspace packages
+        run: blood pkg fetch
 
       - name: Build heme.wasm (wasm32-unknown-unknown)
         run: |
           mkdir -p _site
           cp -r pkg/workbench/web/* _site/
-          BLOOD_WASM_LD="$(command -v wasm-ld)" \
+          cp pkg/wasm/web/heme-wasm.js _site/heme-wasm.js
+          WASM_LD="$(command -v wasm-ld || ls /usr/bin/wasm-ld* 2>/dev/null | head -n 1)"
+          test -n "$WASM_LD"
+          BLOOD_WASM_LD="$WASM_LD" \
             blood build heme.wasm --target wasm32-unknown-unknown --emit cdylib --opt 3 -o _site/heme.wasm
-          ls -lh _site/heme.wasm
+          ls -lh _site/heme.wasm _site/heme-wasm.js
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3

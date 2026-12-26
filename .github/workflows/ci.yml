@@ -8,7 +8,7 @@ on:
 jobs:
   verify:
     name: Check, Test (Release) & Lint
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -17,6 +17,9 @@ jobs:
           curl -fsSL https://blood-lang.org/install.sh | sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
+
+      - name: Fetch Blood workspace packages
+        run: blood pkg fetch
 
       - name: Typecheck & ownership verification
         run: blood check

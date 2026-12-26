@@ -14,6 +14,7 @@ Requires `blood 0.0.23` on `PATH`:
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
+blood pkg fetch
 BLOOD_CPU=native blood build heme.cli.main --opt 3 -o ./heme
 ```
 
@@ -127,8 +128,8 @@ Pipelines compile into an arena-indexed lazy DAG (`heme.core.Pipeline`, includin
 ## Building and Testing
 
 ```sh
-# Typecheck, run all 284 release tests (including 100k+ pkg/verify seam trials), and lint
-blood check && blood test --release && blood lint
+# Fetch locked packages, typecheck, run all 284 release tests (including 100k+ pkg/verify seam trials), and lint
+blood pkg fetch && blood check && blood test --release && blood lint
 
 # Build and run the native Split-Wipe Workbench (or render a headless frame)
 BLOOD_CPU=native blood build heme.workbench.main --opt 3 -o ./heme-workbench

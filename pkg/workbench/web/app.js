@@ -288,13 +288,23 @@ export function quality(before, after) {
 // Worker. Jobs arrive faster than they finish while a slider moves, so only the newest
 // waiting job is kept, and encoding waits until no newer job is queued.
 
-const GLUE = "../../wasm/web/heme-wasm.js";
-const BINARIES = ["../../wasm/web/heme.wasm", "./heme.wasm"];
+const GLUES = ["./heme-wasm.js", "../../wasm/web/heme-wasm.js"];
+const BINARIES = ["./heme.wasm", "../../wasm/web/heme.wasm"];
 
 class MissingBinary extends Error {}
 
 async function loadHeme() {
-  const { HemeWasm } = await import(new URL(GLUE, import.meta.url));
+  let HemeWasm = null;
+  for (const path of GLUES) {
+    try {
+      const mod = await import(new URL(path, import.meta.url));
+      if (mod?.HemeWasm) {
+        HemeWasm = mod.HemeWasm;
+        break;
+      }
+    } catch {}
+  }
+  if (!HemeWasm) throw new MissingBinary();
   for (const path of BINARIES) {
     const url = new URL(path, import.meta.url);
     const found = await fetch(url, { method: "HEAD" });
