@@ -1,5 +1,203 @@
 namespace heme.workbench
 
+pub const WINDOW_W: f32 = 1440.0
+pub const WINDOW_H: f32 = 900.0
+
+priv const USAGE: str = "usage: heme-workbench [IMAGE]\n       heme-workbench --headless-render OUT.png [IMAGE]"
+
+// DIN Alternate ships with macOS. Elsewhere the readouts stay in the system face.
+priv fn load_numerals(mut s: State, mut win: ui.Window) needs { ui.WindowHost } {
+    if win.font(ui.FACE_USER, "DIN Alternate", 0) { s.numerals = ui.FACE_USER }
+}
+
+priv fn io_reason(e: std.sys.IoError) -> str {
+    match e.kind {
+        .NotFound => "no file at ${e.path}",
+        .Denied => "permission denied for ${e.path}",
+        .IsDir => "${e.path} is a folder",
+        _ => "${e.path}: ${e.kind}",
+    }
+}
+
+/// Perform the file work a message asked for.
+priv fn serve_request(mut s: State) needs { std.sys.Fs } {
+    let request = s.request
+    s.request = .None
+    match request {
+        .None => {},
+        .Load => {
+            let path = s.path.trim()
+            if path.is_empty() {
+                s.notice = Notice { tone: .Bad, text: "Type the path of an image to open." }
+                return
+            }
+            match move try std.sys.Fs.read(path) {
+                .Ok(bytes) => s.offer(move bytes),
+                .Err(e) => s.notice = Notice { tone: .Bad, text: "Could not open the image: ${io_reason(e)}" },
+            }
+        },
+        .Save => {
+            if s.encoded.is_empty() { return }
+            let name = "heme-export.${s.codec.format().extension()}"
+            match try std.sys.Fs.write_atomic(name, s.encoded) {
+                .Ok(_) => {
+                    let size = byte_size(s.encoded.len())
+                    s.notice = Notice { tone: .Good, text: "Saved $name (${size.0} ${size.1}) to the current folder" }
+                },
+                .Err(e) => s.notice = Notice { tone: .Bad, text: "Could not save: ${io_reason(e)}" },
+            }
+        },
+    }
+}
+
+/// Recompose for a window of `info`'s size and upload when pixels changed.
+priv fn show(mut s: State, mut win: ui.Window, info: ui.WindowInfo) -> bool needs { ui.WindowHost, std.tasks.Tasks } {
+    let l = Layout.fit(info.w, info.h, s.output.meta)
+    let w = std.f32.round(l.w * info.scale).to_u64()
+    let h = std.f32.round(l.h * info.scale).to_u64()
+    if !s.compose(w, h) { return false }
+    s.image = win.replace_image(s.image, s.frame.rgba, w, h)
+    true
+}
+
+/// Render the real window scene offscreen on the GPU and write the pixels as a PNG.
+priv fn headless_render(mut s: State, out: str) -> u8
+    needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { heme.core.HemeError, std.sys.IoError } {
+    let mode: ui.SurfaceMode = .Headless { scale: .Retina2x, min_w_pt: 0.0, min_h_pt: 0.0 }
+    let win = ui.Window.open(WINDOW_W, WINDOW_H, "Heme Workbench", .Dark, mode)
+    defer win.close()
+    if !win.is_open() {
+        std.sys.Stdio.eprintln("heme-workbench: no GPU surface is available for offscreen rendering")
+        return 2
+    }
+    load_numerals(mut s, mut win)
+    s.refresh()
+    if s.notice.tone == .Bad {
+        std.sys.Stdio.eprintln("heme-workbench: ${s.notice.text}")
+        return 65
+    }
+    let _ = show(mut s, mut win, ui.WindowInfo { w: WINDOW_W, h: WINDOW_H, scale: 2.0 })
+    let scene = ui.Scene.open<Msg>(1024, WINDOW_W, WINDOW_H)
+    let kind = scene.step_host_with(s, mut win) { s, mut v => draw(s, mut v) }
+    let _ = win.present_offscreen(mut scene, kind, true)
+    let size = win.pixel_size()
+    let pixels = Vec.filled<u8>(size.w.to_u64() * size.h.to_u64() * 4, 0)
+    if win.read_pixels(mut pixels.view_of_mut()) != pixels.len() {
+        std.sys.Stdio.eprintln("heme-workbench: the GPU returned no frame")
+        return 2
+    }
+    // The surface is BGRA; Heme and PNG want RGB.
+    let rgb = Vec.with_capacity<u8>(pixels.len() / 4 * 3)
+    for i in 0..(pixels.len() / 4) {
+        rgb.push(pixels[4 * i + 2])
+        rgb.push(pixels[4 * i + 1])
+        rgb.push(pixels[4 * i])
+    }
+    let img = heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgb_u8(size.w, size.h)?, move rgb)?
+    let look = survey(img)
+    if !look.is_sound() {
+        std.sys.Stdio.eprintln("heme-workbench: the frame looks blank: $look")
+        return 3
+    }
+    let png = heme.codecs.encode_png(img, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
+    std.sys.Fs.write_atomic(out, png)?
+    std.sys.Stdio.eprintln("$out: ${size.w} × ${size.h}, $look")
+    0
+}
+
+// Pipeline worker: one job in, one result out, until the window closes the queue.
+priv fn work(jobs: std.sync.Channel<Job>, results: std.sync.Channel<std.Result<Done, heme.core.HemeError>>)
+    needs { std.tasks.Tasks } {
+    while true {
+        let job = jobs.recv() ?? return
+        let _ = results.try_send(try Job.run(move job))
+    }
+}
+
+/// Run the window loop until it closes, or until the first picture is up with `once`.
+///
+/// This stands in for `ui.app.run`, which has no hook for two things done here between
+/// turns: uploading the composited picture and handing pipeline runs to a worker.
+priv fn drive(mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>, once: bool)
+    needs { ui.WindowHost, std.sys.Fs, std.tasks.Tasks } {
+    let jobs = std.sync.Channel.new<Job>(1)
+    let results = std.sync.Channel.new<std.Result<Done, heme.core.HemeError>>(1)
+    let ready = false
+    scope {
+        let worker = fork { work(jobs, results) }
+        let spec = ui.app.WindowSpec {
+            kind: .Standard {
+                initial_size: ui.app.Size { w: WINDOW_W, h: WINDOW_H }
+                min: .Some(ui.app.Size { w: 1180.0, h: 720.0 })
+            }
+            capacity: 1024
+        }
+        while r.next(mut s, ({ _s, mut sh => sh.window_with(ui.app.MAIN, "Heme Workbench", spec) }),
+            ({ _id, s, mut v => draw(s, mut v) }), ({ mut s, move msg, mut _cmds => s.apply(move msg) })) {
+            if !ready { ready = r.with_window(ui.app.MAIN) { mut win => load_numerals(mut s, mut win) } }
+            serve_request(mut s)
+            let changed = false
+            if results.try_recv() is .Ok(done) {
+                s.settle(move done)
+                changed = true
+            }
+            if s.take_job() is .Some(job) {
+                let _ = jobs.try_send(move job)
+                changed = true
+            }
+            // Look for the result every few milliseconds while a job is out.
+            r.set_idle_wait_ms(if s.busy { 4 } else { ui.app.DEFAULT_IDLE_WAIT_MS })
+            if r.window(ui.app.MAIN) is .Some(info) {
+                r.with_window(ui.app.MAIN) { mut win =>
+                    if show(mut s, mut win, info) { changed = true }
+                }
+            }
+            if changed { r.invalidate(ui.app.MAIN) }
+            else if once && !s.busy { r.request_quit() }
+        }
+        std.sync.Channel.close(jobs)
+        std.tasks.Task.join_ok(move worker)
+    }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move results)
+}
+
+priv fn run_app(mut s: State) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    drive(mut s, mut r, false)
+    if r.open_error_count() == 0 { return 0 }
+    std.sys.Stdio.eprintln("heme-workbench: could not open a window")
+    2
+}
+
 pub fn main() -> u8 {
-    0u8
+    provide { ui.WindowHost, std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        try {
+            let s = State.open()?
+            let headless = args.len() > 0 && args[0] == "--headless-render"
+            let rest: u64 = if headless { 2 } else { 0 }
+            if args.len() > rest + 1 || (headless && args.len() < 2) || (!headless && args.len() == 1 && args[0].starts_with("-")) {
+                std.sys.Stdio.eprintln(USAGE)
+                return if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") { 0 } else { 64 }
+            }
+            if args.len() == rest + 1 {
+                s.path = args[rest].clone()
+                s.preset = .File
+                s.offer(std.sys.Fs.read(s.path)?)
+            }
+            if headless { headless_render(mut s, args[1])? } else { run_app(mut s) }
+        } catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("heme-workbench: ${io_reason(std.sys.IoError { path, kind })}")
+                66
+            },
+            e => {
+                std.sys.Stdio.eprintln("heme-workbench: ${describe(e)}")
+                65
+            },
+        }
+    }
 }

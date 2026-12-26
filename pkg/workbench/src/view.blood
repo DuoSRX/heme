@@ -1,0 +1,636 @@
+namespace heme.workbench
+
+pub const HEADER_H: f32 = 52.0
+pub const LEDGER_H: f32 = 62.0
+pub const RAIL_H: f32 = 78.0
+pub const RACK_W: f32 = 340.0
+priv const SPINE: f32 = 44.0
+priv const RACK_PAD: f32 = 20.0
+priv const TRACK_W: f32 = 152.0
+
+/// Where the picture sits. The compositor and the view both read it, so the uploaded
+/// pixels, the blade and the ruler agree to the point.
+@derive(Copy, Eq, Show)
+pub struct Layout {
+    pub stage_w: f32,
+    pub stage_h: f32,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+pub fn Layout.fit(win_w: f32, win_h: f32, out: heme.core.ImageMeta) -> Layout {
+    let stage_w = std.f32.max(320.0, win_w - RACK_W - 1.0)
+    let stage_h = std.f32.max(200.0, win_h - HEADER_H - LEDGER_H - RAIL_H - 2.0)
+    let iw = out.width.to_f32()
+    let ih = out.height.to_f32()
+    let k = std.f32.min((stage_w - 56.0) / iw, (stage_h - 40.0) / ih)
+    let w = std.f32.max(1.0, std.f32.floor(iw * k))
+    let h = std.f32.max(1.0, std.f32.floor(ih * k))
+    Layout { stage_w, stage_h, w, h, x: std.f32.floor((stage_w - w) * 0.5), y: std.f32.floor((stage_h - h) * 0.5) }
+}
+
+priv fn blade_x(l: Layout, wipe: f32) -> f32 { std.f32.round(l.w * wipe) }
+
+priv fn at(x: f32, y: f32) -> ui.Box {
+    ui.Box { h: .Fill, pad: ui.Insets { left: std.f32.max(0.0, x), top: std.f32.max(0.0, y), right: 0.0, bottom: 0.0 } }
+}
+
+priv fn fixed(value: f64, decimals: u64) -> str { std.text.fmt_f64_fixed(value, decimals) }
+
+priv fn millis(ns: u64) -> str {
+    let ms = ns.to_f64() / 1000000.0
+    fixed(ms, if ms < 10.0 { 2 } else if ms < 100.0 { 1 } else { 0 })
+}
+
+/// Split a byte count into a short number and its unit.
+pub fn byte_size(n: u64) -> (str, str) {
+    if n < 1024 { return ("$n", "B") }
+    let k = n.to_f64() / 1024.0
+    if k < 1000.0 { return (fixed(k, if k < 100.0 { 1 } else { 0 }), "KiB") }
+    let m = k / 1024.0
+    (fixed(m, if m < 100.0 { 1 } else { 0 }), "MiB")
+}
+
+priv fn rule_h(mut v: ui.View<Msg>, t: Styles, key: str) {
+    v.rect(key, ui.Box { h: .Fixed { pt: 1.0 }, style: t.rule })
+}
+
+priv fn ring_pt(quarter: u64, x: f32, y: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(14.0 + x, 14.0 + y).rotate(ui.canvas.Pt.new(14.0, 14.0), quarter.to_f32() * std.f32.PI * 0.5)
+}
+
+// Heme seen from above: four pyrroles joined by methine bridges around one iron.
+priv fn emblem(mut v: ui.View<Msg>) {
+    v.stack("emblem", ui.Box.fixed(28.0, 28.0)) { mut v =>
+        v.decorative()
+        v.canvas_static("ring", ui.Size { w: 28.0, h: 28.0 }) { mut c =>
+            let line = ui.canvas.StrokeStyle { width: 1.3, ink: hex(CRIMSON) }
+            for i in 0u64..4u64 {
+                let n = ring_pt(i, 0.0, -4.9)
+                let l1 = ring_pt(i, -3.1, -7.2)
+                let r1 = ring_pt(i, 3.1, -7.2)
+                let l2 = ring_pt(i, -2.1, -11.4)
+                let r2 = ring_pt(i, 2.1, -11.4)
+                let meso = ring_pt(i, 7.0, -7.0)
+                let next = ring_pt(i, 7.2, -3.1)
+                c.line(n, l1, line)
+                c.line(n, r1, line)
+                c.line(l1, l2, line)
+                c.line(r1, r2, line)
+                c.line(l2, r2, line)
+                c.line(r1, meso, line)
+                c.line(meso, next, line)
+            }
+        }
+        v.col("iron-at", at(11.0, 11.0)) { mut v =>
+            let iron = v.style(ui.Style { bg: .Some(hex(ARTERIAL)), corners: .Circle })
+            v.rect("iron", ui.Box.fixed(6.0, 6.0).with_style(iron))
+        }
+    }
+}
+
+priv fn lamp(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
+    let text = v.style(ui.Style {
+        color: .Some(hex(if on { ALABASTER } else { ASH })), hover_color: .Some(hex(ALABASTER)), inherit_hover: true
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+    })
+    let track = v.style(ui.Style {
+        bg: .Some(hex(if on { CRIMSON } else { TRACK })), corners: .Capsule, transition: .Snap
+    })
+    let knob = v.style(ui.Style { bg: .Some(hex(ALABASTER)), corners: .Circle })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, gap: 9.0, align: .Center }) { mut v =>
+        v.text("label", label, text)
+        v.row("switch", ui.Box {
+            w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 16.0 }, align: .Center, style: track
+            justify: if on { .End } else { .Start }, pad: ui.Insets.xy(2.0, 2.0)
+        }) { mut v => v.rect("knob", ui.Box.fixed(12.0, 12.0).with_style(knob)) }
+    }
+    v.on_click(move msg)
+    v.describe_switch(on)
+}
+
+priv fn header(mut v: ui.View<Msg>, s: State, t: Styles) {
+    v.row("header", ui.Box { h: .Fixed { pt: HEADER_H }, align: .Center, style: t.panel }) { mut v =>
+        v.row("brand", ui.Box { w: .Hug, gap: 10.0, align: .Center, pad: ui.Insets { left: 20.0, top: 0.0, right: 26.0, bottom: 0.0 } }) { mut v =>
+            emblem(mut v)
+            v.row("name", ui.Box { w: .Hug, gap: 5.0 }) { mut v =>
+                v.text("heme", "Heme", t.title)
+                v.text("workbench", "Workbench", t.title_quiet)
+            }
+        }
+        for i in 0..PRESETS.len() {
+            let p = PRESETS[i]
+            let on = p == s.preset
+            let tab = v.style(ui.Style {
+                color: .Some(hex(if on { ALABASTER } else { ASH })), hover_color: .Some(hex(ALABASTER))
+                bg: .Some(ui.Color.clear()), pad: ui.Insets.xy(13.0, 17.5)
+                font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
+            })
+            let bar = fill(mut v, if on { hex(CRIMSON) } else { ui.Color.clear() })
+            v.col_at("tab", i, ui.Box { w: .Hug, h: .Fill }) { mut v =>
+                v.button_box("pick", p.label(), .Hug, .Fixed { pt: HEADER_H - 2.0 }, tab, .Pick(p))
+                v.rect("bar", ui.Box { h: .Fixed { pt: 2.0 }, style: bar })
+            }
+        }
+        if s.preset == .File {
+            let field = v.style(ui.Style {
+                bg: .Some(hex(OBSIDIAN)), color: .Some(hex(ALABASTER)), radius: 4.0
+                border_w: 1.0, border: .Some(hex(TRACK)), pad: ui.Insets.xy(9.0, 4.0)
+                font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+            })
+            v.row("load", ui.Box { gap: 6.0, align: .Center, pad: ui.Insets { left: 10.0, top: 0.0, right: 24.0, bottom: 0.0 } }) { mut v =>
+                v.field("path", "Image path", s.path, ui.FieldSpec { h: .Fixed { pt: 26.0 }, style: field }) { move text => Msg.EditPath(move text) }
+                v.on_key(.Enter, ui.Mods {}, .Load)
+                v.button_box("open", "Open", .Fixed { pt: 54.0 }, .Fixed { pt: 26.0 }, t.cell, .Load)
+            }
+        } else {
+            v.space()
+        }
+        v.row("wipe", ui.Box {
+            w: .Fixed { pt: RACK_W }, align: .Center, justify: .SpaceBetween
+            pad: ui.Insets.xy(RACK_PAD, 0.0)
+        }) { mut v =>
+            lamp(mut v, "overlay", "Tile-strip overlay", s.overlay, .Overlay)
+            v.row("readout", ui.Box { w: .Hug, gap: 6.0, align: .Baseline }) { mut v =>
+                v.text("word", "Wipe", t.label)
+                v.text_box("pct", fixed(s.wipe.to_f64() * 100.0, 1), .Fixed { pt: 52.0 }, .Hug,
+                    ink(mut v, ARTERIAL, 20.0, s.numerals, .Right))
+                v.text("unit", "%", t.label)
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Verdict { None, Good, Watch }
+
+priv fn Verdict.of(ok: bool) -> Verdict { if ok { .Good } else { .Watch } }
+
+// One cell of the telemetry strip.
+priv struct Reading { label: str, value: str, unit: str = "", verdict: Verdict = .None, first: bool = false }
+
+priv fn reading(mut v: ui.View<Msg>, key: str, r: Reading, t: Styles) {
+    v.row(key, ui.Box { h: .Fill }) { mut v =>
+        if !r.first { v.rect("edge", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: t.rule }) }
+        v.col("cell", ui.Box { h: .Fill, gap: 5.0, justify: .Center, pad: ui.Insets { left: 18.0, top: 0.0, right: 6.0, bottom: 0.0 } }) { mut v =>
+            v.row("top", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                v.text("label", r.label, t.note)
+                if r.verdict != .None {
+                    let good = r.verdict == .Good
+                    let dot = v.style(ui.Style { corners: .Circle, bg: .Some(hex(if good { EMERALD } else { AMBER })) })
+                    v.rect("dot", ui.Box.fixed(6.0, 6.0).with_style(dot))
+                    v.describe(0, if good { "within target" } else { "outside target" })
+                }
+            }
+            v.row("line", ui.Box { gap: 5.0, align: .Baseline }) { mut v =>
+                v.text("value", r.value, t.reading)
+                if !r.unit.is_empty() { v.text("unit", r.unit, t.label) }
+            }
+        }
+    }
+}
+
+priv fn ledger(mut v: ui.View<Msg>, s: State, t: Styles) {
+    let m = s.telemetry
+    let q = m.quality
+    let out = byte_size(s.encoded.len())
+    let peak = byte_size(m.peak_chunk_bytes)
+    let tiled = s.grid == .Tiles64
+    let d = s.output.meta
+    v.row("ledger", ui.Box { h: .Fixed { pt: LEDGER_H }, style: t.panel }) { mut v =>
+        reading(mut v, "latency", Reading {
+            label: if s.busy { "Latency, running" } else { "Latency" }
+            value: millis(m.latency_ns), unit: "ms", verdict: .of(m.latency_ns <= 100000000), first: true
+        }, t)
+        reading(mut v, "psnr", Reading {
+            label: "PSNR", value: if q.mse == 0.0 { "∞" } else { fixed(q.psnr_db, 2) }, unit: "dB", verdict: .of(q.psnr_db >= 25.0)
+        }, t)
+        reading(mut v, "ssim", Reading { label: "SSIM", value: fixed(q.ssim, 4), verdict: .of(q.ssim >= 0.9) }, t)
+        reading(mut v, "chunks", Reading { label: if tiled { "Tiles" } else { "Tile strips" }, value: "${m.chunks}" }, t)
+        reading(mut v, "peak", Reading { label: if tiled { "Peak tile" } else { "Peak strip" }, value: peak.0, unit: peak.1 }, t)
+        reading(mut v, "rss", Reading { label: "Peak RSS", value: fixed(m.peak_rss_bytes.to_f64() / 1048576.0, 0), unit: "MiB" }, t)
+        v.row("output", ui.Box { w: .Fixed { pt: 208.0 }, h: .Fill }) { mut v =>
+            reading(mut v, "cell", Reading {
+                label: "Output, ${d.width} × ${d.height}", value: out.0, unit: "${out.1}  ${s.codec.label()}"
+            }, t)
+        }
+    }
+}
+
+priv fn badge(mut v: ui.View<Msg>, key: str, word: str, dims: str, live: bool, s: State) {
+    let chip = v.style(ui.Style { bg: .Some(hex(OBSIDIAN, 0.82)), radius: 3.0 })
+    v.row(key, ui.Box { w: .Hug, gap: 7.0, align: .Baseline, style: chip, pad: ui.Insets.xy(9.0, 5.0) }) { mut v =>
+        v.text("word", word, ink(mut v, if live { ARTERIAL } else { ALABASTER }, 11.0, ui.FACE_SEMIBOLD))
+        v.text("dims", dims, ink(mut v, ALABASTER, 12.0, s.numerals))
+    }
+}
+
+priv fn blade(mut v: ui.View<Msg>, l: Layout, x: f32) {
+    let glow = hex(ARTERIAL, 0.34)
+    let left = v.style(ui.Style { gradient: .Some(ui.Gradient { from: hex(ARTERIAL, 0.0), to: glow }) })
+    let right = v.style(ui.Style { gradient: .Some(ui.Gradient { from: glow, to: hex(ARTERIAL, 0.0) }) })
+    let line = fill(mut v, hex(ARTERIAL))
+    let grip = v.style(ui.Style {
+        bg: .Some(hex(OBSIDIAN)), border_w: 1.5, border: .Some(hex(ARTERIAL)), corners: .Capsule
+        shadow_blur: 14.0, shadow_dy: 2.0, shadow_alpha: 0.5
+    })
+    v.col("blade-at", at(l.x + x - 13.0, l.y)) { mut v =>
+        v.row("blade", ui.Box.fixed(26.0, l.h)) { mut v =>
+            v.rect("left", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fill, style: left })
+            v.rect("edge", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fill, style: line })
+            v.rect("right", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fill, style: right })
+        }
+    }
+    v.col("grip-at", at(l.x + x - 13.0, l.y + std.f32.floor(l.h * 0.5) - 22.0)) { mut v =>
+        v.stack("grip", ui.Box.fixed(26.0, 44.0).with_style(grip)) { mut v =>
+            v.decorative()
+            v.canvas_static("arrows", ui.Size { w: 26.0, h: 44.0 }) { mut c =>
+                let st = ui.canvas.StrokeStyle { width: 1.6, ink: hex(ALABASTER) }
+                c.line(ui.canvas.Pt.new(10.5, 18.0), ui.canvas.Pt.new(6.5, 22.0), st)
+                c.line(ui.canvas.Pt.new(6.5, 22.0), ui.canvas.Pt.new(10.5, 26.0), st)
+                c.line(ui.canvas.Pt.new(15.5, 18.0), ui.canvas.Pt.new(19.5, 22.0), st)
+                c.line(ui.canvas.Pt.new(19.5, 22.0), ui.canvas.Pt.new(15.5, 26.0), st)
+            }
+        }
+    }
+}
+
+// Times beside the bars the compositor drew, when strips are tall enough to hold them.
+priv fn strip_times(mut v: ui.View<Msg>, s: State, l: Layout) {
+    let k = l.h / s.output.meta.height.to_f32()
+    let text = v.style(ui.Style {
+        color: .Some(hex(ALABASTER)), font: ui.Font.aligned(11.0, s.numerals, .Right)
+        shadow_blur: 0.0
+    })
+    for i in 0..s.telemetry.trace.len() {
+        let e = s.telemetry.trace[i]
+        if e.rect.h.to_f32() * k < 25.0 { continue }
+        let bottom = l.y + std.f32.floor(e.rect.bottom().to_f32() * k)
+        v.col_at("time", i, at(l.x + l.w - 74.0, bottom - 24.0)) { mut v =>
+            v.text_box("ms", "${millis(e.elapsed_ns)} ms", .Fixed { pt: 66.0 }, .Fixed { pt: 14.0 }, text)
+        }
+    }
+}
+
+priv fn stage(mut v: ui.View<Msg>, s: State, l: Layout) {
+    let x = blade_x(l, s.wipe)
+    let frame = v.style(ui.Style { border_w: 1.0, border: .Some(hex(HAIRLINE)) })
+    let clip = v.style(ui.Style { bg: .Some(hex(OBSIDIAN)), clip_children: true })
+    v.stack("stage", ui.Box.fixed(l.stage_w, l.stage_h).with_style(clip)) { mut v =>
+        v.col("mat-at", at(l.x - 1.0, l.y - 1.0)) { mut v =>
+            v.rect("mat", ui.Box.fixed(l.w + 2.0, l.h + 2.0).with_style(frame))
+        }
+        v.col("picture-at", at(l.x, l.y)) { mut v =>
+            v.image("picture", ui.Size { w: l.w, h: l.h }, s.image)
+            v.describe(0, "Before and after comparison")
+        }
+        if s.overlay && s.grid != .Tiles64 && l.w - x > 90.0 { strip_times(mut v, s, l) }
+        blade(mut v, l, x)
+        let src = s.before().meta
+        let out = s.output.meta
+        // Each badge hugs its side of the blade and leaves when its side gets too narrow.
+        let top = l.y + 12.0
+        if x > 176.0 {
+            v.row("before-at", ui.Box {
+                w: .Fixed { pt: l.x + x }, h: .Fill, justify: .End
+                pad: ui.Insets { left: 0.0, top, right: 22.0, bottom: 0.0 }
+            }) { mut v => badge(mut v, "before", "BEFORE", "${src.width} × ${src.height}", false, s) }
+        }
+        if l.w - x > 176.0 {
+            v.col("after-at", at(l.x + x + 22.0, top)) { mut v =>
+                badge(mut v, "after", "AFTER", "${out.width} × ${out.height}", true, s)
+            }
+        }
+    }
+}
+
+// A ruler under the picture. Its labels are buttons that snap the wipe to the quarter.
+priv fn ruler(mut v: ui.View<Msg>, s: State, l: Layout) {
+    let x = blade_x(l, s.wipe)
+    v.stack("ruler", ui.Box.fixed(l.stage_w, 42.0)) { mut v =>
+        v.col("ticks-at", at(l.x - 6.0, 0.0)) { mut v =>
+            v.canvas_static("ticks", ui.Size { w: l.w + 12.0, h: 16.0 }) { mut c =>
+                for i in 0u64..=100u64 {
+                    let tx = 6.0 + std.f32.round(l.w * i.to_f32() / 100.0)
+                    let tall: f32 = if i % 25 == 0 { 10.0 } else if i % 5 == 0 { 6.0 } else { 3.0 }
+                    let color = if tx - 6.0 <= x { hex(CRIMSON) } else { hex(TRACK) }
+                    c.line(ui.canvas.Pt.new(tx, 1.0), ui.canvas.Pt.new(tx, 1.0 + tall), ui.canvas.StrokeStyle { width: 1.0, ink: color })
+                }
+                let tip = ui.canvas.Pt.new(6.0 + x, 7.0)
+                c.tri_solid(ui.canvas.Pt.new(0.5 + x, 16.0), ui.canvas.Pt.new(11.5 + x, 16.0), tip, hex(ARTERIAL), 0)
+            }
+        }
+        for i in 0u64..5u64 {
+            let q = i.to_f32() * 0.25
+            let on = s.wipe == q
+            let mark = v.style(ui.Style {
+                color: .Some(hex(if on { ALABASTER } else { ASH })), hover_color: .Some(hex(ALABASTER))
+                bg: .Some(ui.Color.clear()), pad: ui.Insets.zero(), font: ui.Font.aligned(12.0, s.numerals, .Center)
+            })
+            v.col_at("mark-at", i, at(l.x + std.f32.round(l.w * q) - 28.0, 18.0)) { mut v =>
+                v.button_box("mark", "${25 * i}", .Fixed { pt: 56.0 }, .Fixed { pt: 20.0 }, mark, .Wipe(q))
+            }
+        }
+    }
+}
+
+priv fn status(mut v: ui.View<Msg>, s: State, t: Styles) {
+    let quiet = s.notice.text.is_empty()
+    let text = if quiet { "Drag the picture or press ← → to move the wipe, with Shift for 10 % steps. T toggles the overlay." } else { s.notice.text.clone() }
+    let color = match s.notice.tone {
+        .Quiet => ASH,
+        .Good => EMERALD,
+        .Bad => AMBER,
+    }
+    v.row("status", ui.Box { h: .Fixed { pt: RAIL_H - 42.0 }, align: .Center, pad: ui.Insets.xy(28.0, 0.0) }) { mut v =>
+        if quiet { v.text("hint", text, t.note) }
+        else { v.text("notice", text, ink(mut v, color, 12.0, ui.FACE_MEDIUM)) }
+    }
+}
+
+priv fn segment(mut v: ui.View<Msg>, name: str, ix: u64, label: str, on: bool, t: Styles, move msg: Msg) {
+    v.col_at(name, ix, ui.Box {}) { mut v =>
+        v.button_box("pick", label, .Fill, .Fixed { pt: 26.0 }, if on { t.cell_on } else { t.cell }, move msg)
+        v.describe_switch(on)
+    }
+}
+
+priv fn slider(mut v: ui.View<Msg>, p: Param, s: State, t: Styles) {
+    let r = p.range()
+    let value = s.recipe.value(p)
+    let live = s.recipe.is_engaged(p.stage()) && value != r.neutral
+    let span = TRACK_W - 4.0
+    let x = std.f32.round(span * r.ratio(value))
+    let zero = std.f32.round(span * r.ratio(r.neutral))
+    let from = std.f32.min(x, zero)
+    let len = std.f32.max(x, zero) - from
+    let key = "$p"
+    v.row(key, ui.Box { h: .Fixed { pt: 24.0 }, align: .Center }) { mut v =>
+        v.text_box("label", p.label(), .Fixed { pt: 78.0 }, .Hug, t.label)
+        v.stack("track", ui.Box.fixed(TRACK_W, 24.0)) { mut v =>
+            let owner = v.scope_id().child("grab")
+            let grab = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0) })
+            v.button_box("grab", "${p.stage().title()}, ${p.label()}", .Fill, .Fill, grab, .Set(p, value + r.step))
+            v.describe(0, fixed(value.to_f64(), 2))
+            v.on_drag { ev =>
+                if ev.kind is .Cancel | .End { return .None }
+                let next = r.at((ev.x - ev.rect.x - 2.0) / (ev.rect.w - 4.0))
+                if next == value { .None } else { .Some(Msg.Set(p, next)) }
+            }
+            v.on_key(.Left, ui.Mods {}, .Set(p, value - r.step))
+            v.on_key(.Down, ui.Mods {}, .Set(p, value - r.step))
+            v.on_key(.Right, ui.Mods {}, .Set(p, value + r.step))
+            v.on_key(.Up, ui.Mods {}, .Set(p, value + r.step))
+            v.on_key(.Home, ui.Mods {}, .Set(p, r.lo))
+            v.on_key(.End, ui.Mods {}, .Set(p, r.hi))
+            v.on_key(.Backspace, ui.Mods {}, .Set(p, r.neutral))
+            v.stack("art", ui.Box.fill()) { mut v =>
+                v.decorative()
+                let rail = fill(mut v, hex(TRACK), 1.0)
+                let flow = fill(mut v, hex(if live { CRIMSON } else { ASH }), 1.0)
+                let bar = v.style(ui.Style { bg: .Some(hex(ALABASTER)), radius: 1.5, focus_for: owner })
+                v.col("rail-at", at(0.0, 11.0)) { mut v => v.rect("rail", ui.Box { h: .Fixed { pt: 2.0 }, style: rail }) }
+                v.col("zero-at", at(zero + 1.5, 8.0)) { mut v => v.rect("zero", ui.Box.fixed(1.0, 8.0).with_style(rail)) }
+                if len > 0.0 {
+                    v.col("flow-at", at(from + 2.0, 11.0)) { mut v => v.rect("flow", ui.Box.fixed(len, 2.0).with_style(flow)) }
+                }
+                v.col("bar-at", at(x + 0.5, 5.0)) { mut v => v.rect("bar", ui.Box.fixed(3.0, 14.0).with_style(bar)) }
+            }
+        }
+        v.text_box("value", fixed(value.to_f64(), if r.step >= 0.1 { 1 } else { 2 }), .Fill, .Hug, t.value)
+    }
+}
+
+// Rows each strip pulls beyond its own edge for a Gaussian of this sigma.
+priv fn halo_note(sigma: f32) -> str {
+    let taps = heme.core.build_gaussian_kernel_1d(sigma) ?? return ""
+    "±${taps.len() / 2} px halo"
+}
+
+priv fn summary(s: State, stage: Stage) -> str {
+    let r = s.recipe
+    if r.is_bypassed(stage) { return "Bypassed" }
+    if !r.is_engaged(stage) { return "Off" }
+    match stage {
+        .Geometry => {
+            let parts: Vec<str> = []
+            if r.turns > 0 { parts.push("${90 * r.turns}°") }
+            if r.flip { parts.push("flip") }
+            if r.flop { parts.push("flop") }
+            std.text.join(parts, ", ")
+        },
+        .Resize => "${s.output.meta.width} × ${s.output.meta.height}",
+        .Blur => halo_note(r.blur_sigma),
+        .Sharpen => halo_note(r.sharpen_sigma),
+        .Tone => {
+            let n: u64 = 0
+            for p in [Param.Brightness, Param.Saturation, Param.Gamma] { if r.value(p) != 1.0 { n += 1 } }
+            for w in [Switch.Grayscale, Switch.Negate] { if r.is_on(w) { n += 1 } }
+            "$n of 5 active"
+        },
+    }
+}
+
+// A module's node on the spine: solid and lit when it changes pixels, hollow otherwise.
+priv fn node(mut v: ui.View<Msg>, on: bool) {
+    let halo = v.style(ui.Style { bg: .Some(hex(PANEL).over_srgb(hex(CRIMSON), if on { 0.30 } else { 0.0 })), corners: .Circle })
+    let core = v.style(ui.Style {
+        bg: .Some(hex(if on { ARTERIAL } else { PANEL })), corners: .Circle
+        border_w: if on { 0.0 } else { 1.5 }, border: .Some(hex(ASH))
+    })
+    v.row("node", ui.Box { w: .Fixed { pt: SPINE }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center }) { mut v =>
+        v.row("halo", ui.Box.fixed(17.0, 17.0).with_align(.Center).with_justify(.Center).with_style(halo)) { mut v =>
+            v.rect("core", ui.Box.fixed(9.0, 9.0).with_style(core))
+        }
+    }
+}
+
+priv fn module_head(mut v: ui.View<Msg>, title: str, note: str, on: bool, t: Styles) {
+    node(mut v, on)
+    v.text_box("title", title, .Hug, .Hug, if on { t.heading } else { t.heading_quiet })
+    v.text_box("note", note, .Fill, .Hug, t.note_right)
+}
+
+priv const HEAD: ui.Box = ui.Box { h: .Fixed { pt: 22.0 }, align: .Center, pad: ui.Insets { left: 0.0, top: 0.0, right: RACK_PAD, bottom: 0.0 } }
+priv const CONTROLS: ui.Box = ui.Box { gap: 5.0, pad: ui.Insets { left: SPINE, top: 0.0, right: RACK_PAD, bottom: 0.0 } }
+
+priv fn stage_head(mut v: ui.View<Msg>, s: State, stage: Stage, t: Styles) {
+    let on = s.recipe.is_engaged(stage)
+    v.row("head", HEAD) { mut v => module_head(mut v, stage.title(), summary(s, stage), on, t) }
+    v.on_click(.Bypass(stage))
+    v.describe_switch(!s.recipe.is_bypassed(stage))
+}
+
+priv fn pairs(gap: f32) -> ui.Box { ui.Box { gap } }
+
+priv fn rack_stage(mut v: ui.View<Msg>, s: State, stage: Stage, t: Styles) {
+    let r = s.recipe
+    v.col(stage.title(), ui.Box { gap: 6.0 }) { mut v =>
+        stage_head(mut v, s, stage, t)
+        v.col("controls", CONTROLS) { mut v =>
+            match stage {
+                .Geometry => {
+                    v.row("turn", pairs(4.0)) { mut v =>
+                        for i in 0u64..4u64 {
+                            segment(mut v, "turn", i, "${90 * i}°", r.turns.to_u64() == i, t, .Rotate(i.to_u32()))
+                        }
+                        v.spacer("gap", .Fixed { pt: 4.0 }, .Fixed { pt: 1.0 })
+                        segment(mut v, "mirror", 0, "Flip", r.flip, t, .Flip(.Flip))
+                        segment(mut v, "mirror", 1, "Flop", r.flop, t, .Flip(.Flop))
+                    }
+                },
+                .Resize => {
+                    v.row("scale", pairs(4.0)) { mut v =>
+                        for i in 0u64..4u64 {
+                            let pct = 100 - 25 * i.to_u32()
+                            segment(mut v, "scale", i, "$pct %", r.scale_pct == pct, t, .Scale(pct))
+                        }
+                    }
+                    for line in 0u64..2u64 {
+                        v.row_at("kernels", line, pairs(4.0)) { mut v =>
+                            for i in 0u64..3u64 {
+                                let k = KERNELS[line * 3 + i]
+                                segment(mut v, "kernel", i, kernel_label(k), r.kernel == k, t, .Kernel(k))
+                            }
+                        }
+                    }
+                },
+                .Blur => slider(mut v, .BlurSigma, s, t),
+                .Sharpen => {
+                    slider(mut v, .SharpenAmount, s, t)
+                    slider(mut v, .SharpenSigma, s, t)
+                },
+                .Tone => {
+                    slider(mut v, .Brightness, s, t)
+                    slider(mut v, .Saturation, s, t)
+                    slider(mut v, .Gamma, s, t)
+                    v.row("switches", pairs(4.0)) { mut v =>
+                        segment(mut v, "switch", 0, "Grayscale", r.grayscale, t, .Flip(.Grayscale))
+                        segment(mut v, "switch", 1, "Negate", r.negate, t, .Flip(.Negate))
+                    }
+                },
+            }
+        }
+    }
+}
+
+// One bar per chunk in execution order. Long traces fold into bins that keep the slowest.
+priv fn trace_chart(mut v: ui.View<Msg>, trace: [heme.core.TileTraceEntry]) {
+    let w = RACK_W - SPINE - RACK_PAD
+    v.canvas_static("trace", ui.Size { w, h: 30.0 }) { mut c =>
+        let base = ui.canvas.StrokeStyle { width: 1.0, ink: hex(HAIRLINE) }
+        c.line(ui.canvas.Pt.new(0.0, 29.5), ui.canvas.Pt.new(w, 29.5), base)
+        if trace.is_empty() { return }
+        let bins = std.num.min(trace.len(), 68u64)
+        let scale = heat_scale(trace)
+        let pitch = w / bins.to_f32()
+        for b in 0..bins {
+            let slow: u64 = 0
+            for i in (b * trace.len() / bins)..((b + 1) * trace.len() / bins) { slow = std.num.max(slow, trace[i].elapsed_ns) }
+            let h = 3.0 + 24.0 * heat(slow, scale)
+            let x = pitch * (b.to_f32() + 0.5)
+            let st = ui.canvas.StrokeStyle { width: std.f32.max(1.0, std.f32.min(14.0, pitch - 2.0)), ink: hex(ember(heat(slow, scale))) }
+            c.line(ui.canvas.Pt.new(x, 28.0), ui.canvas.Pt.new(x, 28.0 - h), st)
+        }
+    }
+}
+
+priv fn rack_execution(mut v: ui.View<Msg>, s: State, t: Styles) {
+    let scale = heat_scale(s.telemetry.trace)
+    v.col("execution", ui.Box { gap: 6.0 }) { mut v =>
+        v.row("head", HEAD) { mut v =>
+            module_head(mut v, "Execution", "${millis(scale.0)} to ${millis(scale.1)} ms per chunk", s.overlay, t)
+        }
+        v.on_click(.Overlay)
+        v.describe_switch(s.overlay)
+        v.col("controls", CONTROLS) { mut v =>
+            v.row("grid", pairs(4.0)) { mut v =>
+                for i in 0..GRIDS.len() {
+                    segment(mut v, "grid", i, GRIDS[i].label(), s.grid == GRIDS[i], t, .Partition(GRIDS[i]))
+                }
+            }
+            trace_chart(mut v, s.telemetry.trace)
+        }
+    }
+}
+
+priv fn rack_export(mut v: ui.View<Msg>, s: State, t: Styles) {
+    let raw = s.output.meta.total_bytes()
+    let n = s.encoded.len()
+    let ratio = if n == 0 { "" } else { "${fixed(raw.to_f64() / n.to_f64(), 1)}× smaller than raw" }
+    v.col("export", ui.Box { gap: 6.0 }) { mut v =>
+        v.row("head", HEAD) { mut v => module_head(mut v, "Export", "${millis(s.telemetry.encode_ns)} ms to encode", true, t) }
+        v.col("controls", CONTROLS) { mut v =>
+            for line in 0u64..3u64 {
+                v.row_at("codecs", line, pairs(4.0)) { mut v =>
+                    for i in (line * 3)..std.num.min(line * 3 + 3, CODECS.len()) {
+                        segment(mut v, "codec", i, CODECS[i].label(), s.codec == CODECS[i], t, .Encoder(CODECS[i]))
+                    }
+                    if line == 2 { v.button_box("save", "Save file", .Fixed { pt: 181.0 }, .Fixed { pt: 26.0 }, t.primary, .Save) }
+                }
+            }
+            v.text("ratio", ratio, t.note)
+        }
+    }
+}
+
+priv fn rack(mut v: ui.View<Msg>, s: State, t: Styles) {
+    v.stack("rack", ui.Box { w: .Fixed { pt: RACK_W }, h: .Fill, style: t.panel }) { mut v =>
+        v.col("spine-at", at(SPINE * 0.5 - 0.5, 20.0)) { mut v =>
+            v.rect("spine", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: t.rule })
+        }
+        v.scroll("modules", ui.Box { h: .Fill, gap: 14.0, pad: ui.Insets.xy(0.0, 12.0) }) { mut v =>
+            v.row("source", HEAD) { mut v =>
+                let m = s.source.meta
+                module_head(mut v, "Source", "${m.width} × ${m.height}", true, t)
+                let reset = v.style(ui.Style {
+                    color: .Some(hex(ASH)), hover_color: .Some(hex(ALABASTER)), bg: .Some(ui.Color.clear())
+                    pad: ui.Insets { left: 12.0, top: 0.0, right: 0.0, bottom: 0.0 }, font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+                })
+                v.button_box("reset", "Reset all", .Hug, .Fixed { pt: 22.0 }, reset, .Reset)
+            }
+            for stage in STAGES { rack_stage(mut v, s, stage, t) }
+            rack_execution(mut v, s, t)
+            rack_export(mut v, s, t)
+        }
+    }
+}
+
+/// Draw the whole window from `s`.
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let vp = v.vp()
+    let l = Layout.fit(vp.w, vp.h, s.output.meta)
+    let t = Styles.of(mut v, s.numerals)
+    let ground = fill(mut v, hex(OBSIDIAN))
+    v.key(.Left, ui.Mods {}, .Nudge(-0.01))
+    v.key(.Right, ui.Mods {}, .Nudge(0.01))
+    v.key(.Left, ui.Mods { shift: true }, .Nudge(-0.1))
+    v.key(.Right, ui.Mods { shift: true }, .Nudge(0.1))
+    v.key(.Home, ui.Mods {}, .Wipe(0.0))
+    v.key(.End, ui.Mods {}, .Wipe(1.0))
+    v.key(.Char { ch: 116 }, ui.Mods {}, .Overlay)
+    v.col("root", ui.Box { h: .Fill, style: ground }) { mut v =>
+        header(mut v, s, t)
+        rule_h(mut v, t, "header-rule")
+        v.row("body", ui.Box { h: .Fill }) { mut v =>
+            v.col("main", ui.Box { w: .Fixed { pt: l.stage_w }, h: .Fill }) { mut v =>
+                ledger(mut v, s, t)
+                rule_h(mut v, t, "ledger-rule")
+                // The picture and the ruler share one x axis, so one handler scrubs both.
+                v.col("scrub", ui.Box {}) { mut v =>
+                    v.on_drag { ev =>
+                        if ev.kind is .Cancel | .End { return .None }
+                        .Some(Msg.Wipe((ev.x - ev.rect.x - l.x) / l.w))
+                    }
+                    stage(mut v, s, l)
+                    ruler(mut v, s, l)
+                }
+                status(mut v, s, t)
+            }
+            v.rect("rack-rule", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: t.rule })
+            rack(mut v, s, t)
+        }
+    }
+}

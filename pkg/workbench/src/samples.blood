@@ -1,0 +1,300 @@
+namespace heme.workbench
+
+// Procedural fixtures. Each one is chosen to expose a different failure: smooth
+// falloff and grain, frequencies up to Nyquist, and known colors.
+
+@derive(Copy)
+priv struct V3 { x: f32, y: f32, z: f32 }
+
+priv fn V3.dot(a: V3, b: V3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+priv fn V3.unit(a: V3) -> V3 {
+    let k = 1.0f32 / std.f32.sqrt(a.dot(a))
+    V3 { x: a.x * k, y: a.y * k, z: a.z * k }
+}
+
+priv fn V3.cross(a: V3, b: V3) -> V3 {
+    V3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+
+/// One red cell: center, radius and disc axis. y spans -1..1 with +y up.
+@derive(Copy)
+priv struct Cell { at: V3, r: f32, n: V3 }
+
+@derive(Copy)
+priv struct Hit { z: f32, n: V3, r2: f32, thick: f32 }
+
+priv struct Studio {
+    cells: Vec<Cell>,
+    key: V3,
+    key_u: V3,
+    key_v: V3,
+    rim: V3,
+}
+
+priv fn cell(x: f32, y: f32, z: f32, r: f32, nx: f32, ny: f32, nz: f32) -> Cell {
+    Cell { at: V3 { x, y, z }, r, n: V3 { x: nx, y: ny, z: nz }.unit() }
+}
+
+priv fn studio_set() -> Studio {
+    let key = V3 { x: -0.52, y: 0.70, z: 0.62 }.unit()
+    let key_u = V3 { x: 0.77, y: 0.0, z: 0.64 }.unit()
+    Studio {
+        cells: [
+            cell(-0.40, -0.03, 0.10, 0.70, 0.30, 0.46, 0.84)
+            cell(0.70, 0.40, -0.35, 0.43, -0.62, 0.30, 0.72)
+            cell(0.62, -0.50, 0.25, 0.40, 0.22, 0.86, 0.46)
+            cell(-1.22, 0.66, -0.60, 0.27, 0.80, 0.28, 0.53)
+            cell(1.28, -0.10, -0.70, 0.24, 0.35, -0.55, 0.76)
+            cell(-1.20, -0.74, -0.45, 0.25, -0.42, 0.70, 0.58)
+        ]
+        key, key_u, key_v: key.cross(key_u),
+        rim: V3 { x: 0.86, y: 0.10, z: -0.32 }.unit(),
+    }
+}
+
+// Evans-Fung (1972) erythrocyte half thickness over the disc radius. The implicit
+// surface h² - (1-ρ²)·q(ρ²)² stays smooth through the rim, so a plain march converges.
+priv fn thickness(r2: f32) -> f32 { 0.1036 + r2 * (1.0013 - 0.5614 * r2) }
+
+priv fn surface(h: f32, r2: f32) -> f32 {
+    let q = thickness(r2)
+    h * h - (1.0 - r2) * q * q
+}
+
+priv fn trace_cell(c: Cell, px: f32, py: f32) -> Option<Hit> {
+    let dx = (px - c.at.x) / c.r
+    let dy = (py - c.at.y) / c.r
+    let d2 = dx * dx + dy * dy
+    if d2 >= 1.0 { return .None }
+    let n = c.n
+    let base = dx * n.x + dy * n.y
+    let s = std.f32.sqrt(1.0 - d2)
+    // Every axis faces the camera, so the slab |h| <= 0.34 orders the ray ends.
+    let near = std.f32.min(s, (0.34 - base) / n.z)
+    let far = std.f32.max(-s, (-0.34 - base) / n.z)
+    if near <= far { return .None }
+    let step = (near - far) / 26.0
+    let z = near
+    for _ in 0..26 {
+        let next = z - step
+        let h = base + next * n.z
+        if surface(h, d2 + next * next - h * h) < 0.0 {
+            let hi = z
+            let lo = next
+            for _ in 0..7 {
+                let m = (hi + lo) * 0.5
+                let hm = base + m * n.z
+                if surface(hm, d2 + m * m - hm * hm) < 0.0 { lo = m } else { hi = m }
+            }
+            let ht = base + hi * n.z
+            let r2 = d2 + hi * hi - ht * ht
+            let q = thickness(r2)
+            let g = 2.0 * (q * q - 2.0 * (1.0 - r2) * q * (1.0013 - 1.1228 * r2))
+            return .Some(Hit {
+                z: c.at.z + hi * c.r
+                n: V3 {
+                    x: 2.0 * ht * n.x + g * (dx - ht * n.x)
+                    y: 2.0 * ht * n.y + g * (dy - ht * n.y)
+                    z: 2.0 * ht * n.z + g * (hi - ht * n.z)
+                }.unit()
+                r2, thick: std.f32.sqrt(std.f32.max(0.0, 1.0 - r2)) * q,
+            })
+        }
+        z = next
+    }
+    .None
+}
+
+priv fn shade(set: Studio, hit: Hit, index: u64, px: f32, py: f32) -> V3 {
+    // A fine weave gives the resampling kernels real detail to keep or lose.
+    let weave = std.f32.sin(px * 372.0 + py * 131.0) * std.f32.sin(py * 349.0 - px * 118.0) * 0.016
+    let n = V3 { x: hit.n.x + weave, y: hit.n.y - weave, z: hit.n.z }
+    let wrap = std.f32.clamp((n.dot(set.key) + 0.22) / 1.22, 0.0, 1.0)
+    let light: f32 = 1.0
+    for i in 0..set.cells.len() {
+        if i == index { continue }
+        let o = set.cells[i]
+        let v = V3 { x: o.at.x - px, y: o.at.y - py, z: o.at.z - hit.z }
+        let along = v.dot(set.key)
+        if along > 0.0 {
+            let miss = std.f32.sqrt(std.f32.max(0.0, v.dot(v) - along * along))
+            light *= 0.28 + 0.72 * std.f32.smoothstep(o.r * 0.62, o.r * 1.18, miss)
+        }
+    }
+    let thin = (1.0 - std.f32.smoothstep(0.10, 0.29, hit.thick)) * (1.0 - std.f32.smoothstep(0.30, 0.62, hit.r2))
+    let edge = 1.0 - std.f32.clamp(n.z, 0.0, 1.0)
+    let rim = edge * edge * edge * std.f32.clamp(n.dot(set.rim) + 0.55, 0.0, 1.0)
+    // Mirror the view ray into the rectangular softbox.
+    let m = V3 {
+        x: 2.0 * n.z * (hit.n.x + weave * 0.25)
+        y: 2.0 * n.z * (hit.n.y - weave * 0.25)
+        z: 2.0 * n.z * n.z - 1.0
+    }
+    let a = m.dot(set.key)
+    let panel: f32 = 0.0
+    if a > 0.0 {
+        let u = std.f32.abs(m.dot(set.key_u)) / a
+        let w = std.f32.abs(m.dot(set.key_v)) / a
+        panel = (1.0 - std.f32.smoothstep(0.20, 0.34, u)) * (1.0 - std.f32.smoothstep(0.34, 0.52, w))
+    }
+    let d = wrap * wrap * light * 1.75 + 0.030
+    let spec = (panel * 0.70 + std.f32.pow(std.f32.clamp(a, 0.0, 1.0), 9.0) * 0.07) * light
+    V3 {
+        x: (0.46 + 0.42 * thin) * d + spec + rim * 0.95
+        y: (0.006 + 0.060 * thin) * d + spec * 0.80 + rim * 0.045
+        z: (0.012 + 0.022 * thin) * d + spec * 0.76 + rim * 0.075
+    }
+}
+
+priv fn backdrop(px: f32, py: f32) -> V3 {
+    let gx = px - 0.25
+    let gy = py - 0.12
+    let glow = std.f32.exp(-2.0 * (gx * gx * 0.75 + gy * gy * 1.5))
+    let floor = (1.0 - std.f32.smoothstep(-1.1, 0.1, py)) * 0.010
+    V3 {
+        x: 0.0040 + 0.135 * glow + floor * 0.8
+        y: 0.0034 + 0.0016 * glow + floor * 0.20
+        z: 0.0048 + 0.0110 * glow + floor * 0.32
+    }
+}
+
+@overflow(wrap)
+priv fn hash(x: u64, y: u64) -> f32 {
+    let h = x.to_u32() * 374761393u32 + y.to_u32() * 668265263u32
+    h = (h ^ (h >> 13)) * 1274126177u32
+    (h ^ (h >> 16)).to_f32() / 4294967296.0
+}
+
+priv fn develop(v: f32, grain: f32) -> u8 {
+    let x = 1.0 - std.f32.exp(-0.40 * v)
+    let s = if x <= 0.0031308 { x * 12.92 } else { 1.055 * std.f32.pow(x, 1.0 / 2.4) - 0.055 }
+    heme.core.f32_to_u8_round(s + grain)
+}
+
+priv fn studio_row(set: Studio, y: u64, w: u64, h: u64, mut row: [u8]) {
+    let k = 1.0 / h.to_f32()
+    for x in 0..w {
+        let sum = V3 { x: 0.0, y: 0.0, z: 0.0 }
+        for s in 0u64..4u64 {
+            let px = (2.0 * (x.to_f32() + 0.25 + 0.5 * (s & 1).to_f32()) - w.to_f32()) * k
+            let py = 1.0 - 2.0 * (y.to_f32() + 0.25 + 0.5 * (s >> 1).to_f32()) * k
+            let color = backdrop(px, py)
+            let top = -std.f32.INFINITY
+            for i in 0..set.cells.len() {
+                if trace_cell(set.cells[i], px, py) is .Some(hit) {
+                    if hit.z > top {
+                        top = hit.z
+                        color = shade(set, hit, i, px, py)
+                    }
+                }
+            }
+            sum = V3 { x: sum.x + color.x, y: sum.y + color.y, z: sum.z + color.z }
+        }
+        // Film grain dithers the backdrop, so banding only appears if an op causes it.
+        let grain = (hash(x, y) + hash(x + 7919, y) - 1.0) * 0.009
+        row[3 * x] = develop(sum.x, grain)
+        row[3 * x + 1] = develop(sum.y, grain)
+        row[3 * x + 2] = develop(sum.z, grain)
+    }
+}
+
+priv fn star(ax: f32, ay: f32, radius: f32, spokes: f32) -> f32 {
+    let q = std.f32.hypot(ax, ay)
+    let wave = std.f32.sin(std.f32.atan2(ay, ax) * spokes) * std.f32.max(1.0, q * 0.16)
+    0.5 + 0.46 * std.f32.clamp(wave, -1.0, 1.0) * (1.0 - std.f32.smoothstep(radius - 1.5, radius, q))
+}
+
+// Fresnel zone plate whose fringes reach Nyquist at the rim, Siemens stars, and
+// line pairs of one to four pixels.
+priv fn chart_row(y: u64, wu: u64, hu: u64, mut row: [u8]) {
+    let w = wu.to_f32()
+    let h = hu.to_f32()
+    let radius = h * 0.42
+    let sr = h * 0.13
+    let left = w * 0.115
+    let right = w * 0.885
+    let dy = y.to_f32() + 0.5 - h * 0.5
+    for x in 0..wu {
+        let fx = x.to_f32() + 0.5
+        let dx = fx - w * 0.5
+        let r = std.f32.hypot(dx, dy)
+        let v: f32 = 0.075
+        if r < radius {
+            let fade = 1.0 - std.f32.smoothstep(radius - 2.0, radius, r)
+            v = 0.5 + 0.46 * std.f32.cos(std.f32.PI * r * r / (2.0 * radius)) * fade
+        }
+        let ax = if dx < 0.0 { fx - left } else { fx - right }
+        if std.f32.abs(ax) < sr {
+            let ay = if dy < 0.0 { dy + h * 0.27 } else { dy - h * 0.27 }
+            if std.f32.hypot(ax, ay) < sr {
+                let k = (if dx < 0.0 { 0.0f32 } else { 1.0 }) + (if dy < 0.0 { 0.0f32 } else { 2.0 })
+                v = star(ax, ay, sr, 24.0 + 12.0 * k)
+            } else if std.f32.abs(dy) < h * 0.07 {
+                let band = std.num.min(3u64, ((ax + sr) * 2.0 / sr).to_u64())
+                let at = if dx < 0.0 { x } else { y }
+                v = if at / (band + 1) % 2 == 1 { 0.96 } else { 0.04 }
+            }
+        }
+        let c = V3 { x: v, y: v, z: v }
+        let gx = std.f32.abs(dx)
+        let gy = std.f32.abs(dy)
+        let mark = (gx < 1.0 && gy > radius + 4.0 && gy < radius + 16.0) || (gy < 1.0 && gx > radius + 4.0 && gx < radius + 16.0)
+        if mark { c = V3 { x: 0.85, y: 0.12, z: 0.21 } }
+        row[3 * x] = heme.core.f32_to_u8_round(c.x)
+        row[3 * x + 1] = heme.core.f32_to_u8_round(c.y)
+        row[3 * x + 2] = heme.core.f32_to_u8_round(c.z)
+    }
+}
+
+/// sRGB values of the classic 24-patch chart, row by row.
+pub const PATCHES: [u32; 24] = [
+    0x735244, 0xC29682, 0x627A9D, 0x576C43, 0x8580B1, 0x67BDAA,
+    0xD67E2C, 0x505BA6, 0xC15A63, 0x5E3C6C, 0x9DBC40, 0xE0A32E,
+    0x383D96, 0x469449, 0xAF363C, 0xE7C71F, 0xBB5695, 0x0885A1,
+    0xF3F3F2, 0xC8C8C8, 0xA0A0A0, 0x7A7A79, 0x555555, 0x343434,
+]
+
+priv fn checker_row(y: u64, wu: u64, hu: u64, mut row: [u8]) {
+    let w = wu.to_f32()
+    let h = hu.to_f32()
+    let gap = h * 0.030
+    let pad = h * 0.062
+    let pw = (w - 2.0 * pad + gap) / 6.0
+    let ph = (h - 2.0 * pad + gap) / 4.0
+    let fy = y.to_f32() + 0.5 - pad
+    for x in 0..wu {
+        let fx = x.to_f32() + 0.5 - pad
+        let rgb: u32 = 0x151217
+        if fx >= 0.0 && fy >= 0.0 {
+            let col = (fx / pw).to_u64()
+            let line = (fy / ph).to_u64()
+            if col < 6 && line < 4 && fx - col.to_f32() * pw < pw - gap && fy - line.to_f32() * ph < ph - gap {
+                rgb = PATCHES[line * 6 + col]
+            }
+        }
+        let grain = std.f32.round((hash(x, y) - 0.5) * 5.0).to_i32()
+        for c in 0u32..3u32 {
+            let base = ((rgb >> (16 - 8 * c)) & 255).to_i32()
+            row[3 * x + c.to_u64()] = std.num.clamp(base + grain, 0, 255).to_u8()
+        }
+    }
+}
+
+/// Render a built-in fixture at `w` by `h`. `.File` has no pixels of its own.
+pub fn render_sample(preset: Preset, w: u32, h: u32) -> heme.core.RasterImage
+    needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let img = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(w, h)?)?
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let stride = img.tile.stride_elems
+    let set = studio_set()
+    std.tasks.par_for_chunks_mut(mut img.tile.u8_data.view_of_mut(), stride) { y, mut row =>
+        match preset {
+            .Studio => studio_row(set, y, wu, hu, mut row),
+            .Chart => chart_row(y, wu, hu, mut row),
+            .Checker | .File => checker_row(y, wu, hu, mut row),
+        }
+    }
+    img
+}
