@@ -19,9 +19,16 @@ priv fn vl_bits(d: [u8], mut bit: u64, n: u64) -> u64 fails { heme.core.HemeErro
 priv struct VlTree {
     counts: [u16; 16],
     symbols: Vec<u16>,
+    lookup: Vec<u16>,
 }
 
-priv fn vl_tree(lengths: [u8]) -> VlTree fails { heme.core.HemeError } {
+priv fn vl_reverse(value: u64, n: u64) -> u64 {
+    let result = 0u64
+    for i in 0..n { result = 2 * result + ((value >> i) & 1) }
+    result
+}
+
+priv fn vl_tree(lengths: [u8], fast: bool) -> VlTree fails { heme.core.HemeError } {
     let counts: [u16; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     for len in lengths { counts[len.to_u64()] += 1 }
     let used = lengths.len() - counts[0].to_u64()
@@ -39,11 +46,40 @@ priv fn vl_tree(lengths: [u8]) -> VlTree fails { heme.core.HemeError } {
         symbols[starts[n]] = i.to_u16()
         starts[n] += 1
     }
-    VlTree { counts, symbols }
+    // Each entry holds a 12-bit symbol and its consumed bit count.
+    // Leave long prefixes empty for the bounded canonical fallback.
+    let lookup: Vec<u16> = []
+    if fast && used > 1 {
+        lookup = Vec.filled<u16>(256, 0)
+        let code = 0u64
+        let offset = 0u64
+        for n in 1..9u64 {
+            for _ in 0..counts[n].to_u64() {
+                let i = vl_reverse(code, n)
+                while i < 256 {
+                    lookup[i] = (symbols[offset] << 4) | n.to_u16()
+                    i += 1u64 << n
+                }
+                code += 1
+                offset += 1
+            }
+            code *= 2
+        }
+    }
+    VlTree { counts, symbols, lookup }
 }
 
-priv fn VlTree.read(t: VlTree, d: [u8], mut bit: u64) -> u64 fails { heme.core.HemeError } {
+@inline
+priv fn vl_symbol(t: VlTree, d: [u8], mut bit: u64) -> u64 fails { heme.core.HemeError } {
     if t.symbols.len() == 1 { return t.symbols[0].to_u64() }
+    if t.lookup.len() != 0 && bit / 8 + 1 < d.len() {
+        let key = (d.load_u16_le(bit / 8).to_u64() >> (bit & 7)) & 255
+        let entry = t.lookup[key]
+        if entry != 0 {
+            bit += (entry & 15).to_u64()
+            return (entry >> 4).to_u64()
+        }
+    }
     let code = 0u64
     let offset = 0u64
     for n in 1..16u64 {
@@ -58,7 +94,7 @@ priv fn VlTree.read(t: VlTree, d: [u8], mut bit: u64) -> u64 fails { heme.core.H
 
 priv const VL_ORDER: [u8; 19] = [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
 
-priv fn vl_read_tree(d: [u8], mut bit: u64, size: u64) -> VlTree fails { heme.core.HemeError } {
+priv fn vl_read_tree(d: [u8], mut bit: u64, size: u64, fast: bool) -> VlTree fails { heme.core.HemeError } {
     let lens = Vec.filled<u8>(size, 0)
     if vl_bits(d, mut bit, 1)? != 0 {
         let count = 1 + vl_bits(d, mut bit, 1)?
@@ -73,7 +109,7 @@ priv fn vl_read_tree(d: [u8], mut bit: u64, size: u64) -> VlTree fails { heme.co
         let n = 4 + vl_bits(d, mut bit, 4)?
         let cl = Vec.filled<u8>(19, 0)
         for i in 0..n { cl[VL_ORDER[i].to_u64()] = vl_bits(d, mut bit, 3)?.to_u8() }
-        let tree = vl_tree(cl.view_of())?
+        let tree = vl_tree(cl.view_of(), true)?
         let limit = size
         if vl_bits(d, mut bit, 1)? != 0 {
             let width = 2 + 2 * vl_bits(d, mut bit, 3)?
@@ -84,7 +120,7 @@ priv fn vl_read_tree(d: [u8], mut bit: u64, size: u64) -> VlTree fails { heme.co
         let i = 0u64
         for _ in 0..limit {
             if i == size { break }
-            let s = tree.read(d, mut bit)?
+            let s = vl_symbol(tree, d, mut bit)?
             if s < 16 {
                 lens[i] = s.to_u8()
                 if s != 0 { prev = s.to_u8() }
@@ -101,7 +137,7 @@ priv fn vl_read_tree(d: [u8], mut bit: u64, size: u64) -> VlTree fails { heme.co
             }
         }
     }
-    vl_tree(lens.view_of())?
+    vl_tree(lens.view_of(), fast)?
 }
 
 priv fn vl_extra(d: [u8], mut bit: u64, sym: u64) -> u64 fails { heme.core.HemeError } {
@@ -133,25 +169,60 @@ priv fn vl_entropy(d: [u8], mut bit: u64, w: u64, h: u64, main: bool) -> Vec<u32
         map = vl_entropy(d, mut bit, cols, (h + tile - 1) / tile, false)?
         for v in map.view_of() { groups = std.num.max(groups, 1 + ((v >> 8) & 65535).to_u64()) }
     }
+    // Sparse meta-Huffman indexes may name up to 65536 groups. Bound
+    // accelerator memory independently of the image dimensions.
+    let fast = groups <= 1024
     let trees: Vec<VlTree> = []
     for _ in 0..groups {
-        trees.push(vl_read_tree(d, mut bit, 280 + cache.len())?)
-        for _ in 0..3u64 { trees.push(vl_read_tree(d, mut bit, 256)?) }
-        trees.push(vl_read_tree(d, mut bit, 40)?)
+        trees.push(vl_read_tree(d, mut bit, 280 + cache.len(), fast)?)
+        for _ in 0..3u64 { trees.push(vl_read_tree(d, mut bit, 256, fast)?) }
+        trees.push(vl_read_tree(d, mut bit, 40, fast)?)
     }
-    let pixels = Vec.with_capacity<u32>(std.num.min(w * h, 65536u64))
+    // Grow defensively for tiny streams claiming a large canvas.
+    let pixels = Vec.with_capacity<u32>(std.num.min(w * h, std.num.max(65536u64, 2 * d.len())))
+    let id = 0u64
+    let next_tile = 0u64
+    let literal = false
     while pixels.len() < w * h {
         let pos = pixels.len()
-        let id = if map.len() == 0 { 0u64 } else { ((map[(pos / w / tile) * cols + (pos % w) / tile] >> 8) & 65535).to_u64() * 5 }
-        let green = trees[id].read(d, mut bit)?
+        if pos >= next_tile {
+            next_tile = w * h
+            if map.len() != 0 {
+                let x = pos % w
+                let index = (pos / w / tile) * cols + x / tile
+                id = ((map[index] >> 8) & 65535).to_u64() * 5
+                // A back-reference can jump across any number of tiles.
+                next_tile = pos + std.num.min(w - x, tile - x % tile)
+            }
+            literal = trees[id].lookup.len() != 0 && trees[id + 1].lookup.len() != 0 &&
+                trees[id + 2].lookup.len() != 0 && trees[id + 3].symbols.len() == 1
+        }
+        // The common opaque literal fits in one unaligned word even
+        // with a seven-bit starting offset. Never speculate across EOF.
+        if literal && bit / 8 + 4 <= d.len() {
+            let word = d.load_u32_le(bit / 8).to_u64() >> (bit & 7)
+            let g = trees[id].lookup[word & 255].to_u64()
+            let r = trees[id + 1].lookup[(word >> (g & 15)) & 255].to_u64()
+            let gr = (g & 15) + (r & 15)
+            let b = trees[id + 2].lookup[(word >> gr) & 255].to_u64()
+            if g < 4096 && g != 0 && r != 0 && b != 0 {
+                bit += gr + (b & 15)
+                let alpha = trees[id + 3].symbols[0].to_u32() << 24
+                let pixel = alpha | (((r >> 4) << 16) | ((g >> 4) << 8) | (b >> 4)).to_u32()
+                pixels.push(pixel)
+                if cache_bits != 0 { cache[vl_hash(pixel, cache_bits)] = pixel }
+                continue
+            }
+        }
+        let green = vl_symbol(trees[id], d, mut bit)?
         if green < 256 {
-            let red = trees[id + 1].read(d, mut bit)?
-            let blue = trees[id + 2].read(d, mut bit)?
-            let alpha = trees[id + 3].read(d, mut bit)?
+            let red = vl_symbol(trees[id + 1], d, mut bit)?
+            let blue = vl_symbol(trees[id + 2], d, mut bit)?
+            let alpha = vl_symbol(trees[id + 3], d, mut bit)?
             pixels.push(((alpha << 24) | (red << 16) | (green << 8) | blue).to_u32())
         } else if green < 280 {
             let len = vl_extra(d, mut bit, green - 256)?
-            let ds = trees[id + 4].read(d, mut bit)?
+            let ds = vl_symbol(trees[id + 4], d, mut bit)?
             let code = vl_extra(d, mut bit, ds)?
             let dist = if code > 120 { code - 120 } else {
                 let xy = VL_NEAR[code - 1].to_u64()
@@ -198,10 +269,12 @@ priv fn vl_avg(a: u32, b: u32) -> u32 {
     (a & b) + (((a ^ b) & 0xfefefefe) >> 1)
 }
 
+@overflow(wrap)
 priv fn vp_abs(v: i32) -> i32 {
     if v < 0 { -v } else { v }
 }
 
+@overflow(wrap)
 priv fn vp_clip(v: i32) -> u8 {
     std.num.clamp(v, 0, 255).to_u8()
 }
@@ -210,6 +283,11 @@ priv fn vl_predict(p: [u32], i: u64, w: u64, mode: u32) -> u32 {
     if i == 0 { return 0xff000000 }
     if i < w { return p[i - 1] }
     if i % w == 0 { return p[i - w] }
+    return vl_interior(p, i, w, mode)
+}
+
+@inline
+priv fn vl_interior(p: [u32], i: u64, w: u64, mode: u32) -> u32 {
     let l = p[i - 1]
     let t = p[i - w]
     let tl = p[i - w - 1]
@@ -300,18 +378,35 @@ priv fn vl_decode(d: [u8], w: u64, h: u64) -> Vec<u32> fails { heme.core.HemeErr
             }
             pixels = move expanded
         } else {
-            for i in 0..pixels.len() {
-                let p = pixels[i]
-                if tr.kind == 2 {
-                    pixels[i] = vl_add(p, ((p >> 8) & 255) * 65537)
-                } else {
-                    let m = tr.map[(i / tr.w / step) * cols + (i % tr.w) / step]
-                    if tr.kind == 1 { pixels[i] = vl_color(p, m) }
-                    else {
+            if tr.kind == 2 {
+                for p in mut pixels { p = vl_add(p, ((p >> 8) & 255) * 65537) }
+                continue
+            }
+            for y in 0..h {
+                let row = y * tr.w
+                for tx in 0..cols {
+                    let m = tr.map[(y / step) * cols + tx]
+                    let start = row + tx * step
+                    let end = row + std.num.min(tr.w, (tx + 1) * step)
+                    if tr.kind == 1 {
+                        if m & 0xffffff != 0 {
+                            for i in start..end { pixels[i] = vl_color(pixels[i], m) }
+                        }
+                    } else {
                         let mode = (m >> 8) & 255
                         if mode > 13 { fail .MalformedInput { detail: "bad VP8L predictor" } }
-                        let prediction = vl_predict(pixels.view_of(), i, tr.w, mode)
-                        pixels[i] = vl_add(p, prediction)
+                        if y == 0 || tx == 0 {
+                            let stop = if y == 0 { end } else { start + 1 }
+                            for i in start..stop {
+                                let pred = vl_predict(pixels.view_of(), i, tr.w, mode)
+                                pixels[i] = vl_add(pixels[i], pred)
+                            }
+                            start = stop
+                        }
+                        for i in start..end {
+                            let pred = vl_interior(pixels.view_of(), i, tr.w, mode)
+                            pixels[i] = vl_add(pixels[i], pred)
+                        }
                     }
                 }
             }
@@ -320,8 +415,7 @@ priv fn vl_decode(d: [u8], w: u64, h: u64) -> Vec<u32> fails { heme.core.HemeErr
     pixels
 }
 
-// The encoder uses complete canonical trees. The first short_count
-// symbols take n bits, the remaining leaves take n+1 bits.
+// Uniform canonical trees used to construct independent decoder fixtures.
 priv fn vl_write_tree(mut b: LowBits, size: u64, n: u64) {
     low_put(mut b, 0, 1)
     low_put(mut b, 15, 4)
@@ -342,14 +436,233 @@ priv fn vl_write_symbol(mut b: LowBits, sym: u64, short_count: u64, n: u64) {
     for i in 0..width { low_put(mut b, (code >> (width - 1 - i)) & 1, 1) }
 }
 
-priv fn vl_write_run(mut b: LowBits, value: u64, distance: bool) {
-    let x = value - 1
-    let n = 0u64
-    while (x >> n) >= 4 { n += 1 }
-    let sym = (x >> n) + 2 * n
-    if distance { vl_write_symbol(mut b, sym, 24, 5) }
-    else { vl_write_symbol(mut b, 256 + sym, 232, 8) }
-    low_put(mut b, x & ((1u64 << n) - 1), n)
+// Build a length-limited Huffman tree. Raising the minimum weight
+// flattens only pathological histograms. The final codes are canonical.
+priv fn vl_lengths(freq: [u32], limit: u8) -> Vec<u8> {
+    let n = freq.len()
+    let weight = Vec.filled<u64>(2 * n, 0)
+    let parent = Vec.filled<u64>(2 * n, 0)
+    let lengths = Vec.filled<u8>(2 * n, 0)
+    let floor = 1u64
+    loop {
+        let used = 0u64
+        for i in 0..n {
+            if freq[i] != 0 {
+                weight[i] = std.num.max(floor, freq[i].to_u64())
+                used += 1
+            }
+        }
+        if used <= 1 {
+            for i in 0..n {
+                if used == 0 || freq[i] != 0 {
+                    lengths[i] = 1
+                    break
+                }
+            }
+            break
+        }
+        let end = n + used - 1
+        for k in n..end {
+            let a = k
+            let b = k
+            for i in 0..k {
+                if weight[i] == 0 { continue }
+                if a == k || weight[i] < weight[a] {
+                    b = a
+                    a = i
+                } else if b == k || weight[i] < weight[b] { b = i }
+            }
+            weight[k] = weight[a] + weight[b]
+            weight[a] = 0
+            weight[b] = 0
+            parent[a] = k
+            parent[b] = k
+        }
+        let max_depth = 0u8
+        for j in 1..end {
+            let i = end - 1 - j
+            if i < n && freq[i] == 0 { continue }
+            lengths[i] = lengths[parent[i]] + 1
+            max_depth = std.num.max(max_depth, lengths[i])
+        }
+        if max_depth <= limit { break }
+        floor *= 2
+    }
+    lengths.truncate(n)
+    lengths
+}
+
+// Store the bit count in the low nibble. The remaining bits are ready
+// for the LSB-first writer, including zero-bit singletons.
+priv fn vl_codes(lens: [u8], mut dest: [u32]) {
+    let code = 0u64
+    let used = 0u64
+    for n in 1..16u64 {
+        code *= 2
+        for i in 0..lens.len() {
+            if lens[i].to_u64() == n {
+                dest[i] = ((vl_reverse(code, n) << 4) | n).to_u32()
+                code += 1
+                used += 1
+            }
+        }
+    }
+    if used == 1 { for c in mut dest { c = 0 } }
+}
+
+@inline
+priv fn vl_put_code(mut b: LowBits, code: u32) {
+    low_put(mut b, (code >> 4).to_u64(), (code & 15).to_u64())
+}
+
+priv fn vl_write_codes(mut b: LowBits, freq: [u32], mut dest: [u32], start: u64) {
+    let lens = vl_lengths(freq, 15)
+    vl_codes(lens.view_of(), mut dest[start..start + freq.len()])
+    let used: Vec<u64> = []
+    for i in 0..lens.len() { if lens[i] != 0 { used.push(i) } }
+    if used.len() <= 2 && used[used.len() - 1] < 256 {
+        low_put(mut b, 1, 1)
+        low_put(mut b, used.len() - 1, 1)
+        let wide = used[0] >= 2
+        low_put(mut b, if wide { 1u64 } else { 0u64 }, 1)
+        low_put(mut b, used[0], if wide { 8u64 } else { 1u64 })
+        if used.len() == 2 { low_put(mut b, used[1], 8) }
+        return
+    }
+    low_put(mut b, 0, 1)
+    let runs: Vec<u32> = []
+    let counts = Vec.filled<u32>(19, 0)
+    let i = 0u64
+    while i < lens.len() {
+        let sym = lens[i].to_u64()
+        let run = 1u64
+        if sym == 0 {
+            while run < 138 && i + run < lens.len() && lens[i + run] == 0 { run += 1 }
+            if run >= 11 { sym = 18 }
+            else if run >= 3 { sym = 17 }
+            else { run = 1 }
+        }
+        counts[sym] += 1
+        runs.push((sym + (run << 8)).to_u32())
+        i += run
+    }
+    let cl = vl_lengths(counts.view_of(), 7)
+    let n = 19u64
+    while n > 4 && cl[VL_ORDER[n - 1].to_u64()] == 0 { n -= 1 }
+    low_put(mut b, n - 4, 4)
+    for j in 0..n { low_put(mut b, cl[VL_ORDER[j].to_u64()].to_u64(), 3) }
+    low_put(mut b, 0, 1)
+    let codes = Vec.filled<u32>(19, 0)
+    vl_codes(cl.view_of(), mut codes.view_of_mut())
+    for entry in runs.view_of() {
+        let sym = (entry & 255).to_u64()
+        vl_put_code(mut b, codes[sym])
+        let run = (entry >> 8).to_u64()
+        if sym == 17 { low_put(mut b, run - 3, 3) }
+        if sym == 18 { low_put(mut b, run - 11, 7) }
+    }
+}
+
+priv fn vl_prefix(value: u64) -> u64 {
+    if value <= 4 { return value - 1 }
+    let n = 62 - std.u64.leading_zeros(value - 1)
+    ((value - 1) >> n) + 2 * n
+}
+
+priv fn vl_put_run(mut b: LowBits, codes: [u32], offset: u64, value: u64) {
+    let sym = vl_prefix(value)
+    vl_put_code(mut b, codes[offset + sym])
+    if sym >= 4 {
+        let n = sym / 2 - 1
+        low_put(mut b, (value - 1) & ((1u64 << n) - 1), n)
+    }
+}
+
+@derive(Copy)
+priv struct VlMatch {
+    pos: u32,
+    len: u32,
+    dist: u32,
+}
+
+// Pack the five alphabets into one histogram, then replay only the
+// matches. Literal pixels stay in the original transform buffer.
+@overflow(wrap)
+priv fn vl_write_image(mut b: LowBits, pixels: [u32], w: u64, main: bool) {
+    low_put(mut b, 0, if main { 2u64 } else { 1u64 })
+    let freq = Vec.filled<u32>(1088, 0)
+    let matches: Vec<VlMatch> = []
+    let bits = if pixels.len() > 4096 { 16u64 } else { 8u64 }
+    let last = Vec.filled<u32>(1u64 << bits, 0)
+    let i = 0u64
+    while i < pixels.len() {
+        let p = pixels[i]
+        if i + 3 < pixels.len() {
+            let key = vl_hash(p * 0x9e3779b1 + pixels[i + 1], bits)
+            let prev = last[key].to_u64()
+            last[key] = (i + 1).to_u32()
+            let dist = i + 1 - prev
+            if prev != 0 && dist <= 1048456 && pixels[i - dist] == p && pixels[i - dist + 1] == pixels[i + 1] {
+                let len = 2u64
+                let limit = std.num.min(4096u64, pixels.len() - i)
+                while len < limit && pixels[i - dist + len] == pixels[i + len] { len += 1 }
+                if len >= 4 || (len == 3 && (dist == 1 || dist == w)) {
+                    let code = if dist == w { 1u64 } else if dist == 1 { 2u64 } else { dist + 120 }
+                    matches.push(VlMatch { pos: i.to_u32(), len: len.to_u32(), dist: code.to_u32() })
+                    freq[256 + vl_prefix(len)] += 1
+                    freq[1048 + vl_prefix(code)] += 1
+                    i += len
+                    continue
+                }
+            }
+        }
+        freq[((p >> 8) & 255).to_u64()] += 1
+        freq[280 + ((p >> 16) & 255).to_u64()] += 1
+        freq[536 + (p & 255).to_u64()] += 1
+        freq[792 + (p >> 24).to_u64()] += 1
+        i += 1
+    }
+    let codes = Vec.filled<u32>(1088, 0)
+    let start = 0u64
+    for end in [280u64, 536, 792, 1048, 1088] {
+        vl_write_codes(mut b, freq.view_of()[start..end], mut codes.view_of_mut(), start)
+        start = end
+    }
+    matches.push(VlMatch { pos: pixels.len().to_u32(), len: 0, dist: 0 })
+    i = 0
+    for m in matches.view_of() {
+        while i < m.pos.to_u64() {
+            let p = pixels[i]
+            vl_put_code(mut b, codes[((p >> 8) & 255).to_u64()])
+            vl_put_code(mut b, codes[280 + ((p >> 16) & 255).to_u64()])
+            vl_put_code(mut b, codes[536 + (p & 255).to_u64()])
+            vl_put_code(mut b, codes[792 + (p >> 24).to_u64()])
+            i += 1
+        }
+        if m.len == 0 { break }
+        vl_put_run(mut b, codes.view_of(), 256, m.len.to_u64())
+        vl_put_run(mut b, codes.view_of(), 1048, m.dist.to_u64())
+        i += m.len.to_u64()
+    }
+}
+
+@inline
+priv fn vl_score(p: u32) -> i32 {
+    vp_abs(p.to_i8().to_i32()) + vp_abs((p >> 8).to_i8().to_i32())
+        + vp_abs((p >> 16).to_i8().to_i32()) + vp_abs((p >> 24).to_i8().to_i32())
+}
+
+// Compare local differences before and after green decorrelation.
+// Independent colour noise can otherwise expand both red and blue.
+priv fn vl_use_green(pixels: [u32]) -> bool {
+    let gain = 0i64
+    let i = 1u64
+    while i < pixels.len() {
+        let p = vl_sub(pixels[i], pixels[i - 1])
+        gain += (vl_score(p) - vl_score(vl_sub(p, ((p >> 8) & 255) * 65537))).to_i64()
+        i += 17
+    }
+    gain > 0
 }
 
 priv fn vl_encode(move pixels: Vec<u32>, w: u64, h: u64, alpha: bool) -> Vec<u8> {
@@ -357,52 +670,53 @@ priv fn vl_encode(move pixels: Vec<u32>, w: u64, h: u64, alpha: bool) -> Vec<u8>
     low_put(mut b, w - 1, 14)
     low_put(mut b, h - 1, 14)
     low_put(mut b, if alpha { 1u64 } else { 0u64 }, 4)
-    low_put(mut b, 5, 3) // subtract green
-    low_put(mut b, 1, 3) // predictor
-    low_put(mut b, 7, 3)
-    low_put(mut b, 0, 1) // no cache in the predictor image
-    for i in 0..5u64 {
-        low_put(mut b, 1, 3)
-        low_put(mut b, if i == 0 { 1u64 } else { 0u64 }, 1)
+    if vl_use_green(pixels.view_of()) {
+        low_put(mut b, 5, 3)
+        for p in mut pixels { p = vl_sub(p, ((p >> 8) & 255) * 65537) }
     }
-    low_put(mut b, 0, 3) // end transforms, no cache, one prefix group
-    vl_write_tree(mut b, 280, 8)
-    for _ in 0..3u64 { vl_write_tree(mut b, 256, 8) }
-    vl_write_tree(mut b, 40, 5)
-    for p in mut pixels {
-        p = vl_sub(p, ((p >> 8) & 255) * 65537)
-    }
-    // Reverse iteration keeps the spatial neighbors intact.
-    for k in 0..pixels.len() {
-        let i = pixels.len() - 1 - k
-        let pred = vl_predict(pixels.view_of(), i, w, 1)
-        pixels[i] = vl_sub(pixels[i], pred)
-    }
-    let last = Vec.filled<u32>(65536, 0)
-    let i = 0u64
-    while i < pixels.len() {
-        let p = pixels[i]
-        let key = vl_hash(p, 16)
-        let prev = last[key].to_u64()
-        last[key] = (i + 1).to_u32()
-        let len = 0u64
-        if prev > 0 && i + 1 - prev <= 1048456 {
-            let max_len = std.num.min(4096u64, pixels.len() - i)
-            while len < max_len && pixels[prev - 1 + len] == pixels[i + len] { len += 1 }
-        }
-        if len >= 3 {
-            vl_write_run(mut b, len, false)
-            let dist = i + 1 - prev
-            vl_write_run(mut b, if dist == 1 { 2u64 } else if dist == w { 1u64 } else { dist + 120 }, true)
-            i += len
-        } else {
-            vl_write_symbol(mut b, ((p >> 8) & 255).to_u64(), 232, 8)
-            vl_write_symbol(mut b, ((p >> 16) & 255).to_u64(), 256, 8)
-            vl_write_symbol(mut b, (p & 255).to_u64(), 256, 8)
-            vl_write_symbol(mut b, (p >> 24).to_u64(), 256, 8)
-            i += 1
+    // Sample each 16x16 tile, then transform in reverse raster order so
+    // even the top-right reference on the right border remains intact.
+    let cols = (w + 15) / 16
+    let rows = (h + 15) / 16
+    let map = Vec.with_capacity<u32>(cols * rows)
+    let modes = [7u32, 1, 2, 12]
+    for ty in 0..rows {
+        for tx in 0..cols {
+            let cost = [0i32, 0, 0, 0]
+            let y = std.num.max(1u64, ty * 16)
+            while y < std.num.min(h, ty * 16 + 16) {
+                let x = std.num.max(1u64, tx * 16)
+                while x < std.num.min(w, tx * 16 + 16) {
+                    let i = y * w + x
+                    for k in 0..4u64 {
+                        let pred = vl_interior(pixels.view_of(), i, w, modes[k])
+                        cost[k] += vl_score(vl_sub(pixels[i], pred))
+                    }
+                    x += 3
+                }
+                y += 3
+            }
+            let best = 0u64
+            for k in 1..4u64 { if cost[k] < cost[best] { best = k } }
+            map.push(modes[best] << 8)
         }
     }
+    low_put(mut b, 1, 3)
+    low_put(mut b, 2, 3)
+    vl_write_image(mut b, map.view_of(), cols, false)
+    for j in 0..h {
+        let y = h - 1 - j
+        for k in 0..w {
+            let x = w - 1 - k
+            let i = y * w + x
+            let mode = map[(y / 16) * cols + x / 16] >> 8
+            let pred = if y == 0 || x == 0 { vl_predict(pixels.view_of(), i, w, mode) }
+                else { vl_interior(pixels.view_of(), i, w, mode) }
+            pixels[i] = vl_sub(pixels[i], pred)
+        }
+    }
+    low_put(mut b, 0, 1)
+    vl_write_image(mut b, pixels.view_of(), w, true)
     low_finish(mut b)
     b.bytes
 }
@@ -544,6 +858,16 @@ pub fn encode_webp(image: heme.core.RasterImage, metadata: ImageMetadata, option
 
 /// Decode a still WebP image to interleaved RGB or straight-alpha RGBA.
 pub fn decode_webp(data: [u8], options: DecodeOptions) -> DecodedImage fails { heme.core.HemeError } {
+    provide { VpSerial } { vp_read_image(data, options)? }
+}
+
+/// Decode with independent RGB row bands after prediction and filtering.
+pub fn decode_webp_parallel(data: [u8], options: DecodeOptions) -> DecodedImage
+    needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    provide { VpParallel } { vp_read_image(data, options)? }
+}
+
+priv fn vp_read_image(data: [u8], options: DecodeOptions) -> DecodedImage needs { VpRender } fails { heme.core.HemeError } {
     if sniff_format(data) != .Some(.Webp) { fail .MalformedInput { detail: "bad WebP header" } }
     let end = 8 + std.bytes.load_u32_le(data, 4).to_u64()
     if end > data.len() { fail .MalformedInput { detail: "short RIFF" } }
@@ -557,6 +881,7 @@ pub fn decode_webp(data: [u8], options: DecodeOptions) -> DecodedImage fails { h
     let a1 = 0u64
     let alpha = false
     let lossless = false
+    let raw: Vec<u8> = []
     let pixels: Vec<u32> = []
     while pos < end {
         if pos + 8 > end { fail .MalformedInput { detail: "short WebP chunk" } }
@@ -601,10 +926,10 @@ pub fn decode_webp(data: [u8], options: DecodeOptions) -> DecodedImage fails { h
                 validate_decode_dims(w.to_u32(), h.to_u32(), options,"WebP")?
                 if w * h * 4 > heme.core.MAX_BUFFER_SAMPLES { fail .LimitExceeded { detail: "WebP image too large" } }
                 if lossless { pixels = vl_decode(chunk[5..size], w, h)? }
-                else {
+                else if alpha {
                     pixels = vp_decode(chunk, w, h)?
-                    if alpha { vp_alpha(data[a0..a1], w, h, mut pixels)? }
-                }
+                    vp_alpha(data[a0..a1], w, h, mut pixels)?
+                } else { raw = vp_decode_rgb(chunk, w, h)? }
             },
             _ => {},
         }
@@ -619,7 +944,7 @@ pub fn decode_webp(data: [u8], options: DecodeOptions) -> DecodedImage fails { h
     let m = heme.core.ImageMeta.new(w.to_u32(), h.to_u32(), .U8, .Srgb, layout)?
     metadata.orientation = parse_exif_orientation(metadata.exif.view_of())
     m.orientation = metadata.orientation
-    let raw = Vec.with_capacity<u8>(m.total_samples())
+    if raw.len() == 0 { raw.reserve(m.total_samples()) }
     for p in pixels.view_of() {
         raw.push_u24_be(p & 0xffffff)
         if alpha { raw.push((p >> 24).to_u8()) }
@@ -815,58 +1140,96 @@ priv struct VpCoder {
     value: u64 = 0,
     pos: u64 = 0,
     bad: bool = false,
-    // Only the encoder's analysis partition counts token decisions.
+    // The decoder keeps the current eight bits at the high end, with
+    // up to 56 further bits below them. pos still tracks actual demand.
+    buffered: u64 = 0,
+    decisions: Vec<u16> = [],
+    adaptive: bool = false,
+    bias: [i32; 4] = [12, 14, 9, 10],
+    mode_cost: Vec<i32> = [],
+    // Stage adaptive token indexes and fixed probabilities until the
+    // first partition can signal the model. The low bit is the decision.
     counts: Vec<u32> = [],
 }
 
 priv fn vp_reader(d: [u8]) -> VpCoder {
     let bytes: Vec<u8> = []
     bytes.push_bytes(d)
-    let value = if d.len() == 0 { 0u64 } else { d[0].to_u64() }
+    let value = if d.len() == 0 { 0u64 } else { d[0].to_u64() << 56 }
     VpCoder { bytes, value, pos: 8 }
 }
 
 @overflow(wrap)
-priv fn VpCoder.bit(mut r: VpCoder, probability: u8, send: bool) -> bool {
-    // A decision needs eight real bits. Zeros shifted in past the end only
-    // matter when the stream asks for another decision.
-    if !r.writing && r.pos > r.bytes.len() * 8 { r.bad = true }
-    let split = 1 + (((r.range - 1) * probability.to_u64()) >> 8)
-    let one = if r.writing { send } else { r.value >= split }
-    if one {
-        r.range -= split
-        if r.writing { r.value += split } else { r.value -= split }
-    } else { r.range = split }
-    if r.writing {
-        // Normalise in one shift. Keep the low eight interval bits and
-        // up to seven pending bits, flushing whole bytes with carry.
-        let shift = std.u64.leading_zeros(r.range) - 56
-        r.range <<= shift
-        r.value <<= shift
-        r.pos += shift
-        if r.pos >= 8 {
-            let byte = r.value >> r.pos
-            r.value &= (1u64 << r.pos) - 1
-            r.pos -= 8
-            if byte > 255 {
-                let j = r.bytes.len()
-                while j > 0 {
-                    j -= 1
-                    r.bytes[j] += 1
-                    if r.bytes[j] != 0 { break }
-                }
-            }
-            r.bytes.push(byte.to_u8())
-        }
-    } else {
-        while r.range < 128 {
-            r.range *= 2
-            r.value *= 2
-            if r.pos / 8 < r.bytes.len() { r.value |= (r.bytes[r.pos / 8].to_u64() >> (7 - r.pos % 8)) & 1 }
-            r.pos += 1
+@inline(never)
+priv fn vp_refill(mut r: VpCoder) {
+    let at = (r.pos + r.buffered) / 8
+    let word = 0u64
+    if at + 4 <= r.bytes.len() { word = r.bytes.view_of().load_u32_be(at).to_u64() }
+    else {
+        for i in 0..4u64 {
+            word <<= 8
+            if at + i < r.bytes.len() { word |= r.bytes[at + i].to_u64() }
         }
     }
+    r.value |= word << (24 - r.buffered)
+    r.buffered += 32
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn vp_read_bit(mut r: VpCoder, probability: u8) -> bool {
+    if r.pos > r.bytes.len() * 8 { r.bad = true }
+    let split = 1 + (((r.range - 1) * probability.to_u64()) >> 8)
+    let one = r.value >= (split << 56)
+    if one {
+        r.range -= split
+        r.value -= split << 56
+    } else { r.range = split }
+    let shift = std.u64.leading_zeros(r.range) - 56
+    if r.buffered < shift { vp_refill(mut r) }
+    r.range <<= shift
+    r.value <<= shift
+    r.pos += shift
+    r.buffered -= shift
     one
+}
+
+@inline
+@overflow(wrap)
+priv fn vp_write_bit(mut r: VpCoder, probability: u8, send: bool) {
+    let split = 1 + (((r.range - 1) * probability.to_u64()) >> 8)
+    if send {
+        r.range -= split
+        r.value += split
+    } else { r.range = split }
+    let shift = std.u64.leading_zeros(r.range) - 56
+    r.range <<= shift
+    r.value <<= shift
+    r.pos += shift
+    if r.pos >= 8 {
+        let byte = r.value >> r.pos
+        r.value &= (1u64 << r.pos) - 1
+        r.pos -= 8
+        if byte > 255 {
+            let j = r.bytes.len()
+            while j > 0 {
+                j -= 1
+                r.bytes[j] += 1
+                if r.bytes[j] != 0 { break }
+            }
+        }
+        r.bytes.push(byte.to_u8())
+    }
+}
+
+@inline
+priv fn VpCoder.bit(mut r: VpCoder, probability: u8, send: bool) -> bool {
+    if !r.writing { return vp_read_bit(mut r, probability) }
+    if r.counts.len() != 0 {
+        let flag = if send { 1u16 } else { 0u16 }
+        r.decisions.push(0x8000 | (probability.to_u16() << 1) | flag)
+    } else { vp_write_bit(mut r, probability, send) }
+    send
 }
 
 priv fn vp_finish(mut r: VpCoder) {
@@ -884,10 +1247,10 @@ priv fn VpCoder.uint(mut r: VpCoder, n: u64, send: u64) -> u64 {
     v
 }
 
-priv fn VpCoder.delta(mut r: VpCoder, n: u64) -> i32 {
-    if !r.bit(128, false) { return 0 }
-    let v = r.uint(n, 0).to_i32()
-    if r.bit(128, false) { -v } else { v }
+priv fn VpCoder.delta(mut r: VpCoder, n: u64, send: i32) -> i32 {
+    if !r.bit(128, send != 0) { return 0 }
+    let v = r.uint(n, vp_abs(send).to_u64()).to_i32()
+    if r.bit(128, send < 0) { -v } else { v }
 }
 
 priv struct VpHeader {
@@ -924,6 +1287,10 @@ priv fn vp_probability(counts: [u32], i: u64) -> u8 {
 }
 
 priv fn vp_header(mut r: VpCoder, quant: u64, counts: [u32]) -> VpHeader fails { heme.core.HemeError } {
+    vp_frame_header(mut r, quant, counts, [0, 0, 0, 0, 0], quant / 2)?
+}
+
+priv fn vp_frame_header(mut r: VpCoder, quant: u64, counts: [u32], changes: [i32; 5], filter: u64) -> VpHeader fails { heme.core.HemeError } {
     let header = VpHeader { probs: Vec.with_capacity<u8>(1056) }
     if r.bit(128, false) { fail .UnsupportedFormat { detail: "VP8 color space" } }
     let _ = r.bit(128, false)
@@ -932,8 +1299,8 @@ priv fn vp_header(mut r: VpCoder, quant: u64, counts: [u32]) -> VpHeader fails {
         header.segments = r.bit(128, false)
         if r.bit(128, false) {
             absolute = r.bit(128, false)
-            for i in 0..4u64 { header.q[i] = r.delta(7) }
-            for i in 0..4u64 { header.level[i] = r.delta(6) }
+            for i in 0..4u64 { header.q[i] = r.delta(7, 0) }
+            for i in 0..4u64 { header.level[i] = r.delta(6, 0) }
         }
         if header.segments {
             for i in 0..3u64 {
@@ -942,11 +1309,11 @@ priv fn vp_header(mut r: VpCoder, quant: u64, counts: [u32]) -> VpHeader fails {
         }
     }
     header.simple = r.bit(128, false)
-    let level = r.uint(6, quant / 2).to_i32()
+    let level = r.uint(6, filter).to_i32()
     header.sharpness = r.uint(3, 0).to_i32()
     if r.bit(128, false) && r.bit(128, false) {
         for i in 0..8u64 {
-            let v = r.delta(6)
+            let v = r.delta(6, 0)
             if i == 0 { header.intra_delta = v }
             if i == 4 { header.small_delta = v }
         }
@@ -959,7 +1326,7 @@ priv fn vp_header(mut r: VpCoder, quant: u64, counts: [u32]) -> VpHeader fails {
             header.level[i] += level
         }
     }
-    for i in 0..5u64 { header.changes[i] = r.delta(4) }
+    for i in 0..5u64 { header.changes[i] = r.delta(4, changes[i]) }
     let _ = r.bit(128, false)
     for i in 0..1056u64 {
         let next = if r.writing { vp_probability(counts, i) } else { VP_PROBS[i] }
@@ -988,18 +1355,18 @@ priv struct VpMacro {
     segment: u64 = 0,
 }
 
-priv fn vp_submode(mut r: VpCoder, above: u8, left: u8) -> u8 {
+priv fn vp_submode(mut r: VpCoder, above: u8, left: u8, send: u8) -> u8 {
     let i = (above.to_u64() * 10 + left.to_u64()) * 9
-    if !r.bit(VP_MODES[i], false) { return 0 }
-    if !r.bit(VP_MODES[i + 1], false) { return 1 }
-    if !r.bit(VP_MODES[i + 2], false) { return 2 }
-    if !r.bit(VP_MODES[i + 3], false) {
-        if !r.bit(VP_MODES[i + 4], false) { return 3 }
-        if r.bit(VP_MODES[i + 5], false) { 6 } else { 5 }
+    if !r.bit(VP_MODES[i], send != 0) { return 0 }
+    if !r.bit(VP_MODES[i + 1], send != 1) { return 1 }
+    if !r.bit(VP_MODES[i + 2], send != 2) { return 2 }
+    if !r.bit(VP_MODES[i + 3], send == 4 || send >= 7) {
+        if !r.bit(VP_MODES[i + 4], send != 3) { return 3 }
+        if r.bit(VP_MODES[i + 5], send == 6) { 6 } else { 5 }
     } else {
-        if !r.bit(VP_MODES[i + 6], false) { return 4 }
-        if !r.bit(VP_MODES[i + 7], false) { return 7 }
-        if r.bit(VP_MODES[i + 8], false) { 9 } else { 8 }
+        if !r.bit(VP_MODES[i + 6], send != 4) { return 4 }
+        if !r.bit(VP_MODES[i + 7], send != 7) { return 7 }
+        if r.bit(VP_MODES[i + 8], send == 9) { 9 } else { 8 }
     }
 }
 
@@ -1010,7 +1377,7 @@ priv fn vp_modes(mut r: VpCoder, hdr: VpHeader, mut mb: VpMacro, mut above: Vec<
         if r.bit(hdr.segment_probs[1 + hi], false) { mb.segment += 1 }
     }
     mb.skip = hdr.skip && r.bit(hdr.skip_prob, false)
-    if r.bit(145, true) {
+    if r.bit(145, mb.y != 4) {
         let horizontal = r.bit(156, mb.y >= 2)
         let low = r.bit(if horizontal { 128u8 } else { 163u8 }, mb.y % 2 != 0)
         mb.y = if horizontal { 2u8 } else { 0u8 }
@@ -1024,7 +1391,7 @@ priv fn vp_modes(mut r: VpCoder, hdr: VpHeader, mut mb: VpMacro, mut above: Vec<
         mb.y = 4
         for i in 0..16u64 {
             let j = x * 4 + i % 4
-            let mode = vp_submode(mut r, above[j], left[i / 4])
+            let mode = vp_submode(mut r, above[j], left[i / 4], mb.sub[i])
             mb.sub[i] = mode
             above[j] = mode
             left[i / 4] = mode
@@ -1042,15 +1409,26 @@ priv const VP_CAT: [u8; 26] = [159, 165, 145, 173, 148, 140, 176, 155, 140, 135,
 
 @inline
 priv fn VpCoder.token(mut r: VpCoder, probs: [u8], index: u64, send: bool) -> bool {
-    if r.counts.len() == 0 { return r.bit(probs[index], send) }
+    if !r.writing { return vp_read_bit(mut r, probs[index]) }
+    if r.counts.len() == 0 {
+        vp_write_bit(mut r, probs[index], send)
+        return send
+    }
     let side = if send { 1u64 } else { 0u64 }
     r.counts[2 * index + side] += 1
+    r.decisions.push((2 * index + side).to_u16())
     send
 }
 
+@overflow(wrap)
 priv fn vp_magnitude(mut r: VpCoder, p: [u8], i: u64, value: i32) -> i32 {
     if !r.token(p, i + 1, value != 0) { return 0 }
     if !r.token(p, i + 2, value > 1) { return 1 }
+    vp_large_magnitude(mut r, p, i, value)
+}
+
+@overflow(wrap)
+priv fn vp_large_magnitude(mut r: VpCoder, p: [u8], i: u64, value: i32) -> i32 {
     if !r.token(p, i + 3, value > 4) {
         if !r.token(p, i + 4, value > 2) { return 2 }
         return if r.token(p, i + 5, value == 4) { 4i32 } else { 3i32 }
@@ -1060,7 +1438,6 @@ priv fn vp_magnitude(mut r: VpCoder, p: [u8], i: u64, value: i32) -> i32 {
     } else if !r.token(p, i + 8, value >= 35) {
         if r.token(p, i + 9, value >= 19) { 3u64 } else { 2u64 }
     } else if r.token(p, i + 10, value >= 67) { 5u64 } else { 4u64 }
-    if r.counts.len() != 0 { return value }
     let start = cat * (cat + 1) / 2
     let bits = if cat == 5 { 11u64 } else { cat + 1 }
     let base = 3 + (2i32 << cat.to_i32())
@@ -1083,26 +1460,51 @@ priv fn vp_quant(hdr: VpHeader, segment: u64) -> [i32; 6] {
     [ydc, yac, wdc, std.num.max(8i32, wac * 155 / 100), std.num.min(132i32, udc), uac]
 }
 
+// Specialize the overwhelmingly common EOB, zero and unit tokens.
+// An explicit zero still establishes a non-empty neighbour context.
+@overflow(wrap)
+priv fn vp_read_block(mut r: VpCoder, probs: [u8], mut block: [i32; 16], kind: u64,
+    context: u64, dc: i32, ac: i32) -> u8 {
+    let start = if kind == 0 { 1u64 } else { 0u64 }
+    let ctx = context
+    for i in start..16u64 {
+        let idx = (kind * 8 + VP_BAND[i]) * 33 + ctx * 11
+        if (i == start || ctx != 0) && !vp_read_bit(mut r, probs[idx]) {
+            return if i == start { 0u8 } else { 1u8 }
+        }
+        if !vp_read_bit(mut r, probs[idx + 1]) {
+            ctx = 0
+            continue
+        }
+        let level = if vp_read_bit(mut r, probs[idx + 2]) { vp_large_magnitude(mut r, probs, idx, 0) } else { 1i32 }
+        ctx = std.num.min(2u64, level.to_u64())
+        let value = level * (if i == 0 { dc } else { ac })
+        block[VP_SCAN[i]] = if vp_read_bit(mut r, 128) { -value } else { value }
+    }
+    1
+}
+
+@overflow(wrap)
 priv fn vp_coefficients(mut r: VpCoder, probs: [u8], mut block: [i32; 16], kind: u64,
     context: u64, dc: i32, ac: i32, skip: bool) -> u8 {
     if skip { return 0 }
+    if !r.writing { return vp_read_block(mut r, probs, mut block, kind, context, dc, ac) }
     let start = if kind == 0 { 1u64 } else { 0u64 }
     let last = 0u64
-    if r.writing {
-        for i in start..16u64 {
-            let j = VP_SCAN[i]
-            let q = if i == 0 { dc } else { ac }
-            // Keep DC and nonzero bin centres. Suppress weak luma tails
-            // more aggressively than subsampled chroma, where a single
-            // coefficient affects four times as many output pixels.
-            let v = vp_abs(block[j])
-            let threshold = if kind == 2 { if i < 6 { 9i32 } else { 10i32 } }
-                else if i < 6 { 12i32 } else { 14i32 }
-            let mag = if i != 0 && v * 16 < q * threshold { 0i32 }
-                else { std.num.min(2047i32, (v + q / 2) / q) }
-            block[j] = if block[j] < 0 { -mag } else { mag }
-            if mag != 0 { last = i + 1 }
-        }
+    for i in start..16u64 {
+        let j = VP_SCAN[i]
+        let q = if i == 0 { dc } else { ac }
+        if r.adaptive && kind != 1 { q *= 16 }
+        // Keep DC and nonzero bin centres. Suppress weak luma tails
+        // more aggressively than subsampled chroma, where a single
+        // coefficient affects four times as many output pixels.
+        let v = vp_abs(block[j])
+        let base = if kind == 2 { 2u64 } else { 0u64 }
+        let threshold = if i == 0 { 8i32 } else if i < 6 { r.bias[base] } else { r.bias[base + 1] }
+        let mag = if v * 16 < q * threshold { 0i32 }
+            else { std.num.min(2047i32, (v + q / 2) / q) }
+        block[j] = if block[j] < 0 { -mag } else { mag }
+        if mag != 0 { last = i + 1 }
     }
     let ctx = context
     let nonzero = 0u8
@@ -1113,11 +1515,10 @@ priv fn vp_coefficients(mut r: VpCoder, probs: [u8], mut block: [i32; 16], kind:
         let magnitude = vp_magnitude(mut r, probs, idx, vp_abs(block[j]))
         ctx = std.num.min(2u64, magnitude.to_u64())
         if magnitude != 0 {
-            let neg = if r.counts.len() != 0 { block[j] < 0 } else { r.bit(128, block[j] < 0) }
+            let neg = r.bit(128, block[j] < 0)
             let value = magnitude * (if i == 0 { dc } else { ac })
             block[j] = if neg { -value } else { value }
         } else { block[j] = 0 }
-        // The neighbor context records coded tokens, even when all are zero.
         nonzero = 1
     }
     nonzero
@@ -1136,8 +1537,9 @@ priv fn vp_forward_row(a: i64, b: i64, c: i64, d: i64, walsh: bool) -> [i64; 4] 
     [(a + d + b + c) * 4096, odd1, (a + d - b - c) * 4096, odd3]
 }
 
+@inline(always)
 @overflow(wrap)
-priv fn vp_forward(mut b: [i32; 16], walsh: bool) {
+priv fn vp_forward(mut b: [i32; 16], walsh: bool, precise: bool) {
     let temp: [i64; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     for j in 0..4u64 {
         let i = 4 * j
@@ -1147,10 +1549,12 @@ priv fn vp_forward(mut b: [i32; 16], walsh: bool) {
     for j in 0..4u64 {
         let i = 4 * j
         let col = vp_forward_row(temp[i], temp[i + 1], temp[i + 2], temp[i + 3], walsh)
-        for k in 0..4u64 { b[4 * k + j] = ((col[k] + 16777216) >> 25).to_i32() }
+        for k in 0..4u64 { b[4 * k + j] = if precise { ((col[k] + 1048576) >> 21).to_i32() }
+            else { ((col[k] + 16777216) >> 25).to_i32() } }
     }
 }
 
+@inline(always)
 @overflow(wrap)
 priv fn vp_inverse(mut b: [i32; 16], walsh: bool) {
     for pass in 0..2u64 {
@@ -1180,41 +1584,33 @@ priv fn vp_inverse(mut b: [i32; 16], walsh: bool) {
     for v in mut b { v = (v + rounding) >> 3 }
 }
 
+@overflow(wrap)
 priv fn vp_avg3(a: i32, b: i32, c: i32) -> i32 {
     (a + 2 * b + c + 2) >> 2
 }
 
-// Edge array runs from the bottom-left sample to the corner (index 4)
-// and then right along the top. Vertical-right and horizontal-down are
-// transposes. The two rising diagonals extend different boundary pixels.
-priv fn vp_direction(edge: [i32; 14], x: i32, y: i32, mode: u8) -> i32 {
-    let at = 5 + x
-    if mode == 3 { at = 3 - y }
-    if mode == 4 { at = 6 + x + y }
-    if mode == 5 { at = 4 + x - y }
-    if mode == 6 || mode == 8 {
-        let dir = if mode == 6 { 1i32 } else { -1i32 }
-        let delta = if mode == 6 { 2 * x - y } else { 2 * y - x }
-        if delta >= 0 && delta % 2 == 0 {
-            at = 4 + dir * (delta / 2)
-            return (edge[at.to_u64()] + edge[(at + dir).to_u64()] + 1) / 2
-        }
-        at = 4 + dir * (if delta < 0 { delta + 1 } else { (delta + 1) / 2 })
+// Edge samples run from the bottom left to the corner (index 4)
+// and then right along the top. Reuse the two- and three-tap averages
+// along each diagonal, including the replicated right and bottom ends.
+@overflow(wrap)
+priv fn vp_direction4(edge: [i32; 14], mode: u8) -> [i32; 16] {
+    let a = VP_ZERO
+    let b = VP_ZERO
+    for k in 0..13u64 {
+        a[k] = vp_avg3(edge[if k == 0 { 0u64 } else { k - 1 }], edge[k], edge[k + 1])
+        b[k] = (edge[k] + edge[k + 1] + 1) >> 1
     }
-    if mode == 7 {
-        at = 5 + x + y / 2
-        if x == 3 && y >= 2 { at = 8 + y }
-        else if y % 2 == 0 { return (edge[at.to_u64()] + edge[(at + 1).to_u64()] + 1) / 2 }
-        else { at += 1 }
+    let z = edge[0]
+    match mode {
+        2 => [a[5],a[6],a[7],a[8], a[5],a[6],a[7],a[8], a[5],a[6],a[7],a[8], a[5],a[6],a[7],a[8]],
+        3 => [a[3],a[3],a[3],a[3], a[2],a[2],a[2],a[2], a[1],a[1],a[1],a[1], a[0],a[0],a[0],a[0]],
+        4 => [a[6],a[7],a[8],a[9], a[7],a[8],a[9],a[10], a[8],a[9],a[10],a[11], a[9],a[10],a[11],a[12]],
+        5 => [a[4],a[5],a[6],a[7], a[3],a[4],a[5],a[6], a[2],a[3],a[4],a[5], a[1],a[2],a[3],a[4]],
+        6 => [b[4],b[5],b[6],b[7], a[4],a[5],a[6],a[7], a[3],b[4],b[5],b[6], a[2],a[4],a[5],a[6]],
+        7 => [b[5],b[6],b[7],b[8], a[6],a[7],a[8],a[9], b[6],b[7],b[8],a[10], a[7],a[8],a[9],a[11]],
+        8 => [b[3],a[4],a[5],a[6], b[2],a[3],b[3],a[4], b[1],a[2],b[2],a[3], b[0],a[1],b[1],a[2]],
+        _ => [b[2],a[2],b[1],a[1], b[1],a[1],b[0],a[0], b[0],a[0],z,z, z,z,z,z],
     }
-    if mode == 9 {
-        at = 3 - y - x / 2
-        if at <= 0 { return edge[0] }
-        if x % 2 == 0 { return (edge[at.to_u64()] + edge[(at - 1).to_u64()] + 1) / 2 }
-        at -= 1
-    }
-    let i = at.to_u64()
-    vp_avg3(edge[if i == 0 { 0u64 } else { i - 1 }], edge[i], edge[i + 1])
 }
 
 priv struct VpEdges {
@@ -1224,6 +1620,7 @@ priv struct VpEdges {
     dc: i32,
 }
 
+@overflow(wrap)
 priv fn vp_edges(plane: [u8], stride: u64, x: u64, y: u64, n: u64) -> VpEdges {
     let origin = y * stride + x
     let top: [i32; 16] = [127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127]
@@ -1247,11 +1644,13 @@ priv fn vp_edges(plane: [u8], stride: u64, x: u64, y: u64, n: u64) -> VpEdges {
     VpEdges { top, left, corner, dc }
 }
 
+@overflow(wrap)
 priv fn vp_predict(mut plane: Vec<u8>, stride: u64, x: u64, y: u64, n: u64, mode: u8) {
     let origin = y * stride + x
     let e = vp_edges(plane.view_of(), stride, x, y, n)
     let edge: [i32; 14] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-    if n == 4 {
+    let direction = VP_ZERO
+    if n == 4 && mode >= 2 {
         edge[4] = e.corner
         for i in 0..4u64 {
             edge[3 - i] = e.left[i]
@@ -1262,12 +1661,13 @@ priv fn vp_predict(mut plane: Vec<u8>, stride: u64, x: u64, y: u64, n: u64, mode
             }
         }
         edge[13] = edge[12]
+        direction = vp_direction4(edge, mode)
     }
     for j in 0..n {
         for i in 0..n {
             let v = if mode == 0 { e.dc }
                 else if (n == 4 && mode == 1) || (n != 4 && mode == 3) { e.top[i] + e.left[j] - e.corner }
-                else if n == 4 { vp_direction(edge, i.to_i32(), j.to_i32(), mode) }
+                else if n == 4 { direction[4 * j + i] }
                 else if mode == 1 { e.top[i] } else { e.left[j] }
             plane[origin + j * stride + i] = vp_clip(v)
         }
@@ -1316,20 +1716,156 @@ priv fn vp_choose(cost: [i32; 4], x: u64, y: u64) -> u8 {
 
 priv const VP_ZERO: [i32; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 
-priv fn vp_residual(plane: VpPlane, pos: u64) -> [i32; 16] {
+@overflow(wrap)
+priv fn vp_residual(plane: VpPlane, pos: u64, precise: bool) -> [i32; 16] {
     let b = VP_ZERO
     for k in 0..16u64 {
         let i = pos + (k / 4) * plane.stride + k % 4
         b[k] = plane.source[i].to_i32() - plane.samples[i].to_i32()
     }
-    vp_forward(mut b, false)
+    vp_forward(mut b, false, precise)
     b
+}
+
+// Cost of each leaf in the VP8 keyframe submode tree, in 1/16 bits.
+// The branch masks follow vp_submode, indexed by predictor number.
+priv fn vp_mode_costs() -> Vec<i32> {
+    let costs = Vec.with_capacity<i32>(1000)
+    let paths = [1u32, 3, 7, 31, 79, 63, 63, 207, 463, 463]
+    let ones = [0u32, 1, 3, 7, 15, 23, 55, 79, 207, 463]
+    for context in 0..100u64 {
+        for mode in 0..10u64 {
+            let p = 1.0
+            for i in 0..9u64 {
+                let mask = 1u32 << i.to_u32()
+                if paths[mode] & mask == 0 { continue }
+                let prob = VP_MODES[context * 9 + i].to_f64() / 256.0
+                p *= if ones[mode] & mask != 0 { 1.0 - prob } else { prob }
+            }
+            costs.push((0.5 - 16.0 * std.f64.log2(p)).to_i32())
+        }
+    }
+    costs
+}
+
+// Estimate the distortion plus the probability cost of each 4x4
+// predictor. VP8 codes the mode relative to the top and left modes.
+@overflow(wrap)
+priv fn vp_pick4(mut plane: VpPlane, x: u64, y: u64, top: u8, left: u8, dc_step: i32,
+    step: i32, bias: [i32; 4], prices: [i32], mut residual: [i32; 16]) -> u8 {
+    let e = vp_edges(plane.samples.view_of(), plane.stride, x, y, 4)
+    let base = (top.to_u64() * 10 + left.to_u64()) * 10
+    let best = 0u64
+    let score = std.i32.MAX
+    let chosen = VP_ZERO
+    let t = [0i32, 0, 0, 0]
+    let l = [0i32, 0, 0, 0]
+    let above = if x % 16 == 12 { y - y % 16 } else { y }
+    let right = if above == 0 { 127i32 } else {
+        plane.samples[(above - 1) * plane.stride + std.num.min(x + 4, plane.stride - 1)].to_i32()
+    }
+    for i in 0..4u64 {
+        t[i] = vp_avg3(if i == 0 { e.corner } else { e.top[i - 1] }, e.top[i], if i == 3 { right } else { e.top[i + 1] })
+        l[i] = vp_avg3(if i == 0 { e.corner } else { e.left[i - 1] }, e.left[i], e.left[std.num.min(i + 1, 3u64)])
+    }
+    let refine = step <= 18
+    let fine = step <= 9
+    let edge = [0i32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    if fine {
+        edge[4] = e.corner
+        for i in 0..4u64 {
+            edge[3 - i] = e.left[i]
+            edge[5 + i] = e.top[i]
+            edge[9 + i] = if above == 0 { 127i32 } else {
+                plane.samples[(above - 1) * plane.stride + std.num.min(x + 4 + i, plane.stride - 1)].to_i32()
+            }
+        }
+        edge[13] = edge[12]
+    }
+    // The forward transform doubles the norm, with four extra bits
+    // retained for quantization. Scale lambda consistently for both
+    // transform-domain error and reconstructed pixel error.
+    let lambda = if refine { 32 * step * step } else { (step * step) >> 3 }
+    let count = if fine { 10u64 } else { 4u64 }
+    // One reciprocal per step. For a refined 8-bit residual the Q4
+    // numerator is below 32768 + 8*18 and the divisor is at most 288.
+    // Rounding this reciprocal up in Q24 cannot cross a quotient boundary.
+    let dc_mul = (16777215 / (dc_step * 16)) + 1
+    let ac_mul = (16777215 / (step * 16)) + 1
+    let original = VP_ZERO
+    for k in 0..16u64 {
+        original[k] = plane.source[(y + k / 4) * plane.stride + x + k % 4].to_i32()
+    }
+    for mode in 0..count {
+        let cost = (prices[base + mode] * lambda) >> 4
+        let block = VP_ZERO
+        let direction = if mode >= 4 { vp_direction4(edge, mode.to_u8()) } else { VP_ZERO }
+        for j in 0..4u64 {
+            for i in 0..4u64 {
+                let v = original[4 * j + i]
+                let pred = match mode {
+                    0 => e.dc,
+                    1 => std.num.clamp(e.top[i] + e.left[j] - e.corner, 0, 255),
+                    2 => t[i],
+                    3 => l[j],
+                    _ => direction[4 * j + i],
+                }
+                block[j * 4 + i] = v - pred
+                if !refine { cost += (v - pred) * (v - pred) }
+            }
+        }
+        let source = block
+        let transformed = block
+        if refine {
+            // At fine steps the squared error before quantization is a
+            // poor proxy for the actual distortion. Score the quantized
+            // residual, including signs, levels and the last coded scan.
+            vp_forward(mut block, false, true)
+            transformed = block
+            let last = 0i32
+            let bits = 0i32
+            for i in 0..16u64 {
+                let v = vp_abs(block[VP_SCAN[i]])
+                let q = if i == 0 { dc_step } else { step }
+                let threshold = if i == 0 { 8i32 } else if i < 6 { bias[0] } else { bias[1] }
+                let mul = if i == 0 { dc_mul } else { ac_mul }
+                let mag = if v < threshold * q { 0i32 } else { (((v + q * 8).to_i64() * mul.to_i64()) >> 24).to_i32() }
+                let err = v - mag * q * 16
+                if fine {
+                    block[VP_SCAN[i]] = if block[VP_SCAN[i]] < 0 { -mag * q } else { mag * q }
+                } else { cost += err * err }
+                if mag != 0 { last = i.to_i32() + 1 }
+                bits += 2 * (32 - std.u32.leading_zeros(mag.to_u32()).to_i32())
+            }
+            cost += lambda * (bits + last)
+            if cost >= score { continue }
+            if fine {
+                vp_inverse(mut block, false)
+                for i in 0..16u64 {
+                    let err = block[i] - source[i]
+                    cost += 1024 * err * err
+                }
+            }
+        }
+        if cost < score {
+            score = cost
+            best = mode
+            chosen = source
+            residual = transformed
+        }
+    }
+    if !refine { vp_forward(mut residual, false, true) }
+    for k in 0..16u64 {
+        plane.samples[(y + k / 4) * plane.stride + x + k % 4] = (original[k] - chosen[k]).to_u8()
+    }
+    best.to_u8()
 }
 
 // Each macroblock stores nine nonzero contexts per side. Y2 is retained
 // across intervening B_PRED blocks, which do not carry a Walsh block.
-priv fn vp_channel(mut plane: VpPlane, mut tokens: VpCoder, hdr: VpHeader, mb: VpMacro,
-    mut above: Vec<u8>, mut left: [u8; 9], mx: u64, my: u64, channel: u64) -> bool {
+@overflow(wrap)
+priv fn vp_channel(mut plane: VpPlane, mut tokens: VpCoder, hdr: VpHeader, mut mb: VpMacro,
+    mut above: Vec<u8>, mut left: [u8; 9], mx: u64, my: u64, channel: u64, modes: [u8], side: [u8; 4]) -> bool {
     let n = if channel == 0 { 16u64 } else { 8u64 }
     let mode = if channel == 0 { mb.y } else { mb.uv }
     let x = mx * n
@@ -1356,21 +1892,27 @@ priv fn vp_channel(mut plane: VpPlane, mut tokens: VpCoder, hdr: VpHeader, mb: V
                 }
                 walsh[j] = (sum + 1) >> 1
             }
-            vp_forward(mut walsh, true)
+            vp_forward(mut walsh, true, false)
         }
         let context = above[mx * 9 + 8] + left[8]
         let nz = vp_coefficients(mut tokens, hdr.probs.view_of(), mut walsh, 1, context.to_u64(), q[2], q[3], mb.skip)
         above[mx * 9 + 8] = nz
         left[8] = nz
         any = nz != 0
-        vp_inverse(mut walsh, true)
+        if any { vp_inverse(mut walsh, true) }
     }
     for j in 0..step * step {
         let bx = x + (j % step) * 4
         let by = y + (j / step) * 4
         let pos = by * plane.stride + bx
-        if mode == 4 { vp_predict(mut plane.samples, plane.stride, bx, by, 4, mb.sub[j]) }
-        let b = if tokens.writing { vp_residual(plane, pos) } else { VP_ZERO }
+        let b = VP_ZERO
+        if mode == 4 && tokens.writing {
+            let top = if j < 4 { modes[mx * 4 + j] } else { mb.sub[j - 4] }
+            let west = if j % 4 == 0 { side[j / 4] } else { mb.sub[j - 1] }
+            mb.sub[j] = vp_pick4(mut plane, bx, by, top, west, q[0], q[1], tokens.bias, tokens.mode_cost.view_of(), mut b)
+        } else if mode == 4 {
+            vp_predict(mut plane.samples, plane.stride, bx, by, 4, mb.sub[j])
+        } else if tokens.writing { b = vp_residual(plane, pos, tokens.adaptive) }
         let a = mx * 9 + offset + j % step
         let l = offset + j / step
         let context = above[a] + left[l]
@@ -1382,6 +1924,15 @@ priv fn vp_channel(mut plane: VpPlane, mut tokens: VpCoder, hdr: VpHeader, mb: V
         // the right and bottom edges. Interior reconstruction is decode-only.
         if tokens.writing && mode != 4 && j % step + 1 < step && j / step + 1 < step { continue }
         if kind == 0 { b[0] = walsh[j] }
+        if nz == 0 || b == [b[0], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] {
+            let delta = (b[0] + 4) >> 3
+            if delta == 0 { continue }
+            for k in 0..16u64 {
+                let i = pos + (k / 4) * plane.stride + k % 4
+                plane.samples[i] = vp_clip(plane.samples[i].to_i32() + delta)
+            }
+            continue
+        }
         vp_inverse(mut b, false)
         for k in 0..16u64 {
             let i = pos + (k / 4) * plane.stride + k % 4
@@ -1397,12 +1948,14 @@ priv struct VpFilter {
     inside: bool,
 }
 
+@overflow(wrap)
 priv fn vp_filter_line(mut plane: Vec<u8>, index: u64, step: u64, simple: bool,
     outer: bool, limit: i32, inner: i32, threshold: i32) {
     let p = plane[index - step].to_i32()
     let q = plane[index].to_i32()
     let p1 = plane[index - 2 * step].to_i32()
     let q1 = plane[index + step].to_i32()
+    if p == q && p1 == q1 { return }
     if 2 * vp_abs(p - q) + vp_abs(p1 - q1) / 2 > limit { return }
     if !simple {
         for i in 1..4u64 {
@@ -1436,6 +1989,7 @@ priv fn vp_filter_line(mut plane: Vec<u8>, index: u64, step: u64, simple: bool,
     }
 }
 
+@overflow(wrap)
 priv fn vp_filter(mut plane: VpPlane, header: VpHeader, filters: [VpFilter], n: u64) {
     let cols = plane.stride / n
     for k in 0..filters.len() {
@@ -1513,6 +2067,7 @@ priv fn VpInput.rgb_at(src: VpInput, x: u64, y: u64) -> u32 {
 
 // The encoder needs only the current macroblock row and the reconstructed
 // edge above it. Use row zero for the first row, then reuse row one.
+@overflow(wrap)
 priv fn vp_load_row(mut frame: VpFrame, input: VpInput, row: u64, slot: u64) {
     let stride = frame.y.stride
     let uv_stride = frame.u.stride
@@ -1548,8 +2103,9 @@ priv fn vp_load_row(mut frame: VpFrame, input: VpInput, row: u64, slot: u64) {
     }
 }
 
-priv fn vp_run(mut f: VpFrame, mut control: VpCoder, hdr: VpHeader, mut parts: Vec<VpCoder>,
+priv fn vp_run(mut f: VpFrame, mut control: VpCoder, mut hdr: VpHeader, mut parts: Vec<VpCoder>,
     input: Option<VpInput>) fails { heme.core.HemeError } {
+    let pending: Vec<VpMacro> = []
     let cols = f.y.stride / 16
     let rows = match input {
         .Some(src) => (src.h + 15) / 16,
@@ -1558,6 +2114,7 @@ priv fn vp_run(mut f: VpFrame, mut control: VpCoder, hdr: VpHeader, mut parts: V
     let above = Vec.filled<u8>(cols * 9, 0)
     let modes = Vec.filled<u8>(cols * 4, 0)
     let filters: Vec<VpFilter> = []
+    let active = parts[0].adaptive
     for row in 0..rows {
         let slot = row
         if input is .Some(src) {
@@ -1576,19 +2133,53 @@ priv fn vp_run(mut f: VpFrame, mut control: VpCoder, hdr: VpHeader, mut parts: V
                 vp_sad(f.u, col * 8, slot * 8, 8, mut chroma)
                 vp_sad(f.v, col * 8, slot * 8, 8, mut chroma)
                 mb.y = vp_choose(luma, col, row)
+                // Reserve enough room for the rest of partition zero if
+                // a large frame needs to switch to compact I16 modes.
+                let remaining = (rows - row) * cols - col
+                let room = control.bytes.len() + (remaining * 9 + 7) / 8 + 64 < 524288
+                if active && room && luma[mb.y.to_u64()] > 16 * hdr.q[0] { mb.y = 4 }
                 mb.uv = vp_choose(chroma, col, row)
             }
-            if parts[p].counts.len() == 0 {
+            if !control.writing {
                 vp_modes(mut control, hdr, mut mb, mut modes, mut left_modes, col)
             }
-            let y = vp_channel(mut f.y, mut parts[p], hdr, mb, mut above, mut left, col, slot, 0)
-            let u = vp_channel(mut f.u, mut parts[p], hdr, mb, mut above, mut left, col, slot, 1)
-            let v = vp_channel(mut f.v, mut parts[p], hdr, mb, mut above, mut left, col, slot, 2)
+            let y = vp_channel(mut f.y, mut parts[p], hdr, mut mb, mut above, mut left, col, slot, 0, modes.view_of(), left_modes)
+            let u = vp_channel(mut f.u, mut parts[p], hdr, mut mb, mut above, mut left, col, slot, 1, modes.view_of(), left_modes)
+            let v = vp_channel(mut f.v, mut parts[p], hdr, mut mb, mut above, mut left, col, slot, 2, modes.view_of(), left_modes)
+            if control.writing {
+                if parts[p].counts.len() != 0 {
+                    pending.push(mb)
+                    for j in 0..4u64 {
+                        let large: [u8; 4] = [0, 2, 3, 1]
+                        modes[col * 4 + j] = if mb.y == 4 { mb.sub[12 + j] } else { large[mb.y.to_u64()] }
+                        left_modes[j] = if mb.y == 4 { mb.sub[j * 4 + 3] } else { large[mb.y.to_u64()] }
+                    }
+                } else { vp_modes(mut control, hdr, mut mb, mut modes, mut left_modes, col) }
+            }
             if control.bad || parts[p].bad { fail .MalformedInput { detail: "short VP8 partition" } }
             if !control.writing {
                 let level = hdr.level[mb.segment] + hdr.intra_delta
                 if mb.y == 4 { level += hdr.small_delta }
                 filters.push(VpFilter { level: std.num.clamp(level, 0, 63), inside: mb.y == 4 || y || u || v })
+            }
+        }
+        // Bound the decision buffer on large frames. Once enough rows
+        // have been observed, freeze the model and code subsequent rows
+        // directly with the transmitted probabilities.
+        if control.writing && parts[p].counts.len() != 0 &&
+            (row + 1 == rows || parts[p].decisions.len() >= 1048576 || pending.len() >= 16384) {
+            hdr = vp_frame_header(mut control, hdr.q[0].to_u64(), parts[p].counts.view_of(), hdr.changes, hdr.level[0].to_u64())?
+            for m in mut modes { m = 0 }
+            let side: [u8; 4] = [0, 0, 0, 0]
+            for i in 0..pending.len() {
+                if i % cols == 0 { side = [0, 0, 0, 0] }
+                vp_modes(mut control, hdr, mut pending[i], mut modes, mut side, i % cols)
+            }
+            let events = std.mem.take(mut parts[p].decisions)
+            parts[p].counts.clear()
+            for event in events.view_of() {
+                let prob = if event >= 0x8000 { (event >> 1).to_u8() } else { hdr.probs[(event >> 1).to_u64()] }
+                vp_write_bit(mut parts[p], prob, event & 1 != 0)
             }
         }
     }
@@ -1601,19 +2192,76 @@ priv fn vp_run(mut f: VpFrame, mut control: VpCoder, hdr: VpHeader, mut parts: V
     }
 }
 
-// Adjacent chroma samples lie two luma samples apart. Interpolate at
-// quarter-pixel offsets, replicating the first and last chroma samples.
-priv fn vp_chroma(p: VpPlane, x: u64, y: u64, w: u64, h: u64) -> i32 {
-    let a = x / 2
-    let b = y / 2
-    let c = if x % 2 == 0 { (std.num.max(x, 1u64) - 1) / 2 } else { std.num.min(a + 1, (w - 1) / 2) }
-    let d = if y % 2 == 0 { (std.num.max(y, 1u64) - 1) / 2 } else { std.num.min(b + 1, (h - 1) / 2) }
-    let sum = p.samples[b * p.stride + a].to_i32() * 9 + p.samples[b * p.stride + c].to_i32() * 3
-        +p.samples[d * p.stride + a].to_i32() * 3 + p.samples[d * p.stride + c].to_i32()
-    (sum + 8) >> 4
+@inline(always)
+@overflow(wrap)
+priv fn vp_rgb(mut dst: [u8], at: u64, y: u8, u: i32, v: i32) {
+    let lum = (y.to_i32() * 19077) >> 8
+    dst[at] = vp_clip((lum + ((v * 26149) >> 8) - 14234) >> 6)
+    dst[at + 1] = vp_clip((lum - ((u * 6419) >> 8) - ((v * 13320) >> 8) + 8708) >> 6)
+    dst[at + 2] = vp_clip((lum + ((u * 33050) >> 8) - 17685) >> 6)
+}
+
+// Interpolate pairs on either side of the same two chroma samples.
+// Reuse the vertical sums without rounding until the horizontal pass.
+@overflow(wrap)
+priv fn vp_rgb_rows(frame: VpFrame, w: u64, h: u64, first: u64, mut out: [u8]) {
+    let u = frame.u.samples.view_of()
+    let v = frame.v.samples.view_of()
+    for j in 0..out.len() / (3 * w) {
+        let y = first + j
+        let a = (y / 2) * frame.u.stride
+        let by = if y % 2 == 0 { (std.num.max(y, 1u64) - 1) / 2 } else { std.num.min(y / 2 + 1, (h - 1) / 2) }
+        let b = by * frame.u.stride
+        let row = y * frame.y.stride
+        let luma = frame.y.samples.view_of()[row..row + w]
+        let base = j * w * 3
+        let pu = 3 * u[a].to_i32() + u[b].to_i32()
+        let pv = 3 * v[a].to_i32() + v[b].to_i32()
+        vp_rgb(mut out, base, luma[0], (pu + 2) >> 2, (pv + 2) >> 2)
+        for k in 1..(w + 1) / 2 {
+            let nu = 3 * u[a + k].to_i32() + u[b + k].to_i32()
+            let nv = 3 * v[a + k].to_i32() + v[b + k].to_i32()
+            vp_rgb(mut out, base + 6 * k - 3, luma[2 * k - 1], (3 * pu + nu + 8) >> 4, (3 * pv + nv + 8) >> 4)
+            vp_rgb(mut out, base + 6 * k, luma[2 * k], (pu + 3 * nu + 8) >> 4, (pv + 3 * nv + 8) >> 4)
+            pu = nu
+            pv = nv
+        }
+        if w % 2 == 0 { vp_rgb(mut out, base + 3 * w - 3, luma[w - 1], (pu + 2) >> 2, (pv + 2) >> 2) }
+    }
+}
+
+priv service VpRender {
+    fn convert(frame: VpFrame, w: u64, h: u64, mut out: [u8])
+}
+
+priv layer VpSerial: VpRender {
+    fn convert(frame: VpFrame, w: u64, h: u64, mut out: [u8]) {
+        vp_rgb_rows(frame, w, h, 0, mut out)
+    }
+}
+
+priv layer VpParallel: VpRender needs { std.tasks.Tasks } {
+    fn convert(frame: VpFrame, w: u64, h: u64, mut out: [u8]) {
+        let workers = std.tasks.Tasks.width()
+        if workers <= 1 || w * h < 131072 {
+            vp_rgb_rows(frame, w, h, 0, mut out)
+        } else {
+            let rows = (h + 4 * workers - 1) / (4 * workers)
+            std.tasks.par_for_chunks_mut(mut out, rows * w * 3, { i, mut band =>
+                vp_rgb_rows(frame, w, h, i * rows, mut band)
+            })
+        }
+    }
 }
 
 priv fn vp_decode(data: [u8], w: u64, h: u64) -> Vec<u32> fails { heme.core.HemeError } {
+    let rgb = provide { VpSerial } { vp_decode_rgb(data, w, h)? }
+    let pixels = Vec.with_capacity<u32>(w * h)
+    for i in 0..w * h { pixels.push(0xff000000 | rgb.view_of().load_u24_be(3 * i)) }
+    pixels
+}
+
+priv fn vp_decode_rgb(data: [u8], w: u64, h: u64) -> Vec<u8> needs { VpRender } fails { heme.core.HemeError } {
     let end = 10 + (std.bytes.load_u24_le(data, 0).to_u64() >> 5)
     if end > data.len() || end <= 10 { fail .MalformedInput { detail: "invalid VP8 control size" } }
     let control = vp_reader(data[10..end])
@@ -1628,40 +2276,41 @@ priv fn vp_decode(data: [u8], w: u64, h: u64) -> Vec<u32> fails { heme.core.Heme
         pos += size
     }
     let frame = vp_frame(w, h, false)
-    vp_run(mut frame, mut control, hdr, mut parts, .None)?
-    let pixels = Vec.with_capacity<u32>(w * h)
-    for y in 0..h {
-        for x in 0..w {
-            let lum = (frame.y.samples[y * frame.y.stride + x].to_i32() * 19077) >> 8
-            let u = vp_chroma(frame.u, x, y, w, h)
-            let v = vp_chroma(frame.v, x, y, w, h)
-            let red = vp_clip((lum + ((v * 26149) >> 8) - 14234) >> 6)
-            let green = vp_clip((lum - ((u * 6419) >> 8) - ((v * 13320) >> 8) + 8708) >> 6)
-            let blue = vp_clip((lum + ((u * 33050) >> 8) - 17685) >> 6)
-            pixels.push(0xff000000u32 | (red.to_u32() << 16) | (green.to_u32() << 8) | blue.to_u32())
-        }
-    }
-    pixels
+    vp_run(mut frame, mut control, mut hdr, mut parts, .None)?
+    let rgb = Vec.filled<u8>(w * h * 3, 0)
+    VpRender.convert(frame, w, h, mut rgb.view_of_mut())
+    rgb
 }
 
 // Return only the two finished partitions. The frame, contexts, counts
 // and probability tables are released before allocating the RIFF output.
 priv fn vp_encode(input: VpInput, quality: u8) -> (Vec<u8>, Vec<u8>) fails { heme.core.HemeError } {
+    // Interpolate in quantizer-index space. The fine end has closely
+    // spaced steps, while the high-index AC table grows superlinearly.
+    let loss = 100 - quality.to_u64()
+    let q = if loss <= 5 { (loss * 3 + 2) / 5 }
+        else if loss <= 15 { 3 + ((loss - 5) * 9 + 5) / 10 }
+        else if loss <= 25 { 12 + ((loss - 15) * 11 + 5) / 10 }
+        else if loss <= 50 { 23 + ((loss - 25) * 13 + 12) / 25 }
+        else { 36 + (loss - 50) * (loss + 25) / 75 }
     let blocks = ((input.w + 15) / 16) * ((input.h + 15) / 16)
     let control = VpCoder { bytes: Vec.with_capacity<u8>(blocks + 256), writing: true }
     let parts: Vec<VpCoder> = [VpCoder { bytes: Vec.with_capacity<u8>(blocks * 32), writing: true,
         counts: Vec.filled<u32>(2 * VP_PROBS.len(), 0) }]
-    // Keep finer steps near the high-quality end (85 maps to index 12)
-    // and use the rest of the VP8 range progressively at lower qualities.
-    let loss = 100 - quality.to_u64()
-    let q = (loss * (75 + loss / 2) + 50) / 100
     let frame = vp_frame(input.w, std.num.min(input.h, 32u64), true)
-    // Count on reconstructed neighbours just as the final pass will.
-    let analysis = VpHeader { probs: [], q: [q.to_i32(), 0, 0, 0] }
-    vp_run(mut frame, mut control, analysis, mut parts, .Some(input))?
-    let hdr = vp_header(mut control, q, parts[0].counts.view_of())?
-    parts[0].counts.clear()
-    vp_run(mut frame, mut control, hdr, mut parts, .Some(input))?
+    let hdr = VpHeader { probs: [], q: [q.to_i32(), 0, 0, 0], level: [(q / 2).to_i32(), 0, 0, 0] }
+    // A small image has too little data to train the additional
+    // B_PRED coefficient model. Keep the compact I16 path there.
+    if blocks >= 32 {
+        parts[0].adaptive = true
+        hdr.level[0] = if q < 6 { 0i32 } else { std.num.min(63u64, q * 2 / 3).to_i32() }
+        // Y1 DC, Y2 DC/AC, UV DC/AC in VP8 header order. Spend more
+        // bits on luma while keeping chroma AC fine at high quality.
+        hdr.changes = [0, 0, 0, if q < 6 { 2i32 } else { 0i32 }, if q > 16 { 1i32 } else { 0i32 }]
+        parts[0].bias = [10, if q < 6 { 10i32 } else { 11i32 }, 9, if q < 6 { 10i32 } else { 11i32 }]
+        parts[0].mode_cost = vp_mode_costs()
+    }
+    vp_run(mut frame, mut control, mut hdr, mut parts, .Some(input))?
     vp_finish(mut control)
     vp_finish(mut parts[0])
     if control.bytes.len() >= 524288 { fail .LimitExceeded { detail: "VP8 mode partition exceeds 19 bits" } }

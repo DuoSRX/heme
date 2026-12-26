@@ -1,0 +1,97 @@
+namespace heme.codecs
+
+priv fn webp_pattern(w: u32, h: u32, channels: u8) -> heme.core.RasterImage fails { heme.core.HemeError } {
+    let layout = heme.core.ChannelLayout.from_channels(channels)?
+    let space: heme.core.ColorSpace = if channels < 3 { .GraySrgb } else { .Srgb }
+    let meta = heme.core.ImageMeta.new(w, h, .U8, space, layout)?
+    let raw = Vec.with_capacity<u8>(meta.total_samples())
+    for y in 0..h {
+        for x in 0..w {
+            raw.push((x * 5 + y * 3).to_u8())
+            if channels >= 3 {
+                raw.push((x + y * 7).to_u8())
+                raw.push((x * 3 + y * 2).to_u8())
+            }
+            if layout.has_alpha() { raw.push((x * 17 + y * 11).to_u8()) }
+        }
+    }
+    heme.core.RasterImage.from_u8(meta, move raw)?
+}
+
+test "WebP quality matrix preserves dimensions, alpha and lossless hidden colors" {
+    for channels in 1..=4u8 {
+        for size in [(1u32, 1u32), (1, 19), (19, 1), (17, 35), (97, 81)] {
+            let image = webp_pattern(size.0, size.1, channels)?
+            let alpha = image.meta.layout.has_alpha()
+            let src = image.tile.u8_data.view_of()
+            for quality in [50u8, 75, 85, 95, 100] {
+                let lossless = quality == 100
+                let options = EncodeOptions { quality: if lossless { 75u8 } else { quality }, lossless }
+                let file = encode_webp(image, ImageMetadata.empty(), options)?
+                assert file.view_of().load_u32_le(4).to_u64() + 8 == file.len()
+                let got = decode_webp(file.view_of(), DecodeOptions {})?.image
+                assert got.meta.width == size.0 && got.meta.height == size.1
+                assert got.meta.layout.has_alpha() == alpha
+                let dst = got.tile.u8_data.view_of()
+                for i in 0..size.0.to_u64() * size.1.to_u64() {
+                    let a = i * channels.to_u64()
+                    let b = i * got.meta.channels().to_u64()
+                    if alpha { assert src[a + channels.to_u64() - 1] == dst[b + 3] }
+                    if lossless {
+                        for c in 0..3u64 {
+                            let offset = if channels < 3 { 0u64 } else { c }
+                            assert src[a + offset] == dst[b + c]
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "WebP parallel conversion shares chroma at odd row boundaries" {
+    let image = webp_pattern(401, 341, 3)?
+    for quality in [75u8, 95] {
+        let file = encode_webp(image, ImageMetadata.empty(), EncodeOptions { quality })?
+        let serial = decode_webp(file.view_of(), DecodeOptions {})?
+        provide { std.tasks.PoolTasks } {
+            let parallel = decode_webp_parallel(file.view_of(), DecodeOptions {})?
+            assert serial.image.tile == parallel.image.tile
+        }
+    }
+}
+
+test "VP8L bounded trees round trip skewed frequencies and zero bit symbols" {
+    let freq = Vec.filled<u32>(280, 0)
+    freq[0] = 1
+    freq[1] = 1
+    for i in 2..29u64 { freq[i] = freq[i - 1] + freq[i - 2] }
+    freq[279] = 1
+    for n in 0..3u64 {
+        if n == 1 { freq = Vec.filled<u32>(280, 0) }
+        if n == 2 { freq[255] = 1 }
+        let b = LowBits { bytes: [] }
+        let codes = Vec.filled<u32>(280, 0)
+        vl_write_codes(mut b, freq.view_of(), mut codes.view_of_mut(), 0)
+        for i in 0..280u64 { if freq[i] != 0 { vl_put_code(mut b, codes[i]) } }
+        low_finish(mut b)
+        for fast in [true, false] {
+            let bit = 0u64
+            let d = b.bytes.view_of()
+            let tree = vl_read_tree(d, mut bit, 280, fast)?
+            if n == 1 { assert vl_symbol(tree, d, mut bit)? == 0 }
+            for i in 0..280u64 { if freq[i] != 0 { assert vl_symbol(tree, d, mut bit)? == i } }
+        }
+    }
+}
+
+test "VP8L long overlapping runs cross rows and the maximum match length" {
+    let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgba_u8(257, 65)?)?
+    for i in 0..257u64 * 65 {
+        image.tile.u8_data[i * 4] = 37
+        image.tile.u8_data[i * 4 + 2] = 95
+    }
+    let file = encode_webp(image, ImageMetadata.empty(), EncodeOptions { lossless: true })?
+    assert file.len() < 256
+    assert decode_webp(file.view_of(), DecodeOptions {})?.image.tile == image.tile
+}
