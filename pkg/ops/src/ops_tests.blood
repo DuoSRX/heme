@@ -1,0 +1,342 @@
+namespace heme.ops
+
+priv fn pattern(mut pipe: heme.core.Pipeline) -> heme.core.NodeId fails { heme.core.HemeError } {
+    let meta = heme.core.ImageMeta.rgba_u8(37u32, 29u32)?
+    let data = Vec.with_capacity<u8>(meta.total_samples())
+    for i in 0..meta.total_samples() {
+        data.push((37u64 * i + i / 13u64).to_u8())
+    }
+    pipe.add_raster(heme.core.RasterImage.from_u8(meta, move data)?)?
+}
+
+priv fn frame(
+    pipe: heme.core.Pipeline, id: heme.core.NodeId,
+) -> heme.core.TileBuffer fails { heme.core.HemeError } {
+    heme.core.pull_tile(FullBackend.new(), pipe, id, pipe.meta_of(id)?.bounds())?
+}
+
+priv fn seams(pipe: heme.core.Pipeline, id: heme.core.NodeId) fails { heme.core.HemeError } {
+    let reference = frame(pipe, id)?
+    let strips = heme.core.render_sequential(FullBackend.new(), pipe, id, reference.rect, heme.core.RenderConfig.strips(5u32))?
+    let tiles = heme.core.render_sequential(FullBackend.new(), pipe, id, reference.rect, heme.core.RenderConfig.tiles(7u32, 4u32))?
+    assert strips.0 == reference
+    assert tiles.0 == reference
+}
+
+priv fn kernels() -> [heme.core.ResizeKernel; 7] {
+    [.Nearest, .Box, .Bilinear, .Bicubic, .Mitchell, .Lanczos2, .Lanczos3]
+}
+
+test "all filters preserve constants and agree across odd resize partitions" {
+    let pipe = heme.core.Pipeline.new()
+    let src = pattern(mut pipe)?
+    let flat = pipe.add_solid(heme.core.ImageMeta.rgba_f32(37u32, 29u32)?, [0.125f32, 0.25f32, 0.75f32, 1.0f32])?
+    for k in kernels() {
+        let small = resize_linear(mut pipe, src, 19u32, 13u32, k)?
+        let large = resize_linear(mut pipe, src, 61u32, 47u32, k)?
+        seams(pipe, small)?
+        seams(pipe, large)?
+        let constant = pipe.add_resize(flat, 19u32, 13u32, k)?
+        let output = frame(pipe, constant)?
+        for i in 0..output.rect.area() {
+            assert output.f32_data[i * 4u64 + 2u64] == 0.75f32
+        }
+    }
+}
+
+priv fn near(actual: f32, expected: f32) {
+    assert std.f32.abs(actual - expected) < 0.00001f32
+}
+
+test "pixel centers, linear light, premultiplication, and gray alpha" {
+    let pipe = heme.core.Pipeline.new()
+    let data: Vec<u8> = [0, 0, 0, 255, 255, 255, 255, 255]
+    let src = pipe.add_raster(heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgba_u8(2u32, 1u32)?, move data)?)?
+    let mid = resize_linear(mut pipe, src, 1u32, 1u32, .Bilinear)?
+    assert frame(pipe, mid)?.u8_data[0] == 188u8
+    let nearest = pipe.add_resize(src, 1u32, 1u32, .Nearest)?
+    assert frame(pipe, nearest)?.u8_data[0] == 255u8
+
+    let meta = heme.core.ImageMeta.new(2u32, 1u32, .F32, .GrayLinear, .GrayAlpha)?
+    let values: Vec<f32> = [1.0f32, 0.0f32, 0.25f32, 0.5f32]
+    let ga = pipe.add_raster(heme.core.RasterImage.from_f32(meta, move values)?)?
+    let pre = pipe.add_premultiply(ga)?
+    let unpre = pipe.add_unpremultiply(pre)?
+    let p = frame(pipe, pre)?
+    assert p.f32_data[2] == 0.125f32
+    assert frame(pipe, unpre)?.f32_data[0] == 0.0f32
+    let shrunk = resize_linear(mut pipe, ga, 1u32, 1u32, .Box)?
+    let result = frame(pipe, shrunk)?
+    near(result.f32_data[0], 0.25f32)
+    near(result.f32_data[1], 0.25f32)
+}
+
+test "exact EXIF maps and orientation reset" {
+    let expected: [u32; 8] = [123456, 321654, 654321, 456123, 142536, 415263, 635241, 362514]
+    for tag in 1u16..=8u16 {
+        let pipe = heme.core.Pipeline.new()
+        let meta = heme.core.ImageMeta.new(3u32, 2u32, .U16, .GrayLinear, .Gray)?
+        meta.orientation = heme.core.ExifOrientation.from_tag(tag)
+        let samples: Vec<u16> = [1, 2, 3, 4, 5, 6]
+        let src = pipe.add_raster(heme.core.RasterImage.from_u16(meta, move samples)?)?
+        let id = add_auto_orient(mut pipe, src)?
+        assert pipe.meta_of(id)?.orientation == .Normal
+        let r = pipe.meta_of(id)?.bounds()
+        assert r.w == (if tag >= 5u16 { 2u32 } else { 3u32 })
+        let result = heme.core.render_sequential(FullBackend.new(), pipe, id, r, heme.core.RenderConfig.tiles(1u32, 1u32))?
+        let code = 0u32
+        for v in result.0.u16_data { code = code * 10u32 + v.to_u32() }
+        assert code == expected[tag.to_u64() - 1u64]
+    }
+}
+
+test "affine kernels, arbitrary rotation, half-pixel interpolation and empty pulls" {
+    let pipe = heme.core.Pipeline.new()
+    let src = pattern(mut pipe)?
+    let bg = [0.25f32, 0.5f32, 0.75f32, 1.0f32]
+    for k in kernels() {
+        let id = add_rotate_deg(mut pipe, src, 32.0f32, k, bg)?
+        seams(pipe, id)?
+        assert frame(pipe, id)?.u8_data[0] == 64u8
+    }
+    let exact = add_rotate_deg(mut pipe, src, -90.0f32, .Mitchell, bg)?
+    assert pipe.meta_of(exact)?.width == 29u32
+    let solid = pipe.add_solid(heme.core.ImageMeta.rgba_f32(4u32, 2u32)?, [0.75f32, 0.25f32, 0.5f32, 1.0f32])?
+    let shifted = add_affine(mut pipe, solid, heme.core.AffineParams {
+        m00: 1.0f32, m01: 0.0f32, tx: -0.5f32, m10: 0.0f32, m11: 1.0f32, ty: 0.0f32,
+        out_w: 37u32, out_h: 29u32, kernel: .Bilinear, bg,
+    })?
+    seams(pipe, shifted)?
+    let result = frame(pipe, shifted)?
+    near(result.sample_f32(0i64, 0i64, 0u8), 0.5f32)
+    near(result.sample_f32(20i64, 0i64, 0u8), 0.25f32)
+}
+
+test "trim and extrema span multiple independent strips" {
+    let pipe = heme.core.Pipeline.new()
+    let meta = heme.core.ImageMeta.new(37u32, 79u32, .F32, .GrayLinear, .GrayAlpha)?
+    let img = heme.core.RasterImage.zeros(meta)?
+    img.tile.set_f32(3i64, 5i64, 0u8, 0.4f32)
+    img.tile.set_f32(24i64, 70i64, 0u8, 0.8f32)
+    img.tile.set_f32(35i64, 77i64, 0u8, 0.01f32)
+    let src = pipe.add_raster(move img)?
+    let bounds = compute_trim_rect(FullBackend.new(), pipe, src, 0.02f32)?
+    assert bounds == heme.core.TileRect { x: 3i64, y: 5i64, w: 22u32, h: 66u32 }
+    let id = add_trim(mut pipe, src, 0.02f32)?
+    seams(pipe, id)?
+    let range = compute_min_max(FullBackend.new(), pipe, id)?
+    assert range == (0.0f32, 0.8f32)
+    let norm = add_normalize(mut pipe, id)?
+    assert frame(pipe, norm)?.sample_f32(21i64, 65i64, 0u8) == 1.0f32
+    let flat = pipe.add_solid(meta, [0.3f32, 1.0f32, 0.0f32, 0.0f32])?
+    assert compute_trim_rect(FullBackend.new(), pipe, flat, 0.0f32)?.is_empty()
+    assert add_trim(mut pipe, flat, 0.0f32)? == flat
+}
+
+test "all blend modes match reference premultiplied color and coverage on the overlap" {
+    let modes: [heme.core.BlendMode; 20] = [
+        .Clear, .Source, .Over, .In, .Out, .Atop, .Dest, .DestOver, .DestIn, .DestOut,
+        .DestAtop, .Xor, .Add, .Saturate, .Multiply, .Screen, .Overlay, .Darken, .Lighten, .Difference,
+    ]
+    let coverage = [
+        0.0f32, 0.25f32, 0.625f32, 0.125f32, 0.125f32, 0.5f32, 0.5f32, 0.625f32, 0.125f32, 0.375f32,
+        0.25f32, 0.5f32, 0.75f32, 0.75f32, 0.625f32, 0.625f32, 0.625f32, 0.625f32, 0.625f32, 0.625f32,
+    ]
+    let red = [
+        0.0f32, 0.2f32, 0.275f32, 0.1f32, 0.1f32, 0.175f32, 0.1f32, 0.2f32, 0.025f32, 0.075f32,
+        0.125f32, 0.175f32, 0.3f32, 0.3f32, 0.195f32, 0.28f32, 0.215f32, 0.2f32, 0.275f32, 0.25f32,
+    ]
+    let pipe = heme.core.Pipeline.new()
+    let base = pipe.add_solid(heme.core.ImageMeta.rgba_f32(37u32, 29u32)?, [0.2f32, 0.9f32, 0.1f32, 0.5f32])?
+    let source = pipe.add_solid(heme.core.ImageMeta.rgba_f32(16u32, 14u32)?, [0.8f32, 0.2f32, 0.9f32, 0.5f32])?
+    let overlay = pipe.add_premultiply(source)?
+    for i in 0u64..20u64 {
+        let id = pipe.add_blend(base, overlay, modes[i], -3i64, 6i64, 0.5f32)?
+        seams(pipe, id)?
+        let tile = frame(pipe, id)?
+        let a = tile.sample_f32(0i64, 6i64, 3u8)
+        near(a, coverage[i])
+        near(tile.sample_f32(0i64, 6i64, 0u8) * a, red[i])
+        assert tile.sample_f32(13i64, 6i64, 0u8) == 0.2f32
+        assert tile.sample_f32(0i64, 5i64, 3u8) == 0.5f32
+    }
+    let opaque = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let half = [0.0f32, 0.0f32, 0.0f32, 0.5f32]
+    near(composite(.Saturate, opaque, half, 1.0f32)[0], 0.5f32)
+    near(composite(.Add, opaque, half, 1.0f32)[0], 1.0f32)
+    let black = pipe.add_solid(heme.core.ImageMeta.rgb_u8(1u32, 1u32)?, [0.0f32, 0.0f32, 0.0f32, 1.0f32])?
+    let white = pipe.add_solid(heme.core.ImageMeta.rgb_u8(1u32, 1u32)?, opaque)?
+    let gray = pipe.add_blend(black, white, .Over, 0i64, 0i64, 0.5f32)?
+    assert frame(pipe, gray)?.u8_data[0] == 188u8
+}
+
+test "color transfer, D65 primaries, gray luminance, and CMYK" {
+    let pipe = heme.core.Pipeline.new()
+    let meta = heme.core.ImageMeta.rgba_f32(1u32, 1u32)?
+    let src = pipe.add_solid(meta, [1.0f32, 0.0f32, 0.0f32, 0.75f32])?
+    let gray = add_grayscale(mut pipe, src)?
+    let g = frame(pipe, gray)?
+    assert g.channels == 2u8
+    near(g.f32_data[0], 0.2126f32)
+    near(g.f32_data[1], 0.75f32)
+    let p3 = pipe.add_convert_color(src, .LinearDisplayP3)?
+    let p = frame(pipe, p3)?
+    near(p.f32_data[0], 0.822462f32)
+    near(p.f32_data[1], 0.033194f32)
+    near(p.f32_data[2], 0.017083f32)
+    let adobe = pipe.add_convert_color(src, .LinearAdobeRgb)?
+    near(frame(pipe, adobe)?.f32_data[0], 0.715126f32)
+    near(transfer(0.5f32, .AdobeRgb, true), 0.2177555f32)
+    near(transfer(0.04045f32, .Srgb, true), 0.0031308f32)
+    near(transfer(0.5f32, .DisplayP3, true), 0.21404114f32)
+    let spaces: [heme.core.ColorSpace; 3] = [.Srgb, .DisplayP3, .AdobeRgb]
+    for space in spaces {
+        let encoded = pipe.add_convert_color(src, space)?
+        let back = pipe.add_convert_color(encoded, .LinearSrgb)?
+        let result = frame(pipe, back)?
+        near(result.f32_data[0], 1.0f32)
+        near(result.f32_data[1], 0.0f32)
+        near(result.f32_data[2], 0.0f32)
+        near(result.f32_data[3], 0.75f32)
+    }
+    let cmyk = pipe.add_solid(heme.core.ImageMeta.new(1u32, 1u32, .F32, .Cmyk, .Cmyk)?, [0.0f32, 0.25f32, 1.0f32, 0.5f32])?
+    let rgb = pipe.add_convert_color(cmyk, .Srgb)?
+    let r = frame(pipe, rgb)?
+    assert r.channels == 3u8
+    near(r.f32_data[0], 0.5f32)
+    near(r.f32_data[1], 0.375f32)
+    near(r.f32_data[2], 0.0f32)
+    let linear = pipe.add_convert_color(cmyk, .LinearSrgb)?
+    near(frame(pipe, linear)?.f32_data[0], 0.21404114f32)
+}
+
+test "tone operators, interpolation and non-identity filter chain" {
+    let pipe = heme.core.Pipeline.new()
+    let id = pipe.add_solid(heme.core.ImageMeta.rgba_f32(1u32, 1u32)?, [0.25f32, 0.5f32, 0.75f32, 0.125f32])?
+    let gamma = add_gamma(mut pipe, id, 2.0f32)?
+    near(frame(pipe, gamma)?.f32_data[0], 0.5f32)
+    let levels = add_levels(mut pipe, id, 0.25f32, 0.75f32, 1.0f32)?
+    near(frame(pipe, levels)?.f32_data[2], 1.0f32)
+    let adjust = add_brightness_contrast(mut pipe, id, 0.1f32, 0.5f32)?
+    near(frame(pipe, adjust)?.f32_data[0], 0.475f32)
+    near(frame(pipe, adjust)?.f32_data[3], 0.125f32)
+    let mono = add_modulate(mut pipe, id, 2.0f32, 0.0f32, 90.0f32)?
+    near(frame(pipe, mono)?.f32_data[2], 0.9298f32)
+    let matrix = add_color_matrix(mut pipe, id, [0.0f32, 0.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32])?
+    near(frame(pipe, matrix)?.f32_data[0], 0.75f32)
+    let lut = add_lut_1d(mut pipe, id, [0.1f32, 0.5f32, 0.7f32])?
+    near(frame(pipe, lut)?.f32_data[0], 0.3f32)
+    near(frame(pipe, lut)?.f32_data[2], 0.6f32)
+    let threshold = add_threshold(mut pipe, id, 0.5f32, true)?
+    let neg = add_negate(mut pipe, threshold, true)?
+    let tile = frame(pipe, neg)?
+    near(tile.f32_data[0], 0.0f32)
+    near(tile.f32_data[1], 1.0f32)
+    near(tile.f32_data[3], 0.875f32)
+    let src = pattern(mut pipe)?
+    let flip = pipe.add_flip(src)?
+    let flop = pipe.add_flop(flip)?
+    let cropped = pipe.add_crop(flop, heme.core.TileRect { x: 2i64, y: 4i64, w: 33u32, h: 21u32 })?
+    let extended = pipe.add_extend(cropped, heme.core.Halo.uniform(4u32), .Mirror, [0.0f32, 0.0f32, 0.0f32, 0.0f32])?
+    let modulated = add_modulate(mut pipe, extended, 1.1f32, 0.8f32, 30.0f32)?
+    let blur = add_box_blur(mut pipe, modulated, 2u32)?
+    let sharp = add_sharpen(mut pipe, blur, 1.25f32, 0.8f32, 0.01f32)?
+    seams(pipe, sharp)?
+    let small = resize_linear(mut pipe, sharp, 8u32, 6u32, .Lanczos3)?
+    seams(pipe, small)?
+}
+
+priv fn profile_header() -> Vec<u8> {
+    let bytes = Vec.filled<u8>(196u64, 0u8)
+    bytes.put_u32_be(0u64, 196u32)
+    bytes[8] = 2u8
+    bytes.copy_from_str(16u64, "RGB ", 0u64, 4u64)
+    bytes.copy_from_str(36u64, "acsp", 0u64, 4u64)
+    bytes.put_u32_be(128u64, 1u32)
+    bytes.copy_from_str(132u64, "desc", 0u64, 4u64)
+    bytes.put_u32_be(136u64, 144u32)
+    bytes.put_u32_be(140u64, 52u32)
+    bytes
+}
+
+test "ICC v2 and v4 names, D50 red colorant, CMYK, and malformed offsets" {
+    let b = profile_header()
+    b.copy_from_str(144u64, "desc", 0u64, 4u64)
+    b.put_u32_be(152u64, 17u32)
+    b.copy_from_str(156u64, "Adobe RGB (1998)", 0u64, 16u64)
+    assert parse_icc_profile_kind(b.view_of()) == .AdobeRgb
+    b[8] = 4u8
+    b.copy_from_str(144u64, "mluc", 0u64, 4u64)
+    b.put_u32_be(152u64, 1u32)
+    b.put_u32_be(156u64, 12u32)
+    b.put_u32_be(164u64, 20u32)
+    b.put_u32_be(168u64, 28u32)
+    let p3: [u8; 10] = [68, 105, 115, 112, 108, 97, 121, 32, 80, 51]
+    for i in 0u64..10u64 { b[173u64 + i * 2u64] = p3[i] }
+    assert parse_icc_profile_kind(b.view_of()) == .DisplayP3
+    b.put_u32_be(168u64, std.u32.MAX)
+    assert parse_icc_profile_kind(b.view_of()) == .Custom
+    b.put_u32_be(156u64, 0u32)
+    assert parse_icc_profile_kind(b.view_of()) == .Custom
+    b.copy_from_str(132u64, "rXYZ", 0u64, 4u64)
+    b.copy_from_str(144u64, "XYZ ", 0u64, 4u64)
+    b.put_u32_be(152u64, 28579u32)
+    b.put_u32_be(156u64, 14582u32)
+    b.put_u32_be(160u64, 912u32)
+    assert parse_icc_profile_kind(b.view_of()) == .Srgb
+    for n in 0..b.len() {
+        assert parse_icc_profile_kind(b.view_of()[0u64..n]) == .None
+    }
+    b.put_u32_be(136u64, std.u32.MAX)
+    assert parse_icc_profile_kind(b.view_of()) == .Custom
+    b.put_u32_be(128u64, std.u32.MAX)
+    assert parse_icc_profile_kind(b.view_of()) == .Custom
+    b.put_u32_be(128u64, 0u32)
+    b.copy_from_str(16u64, "CMYK", 0u64, 4u64)
+    assert parse_icc_profile_kind(b.view_of()) == .Cmyk
+}
+
+test "reconstruction coefficients and scalar/SIMD paths agree" {
+    near(weight(.Bicubic, 0.5f64).to_f32(), 0.5625f32)
+    near(weight(.Bicubic, 1.5f64).to_f32(), -0.0625f32)
+    near(weight(.Mitchell, 0.0f64).to_f32(), 8.0f32 / 9.0f32)
+    near(weight(.Mitchell, 1.0f64).to_f32(), 1.0f32 / 18.0f32)
+    near(weight(.Lanczos2, 0.5f64).to_f32(), 0.57315917f32)
+    near(weight(.Lanczos3, 0.5f64).to_f32(), 0.6079271f32)
+    let pipe = heme.core.Pipeline.new()
+    let mono = heme.core.RasterImage.zeros(heme.core.ImageMeta.new(37u32, 29u32, .F32, .GrayLinear, .Gray)?)?
+    let rgba = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgba_f32(37u32, 29u32)?)?
+    for y in 0i64..29i64 {
+        for x in 0i64..37i64 {
+            let v = ((x * 11i64 + y * 7i64) % 23i64).to_f32() / 22.0f32
+            mono.tile.set_f32(x, y, 0u8, v)
+            rgba.tile.set_f32(x, y, 2u8, v)
+        }
+    }
+    let single = pipe.add_raster(move mono)?
+    let four = pipe.add_raster(move rgba)?
+    for k in kernels() {
+        let a = pipe.add_resize(single, 61u32, 13u32, k)?
+        let b = pipe.add_resize(four, 61u32, 13u32, k)?
+        seams(pipe, a)?
+        seams(pipe, b)?
+        let scalar = frame(pipe, a)?
+        let vector = frame(pipe, b)?
+        for i in 0..scalar.rect.area() {
+            near(scalar.f32_data[i], vector.f32_data[4u64 * i + 2u64])
+        }
+    }
+}
+
+test "affine interpolation rejects hidden color at transparent edges" {
+    let pipe = heme.core.Pipeline.new()
+    let src = pipe.add_solid(heme.core.ImageMeta.rgba_u8(1u32, 1u32)?, [1.0f32, 0.0f32, 0.0f32, 1.0f32])?
+    let shifted = add_affine(mut pipe, src, heme.core.AffineParams {
+        m00: 1.0f32, m01: 0.0f32, tx: 0.5f32, m10: 0.0f32, m11: 1.0f32, ty: 0.0f32,
+        out_w: 1u32, out_h: 1u32, kernel: .Bilinear, bg: [0.0f32, 1.0f32, 0.0f32, 0.0f32],
+    })?
+    let pixel = frame(pipe, shifted)?
+    assert pixel.u8_data[0] == 255u8
+    assert pixel.u8_data[1] == 0u8
+    assert pixel.u8_data[3] == 128u8
+}

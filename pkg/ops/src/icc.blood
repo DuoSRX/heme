@@ -1,0 +1,94 @@
+namespace heme.ops
+
+// Description matching only needs ASCII letters and digits. Ignore punctuation
+// and spaces so "Adobe RGB (1998)" and "AdobeRGB" classify alike.
+priv fn profile_name(bytes: [u8], utf16: bool) -> heme.core.IccProfileKind {
+    let name = std.bytes.Bytes.new()
+    let step = if utf16 { 2u64 } else { 1u64 }
+    let n = std.num.min(bytes.len() / step, 1024u64)
+    for i in 0..n {
+        let at = i * step
+        if utf16 && bytes[at] != 0u8 { continue }
+        let c = std.text.ascii_lower(bytes[at + step - 1u64])
+        if c == 0u8 { break }
+        if (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) { name.push_byte(c) }
+    }
+    let s = name.to_str_ascii() ?? ""
+    if s.contains("displayp3") { return .DisplayP3 }
+    if s.contains("adobergb") { return .AdobeRgb }
+    if s.contains("srgb") { return .Srgb }
+    .Custom
+}
+
+priv fn description(tag: [u8]) -> heme.core.IccProfileKind {
+    if tag.len() < 12u64 { return .Custom }
+    let kind = std.bytes.load_u32_be(tag, 0u64)
+    let count = std.bytes.load_u32_be(tag, 8u64).to_u64()
+    if kind == 0x64657363u32 && count <= tag.len() - 12u64 {
+        return profile_name(tag[12u64..12u64 + count], false)
+    }
+    // ICC v4 multiLocalizedUnicodeType, offsets are relative to this tag.
+    if kind == 0x6d6c7563u32 && tag.len() >= 16u64 {
+        let size = std.bytes.load_u32_be(tag, 12u64).to_u64()
+        if size != 12u64 || count > (tag.len() - 16u64) / size { return .Custom }
+        for i in 0..std.num.min(count, 64u64) {
+            let pos = 16u64 + i * size
+            let len = std.bytes.load_u32_be(tag, pos + 4u64).to_u64()
+            let start = std.bytes.load_u32_be(tag, pos + 8u64).to_u64()
+            if start >= 16u64 + count * size && start + len <= tag.len() && len % 2u64 == 0u64 {
+                let result = profile_name(tag[start..start + len], true)
+                if result != .Custom { return result }
+            }
+        }
+    }
+    .Custom
+}
+
+priv fn red_primary(tag: [u8]) -> heme.core.IccProfileKind {
+    if tag.len() < 20u64 || std.bytes.load_u32_be(tag, 0u64) != 0x58595a20u32 { return .Custom }
+    // D50-adapted ICC PCS red colorants, encoded as s15Fixed16.
+    let x = std.bytes.load_u32_be(tag, 8u64).to_i32().to_f32() / 65536.0f32
+    let y = std.bytes.load_u32_be(tag, 12u64).to_i32().to_f32() / 65536.0f32
+    let z = std.bytes.load_u32_be(tag, 16u64).to_i32().to_f32() / 65536.0f32
+    if std.f32.abs(x - 0.4361f32) < 0.002f32 && std.f32.abs(y - 0.2225f32) < 0.002f32 && std.f32.abs(z - 0.0139f32) < 0.002f32 {
+        return .Srgb
+    }
+    if std.f32.abs(x - 0.5151f32) < 0.002f32 && std.f32.abs(y - 0.2412f32) < 0.002f32 && std.f32.abs(z + 0.00105f32) < 0.002f32 {
+        return .DisplayP3
+    }
+    if std.f32.abs(x - 0.6098f32) < 0.002f32 && std.f32.abs(y - 0.3111f32) < 0.002f32 && std.f32.abs(z - 0.0195f32) < 0.002f32 {
+        return .AdobeRgb
+    }
+    .Custom
+}
+
+/// Classify matrix profiles without executing embedded transforms. Absent or
+/// invalid headers yield None, unrecognized profiles yield Custom.
+pub fn parse_icc_profile_kind(bytes: [u8]) -> heme.core.IccProfileKind {
+    if bytes.len() < 132u64 || std.bytes.load_u32_be(bytes, 36u64) != 0x61637370u32 { return .None }
+    let limit = std.bytes.load_u32_be(bytes, 0u64).to_u64()
+    if limit < 132u64 || limit > bytes.len() { return .None }
+    if bytes[8] != 2u8 && bytes[8] != 4u8 { return .Custom }
+    let model = std.bytes.load_u32_be(bytes, 16u64)
+    if model == 0x434d594bu32 { return .Cmyk }
+    if model != 0x52474220u32 { return .Custom }
+    let count = std.bytes.load_u32_be(bytes, 128u64).to_u64()
+    let end = 132u64 + count * 12u64
+    if end > limit { return .Custom }
+    let result = heme.core.IccProfileKind.Custom
+    for i in 0..count {
+        let pos = 132u64 + 12u64 * i
+        let key = std.bytes.load_u32_be(bytes, pos)
+        let start = std.bytes.load_u32_be(bytes, pos + 4u64).to_u64()
+        let len = std.bytes.load_u32_be(bytes, pos + 8u64).to_u64()
+        if start < end || start + len > limit { continue }
+        let tag = bytes[start..start + len]
+        if key == 0x64657363u32 {
+            let name = description(tag)
+            if name != .Custom { return name }
+        } else if key == 0x7258595au32 {
+            result = red_primary(tag)
+        }
+    }
+    result
+}

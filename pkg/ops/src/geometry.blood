@@ -1,0 +1,190 @@
+namespace heme.ops
+
+pub fn add_auto_orient(
+    mut pipe: heme.core.Pipeline, input: heme.core.NodeId,
+) -> heme.core.NodeId fails { heme.core.HemeError } {
+    let meta = pipe.meta_of(input)?
+    if meta.orientation is .Normal { return input }
+    if meta.orientation.swaps_axes() { meta = meta.with_size(meta.height, meta.width)? }
+    meta.orientation = .Normal
+    pipe.add_custom_op(meta, .AutoOrient { input })?
+}
+
+priv fn orient(
+    src: heme.core.TileBuffer, mut dst: heme.core.TileBuffer, meta: heme.core.ImageMeta, ox: i64, oy: i64, tag: heme.core.ExifOrientation,
+) {
+    let w = meta.width.to_i64() - 1i64
+    let h = meta.height.to_i64() - 1i64
+    let r = dst.rect
+    for y in r.y..r.bottom() {
+        for x in r.x..r.right() {
+            let pos = match tag {
+                .Normal => (x + ox, y + oy),
+                .FlipH => (w - x, y),
+                .Rotate180 => (w - x, h - y),
+                .FlipV => (x, h - y),
+                .Transpose => (y, x),
+                .Rotate90 => (y, h - x),
+                .Transverse => (w - y, h - x),
+                .Rotate270 => (w - y, x),
+            }
+            for c in 0u8..src.channels { dst.set_f32(x, y, c, src.sample_f32(pos.0, pos.1, c)) }
+        }
+    }
+}
+
+/// The matrix maps integer output pixel centers back to input pixel centers.
+/// Background samples use the input layout and color space. Interpolation is
+/// performed in premultiplied linear light, preserving exact point samples for nearest.
+pub fn add_affine(
+    mut pipe: heme.core.Pipeline, input: heme.core.NodeId, transform: heme.core.AffineParams,
+) -> heme.core.NodeId fails { heme.core.HemeError } {
+    let meta = pipe.meta_of(input)?.with_size(transform.out_w, transform.out_h)?
+    // Keep the entire transformed demand representable by core's u32 extents.
+    let mx = std.f32.abs(transform.m00) * meta.width.to_f32() + std.f32.abs(transform.m01) * meta.height.to_f32()
+    let my = std.f32.abs(transform.m10) * meta.width.to_f32() + std.f32.abs(transform.m11) * meta.height.to_f32()
+    if !(mx + std.f32.abs(transform.tx) < 2.0e9f32 && my + std.f32.abs(transform.ty) < 2.0e9f32) {
+        fail .InvalidParameter { detail: "affine demand exceeds coordinate range" }
+    }
+    if transform.kernel is .Nearest || transform.kernel is .Box {
+        let params = pipe.add_affine_params(transform)
+        return pipe.add_custom_op(meta, .Affine { input, params })?
+    }
+    let linear = begin_linear(mut pipe, input)?
+    let working = pipe.meta_of(linear)?.with_size(meta.width, meta.height)?
+    let color = convert(unpack(transform.bg, meta), meta.color_space, working.color_space)
+    let bg = pack(color, working)
+    let params = pipe.add_affine_params(heme.core.AffineParams { bg, ..transform })
+    let id = pipe.add_custom_op(working, .Affine { input: linear, params })?
+    end_linear(mut pipe, id, meta)?
+}
+
+/// Clockwise rotation on a centered canvas large enough for the rotated image.
+pub fn add_rotate_deg(
+    mut pipe: heme.core.Pipeline, input: heme.core.NodeId, angle_deg: f32,
+    kernel: heme.core.ResizeKernel, bg: [f32; 4],
+) -> heme.core.NodeId fails { heme.core.HemeError } {
+    let meta = pipe.meta_of(input)?
+    if !std.f32.is_finite(angle_deg) { fail .InvalidParameter { detail: "nonfinite angle" } }
+    let angle = std.f64.rem_euclid(angle_deg.to_f64(), 360.0f64)
+    if angle == 0.0f64 { return input }
+    if angle == 90.0f64 { return pipe.add_rotate90(input, .Deg90)? }
+    if angle == 180.0f64 { return pipe.add_rotate90(input, .Deg180)? }
+    if angle == 270.0f64 { return pipe.add_rotate90(input, .Deg270)? }
+    let trig = std.f64.sin_cos(angle * std.f64.PI / 180.0f64)
+    let s = trig.0
+    let c = trig.1
+    let w = meta.width.to_f64()
+    let h = meta.height.to_f64()
+    let ow = std.f64.ceil(w * std.f64.abs(c) + h * std.f64.abs(s))
+    let oh = std.f64.ceil(w * std.f64.abs(s) + h * std.f64.abs(c))
+    let tx = (w - 1.0f64 - c * (ow - 1.0f64) - s * (oh - 1.0f64)) * 0.5f64
+    let ty = (h - 1.0f64 + s * (ow - 1.0f64) - c * (oh - 1.0f64)) * 0.5f64
+    add_affine(mut pipe, input, heme.core.AffineParams {
+        m00: c.to_f32(), m01: s.to_f32(), tx: tx.to_f32(),
+        m10: -s.to_f32(), m11: c.to_f32(), ty: ty.to_f32(),
+        out_w: ow.to_u32(), out_h: oh.to_u32(), kernel, bg,
+    })?
+}
+
+@derive(Copy)
+priv struct Footprint {
+    start: i64,
+    count: u64,
+    weights: [f32; 6],
+}
+
+priv fn footprint(pos: f32, k: heme.core.ResizeKernel) -> Footprint {
+    let x = pos.to_f64()
+    let radius = std.f64.ceil(k.support_radius().to_f64()).to_i64()
+    let start = std.f64.floor(x).to_i64() - radius + 1i64
+    let count = (2i64 * radius).to_u64()
+    let weights = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let total = 0.0f64
+    for i in 0..count {
+        let v = weight(k, (start + i.to_i64()).to_f64() - x)
+        weights[i] = v.to_f32()
+        total += v
+    }
+    for i in 0..count { weights[i] = (weights[i].to_f64() / total).to_f32() }
+    Footprint { start, count, weights }
+}
+
+priv fn affine(inputs: [heme.core.TileBuffer], mut dst: heme.core.TileBuffer, ap: heme.core.AffineParams) {
+    let r = dst.rect
+    for y in r.y..r.bottom() {
+        for x in r.x..r.right() {
+            let sx = ap.m00 * x.to_f32() + ap.m01 * y.to_f32() + ap.tx
+            let sy = ap.m10 * x.to_f32() + ap.m11 * y.to_f32() + ap.ty
+            if ap.kernel is .Nearest || ap.kernel is .Box {
+                let ix = std.f64.floor(sx.to_f64() + 0.5f64).to_i64()
+                let iy = std.f64.floor(sy.to_f64() + 0.5f64).to_i64()
+                let inside = !inputs.is_empty() && inputs[0].rect.contains_point(ix, iy)
+                for c in 0u8..dst.channels {
+                    let v = if inside { inputs[0].sample_f32(ix, iy, c) } else { ap.bg[c.to_u64()] }
+                    dst.set_f32(x, y, c, v)
+                }
+                continue
+            }
+            let ax = footprint(sx, ap.kernel)
+            let ay = footprint(sy, ap.kernel)
+            let sum = [0.0f64, 0.0f64, 0.0f64, 0.0f64]
+            for j in 0..ay.count {
+                let iy = ay.start + j.to_i64()
+                for i in 0..ax.count {
+                    let ix = ax.start + i.to_i64()
+                    let w = ax.weights[i] * ay.weights[j]
+                    if w != 0.0f32 && !inputs.is_empty() && inputs[0].rect.contains_point(ix, iy) {
+                        for c in 0u8..dst.channels {
+                            let v = inputs[0].sample_f32(ix, iy, c)
+                            sum[c.to_u64()] += (v.to_f64() - ap.bg[c.to_u64()].to_f64()) * w.to_f64()
+                        }
+                    }
+                }
+            }
+            for c in 0u8..dst.channels { dst.set_f32(x, y, c, (ap.bg[c.to_u64()].to_f64() + sum[c.to_u64()]).to_f32()) }
+        }
+    }
+}
+
+/// Compare each channel against the top-left background in normalized units.
+/// A uniform image has no foreground and returns an empty rectangle.
+pub fn compute_trim_rect<B: heme.core.OpBackend>(
+    backend: B, pipe: heme.core.Pipeline, input: heme.core.NodeId, threshold: f32,
+) -> heme.core.TileRect fails { heme.core.HemeError } {
+    if !std.f32.is_finite(threshold) || threshold < 0.0f32 {
+        fail .InvalidParameter { detail: "trim threshold must be finite and nonnegative" }
+    }
+    let meta = pipe.meta_of(input)?
+    let plan = heme.core.StripPlan.strips(meta.bounds(), 32u32)?
+    let bg = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let bounds = heme.core.TileRect.empty()
+    for i in 0u32..plan.total_chunks {
+        let r = plan.rect_at(i)
+        let tile = heme.core.pull_tile(backend, pipe, input, r)?
+        if i == 0u32 {
+            for c in 0u8..tile.channels { bg[c.to_u64()] = tile.sample_f32(0i64, 0i64, c) }
+        }
+        for y in r.y..r.bottom() {
+            for x in r.x..r.right() {
+                for c in 0u8..tile.channels {
+                    if std.f32.abs(tile.sample_f32(x, y, c) - bg[c.to_u64()]) > threshold {
+                        bounds = bounds.union_bounds(heme.core.TileRect { x, y, w: 1u32, h: 1u32 })
+                        break
+                    }
+                }
+            }
+        }
+    }
+    bounds
+}
+
+/// Keep a uniform image intact because image metadata requires positive dimensions.
+pub fn add_trim(
+    mut pipe: heme.core.Pipeline, input: heme.core.NodeId, threshold: f32,
+) -> heme.core.NodeId fails { heme.core.HemeError } {
+    let computed_rect = compute_trim_rect(FullBackend.new(), pipe, input, threshold)?
+    if computed_rect.is_empty() { return input }
+    let meta = pipe.meta_of(input)?.with_size(computed_rect.w, computed_rect.h)?
+    pipe.add_custom_op(meta, .Trim { input, computed_rect })?
+}

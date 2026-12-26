@@ -1,0 +1,76 @@
+namespace heme.ops
+
+priv fn photo(mode: heme.core.BlendMode, s: f32, d: f32) -> f32 {
+    match mode {
+        .Multiply => s * d,
+        .Screen => s + d - s * d,
+        .Overlay => if d <= 0.5f32 { 2.0f32 * s * d } else { 1.0f32 - 2.0f32 * (1.0f32 - s) * (1.0f32 - d) },
+        .Darken => std.f32.min(s, d),
+        .Lighten => std.f32.max(s, d),
+        .Difference => std.f32.abs(s - d),
+        _ => s,
+    }
+}
+
+// Factors multiply premultiplied source and destination. Photographic modes
+// add an independently blended contribution over the intersecting coverage.
+priv fn composite(mode: heme.core.BlendMode, s: [f32; 4], d: [f32; 4], opacity: f32) -> [f32; 4] {
+    let a = std.f32.clamp(s[3], 0.0f32, 1.0f32) * opacity
+    let b = std.f32.clamp(d[3], 0.0f32, 1.0f32)
+    let factors = match mode {
+        .Clear => (0.0f32, 0.0f32, 0.0f32),
+        .Source => (1.0f32, 0.0f32, 0.0f32),
+        .Over => (1.0f32, 1.0f32 - a, 0.0f32),
+        .In => (b, 0.0f32, 0.0f32),
+        .Out => (1.0f32 - b, 0.0f32, 0.0f32),
+        .Atop => (b, 1.0f32 - a, 0.0f32),
+        .Dest => (0.0f32, 1.0f32, 0.0f32),
+        .DestOver => (1.0f32 - b, 1.0f32, 0.0f32),
+        .DestIn => (0.0f32, a, 0.0f32),
+        .DestOut => (0.0f32, 1.0f32 - a, 0.0f32),
+        .DestAtop => (1.0f32 - b, a, 0.0f32),
+        .Xor => (1.0f32 - b, 1.0f32 - a, 0.0f32),
+        .Add => (1.0f32, 1.0f32, 0.0f32),
+        .Saturate => (if a > 0.0f32 { std.f32.min(1.0f32, (1.0f32 - b) / a) } else { 0.0f32 }, 1.0f32, 0.0f32),
+        .Multiply | .Screen | .Overlay | .Darken | .Lighten | .Difference => (1.0f32 - b, 1.0f32 - a, a * b),
+    }
+    let fs = a * factors.0
+    let fd = b * factors.1
+    let alpha = std.f32.min(1.0f32, fs + fd + factors.2)
+    let p = [0.0f32, 0.0f32, 0.0f32, alpha]
+    if alpha > 0.0f32 {
+        for i in 0u64..3u64 {
+            let v = fs * s[i] + fd * d[i]
+            if factors.2 > 0.0f32 { v += factors.2 * photo(mode, s[i], d[i]) }
+            if mode is .Add { v = std.f32.min(1.0f32, v) }
+            p[i] = v / alpha
+        }
+    }
+    p
+}
+
+priv fn blend(
+    inputs: [heme.core.TileBuffer], mut dst: heme.core.TileBuffer,
+    base: heme.core.ImageMeta, overlay: heme.core.ImageMeta,
+    mode: heme.core.BlendMode, dx: i64, dy: i64, opacity: f32,
+) fails { heme.core.HemeError } {
+    if !std.f32.is_finite(opacity) || opacity < 0.0f32 || opacity > 1.0f32 {
+        fail .InvalidParameter { detail: "opacity must be in [0, 1]" }
+    }
+    dst.blit_from(inputs[0], dst.rect)?
+    if inputs.len() == 1u64 || mode is .Dest { return }
+    let src = inputs[1]
+    let space = if base.color_space.to_linear() is .GrayLinear {
+        heme.core.ColorSpace.LinearSrgb
+    } else { base.color_space.to_linear() }
+    for sy in src.rect.y..src.rect.bottom() {
+        for sx in src.rect.x..src.rect.right() {
+            let x = sx + dx
+            let y = sy + dy
+            let s = convert(read_pixel(src, overlay, sx, sy), overlay.color_space, space)
+            let d = convert(read_pixel(inputs[0], base, x, y), base.color_space, space)
+            let p = composite(mode, s, d, opacity)
+            write_pixel(mut dst, base, x, y, convert(p, space, base.color_space))
+        }
+    }
+}

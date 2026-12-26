@@ -1,0 +1,152 @@
+namespace heme.ops
+
+pub fn add_box_blur(
+    mut pipe: heme.core.Pipeline, input: heme.core.NodeId, radius: u32,
+) -> heme.core.NodeId fails { heme.core.HemeError } {
+    let meta = pipe.meta_of(input)?
+    if radius == 0u32 { return input }
+    if radius > heme.core.MAX_DIMENSION { fail .InvalidParameter { detail: "box radius too large" } }
+    let length = 2u64 * radius.to_u64() + 1u64
+    let kernel = pipe.add_kernel(Vec.filled<f32>(length, 1.0f32 / length.to_f32()))?
+    let bg = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let linear = begin_linear(mut pipe, input)?
+    let h = pipe.add_conv_h(linear, kernel, .ClampEdge, bg)?
+    let v = pipe.add_conv_v(h, kernel, .ClampEdge, bg)?
+    end_linear(mut pipe, v, meta)?
+}
+
+pub fn add_sharpen(
+    mut pipe: heme.core.Pipeline, input: heme.core.NodeId, sigma: f32, amount: f32, threshold: f32,
+) -> heme.core.NodeId fails { heme.core.HemeError } {
+    let meta = pipe.meta_of(input)?
+    let linear = begin_linear(mut pipe, input)?
+    let sharp = pipe.add_unsharp_mask(linear, sigma, amount, threshold)?
+    end_linear(mut pipe, sharp, meta)?
+}
+
+pub fn add_gamma(
+    mut pipe: heme.core.Pipeline, input: heme.core.NodeId, gamma: f32,
+) -> heme.core.NodeId fails { heme.core.HemeError } {
+    if !std.f32.is_finite(gamma) || gamma <= 0.0f32 {
+        fail .InvalidParameter { detail: "gamma must be positive and finite" }
+    }
+    let meta = pipe.meta_of(input)?
+    pipe.add_custom_op(meta, .Gamma { input, gamma })?
+}
+
+pub fn add_modulate(
+    mut pipe: heme.core.Pipeline, input: heme.core.NodeId, brightness: f32, saturation: f32, hue_deg: f32,
+) -> heme.core.NodeId fails { heme.core.HemeError } {
+    if !std.f32.is_finite(brightness) || !std.f32.is_finite(saturation) || !std.f32.is_finite(hue_deg) {
+        fail .InvalidParameter { detail: "modulation requires finite parameters" }
+    }
+    let meta = pipe.meta_of(input)?
+    pipe.add_custom_op(meta, .Modulate { input, brightness, saturation, hue_deg })?
+}
+
+pub fn add_grayscale(
+    mut pipe: heme.core.Pipeline, input: heme.core.NodeId,
+) -> heme.core.NodeId fails { heme.core.HemeError } {
+    let meta = pipe.meta_of(input)?
+    let space = if meta.color_space.is_linear() { heme.core.ColorSpace.GrayLinear } else { heme.core.ColorSpace.GraySrgb }
+    let out = meta.with_color_space(space).with_layout(if meta.layout.has_alpha() { .GrayAlpha } else { .Gray })
+    pipe.add_custom_op(out, .Grayscale { input })?
+}
+
+pub fn add_threshold(
+    mut pipe: heme.core.Pipeline, input: heme.core.NodeId, cutoff: f32, invert: bool,
+) -> heme.core.NodeId fails { heme.core.HemeError } {
+    let meta = pipe.meta_of(input)?
+    pipe.add_custom_op(meta, .Threshold { input, cutoff, invert })?
+}
+
+pub fn add_negate(
+    mut pipe: heme.core.Pipeline, input: heme.core.NodeId, include_alpha: bool,
+) -> heme.core.NodeId fails { heme.core.HemeError } {
+    let meta = pipe.meta_of(input)?
+    pipe.add_custom_op(meta, .Negate { input, include_alpha })?
+}
+
+pub fn add_color_matrix(
+    mut pipe: heme.core.Pipeline, input: heme.core.NodeId, m: [f32; 9],
+) -> heme.core.NodeId fails { heme.core.HemeError } {
+    let meta = pipe.meta_of(input)?
+    pipe.add_custom_op(meta, .ColorMatrix3x3 { input, m })?
+}
+
+pub fn add_lut_1d(
+    mut pipe: heme.core.Pipeline, input: heme.core.NodeId, move table: Vec<f32>,
+) -> heme.core.NodeId fails { heme.core.HemeError } {
+    let meta = pipe.meta_of(input)?
+    let lut = pipe.add_lut(move table)?
+    pipe.add_custom_op(meta, .ApplyLut1D { input, lut })?
+}
+
+/// Stretch [lo, hi] to [0, 1] and apply a midtone gamma.
+pub fn add_levels(
+    mut pipe: heme.core.Pipeline, input: heme.core.NodeId, lo: f32, hi: f32, gamma: f32,
+) -> heme.core.NodeId fails { heme.core.HemeError } {
+    if !std.f32.is_finite(lo) || !std.f32.is_finite(hi) || hi <= lo {
+        fail .InvalidParameter { detail: "expected finite lo < hi" }
+    }
+    let meta = pipe.meta_of(input)?
+    let fp = pipe.add_cast(input, .F32)?
+    let norm = pipe.add_custom_op(meta.with_format(.F32), .Normalize { input: fp, lo, hi })?
+    let adjusted = if gamma == 1.0f32 { norm } else { add_gamma(mut pipe, norm, gamma)? }
+    pipe.add_cast(adjusted, meta.format)?
+}
+
+/// Contrast is a multiplier around middle gray. Brightness is an additive offset.
+pub fn add_brightness_contrast(
+    mut pipe: heme.core.Pipeline, input: heme.core.NodeId, brightness: f32, contrast: f32,
+) -> heme.core.NodeId fails { heme.core.HemeError } {
+    let meta = pipe.meta_of(input)?
+    let d = brightness + 0.5f32 * (1.0f32 - contrast)
+    let gain = [contrast, contrast, contrast, contrast]
+    let offset = [d, d, d, d]
+    if meta.layout.has_alpha() {
+        let a = meta.channels().to_u64() - 1u64
+        gain[a] = 1.0f32
+        offset[a] = 0.0f32
+    }
+    let straight = pipe.add_unpremultiply(input)?
+    let result = pipe.add_gain_offset(straight, gain, offset)?
+    if meta.alpha is .Premultiplied { return pipe.add_premultiply(result)? }
+    result
+}
+
+/// Global color extrema in straight sample space, excluding alpha.
+pub fn compute_min_max<B: heme.core.OpBackend>(
+    backend: B, pipe: heme.core.Pipeline, input: heme.core.NodeId,
+) -> (f32, f32) fails { heme.core.HemeError } {
+    let meta = pipe.meta_of(input)?
+    let plan = heme.core.StripPlan.strips(meta.bounds(), 32u32)?
+    let lo = std.f32.INFINITY
+    let hi = -std.f32.INFINITY
+    let n = if meta.layout is .Cmyk { 4u64 } else { 3u64 }
+    for i in 0u32..plan.total_chunks {
+        let r = plan.rect_at(i)
+        let tile = heme.core.pull_tile(backend, pipe, input, r)?
+        for y in r.y..r.bottom() {
+            for x in r.x..r.right() {
+                let p = read_pixel(tile, meta, x, y)
+                for c in 0..n {
+                    if std.f32.is_finite(p[c]) {
+                        lo = std.f32.min(lo, p[c])
+                        hi = std.f32.max(hi, p[c])
+                    }
+                }
+            }
+        }
+    }
+    if lo > hi { fail .InvalidParameter { detail: "no finite color samples" } }
+    (lo, hi)
+}
+
+pub fn add_normalize(
+    mut pipe: heme.core.Pipeline, input: heme.core.NodeId,
+) -> heme.core.NodeId fails { heme.core.HemeError } {
+    let range = compute_min_max(FullBackend.new(), pipe, input)?
+    if range.0 == range.1 { return input }
+    add_levels(mut pipe, input, range.0, range.1, 1.0f32)?
+}

@@ -1,6 +1,6 @@
 namespace heme.ops
 
-/// Placeholder ops backend scaffold — delegates to `heme.core.DefaultBackend` until Phase 1 ops land.
+/// Stateless evaluator for the complete core DAG.
 @derive(Copy, Eq, Show)
 pub struct FullBackend {}
 
@@ -18,6 +18,37 @@ impl heme.core.OpBackend for FullBackend {
         mut dst: heme.core.TileBuffer,
     ) fails { heme.core.HemeError } {
         let _ = b
-        heme.core.eval_default_node(pipe, node_id, out_rect, inputs, mut dst)?
+        if out_rect.is_empty() { return }
+        let node = pipe.get_node(node_id)?
+        match node.op {
+            .Source { .. } | .Crop { .. } | .Extend { .. } | .Flip { .. } | .Flop { .. }
+            | .Rotate90 { .. } | .CastFormat { .. } | .GainOffset { .. } | .BoxShrink { .. }
+            | .ConvH { .. } | .ConvV { .. } | .UnsharpMask { .. } => {
+                heme.core.eval_default_node(pipe, node_id, out_rect, inputs, mut dst)?
+            },
+            .ResizeH { input, out_w, kernel } => {
+                resize_axis(inputs[0], mut dst, pipe.meta_of(input)?.width, out_w, kernel, true)
+            },
+            .ResizeV { input, out_h, kernel } => {
+                resize_axis(inputs[0], mut dst, pipe.meta_of(input)?.height, out_h, kernel, false)
+            },
+            .AutoOrient { input } => {
+                let meta = pipe.meta_of(input)?
+                orient(inputs[0], mut dst, meta, 0i64, 0i64, meta.orientation)
+            },
+            .Trim { input, computed_rect } => {
+                orient(inputs[0], mut dst, pipe.meta_of(input)?, computed_rect.x, computed_rect.y, .Normal)
+            },
+            .Affine { params, .. } => affine(inputs, mut dst, pipe.get_affine(params)?),
+            .Blend { base, overlay, mode, dx, dy, opacity } => {
+                blend(inputs, mut dst, pipe.meta_of(base)?, pipe.meta_of(overlay)?, mode, dx, dy, opacity)?
+            },
+            .Premultiply { input } | .Unpremultiply { input } | .ConvertColor { input, .. }
+            | .Gamma { input, .. } | .Modulate { input, .. } | .Grayscale { input }
+            | .Threshold { input, .. } | .Negate { input, .. } | .Normalize { input, .. }
+            | .ApplyLut1D { input, .. } | .ColorMatrix3x3 { input, .. } => {
+                point_op(pipe, node.op, pipe.meta_of(input)?, node.meta, inputs[0], mut dst)?
+            },
+        }
     }
 }

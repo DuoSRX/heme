@@ -1,0 +1,201 @@
+namespace heme.ops
+
+// Extended transfer curves use a signed continuation for out-of-gamut F32.
+priv fn transfer(v: f32, space: heme.core.ColorSpace, decode: bool) -> f32 {
+    if space.is_linear() { return v }
+    let x = std.f32.abs(v)
+    let y = if space is .AdobeRgb {
+        let power = if decode { 563.0f32 / 256.0f32 } else { 256.0f32 / 563.0f32 }
+        std.f32.pow(x, power)
+    } else if decode {
+        if x <= 0.04045f32 { x / 12.92f32 } else { std.f32.pow((x + 0.055f32) / 1.055f32, 2.4f32) }
+    } else {
+        if x <= 0.0031308f32 { x * 12.92f32 } else { 1.055f32 * std.f32.pow(x, 1.0f32 / 2.4f32) - 0.055f32 }
+    }
+    if v < 0.0f32 { -y } else { y }
+}
+
+priv fn matrix_rgb(m: [f32; 9], p: [f32; 4]) -> [f32; 4] {
+    [
+        m[0] * p[0] + m[1] * p[1] + m[2] * p[2],
+        m[3] * p[0] + m[4] * p[1] + m[5] * p[2],
+        m[6] * p[0] + m[7] * p[1] + m[8] * p[2],
+        p[3],
+    ]
+}
+
+// Row-major D65 primary matrices. Gray and CMYK use sRGB as the RGB interchange.
+priv fn to_xyz(space: heme.core.ColorSpace) -> [f32; 9] {
+    match space {
+        .LinearDisplayP3 => [
+            0.48657095f32, 0.26566769f32, 0.19821729f32,
+            0.22897456f32, 0.69173852f32, 0.07928691f32,
+            0.0f32, 0.04511338f32, 1.04394437f32,
+        ],
+        .LinearAdobeRgb => [
+            0.57666904f32, 0.18555824f32, 0.18822865f32,
+            0.29734498f32, 0.62736357f32, 0.07529146f32,
+            0.02703136f32, 0.07068885f32, 0.99133754f32,
+        ],
+        _ => [
+            0.41239080f32, 0.35758434f32, 0.18048079f32,
+            0.21263901f32, 0.71516868f32, 0.07219232f32,
+            0.01933082f32, 0.11919478f32, 0.95053215f32,
+        ],
+    }
+}
+
+priv fn from_xyz(space: heme.core.ColorSpace) -> [f32; 9] {
+    match space {
+        .LinearDisplayP3 => [
+            2.49349691f32, -0.93138362f32, -0.40271078f32,
+            -0.82948897f32, 1.76266406f32, 0.02362469f32,
+            0.03584583f32, -0.07617239f32, 0.95688452f32,
+        ],
+        .LinearAdobeRgb => [
+            2.04158790f32, -0.56500697f32, -0.34473135f32,
+            -0.96924364f32, 1.87596750f32, 0.04155506f32,
+            0.01344428f32, -0.11836239f32, 1.01517499f32,
+        ],
+        _ => [
+            3.24096994f32, -1.53738318f32, -0.49861076f32,
+            -0.96924364f32, 1.87596750f32, 0.04155506f32,
+            0.05563008f32, -0.20397696f32, 1.05697151f32,
+        ],
+    }
+}
+
+priv fn luma(p: [f32; 4]) -> f32 {
+    0.2126f32 * p[0] + 0.7152f32 * p[1] + 0.0722f32 * p[2]
+}
+
+priv fn convert(pixel: [f32; 4], source: heme.core.ColorSpace, target: heme.core.ColorSpace) -> [f32; 4] {
+    if source == target { return pixel }
+    let p = pixel
+    if source is .Cmyk {
+        for i in 0u64..3u64 { p[i] = (1.0f32 - pixel[i]) * (1.0f32 - pixel[3]) }
+        p[3] = 1.0f32
+        if target is .Srgb { return p }
+    }
+    for i in 0u64..3u64 { p[i] = transfer(p[i], source, true) }
+    let src = source.to_linear()
+    let dest = target.to_linear()
+    if src != dest && !(src is .GrayLinear) && !(src is .LinearSrgb && dest is .GrayLinear) {
+        p = matrix_rgb(from_xyz(dest), matrix_rgb(to_xyz(src), p))
+    }
+    if dest is .GrayLinear {
+        let y = transfer(luma(p), target, false)
+        return [y, y, y, p[3]]
+    }
+    for i in 0u64..3u64 { p[i] = transfer(p[i], target, false) }
+    if target is .Cmyk {
+        let white = std.f32.max(p[0], std.f32.max(p[1], p[2]))
+        if white <= 0.0f32 { return [0.0f32, 0.0f32, 0.0f32, 1.0f32] }
+        return [1.0f32 - p[0] / white, 1.0f32 - p[1] / white, 1.0f32 - p[2] / white, 1.0f32 - white]
+    }
+    p
+}
+
+// Point operations use straight RGB with alpha in lane 3, or four ink channels.
+priv fn read_pixel(src: heme.core.TileBuffer, meta: heme.core.ImageMeta, x: i64, y: i64) -> [f32; 4] {
+    let raw = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    for i in 0u8..src.channels { raw[i.to_u64()] = src.sample_f32(x, y, i) }
+    unpack(raw, meta)
+}
+
+priv fn unpack(raw: [f32; 4], meta: heme.core.ImageMeta) -> [f32; 4] {
+    let p = raw
+    if !meta.layout.has_alpha() && !(meta.layout is .Cmyk) { p[3] = 1.0f32 }
+    if meta.channels() <= 2u8 {
+        if meta.channels() == 2u8 { p[3] = p[1] }
+        p[1] = p[0]
+        p[2] = p[0]
+    }
+    if meta.alpha is .Premultiplied {
+        for i in 0u64..3u64 { p[i] = if p[3] > 0.0f32 { p[i] / p[3] } else { 0.0f32 } }
+    }
+    p
+}
+
+priv fn pack(pixel: [f32; 4], meta: heme.core.ImageMeta) -> [f32; 4] {
+    let p = pixel
+    if meta.alpha is .Premultiplied {
+        for i in 0u64..3u64 { p[i] = p[i] * p[3] }
+    }
+    if meta.channels() == 2u8 { p[1] = p[3] }
+    p
+}
+
+priv fn write_pixel(mut dst: heme.core.TileBuffer, meta: heme.core.ImageMeta, x: i64, y: i64, pixel: [f32; 4]) {
+    let p = pack(pixel, meta)
+    for i in 0u8..dst.channels { dst.set_f32(x, y, i, p[i.to_u64()]) }
+}
+
+priv fn lookup(table: [f32], v: f32) -> f32 {
+    let pos = std.f32.clamp(v, 0.0f32, 1.0f32) * (table.len() - 1u64).to_f32()
+    let i = std.num.min(pos.to_u64(), table.len() - 2u64)
+    std.f32.lerp(table[i], table[i + 1u64], pos - i.to_f32())
+}
+
+// Rotate chroma in the Y, R-Y, B-Y basis and reconstruct G from luminance.
+priv fn modulate(p: [f32; 4], brightness: f32, saturation: f32, trig: (f32, f32)) -> [f32; 4] {
+    let y = luma(p)
+    let cr = (p[0] - y) / 1.5748f32
+    let cb = (p[2] - y) / 1.8556f32
+    let r = y + 1.5748f32 * saturation * (trig.1 * cr + trig.0 * cb)
+    let b = y + 1.8556f32 * saturation * (trig.1 * cb - trig.0 * cr)
+    let g = (y - 0.2126f32 * r - 0.0722f32 * b) / 0.7152f32
+    [r * brightness, g * brightness, b * brightness, p[3]]
+}
+
+priv fn point_op(
+    pipe: heme.core.Pipeline, op: heme.core.OpKind, meta: heme.core.ImageMeta,
+    out: heme.core.ImageMeta, src: heme.core.TileBuffer, mut dst: heme.core.TileBuffer,
+) fails { heme.core.HemeError } {
+    let r = dst.rect
+    let channels = if meta.layout is .Cmyk { 4u64 } else { 3u64 }
+    let trig = match op {
+        .Modulate { hue_deg, .. } => std.f32.sin_cos(hue_deg * (std.f32.PI / 180.0f32)),
+        _ => (0.0f32, 1.0f32),
+    }
+    let empty: Vec<f32> = []
+    let table = match op {
+        .ApplyLut1D { lut, .. } => pipe.get_lut_view(lut)?,
+        _ => empty.view_of(),
+    }
+    for y in r.y..r.bottom() {
+        for x in r.x..r.right() {
+            let p = read_pixel(src, meta, x, y)
+            match op {
+                .Premultiply { .. } | .Unpremultiply { .. } => {},
+                .ConvertColor { target, .. } => p = convert(p, meta.color_space, target),
+                .Grayscale { .. } => {
+                    let gray = if out.color_space.is_linear() { heme.core.ColorSpace.GrayLinear } else { heme.core.ColorSpace.GraySrgb }
+                    p = convert(p, meta.color_space, gray)
+                },
+                .ColorMatrix3x3 { m, .. } => p = matrix_rgb(m, p),
+                .Modulate { brightness, saturation, .. } => p = modulate(p, brightness, saturation, trig),
+                .Gamma { gamma, .. } => {
+                    for i in 0..channels { p[i] = std.f32.pow(std.f32.max(0.0f32, p[i]), 1.0f32 / gamma) }
+                },
+                .Threshold { cutoff, invert, .. } => {
+                    for i in 0..channels { p[i] = if (p[i] >= cutoff) != invert { 1.0f32 } else { 0.0f32 } }
+                },
+                .Negate { include_alpha, .. } => {
+                    for i in 0..channels { p[i] = 1.0f32 - p[i] }
+                    if include_alpha && meta.layout.has_alpha() { p[3] = 1.0f32 - p[3] }
+                },
+                .Normalize { lo, hi, .. } => {
+                    if hi > lo {
+                        for i in 0..channels { p[i] = std.f32.clamp((p[i] - lo) / (hi - lo), 0.0f32, 1.0f32) }
+                    }
+                },
+                .ApplyLut1D { .. } => {
+                    for i in 0..channels { p[i] = lookup(table, p[i]) }
+                },
+                _ => fail .UnsupportedOp { op: "expected point operation" },
+            }
+            write_pixel(mut dst, out, x, y, p)
+        }
+    }
+}

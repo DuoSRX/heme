@@ -1,0 +1,159 @@
+namespace heme.ops
+
+/// Evaluate a symmetric reconstruction kernel in source pixels at unit scale.
+priv fn weight(k: heme.core.ResizeKernel, distance: f64) -> f64 {
+    let x = std.f64.abs(distance)
+    let radius = k.support_radius().to_f64()
+    if x > radius || (x == radius && radius > 0.5f64) { return 0.0f64 }
+    match k {
+        .Nearest | .Box => if distance > -0.5f64 { 1.0f64 } else { 0.0f64 },
+        .Bilinear => 1.0f64 - x,
+        .Bicubic => {
+            if x < 1.0f64 {
+                1.0f64 + x * x * (1.5f64 * x - 2.5f64)
+            } else {
+                (2.0f64 - x) * (2.0f64 - x) * (1.0f64 - x) * 0.5f64
+            }
+        },
+        .Mitchell => {
+            if x < 1.0f64 {
+                (16.0f64 + x * x * (21.0f64 * x - 36.0f64)) / 18.0f64
+            } else {
+                (32.0f64 + x * (-60.0f64 + x * (36.0f64 - 7.0f64 * x))) / 18.0f64
+            }
+        },
+        .Lanczos2 | .Lanczos3 => {
+            if x == 0.0f64 { return 1.0f64 }
+            if x == std.f64.floor(x) { return 0.0f64 }
+            let t = std.f64.PI * x
+            std.f64.sin(t) * std.f64.sin(t / radius) * radius / (t * t)
+        },
+    }
+}
+
+@derive(Copy)
+priv struct Span {
+    start: u64,
+    offset: u64,
+    count: u64,
+}
+
+// Truncate support at image boundaries and renormalize. Accumulating differences
+// from the first sample gives it the residual weight, preserving DC exactly.
+priv fn make_span(
+    center: f64, scale: f64, size: u32, origin: i64, k: heme.core.ResizeKernel, mut weights: Vec<f32>,
+) -> Span {
+    let radius = scale * k.support_radius().to_f64()
+    let nearest = std.f64.floor(center + 0.5f64).to_i64()
+    let offset = weights.len()
+    if k is .Nearest {
+        return Span { start: (nearest - origin).to_u64(), offset, count: 1u64 }
+    }
+    let lo = std.num.max(0i64, std.f64.ceil(center - radius).to_i64())
+    let hi = std.num.min(size.to_i64() - 1i64, std.f64.floor(center + radius).to_i64())
+    let total = 0.0f64
+    for i in lo..=hi {
+        let w = weight(k, (i.to_f64() - center) / scale)
+        weights.push(w.to_f32())
+        total += w
+    }
+    if total == 0.0f64 {
+        return Span { start: (nearest - origin).to_u64(), offset, count: 1u64 }
+    }
+    for i in offset..weights.len() {
+        weights[i] = (weights[i].to_f64() / total).to_f32()
+    }
+    Span { start: (lo - origin).to_u64(), offset, count: weights.len() - offset }
+}
+
+priv fn resize_rgba(
+    src: [f32], mut dst: [f32], weights: [f32], spans: [Span],
+    stride: u64, w: u64, h: u64, horizontal: bool,
+) {
+    let step = if horizontal { 4u64 } else { stride }
+    for y in 0..h {
+        for x in 0..w {
+            let span = spans[if horizontal { x } else { y }]
+            let pos = if horizontal { y * stride + span.start * step } else { span.start * step + x * 4u64 }
+            let first = std.simd.f32x4.load_slice(src, pos)
+            let sum = first
+            for i in 1u64..span.count {
+                let v = std.simd.f32x4.load_slice(src, pos + i * step)
+                let coeff = std.simd.f32x4.splat(weights[span.offset + i])
+                sum = std.simd.f32x4.fma(std.simd.f32x4.sub(v, first), coeff, sum)
+            }
+            std.simd.f32x4.store_slice(sum, mut dst, (y * w + x) * 4u64)
+        }
+    }
+}
+
+priv fn resize_axis(
+    src: heme.core.TileBuffer, mut dst: heme.core.TileBuffer, size: u32, target: u32,
+    k: heme.core.ResizeKernel, horizontal: bool,
+) {
+    let r = dst.rect
+    let origin = if horizontal { src.rect.x } else { src.rect.y }
+    let begin = if horizontal { r.x } else { r.y }
+    let n = if horizontal { r.w.to_u64() } else { r.h.to_u64() }
+    let ratio = size.to_f64() / target.to_f64()
+    let scale = std.f64.max(1.0f64, ratio)
+    let weights = Vec.with_capacity<f32>(n * 4u64)
+    let spans = Vec.with_capacity<Span>(n)
+    for j in 0..n {
+        let center = ((begin + j.to_i64()).to_f64() + 0.5f64) * ratio - 0.5f64
+        spans.push(make_span(center, scale, size, origin, k, mut weights))
+    }
+    if src.format is .F32 && dst.format is .F32 && src.channels == 4u8 {
+        resize_rgba(src.f32_data.view_of(), mut dst.f32_data.view_of_mut(), weights.view_of(),
+            spans.view_of(), src.stride_elems, r.w.to_u64(), r.h.to_u64(), horizontal)
+        return
+    }
+    for y in r.y..r.bottom() {
+        for x in r.x..r.right() {
+            let at = if horizontal { x } else { y }
+            let span = spans[(at - begin).to_u64()]
+            let start = origin + span.start.to_i64()
+            let sx = if horizontal { start } else { x }
+            let sy = if horizontal { y } else { start }
+            for c in 0u8..src.channels {
+                let first = src.sample_f32(sx, sy, c)
+                let sum = first
+                for i in 1u64..span.count {
+                    let v = if horizontal { src.sample_f32(sx + i.to_i64(), sy, c) }
+                        else { src.sample_f32(sx, sy + i.to_i64(), c) }
+                    sum = std.f32.fma(v - first, weights[span.offset + i], sum)
+                }
+                dst.set_f32(x, y, c, sum)
+            }
+        }
+    }
+}
+
+priv fn begin_linear(
+    mut pipe: heme.core.Pipeline, input: heme.core.NodeId,
+) -> heme.core.NodeId fails { heme.core.HemeError } {
+    let space = pipe.meta_of(input)?.color_space.to_linear()
+    let fp = pipe.add_cast(input, .F32)?
+    let linear = pipe.add_convert_color(fp, space)?
+    pipe.add_premultiply(linear)?
+}
+
+priv fn end_linear(
+    mut pipe: heme.core.Pipeline, input: heme.core.NodeId, meta: heme.core.ImageMeta,
+) -> heme.core.NodeId fails { heme.core.HemeError } {
+    let straight = if meta.alpha is .Straight { pipe.add_unpremultiply(input)? } else { input }
+    let encoded = pipe.add_convert_color(straight, meta.color_space)?
+    pipe.add_cast(encoded, meta.format)?
+}
+
+/// Resize in the input gamut with floating-point, premultiplied linear samples.
+/// Restore the original format, transfer function and alpha convention.
+pub fn resize_linear(
+    mut pipe: heme.core.Pipeline, input: heme.core.NodeId, out_w: u32, out_h: u32, kernel: heme.core.ResizeKernel,
+) -> heme.core.NodeId fails { heme.core.HemeError } {
+    let meta = pipe.meta_of(input)?
+    if meta.width == out_w && meta.height == out_h { return input }
+    let linear = begin_linear(mut pipe, input)?
+    let resized = pipe.add_resize(linear, out_w, out_h, kernel)?
+    end_linear(mut pipe, resized, meta)?
+}
