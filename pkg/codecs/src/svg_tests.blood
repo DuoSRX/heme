@@ -1,0 +1,200 @@
+namespace heme.codecs
+
+// Mirror assets/icon.svg byte for byte. The codec tests only have scheduler
+// capabilities, so these tests run without a file system or a system font.
+priv const SVG_ICON: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\">\n  <rect width=\"64\" height=\"64\" rx=\"14\" fill=\"#7c3aed\"/>\n  <text x=\"32\" y=\"32\" dy=\"0.35em\" text-anchor=\"middle\" font-family=\"ui-sans-serif, system-ui, -apple-system, sans-serif\" font-size=\"32\" font-weight=\"600\" fill=\"#ffffff\">H</text>\n</svg>\n"
+
+priv fn svg_pixel(image: DecodedImage, x: u64, y: u64) -> u32 {
+    image.image.tile.u8_data.view_of().load_u32_be(image.image.tile.stride_elems * y + 4 * x)
+}
+
+test "SVG icon intrinsic viewBox, rounded corners and partial pixel coverage" {
+    assert sniff_svg(SVG_ICON)
+    let result = decode_svg(SVG_ICON, DecodeOptions {})?
+    assert result.image.meta.width == 64 && result.image.meta.height == 64
+    assert svg_pixel(result, 0, 0) == 0
+    assert svg_pixel(result, 32, 8) == 0x7c3aedff
+    assert svg_pixel(result, 63, 63) == 0
+    let partial = 0u64
+    for x in 0..64u64 {
+        let a = svg_pixel(result, x, 0) & 255
+        if a > 0 && a < 255 { partial += 1 }
+    }
+    assert partial > 0
+}
+
+test "SVG BOM, prolog, internal subset, entities, CDATA and root boundaries" {
+    let xml = b"\xef\xbb\xbf <?xml version='1.0'?>\n<!--header--><!DOCTYPE svg [<!ENTITY unused '>'>]><svg width='3' height='4'><![CDATA[<g>]]><rect width='3' height='4' fill='red' data-x='&lt;&gt;&amp;&apos;&quot;'/></svg>"
+    assert sniff_svg(xml)
+    assert svg_pixel(decode_svg(xml, DecodeOptions {})?, 2, 3) == 0xff0000ff
+    assert !sniff_svg("<SVG/>") && !sniff_svg("<svgz>") && !sniff_svg("<svg")
+    assert !sniff_svg("<?xml ?><!DOCTYPE svg [<svg>")
+    assert !sniff_svg(" ".repeat(65536).concat("<svg/>"))
+}
+
+test "SVG viewBox alignment, style overrides, exact alpha and isolated opacity" {
+    let source = "<svg width='20' height='10' viewBox='10 20 10 10'><g opacity='.5' color='red' fill='currentColor'><rect x='10' y='20' width='10' height='10'/><rect x='15' y='20' width='10' height='10' fill='green' style='fill: rgb(0%,0%,100%)'/></g></svg>"
+    let result = decode_svg(source, DecodeOptions {})?
+    assert svg_pixel(result, 3, 2) == 0
+    assert svg_pixel(result, 6, 2) == 0xff000080
+    assert svg_pixel(result, 11, 2) == 0x0000ff80
+    let overlay = "<svg width='2' height='1'><rect width='2' height='1' fill='#ff000080'/><rect x='.5' width='1.5' height='1' fill='rgba(0,0,255,.5)'/></svg>"
+    let mixed = decode_svg(overlay, DecodeOptions {})?
+    assert svg_pixel(mixed, 1, 0) == 0x5500aac0
+    assert (svg_pixel(mixed, 0, 0) & 255) == 160
+}
+
+test "SVG winding rules, implicit segments, compact arc flags, relative and repeated commands" {
+    let src = "<svg viewBox='0 0 80 40'><path d='M0 0H40V40H0Z M10 10h20v20h-20z' fill-rule='evenodd' fill='#f00'/><path d='m50 20a10,10 0 0120,0 10 10 0 01-20 0z' fill='blue'/></svg>"
+    let result = decode_svg(src, DecodeOptions {})?
+    assert svg_pixel(result, 3, 3) == 0xff0000ff
+    assert svg_pixel(result, 20, 20) == 0
+    assert svg_pixel(result, 60, 20) == 0x0000ffff
+    assert svg_pixel(result, 60, 31) == 0
+    let nonzero = decode_svg(src.replace("evenodd", "nonzero"), DecodeOptions {})?
+    assert svg_pixel(nonzero, 20, 20) == 0xff0000ff
+}
+
+test "SVG forward paint references, user-space stops, focal radial and gradient transform" {
+    let src = "<svg width='100' height='50'><rect width='50' height='50' fill='url(#ramp)'/><circle cx='75' cy='25' r='24' fill='url(#sun)'/><defs><linearGradient id='ramp' gradientUnits='userSpaceOnUse' x2='25' gradientTransform='scale(2)'><stop stop-color='#fff'/><stop offset='100%' style='stop-color:#000;stop-opacity:.5'/></linearGradient><radialGradient id='sun' cx='.5' cy='.5' r='.5' fx='.25' fy='.5'><stop stop-color='yellow'/><stop offset='1' stop-color='red'/></radialGradient></defs></svg>"
+    let result = decode_svg(src, DecodeOptions {})?
+    let a = svg_pixel(result, 0, 10)
+    let b = svg_pixel(result, 49, 10)
+    assert (a >> 24) > 248 && (a & 255) > 249
+    assert (b >> 24) < 6 && (b & 255) < 132
+    assert ((svg_pixel(result, 63, 25) >> 16) & 255) > 235
+    assert ((svg_pixel(result, 96, 25) >> 16) & 255) < 28
+}
+
+test "SVG line caps, joins, polygon and transformed stroke width" {
+    let src = "<svg width='70' height='40'><g transform='translate(5 2) scale(2 1)' stroke='lime' stroke-width='6' fill='none'><line x1='5' y1='6' x2='21' y2='6' stroke-linecap='square'/><polyline points='5 25,12 12,21 25' stroke-linecap='round' stroke-linejoin='bevel'/></g><polygon points='52,20 66,20 66,34 52,34' fill='orange' stroke='purple' stroke-width='4'/></svg>"
+    let result = decode_svg(src, DecodeOptions {})?
+    assert svg_pixel(result, 10, 8) == 0x00ff00ff
+    assert svg_pixel(result, 8, 8) == 0
+    assert svg_pixel(result, 12, 27) == 0x00ff00ff
+    assert svg_pixel(result, 59, 27) == 0xffa500ff
+    assert svg_pixel(result, 50, 18) == 0x800080ff
+}
+
+priv const SVG_CURVES: str = "<svg width='200' height='150' viewBox='0 0 200 150' preserveAspectRatio='none'><defs><linearGradient id='ink' x1='0' y1='0' x2='1' y2='1'><stop stop-color='#0ad'/><stop offset='1' stop-color='#f06'/></linearGradient></defs><g transform='translate(4,6) rotate(13 100 75) skewX(3) skewY(-5)'><ellipse cx='95' cy='70' rx='80' ry='59' fill='url(#ink)'/><g transform='matrix(1 0 0 1 2 0)' stroke='white' stroke-linejoin='round' stroke-linecap='round' stroke-width='4' stroke-opacity='.72' fill='none'><path d='M1e1 90C5 5 35 0 45 60S65 120 75 60q20-60 40 0t40 0A25 18 30 1 0 175 90'/><path d='M15 110c10-20 30-20 40 0s30 20 40 0Q115 90 135 110T175 110'/></g><path d='M20 40 60 40 40 65z m80 0l20 0 0 25z' fill='#abc' fill-opacity='.7'/></g></svg>"
+
+test "SVG serial and parallel bands agree on curves, transforms and directly sized output" {
+    provide { std.tasks.PoolTasks } {
+        let serial = decode_svg(SVG_CURVES, DecodeOptions {})?
+        let parallel = decode_svg_parallel(SVG_CURVES, DecodeOptions {})?
+        assert serial.image == parallel.image
+        assert (svg_pixel(parallel, 95, 70) & 255) == 255
+        let scaled = decode_svg_sized_parallel(SVG_CURVES, 401, 307, DecodeOptions {})?
+        assert scaled.image.meta.width == 401 && scaled.image.meta.height == 307
+        let direct = SVG_CURVES.replace("width='200' height='150'", "width='401' height='307'")
+        assert scaled.image == decode_svg(direct, DecodeOptions {})?.image
+        let icon = decode_svg_sized_parallel(SVG_ICON, 120, 60, DecodeOptions {})?
+        assert svg_pixel(icon, 25, 30) == 0 && svg_pixel(icon, 31, 30) == 0x7c3aedff
+    }
+}
+
+test "SVG hostile XML, degenerate and incomplete geometry return errors without traps" {
+    let options = DecodeOptions { max_pixels: 50000 }
+    for source in ["", "<", "<svg", "<svg><", "<svg></svg><svg/>", "<svg></svg>x", "<svg><g></svg>",
+        "<svg id='x' id='y'/>", "<svg id=x/>", "<svg a='", "<svg a='<'/>", "<svg a='&bogus;'/>",
+        "<svg/ exactly>", "<svg/><![CDATA[invalid]]>", "<svg><!-- invalid -- comment --></svg>",
+        "<!DOCTYPE svg><!DOCTYPE svg><svg/>", "<svg><!--", "<svg><?x", "<svg><![CDATA[", "<!DOCTYPE svg [", "<svg><rect></circle></svg>",
+        "<svg viewBox='0 0 -1 10'/>", "<svg width='0'/>", "<svg height='1e500'/>",
+        "<svg><path d='M0'/></svg>", "<svg><path d='M0 0 Z 100 100'/></svg>",
+        "<svg><path d='L5 0'/></svg>", "<svg><path d='M1 1A1 1 0 2 0 3 3'/></svg>",
+        "<svg><polygon points='1,2 3'/></svg>", "<svg><rect transform='rotate('/></svg>",
+        "<svg><g transform='scale(9e9) scale(9e9)'/></svg>", "<svg><path d='M0 0Q1e- 1'/></svg>"] {
+        let bad = try decode_svg(source, options)
+        assert bad.is_err()
+    }
+    let bad_utf8 = try decode_svg(b"<svg a='\xff'/>", options)
+    assert bad_utf8.is_err()
+    let xml = "<svg viewBox='0 0 8 8'><g><path d='M0 0h8v8Z'/></g></svg>"
+    let bytes: [u8] = xml
+    for n in 0..bytes.len() {
+        let short = try decode_svg(bytes[..n], options)
+        assert short.is_err()
+    }
+}
+
+test "SVG resource limits on XML, raster dimensions, options and target sizes" {
+    let nested = "<svg>".concat("<g>".repeat(128)).concat("</g>".repeat(128)).concat("</svg>")
+    let nodes = "<svg>".concat("<g/>".repeat(100000)).concat("</svg>")
+    let limits = DecodeOptions { max_width: 2000000, max_height: 2000000, max_pixels: 1000000000000 }
+    for src in [nested, nodes, "<svg width='1000001' height='1'/>", "<svg width='20000' height='20000'/>"] {
+        let bad = try decode_svg(src, limits)
+        assert bad.is_err()
+    }
+    let small = try decode_svg(SVG_ICON, DecodeOptions { max_pixels: 4095 })
+    assert small.is_err()
+    provide { std.tasks.PoolTasks } {
+        let too_wide = try decode_svg_sized_parallel(SVG_ICON, 1024, 1, DecodeOptions { max_width: 128 })
+        let zero = try decode_svg_sized_parallel(SVG_ICON, 0, 64, DecodeOptions {})
+        assert too_wide.is_err() && zero.is_err()
+    }
+}
+
+test "SVG deterministic byte mutations never trap" (seed: u64) {
+    let bytes = std.bytes.of_str("<svg viewBox='0 0 8 8'><path d='M0 2A3 1 0 016 2z' fill='#abc'/></svg>")
+    for i in 0..bytes.len() {
+        let old = bytes[i]
+        bytes[i] = ((seed % 256) * 71 + i * 23).to_u8()
+        let outcome = try decode_svg(bytes, DecodeOptions { max_pixels: 1024 })
+        if outcome is .Ok(decoded) {
+            let n = decoded.image.meta.width.to_u64() * decoded.image.meta.height.to_u64()
+            assert n > 0 && n <= 1024
+            assert decoded.image.tile.u8_data.len() == n * 4
+        }
+        bytes[i] = old
+    }
+    let original = decode_svg(bytes, DecodeOptions { max_pixels: 1024 })?
+    assert original.image.meta.width == 8 && original.image.meta.height == 8
+}
+
+test "SVG 2048 square direct parallel rasterization" {
+    provide { std.tasks.PoolTasks } {
+        let result = decode_svg_sized_parallel(SVG_CURVES, 2048, 2048, DecodeOptions {})?
+        assert result.image.tile.u8_data.len() == 16777216
+        assert (svg_pixel(result, 1024, 1024) & 255) == 255
+    }
+}
+
+test "SVG clipped paths, many active crossings and disconnected subpaths" {
+    let stripes = "<svg width='128' height='131'><path fill='teal' d='"
+    for i in 0..32u64 {
+        let x = i * 4
+        stripes.push("M$x -5v150h2V-5Z")
+    }
+    stripes.push("'/></svg>")
+    provide { std.tasks.PoolTasks } {
+        let result = decode_svg_parallel(stripes, DecodeOptions {})?
+        for y in [0u64, 63u64, 64u64, 127u64, 130u64] {
+            for x in 0..128u64 {
+                let expected = if x % 4 < 2 { 0x008080ffu32 } else { 0u32 }
+                assert svg_pixel(result, x, y) == expected
+            }
+        }
+    }
+}
+
+test "SVG smooth commands match explicit reflections and arc radius correction" {
+    let smooth = "<svg width='100' height='80'><path stroke='red' stroke-width='2' fill='none' d='M10 40C10 10 25 10 30 40S50 70 55 40Q65 15 75 40T95 40'/></svg>"
+    let explicit = smooth.replace("S50", "C35 70 50").replace("T95", "Q85 65 95")
+    assert decode_svg(smooth, DecodeOptions {})?.image == decode_svg(explicit, DecodeOptions {})?.image
+    let arc = "<svg width='100' height='80'><path fill='red' d='M20 40A3 3 0 0 1 80 40Z'/></svg>"
+    let result = decode_svg(arc, DecodeOptions {})?
+    assert svg_pixel(result, 50, 20) == 0xff0000ff
+    assert svg_pixel(result, 50, 43) == 0
+    assert result.image == decode_svg(arc.replace("A3 3", "A30 30"), DecodeOptions {})?.image
+}
+
+test "SVG slice alignment, physical units and transparent stroke intersections" {
+    let source = "<svg width='1in' height='36pt' viewBox='0 0 100 100' preserveAspectRatio='xMaxYMax slice'><rect width='100%' height='50%' fill='red'/><rect y='50' width='100%' height='50%' fill='blue'/></svg>"
+    let image = decode_svg(source, DecodeOptions {})?
+    assert image.image.meta.width == 96 && image.image.meta.height == 48
+    assert svg_pixel(image, 10, 1) == 0x0000ffff && svg_pixel(image, 10, 47) == 0x0000ffff
+    let cross = "<svg viewBox='0 0 40 40'><path d='M10 20H30 M20 10V30' fill='none' stroke='red' stroke-width='8' stroke-opacity='.5'/></svg>"
+    let result = decode_svg(cross, DecodeOptions {})?
+    assert svg_pixel(result, 20, 20) == 0xff000080
+    assert svg_pixel(result, 9, 20) == 0
+}
