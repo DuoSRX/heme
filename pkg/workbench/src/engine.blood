@@ -1,0 +1,247 @@
+namespace heme.workbench
+
+/// Fixture size. 3:2, large enough that a Retina viewport shows real pixels.
+pub const SAMPLE_W: u32 = 1200
+pub const SAMPLE_H: u32 = 800
+
+/// Say what went wrong in the terms of someone holding an image file.
+pub fn describe(e: heme.core.HemeError) -> str {
+    match e {
+        .UnsupportedFormat { detail } => "Unsupported format: $detail",
+        .MalformedInput { detail } => "The file is damaged: $detail",
+        .CodecError { format, detail } => "$format: $detail",
+        .LimitExceeded { detail } => "Too large: $detail",
+        .InvalidParameter { detail } => "Invalid setting: $detail",
+        .InvalidDimensions { width, height } => "Cannot use a $width × $height image",
+        .UnsupportedOp { op } => "Unsupported operation: $op",
+        .InvalidChannels { .. }
+        | .InvalidRect { .. }
+        | .OutOfBounds { .. }
+        | .InvalidNode { .. }
+        | .InvalidSource { .. }
+        | .InvalidKernel { .. }
+        | .InvalidLut { .. }
+        | .FormatMismatch { .. }
+        | .ChannelMismatch { .. }
+        | .BufferTooSmall { .. } => "Pipeline fault: $e",
+    }
+}
+
+priv fn add_geometry(
+    mut pipe: heme.core.Pipeline, input: heme.core.NodeId, r: Recipe,
+) -> heme.core.NodeId fails { heme.core.HemeError } {
+    let id = heme.ops.add_rotate_deg(mut pipe, input, 90.0 * (r.turns % 4).to_f32(), .Bicubic, [0.0, 0.0, 0.0, 0.0])?
+    if r.flip { id = pipe.add_flip(id)? }
+    if r.flop { id = pipe.add_flop(id)? }
+    id
+}
+
+/// Append the engaged stages of `r` in rack order. The result stays 8-bit, in sRGB or gray.
+pub fn add_recipe(
+    mut pipe: heme.core.Pipeline, input: heme.core.NodeId, r: Recipe,
+) -> heme.core.NodeId fails { heme.core.HemeError } {
+    let id = input
+    if r.is_engaged(.Geometry) { id = add_geometry(mut pipe, id, r)? }
+    if r.is_engaged(.Resize) {
+        let m = pipe.meta_of(id)?
+        let w = std.num.max(1u32, (m.width * r.scale_pct + 50) / 100)
+        let h = std.num.max(1u32, (m.height * r.scale_pct + 50) / 100)
+        id = heme.ops.resize_linear(mut pipe, id, w, h, r.kernel)?
+    }
+    if r.is_engaged(.Blur) { id = pipe.add_gaussian_blur(id, r.blur_sigma, .ClampEdge)? }
+    if r.is_engaged(.Sharpen) {
+        id = heme.ops.add_sharpen(mut pipe, id, r.sharpen_sigma, r.sharpen_amount, 0.0)?
+    }
+    if r.is_engaged(.Tone) {
+        if r.brightness != 1.0 || r.saturation != 1.0 {
+            id = heme.ops.add_modulate(mut pipe, id, r.brightness, r.saturation, 0.0)?
+        }
+        if r.gamma != 1.0 { id = heme.ops.add_gamma(mut pipe, id, r.gamma)? }
+        if r.grayscale { id = heme.ops.add_grayscale(mut pipe, id)? }
+        if r.negate { id = heme.ops.add_negate(mut pipe, id, false)? }
+    }
+    id
+}
+
+priv fn execute(
+    pipe: heme.core.Pipeline, root: heme.core.NodeId, grid: Grid,
+) -> (heme.core.RasterImage, heme.core.RenderStats) needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let config = heme.core.RenderConfig { partition: grid.partition(), trace_tiles: true }
+    heme.core.render_full(heme.ops.FullBackend.new(), pipe, root, config)?
+}
+
+/// Orient a decoded image upright and convert it to the 8-bit sRGB or gray working copy.
+pub fn working_copy(
+    move img: heme.core.RasterImage,
+) -> heme.core.RasterImage needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let pipe = heme.core.Pipeline.new()
+    let id = pipe.add_raster(move img)?
+    id = heme.ops.add_auto_orient(mut pipe, id)?
+    id = pipe.add_unpremultiply(id)?
+    let space = pipe.meta_of(id)?.color_space
+    if space != .GraySrgb { id = pipe.add_convert_color(id, if space == .GrayLinear { .GraySrgb } else { .Srgb })? }
+    id = pipe.add_cast(id, .U8)?
+    execute(pipe, id, .Strips64)?.0
+}
+
+/// Where a render job gets its pixels.
+pub enum Origin {
+    Fixture(Preset),
+    Encoded(Vec<u8>),
+    Pixels(heme.core.RasterImage),
+}
+
+/// One unit of work for the pipeline worker. It owns everything it reads.
+pub enum Job {
+    Render { origin: Origin, recipe: Recipe, grid: Grid, codec: Codec },
+    Encode { image: heme.core.RasterImage, codec: Codec },
+}
+
+/// Pixels and measurements of one pipeline run.
+pub struct Rendered {
+    /// New source pixels, when the job made or decoded them.
+    pub source: Option<heme.core.RasterImage>,
+    pub aligned: Option<heme.core.RasterImage>,
+    pub output: heme.core.RasterImage,
+    pub telemetry: Telemetry,
+}
+
+pub struct Export { pub bytes: Vec<u8>, pub elapsed_ns: u64, pub fault: str = "" }
+
+pub struct Done { pub rendered: Option<Rendered>, pub export: Export }
+
+// An encoder can refuse an image the pipeline handled, so its failure is data here.
+priv fn export_image(image: heme.core.RasterImage, codec: Codec) -> Export {
+    let t0 = std.perf.now_ns()
+    let options = heme.codecs.EncodeOptions { quality: 85, lossless: codec == .WebpLossless }
+    let bytes = try heme.codecs.encode_image(image, codec.format(), heme.codecs.ImageMetadata.empty(), options)
+    let elapsed_ns = std.perf.now_ns() - t0
+    match move bytes {
+        .Ok(b) => Export { bytes: move b, elapsed_ns },
+        .Err(e) => Export { bytes: [], elapsed_ns, fault: describe(e) },
+    }
+}
+
+// PSNR and SSIM of the output as the wipe shows it. `compute_psnr_ssim` reads the
+// reference at the nearest sample when sizes differ, which scores an aliased
+// nearest-neighbor resize as a perfect match, so a resized output is first enlarged
+// back over the reference.
+priv fn measure(
+    reference: heme.core.RasterImage, output: heme.core.RasterImage,
+) -> heme.wasm.QualityMetrics needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let w = reference.meta.width
+    let h = reference.meta.height
+    if output.meta.width == w && output.meta.height == h { return heme.wasm.compute_psnr_ssim(reference, output) }
+    let meta = heme.core.ImageMeta.rgba_u8(w, h)?
+    let left = heme.core.RasterImage.from_u8(meta, fit_rgba(reference, w.to_u64(), h.to_u64()))?
+    let right = heme.core.RasterImage.from_u8(meta, fit_rgba(output, w.to_u64(), h.to_u64()))?
+    heme.wasm.compute_psnr_ssim(left, right)
+}
+
+/// Run a job: source, geometry-aligned reference, op chain, PSNR/SSIM, then the encoder.
+pub fn Job.run(move job: Job) -> Done needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    match move job {
+        .Encode { image, codec } => Done { rendered: .None, export: export_image(image, codec) },
+        .Render { origin, recipe, grid, codec } => {
+            let fresh = !(origin is .Pixels(_))
+            let source = match move origin {
+                .Fixture(p) => render_sample(p, SAMPLE_W, SAMPLE_H)?,
+                .Encoded(data) => {
+                    let decoded = heme.codecs.decode_image(data, heme.codecs.DecodeOptions {})?
+                    working_copy(move decoded.image)?
+                },
+                .Pixels(img) => move img,
+            }
+            // Metrics and the wipe compare against the source turned the same way, so
+            // they report what the ops did to the pixels and not where they moved.
+            let aligned: Option<heme.core.RasterImage> = .None
+            if recipe.is_engaged(.Geometry) {
+                let pipe = heme.core.Pipeline.new()
+                let root = pipe.add_raster(source.clone())?
+                root = add_geometry(mut pipe, root, recipe)?
+                aligned = .Some(execute(pipe, root, .Strips64)?.0)
+            }
+            let pipe = heme.core.Pipeline.new()
+            let root = pipe.add_raster(source.clone())?
+            root = add_recipe(mut pipe, root, recipe)?
+            let (output, stats) = execute(pipe, root, grid)?
+            let quality = if aligned is .Some(reference) { measure(reference, output)? } else { measure(source, output)? }
+            let export = export_image(output, codec)
+            Done {
+                rendered: .Some(Rendered {
+                    source: if fresh { .Some(move source) } else { .None }
+                    aligned: move aligned
+                    output: move output
+                    telemetry: Telemetry {
+                        latency_ns: stats.elapsed_ns
+                        quality
+                        chunks: stats.chunks_rendered
+                        peak_chunk_bytes: stats.peak_chunk_bytes
+                        peak_rss_bytes: std.perf.peak_rss_bytes() ?? 0
+                        trace: stats.trace.clone()
+                    }
+                })
+                export: move export
+            }
+        },
+    }
+}
+
+/// Collect the outstanding pipeline work as one job, unless one is already running.
+pub fn State.take_job(mut s: State) -> Option<Job> {
+    if s.busy { return .None }
+    if s.stale.source && s.preset == .File && s.incoming.is_empty() { s.stale.source = false }
+    if s.stale.source || s.stale.render {
+        let origin: Origin = if !s.stale.source { .Pixels(s.source.clone()) }
+            else if s.preset == .File { .Encoded(std.mem.take(mut s.incoming)) }
+            else { .Fixture(s.preset) }
+        s.stale.source = false
+        s.stale.render = false
+        s.stale.encode = false
+        s.busy = true
+        return .Some(.Render { origin: move origin, recipe: s.recipe, grid: s.grid, codec: s.codec })
+    }
+    if s.stale.encode {
+        s.stale.encode = false
+        s.busy = true
+        return .Some(.Encode { image: s.output.clone(), codec: s.codec })
+    }
+    .None
+}
+
+/// Take a finished job's results. A failure keeps the last good frame on screen and
+/// explains itself in the notice.
+pub fn State.settle(mut s: State, move done: std.Result<Done, heme.core.HemeError>) {
+    s.busy = false
+    match move done {
+        .Err(e) => {
+            s.notice = Notice { tone: .Bad, text: describe(e) }
+            // With no good frame yet, a file given at launch falls back to the studio scene.
+            if s.preset == .File && s.telemetry.chunks == 0 {
+                s.preset = .Studio
+                s.stale.source = true
+            }
+        },
+        .Ok(d) => {
+            if move d.rendered is .Some(r) {
+                if move r.source is .Some(img) { s.source = move img }
+                s.aligned = move r.aligned
+                s.output = move r.output
+                s.telemetry = move r.telemetry
+                s.stale.before = true
+                s.stale.after = true
+            }
+            s.telemetry.encode_ns = d.export.elapsed_ns
+            if !d.export.fault.is_empty() { s.notice = Notice { tone: .Bad, text: d.export.fault.clone() } }
+            s.encoded = move d.export.bytes
+        },
+    }
+}
+
+/// Run all outstanding work on the calling thread.
+pub fn State.refresh(mut s: State) needs { std.tasks.Tasks } {
+    while true {
+        let next = s.take_job()
+        if move next is .Some(job) { s.settle(try Job.run(move job)) } else { break }
+    }
+}

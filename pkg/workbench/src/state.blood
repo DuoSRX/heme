@@ -1,0 +1,422 @@
+namespace heme.workbench
+
+/// Where the pixels on the left of the wipe come from.
+@derive(Copy, Eq, Show)
+pub enum Preset { Studio, Chart, Checker, File }
+
+pub const PRESETS: [Preset; 4] = [.Studio, .Chart, .Checker, .File]
+
+pub fn Preset.label(p: Preset) -> str {
+    match p {
+        .Studio => "Studio Gradient",
+        .Chart => "High-Freq Chart",
+        .Checker => "Color Checker",
+        .File => "Load File…",
+    }
+}
+
+/// A rack module that can be bypassed without losing its settings.
+@derive(Copy, Eq, Show)
+pub enum Stage { Geometry, Resize, Blur, Sharpen, Tone }
+
+pub const STAGES: [Stage; 5] = [.Geometry, .Resize, .Blur, .Sharpen, .Tone]
+
+pub fn Stage.title(s: Stage) -> str {
+    match s {
+        .Geometry => "Geometry",
+        .Resize => "Resize",
+        .Blur => "Gaussian blur",
+        .Sharpen => "Sharpen",
+        .Tone => "Color and tone",
+    }
+}
+
+priv fn Stage.index(s: Stage) -> u64 {
+    match s {
+        .Geometry => 0,
+        .Resize => 1,
+        .Blur => 2,
+        .Sharpen => 3,
+        .Tone => 4,
+    }
+}
+
+/// A continuous parameter bound to a slider.
+@derive(Copy, Eq, Show)
+pub enum Param { BlurSigma, SharpenAmount, SharpenSigma, Brightness, Saturation, Gamma }
+
+/// Slider bounds. `neutral` is the value that leaves pixels unchanged.
+@derive(Copy, Eq, Show)
+pub struct Range { pub lo: f32, pub hi: f32, pub neutral: f32, pub step: f32 }
+
+pub fn Param.range(p: Param) -> Range {
+    match p {
+        .BlurSigma => Range { lo: 0.0, hi: 6.0, neutral: 0.0, step: 0.1 },
+        .SharpenAmount => Range { lo: 0.0, hi: 2.0, neutral: 0.0, step: 0.05 },
+        .SharpenSigma => Range { lo: 0.3, hi: 4.0, neutral: 0.3, step: 0.1 },
+        .Brightness => Range { lo: 0.2, hi: 1.8, neutral: 1.0, step: 0.02 },
+        .Saturation => Range { lo: 0.0, hi: 2.0, neutral: 1.0, step: 0.02 },
+        .Gamma => Range { lo: 0.4, hi: 2.4, neutral: 1.0, step: 0.02 },
+    }
+}
+
+pub fn Param.label(p: Param) -> str {
+    match p {
+        .BlurSigma | .SharpenSigma => "Sigma",
+        .SharpenAmount => "Amount",
+        .Brightness => "Brightness",
+        .Saturation => "Saturation",
+        .Gamma => "Gamma",
+    }
+}
+
+pub fn Param.stage(p: Param) -> Stage {
+    match p {
+        .BlurSigma => .Blur,
+        .SharpenAmount | .SharpenSigma => .Sharpen,
+        .Brightness | .Saturation | .Gamma => .Tone,
+    }
+}
+
+/// Clamp to the range and snap to a whole number of steps, so a drag repeats exactly.
+pub fn Range.snap(r: Range, v: f32) -> f32 {
+    if !std.f32.is_finite(v) { return r.neutral }
+    let steps = std.f32.round((std.f32.clamp(v, r.lo, r.hi) - r.lo) / r.step)
+    // Round to 1/1000 so a value reached from either side compares equal.
+    std.f32.min(r.hi, std.f32.round((r.lo + steps * r.step) * 1000.0) / 1000.0)
+}
+
+pub fn Range.ratio(r: Range, v: f32) -> f32 { std.f32.clamp((v - r.lo) / (r.hi - r.lo), 0.0, 1.0) }
+
+pub fn Range.at(r: Range, ratio: f32) -> f32 {
+    r.snap(r.lo + std.f32.clamp(ratio, 0.0, 1.0) * (r.hi - r.lo))
+}
+
+@derive(Copy, Eq, Show)
+pub enum Switch { Flip, Flop, Grayscale, Negate }
+
+pub fn Switch.label(s: Switch) -> str {
+    match s {
+        .Flip => "Flip",
+        .Flop => "Flop",
+        .Grayscale => "Grayscale",
+        .Negate => "Negate",
+    }
+}
+
+/// How the pull scheduler partitions the output.
+@derive(Copy, Eq, Show)
+pub enum Grid { Strips16, Strips32, Strips64, Tiles64 }
+
+pub const GRIDS: [Grid; 4] = [.Strips16, .Strips32, .Strips64, .Tiles64]
+
+pub fn Grid.label(g: Grid) -> str {
+    match g {
+        .Strips16 => "16 rows",
+        .Strips32 => "32 rows",
+        .Strips64 => "64 rows",
+        .Tiles64 => "64×64",
+    }
+}
+
+pub fn Grid.partition(g: Grid) -> heme.core.PartitionMode {
+    match g {
+        .Strips16 => .Strips { strip_height: 16 },
+        .Strips32 => .Strips { strip_height: 32 },
+        .Strips64 => .Strips { strip_height: 64 },
+        .Tiles64 => .Tiles { tile_w: 64, tile_h: 64 },
+    }
+}
+
+/// One encoder configuration of the export inspector.
+@derive(Copy, Eq, Show)
+pub enum Codec { Png, Jpeg, WebpLossless, WebpLossy, Qoi, Tiff, Gif }
+
+pub const CODECS: [Codec; 7] = [.Png, .Jpeg, .WebpLossless, .WebpLossy, .Qoi, .Tiff, .Gif]
+
+pub fn Codec.label(c: Codec) -> str {
+    match c {
+        .Png => "PNG",
+        .Jpeg => "JPEG q85",
+        .WebpLossless => "WebP VP8L",
+        .WebpLossy => "WebP VP8",
+        .Qoi => "QOI",
+        .Tiff => "TIFF",
+        .Gif => "GIF",
+    }
+}
+
+pub fn Codec.format(c: Codec) -> heme.codecs.CodecFormat {
+    match c {
+        .Png => .Png,
+        .Jpeg => .Jpeg,
+        .WebpLossless | .WebpLossy => .Webp,
+        .Qoi => .Qoi,
+        .Tiff => .Tiff,
+        .Gif => .Gif,
+    }
+}
+
+pub const KERNELS: [heme.core.ResizeKernel; 6] = [.Lanczos3, .Lanczos2, .Mitchell, .Bicubic, .Bilinear, .Nearest]
+
+pub fn kernel_label(k: heme.core.ResizeKernel) -> str {
+    match k {
+        .Lanczos3 => "Lanczos3",
+        .Lanczos2 => "Lanczos2",
+        .Mitchell => "Mitchell",
+        .Bicubic => "Bicubic",
+        .Bilinear => "Bilinear",
+        .Nearest => "Nearest",
+        .Box => "Box",
+    }
+}
+
+/// The op chain, in execution order.
+@derive(Copy, Eq, Show)
+pub struct Recipe {
+    pub turns: u32 = 0,
+    pub flip: bool = false,
+    pub flop: bool = false,
+    pub scale_pct: u32 = 100,
+    pub kernel: heme.core.ResizeKernel = .Lanczos3,
+    pub blur_sigma: f32 = 0.0,
+    pub sharpen_amount: f32 = 0.0,
+    pub sharpen_sigma: f32 = 1.0,
+    pub brightness: f32 = 1.0,
+    pub saturation: f32 = 1.0,
+    pub gamma: f32 = 1.0,
+    pub grayscale: bool = false,
+    pub negate: bool = false,
+    pub bypassed: [bool; 5] = [false, false, false, false, false],
+}
+
+/// The recipe a new session opens with: visible work in three stages.
+pub fn Recipe.opening() -> Recipe {
+    Recipe { scale_pct: 50, sharpen_amount: 0.6, saturation: 1.2 }
+}
+
+pub fn Recipe.value(r: Recipe, p: Param) -> f32 {
+    match p {
+        .BlurSigma => r.blur_sigma,
+        .SharpenAmount => r.sharpen_amount,
+        .SharpenSigma => r.sharpen_sigma,
+        .Brightness => r.brightness,
+        .Saturation => r.saturation,
+        .Gamma => r.gamma,
+    }
+}
+
+priv fn Recipe.set(mut r: Recipe, p: Param, raw: f32) {
+    let v = p.range().snap(raw)
+    match p {
+        .BlurSigma => r.blur_sigma = v,
+        .SharpenAmount => r.sharpen_amount = v,
+        .SharpenSigma => r.sharpen_sigma = v,
+        .Brightness => r.brightness = v,
+        .Saturation => r.saturation = v,
+        .Gamma => r.gamma = v,
+    }
+}
+
+pub fn Recipe.is_on(r: Recipe, s: Switch) -> bool {
+    match s {
+        .Flip => r.flip,
+        .Flop => r.flop,
+        .Grayscale => r.grayscale,
+        .Negate => r.negate,
+    }
+}
+
+pub fn Recipe.is_bypassed(r: Recipe, s: Stage) -> bool { r.bypassed[s.index()] }
+
+/// True when the stage changes pixels: it has a non-neutral setting and is not bypassed.
+pub fn Recipe.is_engaged(r: Recipe, s: Stage) -> bool {
+    if r.is_bypassed(s) { return false }
+    match s {
+        .Geometry => r.turns % 4 != 0 || r.flip || r.flop,
+        .Resize => r.scale_pct != 100,
+        .Blur => r.blur_sigma > 0.0,
+        .Sharpen => r.sharpen_amount > 0.0,
+        .Tone => r.brightness != 1.0 || r.saturation != 1.0 || r.gamma != 1.0 || r.grayscale || r.negate,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Tone { Quiet, Good, Bad }
+
+@derive(Eq, Show)
+pub struct Notice { pub tone: Tone = .Quiet, pub text: str = "" }
+
+/// File work the host performs between frames. `apply` itself stays pure.
+@derive(Copy, Eq, Show)
+pub enum Request { None, Load, Save }
+
+/// Results that no longer match the settings. The first three need the pipeline worker,
+/// the last three only the compositor.
+@derive(Copy, Eq, Show)
+pub struct Stale {
+    pub source: bool = true,
+    pub render: bool = true,
+    pub encode: bool = true,
+    pub before: bool = true,
+    pub after: bool = true,
+    pub split: bool = true,
+}
+
+/// Measurements of the latest pipeline run.
+pub struct Telemetry {
+    pub latency_ns: u64 = 0,
+    pub quality: heme.wasm.QualityMetrics = heme.wasm.QualityMetrics { mse: 0.0, psnr_db: 100.0, ssim: 1.0 },
+    pub chunks: u64 = 0,
+    pub peak_chunk_bytes: u64 = 0,
+    pub peak_rss_bytes: u64 = 0,
+    pub encode_ns: u64 = 0,
+    pub trace: Vec<heme.core.TileTraceEntry> = [],
+}
+
+pub enum Msg {
+    Pick(Preset),
+    EditPath(str),
+    Load,
+    Save,
+    Reset,
+    Set(Param, f32),
+    Scale(u32),
+    Kernel(heme.core.ResizeKernel),
+    Rotate(u32),
+    Flip(Switch),
+    Bypass(Stage),
+    Partition(Grid),
+    Encoder(Codec),
+    Overlay,
+    Wipe(f32),
+    Nudge(f32),
+}
+
+pub struct State {
+    pub recipe: Recipe = Recipe.opening(),
+    pub preset: Preset = .Studio,
+    pub path: str = "",
+    /// Bytes read from `path` that the worker has yet to decode.
+    pub incoming: Vec<u8> = [],
+    pub wipe: f32 = 0.5,
+    pub overlay: bool = true,
+    pub grid: Grid = .Strips32,
+    pub codec: Codec = .WebpLossy,
+    pub request: Request = .None,
+    pub notice: Notice = Notice {},
+    pub stale: Stale = Stale {},
+    /// A job is with the worker. Edits made meanwhile wait and run as one job.
+    pub busy: bool = false,
+    /// Decoded working copy, 8-bit sRGB or gray.
+    pub source: heme.core.RasterImage,
+    /// `source` after the geometry stage, so both sides of the wipe line up.
+    /// `.None` while geometry leaves pixels where they are.
+    pub aligned: Option<heme.core.RasterImage> = .None,
+    pub output: heme.core.RasterImage,
+    pub encoded: Vec<u8> = [],
+    pub telemetry: Telemetry = Telemetry {},
+    pub frame: Frame = Frame {},
+    /// Uploaded copy of `frame`, owned by the window.
+    pub image: ui.ImageId = ui.ImageId.none(),
+    /// Face for readouts. The host swaps in its DIN cut when it has one.
+    pub numerals: u8 = ui.FACE_SEMIBOLD,
+}
+
+pub fn State.open() -> State fails { heme.core.HemeError } {
+    let meta = heme.core.ImageMeta.rgb_u8(1, 1)?
+    State { source: heme.core.RasterImage.zeros(meta)?, output: heme.core.RasterImage.zeros(meta)? }
+}
+
+/// The left side of the wipe.
+pub fn State.before(s: State) -> view heme.core.RasterImage {
+    if s.aligned is .Some(img) { img } else { s.source }
+}
+
+/// Queue the bytes of an image file as the next source.
+pub fn State.offer(mut s: State, move bytes: Vec<u8>) {
+    s.incoming = move bytes
+    s.preset = .File
+    s.stale.source = true
+}
+
+priv fn State.edited(mut s: State, stage: Stage) {
+    s.recipe.bypassed[stage.index()] = false
+    s.stale.render = true
+    s.notice = Notice {}
+}
+
+/// Apply one message. This only edits settings and marks results stale; `State.take_job`
+/// collects the work, so a burst of slider events costs one pipeline run.
+pub fn State.apply(mut s: State, move msg: Msg) {
+    match move msg {
+        .Pick(p) => {
+            s.preset = p
+            s.notice = Notice {}
+            // `Load File…` keeps the current picture until a file arrives.
+            if p != .File { s.stale.source = true }
+        },
+        .EditPath(text) => s.path = move text,
+        .Load => s.request = .Load,
+        .Save => s.request = .Save,
+        .Reset => {
+            s.recipe = Recipe {}
+            s.stale.render = true
+            s.notice = Notice {}
+        },
+        .Set(p, v) => {
+            s.recipe.set(p, v)
+            s.edited(p.stage())
+        },
+        .Scale(pct) => {
+            s.recipe.scale_pct = std.num.clamp(pct, 1, 100)
+            s.edited(.Resize)
+        },
+        .Kernel(k) => {
+            s.recipe.kernel = k
+            s.edited(.Resize)
+        },
+        .Rotate(turns) => {
+            s.recipe.turns = turns % 4
+            s.edited(.Geometry)
+        },
+        .Flip(which) => {
+            match which {
+                .Flip => s.recipe.flip = !s.recipe.flip,
+                .Flop => s.recipe.flop = !s.recipe.flop,
+                .Grayscale => s.recipe.grayscale = !s.recipe.grayscale,
+                .Negate => s.recipe.negate = !s.recipe.negate,
+            }
+            s.edited(if which is .Flip | .Flop { .Geometry } else { .Tone })
+        },
+        .Bypass(stage) => {
+            let i = stage.index()
+            s.recipe.bypassed[i] = !s.recipe.bypassed[i]
+            s.stale.render = true
+            s.notice = Notice {}
+        },
+        .Partition(g) => {
+            s.grid = g
+            s.stale.render = true
+        },
+        .Encoder(c) => {
+            s.codec = c
+            s.stale.encode = true
+            s.notice = Notice {}
+        },
+        .Overlay => {
+            s.overlay = !s.overlay
+            s.stale.after = true
+        },
+        .Wipe(at) => {
+            s.wipe = if std.f32.is_finite(at) { std.f32.clamp(at, 0.0, 1.0) } else { s.wipe }
+            s.stale.split = true
+        },
+        .Nudge(by) => {
+            // Settle on tenths of a percent so repeated steps return to round numbers.
+            let at = std.f32.round((s.wipe + by) * 1000.0) / 1000.0
+            s.wipe = std.f32.clamp(at, 0.0, 1.0)
+            s.stale.split = true
+        },
+    }
+}

@@ -1,0 +1,406 @@
+namespace heme.workbench
+
+// A session on a small copy of a fixture, so each pipeline run takes milliseconds.
+priv fn session(preset: Preset) -> State needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let s = State.open()?
+    let img = render_sample(preset, 120, 80)?
+    s.offer(heme.codecs.encode_png(img, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?)
+    s.refresh()
+    s
+}
+
+priv fn send(mut s: State, move msg: Msg) needs { std.tasks.Tasks } {
+    s.apply(move msg)
+    s.refresh()
+}
+
+priv fn at_path(path: [str]) -> ui.Id {
+    let id = ui.Id.root()
+    for name in path { id = id.child(name) }
+    id
+}
+
+priv fn center(scene: ui.Scene<Msg>, id: ui.Id) -> (f32, f32) {
+    let r = scene.rect_of(id) ?? ui.Rect.zero()
+    (r.x + r.w * 0.5, r.y + r.h * 0.5)
+}
+
+priv fn step(mut scene: ui.Scene<Msg>, s: State, mut shell: ui.FakeShell) {
+    let _ = scene.step_outline_with(s, mut shell, ui.OutlineText {}) { s, mut v => draw(s, mut v) }
+}
+
+// Route one event and present the frame it leads to, as the window loop does.
+priv fn input(mut scene: ui.Scene<Msg>, mut s: State, mut shell: ui.FakeShell, ev: ui.Input) {
+    scene.input_with(mut s, ev, { s, mut v => draw(s, mut v) }) { mut s, move msg, move cmds =>
+        s.apply(move msg)
+        move cmds
+    }
+    step(mut scene, s, mut shell)
+}
+
+priv fn fault(f: ui.LayoutFinding) needs { std.test.Asserts } {
+    let r = f.rect
+    std.test.fail_msg("${f.rule} at ${r.x},${r.y} ${r.w}×${r.h}: ${f.detail}, ${f.measured} against ${f.limit}")
+}
+
+test "the opening recipe runs end to end and reports what it measured" {
+    provide { std.tasks.PoolTasks } {
+        let s = session(.Studio)?
+        assert s.source.meta.width == 120 && s.source.meta.height == 80
+        assert s.output.meta.width == 60 && s.output.meta.height == 40
+        assert s.telemetry.latency_ns > 0
+        assert s.telemetry.chunks == 2 && s.telemetry.trace.len() == 2
+        assert s.telemetry.peak_chunk_bytes == 60 * 32 * 3
+        assert s.telemetry.quality.psnr_db > 10.0 && s.telemetry.quality.psnr_db < 100.0
+        assert s.telemetry.quality.ssim > 0.0 && s.telemetry.quality.ssim < 1.0
+        assert !s.encoded.is_empty() && !s.busy && s.notice.text.is_empty()
+    }
+}
+
+test "every fixture renders with contrast at its requested size" {
+    provide { std.tasks.PoolTasks } {
+        for p in [Preset.Studio, Preset.Chart, Preset.Checker] {
+            let img = render_sample(p, 240, 160)?
+            assert img.meta.width == 240 && img.meta.height == 160
+            assert survey(img).deviation > 20.0
+        }
+    }
+}
+
+test "each op changes the pixels, and bypassing or resetting restores them" {
+    provide { std.tasks.PoolTasks } {
+        let s = session(.Checker)?
+        send(mut s, .Reset)
+        assert s.output.tile.u8_data == s.source.tile.u8_data
+        assert s.telemetry.quality.mse == 0.0 && s.telemetry.quality.ssim == 1.0
+        let edits: Vec<(Msg, Stage)> = [
+            (.Set(.BlurSigma, 1.5), .Blur), (.Set(.SharpenAmount, 1.0), .Sharpen), (.Set(.Brightness, 1.3), .Tone)
+            (.Set(.Saturation, 0.4), .Tone), (.Set(.Gamma, 1.6), .Tone), (.Flip(.Grayscale), .Tone), (.Flip(.Negate), .Tone)
+            (.Scale(75), .Resize), (.Rotate(2), .Geometry), (.Flip(.Flip), .Geometry), (.Flip(.Flop), .Geometry)
+        ]
+        for (msg, stage) in move edits {
+            send(mut s, move msg)
+            std.test.assert_msg(s.recipe.is_engaged(stage), "$stage")
+            std.test.assert_msg(s.output.tile.u8_data != s.source.tile.u8_data, "$stage")
+            send(mut s, .Bypass(stage))
+            std.test.assert_msg(s.output.tile.u8_data == s.source.tile.u8_data, "$stage")
+            send(mut s, .Reset)
+            assert s.recipe == Recipe {}
+        }
+    }
+}
+
+test "PSNR and SSIM fall as blur grows" {
+    provide { std.tasks.PoolTasks } {
+        let s = session(.Chart)?
+        send(mut s, .Reset)
+        let last = s.telemetry.quality
+        for sigma in [0.6f32, 1.5, 4.0] {
+            send(mut s, .Set(.BlurSigma, sigma))
+            let q = s.telemetry.quality
+            std.test.assert_msg(q.psnr_db < last.psnr_db && q.ssim < last.ssim, "sigma $sigma")
+            last = q
+        }
+    }
+}
+
+test "all kernels hit the requested size, and an aliased resize is not a perfect match" {
+    provide { std.tasks.PoolTasks } {
+        let s = session(.Chart)?
+        send(mut s, .Reset)
+        send(mut s, .Scale(50))
+        let seen: Vec<Vec<u8>> = []
+        for k in KERNELS {
+            send(mut s, .Kernel(k))
+            assert s.output.meta.width == 60 && s.output.meta.height == 40
+            std.test.assert_msg(s.telemetry.quality.mse > 0.0, kernel_label(k))
+            for other in seen { std.test.assert_msg(other != s.output.tile.u8_data, kernel_label(k)) }
+            seen.push(s.output.tile.u8_data.clone())
+        }
+    }
+}
+
+test "geometry turns the reference too, so metrics measure pixels and not position" {
+    provide { std.tasks.PoolTasks } {
+        let s = session(.Studio)?
+        send(mut s, .Reset)
+        for turns in 1u32..4u32 {
+            send(mut s, .Rotate(turns))
+            assert (s.output.meta.width == 80) == (turns % 2 == 1)
+            assert s.before().meta.width == s.output.meta.width
+            assert s.telemetry.quality.mse == 0.0
+        }
+        send(mut s, .Flip(.Flop))
+        assert s.telemetry.quality.mse == 0.0
+        send(mut s, .Flip(.Negate))
+        assert s.telemetry.quality.mse > 0.0
+    }
+}
+
+test "partitions change the trace but not the pixels" {
+    provide { std.tasks.PoolTasks } {
+        let s = session(.Studio)?
+        send(mut s, .Scale(100))
+        let pixels = s.output.tile.u8_data.clone()
+        for (grid, chunks) in [(Grid.Strips16, 5u64), (Grid.Strips32, 3u64), (Grid.Strips64, 2u64), (Grid.Tiles64, 4u64)] {
+            send(mut s, .Partition(grid))
+            std.test.assert_msg(s.telemetry.chunks == chunks && s.telemetry.trace.len() == chunks, "$grid")
+            let area: u64 = 0
+            for e in s.telemetry.trace { area += e.rect.area() }
+            std.test.assert_msg(area == 120 * 80, "$grid")
+            std.test.assert_msg(s.output.tile.u8_data == pixels, "$grid")
+        }
+    }
+}
+
+test "every codec exports a file its decoder reads back, without re-rendering" {
+    provide { std.tasks.PoolTasks } {
+        let s = session(.Checker)?
+        for c in CODECS {
+            s.apply(.Encoder(c))
+            assert !s.stale.render
+            s.refresh()
+            std.test.assert_msg(heme.codecs.sniff_format(s.encoded) == .Some(c.format()), c.label())
+            let back = heme.codecs.decode_image(s.encoded, heme.codecs.DecodeOptions {})?
+            std.test.assert_msg(back.image.meta.width == 60 && back.image.meta.height == 40, c.label())
+        }
+    }
+}
+
+test "the wipe clamps, nudges in round steps and ignores non-finite input" {
+    let s = State.open()?
+    for at in [0.0f32, 0.5, 1.0] {
+        s.apply(.Wipe(at))
+        assert s.wipe == at
+    }
+    s.apply(.Wipe(7.0))
+    assert s.wipe == 1.0
+    s.apply(.Wipe(std.f32.NAN))
+    assert s.wipe == 1.0
+    s.apply(.Wipe(0.5))
+    for _ in 0..10 { s.apply(.Nudge(0.01)) }
+    assert s.wipe == 0.6
+    for _ in 0..10 { s.apply(.Nudge(-0.1)) }
+    assert s.wipe == 0.0
+}
+
+test "slider ranges snap to steps and keep neutral reachable" {
+    for p in [Param.BlurSigma, Param.SharpenAmount, Param.SharpenSigma, Param.Brightness, Param.Saturation, Param.Gamma] {
+        let r = p.range()
+        assert r.snap(-100.0) == r.lo && r.snap(100.0) == r.hi && r.snap(std.f32.NAN) == r.neutral
+        std.test.assert_msg(r.snap(r.neutral) == r.neutral, "$p")
+        std.test.assert_msg(r.at(r.ratio(r.neutral)) == r.neutral, "$p")
+        std.test.assert_msg(r.snap(r.neutral + r.step * 0.4) == r.neutral, "$p")
+    }
+}
+
+test "compose puts source pixels left of the wipe and output pixels right of it" {
+    provide { std.tasks.PoolTasks } {
+        let s = session(.Checker)?
+        send(mut s, .Reset)
+        send(mut s, .Flip(.Negate))
+        send(mut s, .Overlay)
+        assert !s.overlay
+        for wipe in [0.0f32, 0.5, 1.0] {
+            s.apply(.Wipe(wipe))
+            assert s.compose(120, 80)
+            assert !s.compose(120, 80)
+            let cut = split_column(wipe, 120)
+            assert cut.to_f32() == wipe * 120.0
+            for y in 0u64..80u64 {
+                for x in 0u64..120u64 {
+                    let want = if x < cut { s.source.tile.u8_data[(y * 120 + x) * 3] } else { s.output.tile.u8_data[(y * 120 + x) * 3] }
+                    std.test.assert_msg(s.frame.rgba[(y * 120 + x) * 4] == want, "$x,$y at $wipe")
+                }
+            }
+        }
+    }
+}
+
+test "the overlay marks only the processed side" {
+    provide { std.tasks.PoolTasks } {
+        let s = session(.Chart)?
+        s.apply(.Overlay)
+        let _ = s.compose(240, 160)
+        let plain = s.frame.rgba.clone()
+        s.apply(.Overlay)
+        assert s.overlay && s.compose(240, 160)
+        let left: u64 = 0
+        let right: u64 = 0
+        for i in 0..(plain.len() / 4) {
+            if plain[4 * i] == s.frame.rgba[4 * i] { continue }
+            if i % 240 < 120 { left += 1 } else { right += 1 }
+        }
+        assert left == 0 && right > 1000
+        s.apply(.Wipe(1.0))
+        assert s.compose(240, 160)
+        for i in 0..plain.len() { if (i / 4) % 240 < 120 { assert s.frame.rgba[i] == plain[i] } }
+    }
+}
+
+test "clear pixels show the checkerboard" {
+    provide { std.tasks.PoolTasks } {
+        let img = heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgba_u8(1, 1)?, [255, 0, 0, 0])?
+        let out = fit_rgba(img, 32, 16)
+        assert out[0] == 30 && out[16 * 4] == 44 && out[3] == 255
+    }
+}
+
+test "heat runs from the fastest chunk to the 95th percentile" {
+    let trace = [heme.core.TileTraceEntry {
+        rect: heme.core.TileRect { x: 0, y: i.to_i64(), w: 4, h: 1 }, chunk_index: i.to_u32(), elapsed_ns: if i == 39 { 1000000 } else { 100 + i }
+    } for i in 0u64..40u64]
+    let scale = heat_scale(trace)
+    assert scale.0 == 100 && scale.1 == 137
+    assert heat(100, scale) == 0.0 && heat(1000000, scale) == 1.0 && heat(50, scale) == 0.0
+    let empty: Vec<heme.core.TileTraceEntry> = []
+    assert heat_scale(empty) == (0, 1)
+}
+
+test "a damaged file keeps the last good picture and says why" {
+    provide { std.tasks.PoolTasks } {
+        let s = session(.Studio)?
+        let pixels = s.output.tile.u8_data.clone()
+        s.offer([1, 2, 3, 4])
+        s.refresh()
+        assert s.notice.tone == .Bad && s.notice.text.starts_with("Unsupported format")
+        assert s.output.tile.u8_data == pixels && !s.busy
+        send(mut s, .Set(.Gamma, 1.2))
+        assert s.notice.text.is_empty() && s.output.tile.u8_data != pixels
+    }
+}
+
+test "edits made while the worker is busy collapse into one job" {
+    provide { std.tasks.PoolTasks } {
+        let s = session(.Studio)?
+        s.apply(.Set(.BlurSigma, 1.0))
+        let first = s.take_job()
+        assert !(first is .None) && s.busy
+        for i in 0u64..20u64 { s.apply(.Set(.BlurSigma, i.to_f32() * 0.1)) }
+        assert s.take_job() is .None
+        if move first is .Some(job) { s.settle(try Job.run(move job)) }
+        assert s.take_job() is .Some(_)
+        assert s.recipe.blur_sigma == 1.9
+        assert s.take_job() is .None
+    }
+}
+
+test "layout keeps the picture inside the stage at any aspect" {
+    for (w, h) in [(1200u32, 800u32), (800u32, 1200u32), (4000u32, 10u32), (1u32, 1u32)] {
+        let meta = heme.core.ImageMeta.rgb_u8(w, h)?
+        for (ww, wh) in [(1440.0f32, 900.0f32), (1180.0f32, 720.0f32), (300.0f32, 200.0f32)] {
+            let l = Layout.fit(ww, wh, meta)
+            std.test.assert_msg(l.w >= 1.0 && l.h >= 1.0 && l.x >= 0.0 && l.y >= 0.0, "$l")
+            std.test.assert_msg(l.x + l.w <= l.stage_w && l.y + l.h <= l.stage_h, "$l")
+        }
+    }
+}
+
+test "byte sizes keep three or four significant characters" {
+    assert byte_size(0) == ("0", "B") && byte_size(1023) == ("1023", "B")
+    assert byte_size(1024) == ("1.0", "KiB") && byte_size(200 * 1024) == ("200", "KiB")
+    assert byte_size(3 * 1024 * 1024) == ("3.0", "MiB")
+}
+
+test "frames lay out cleanly in every state and at both window sizes" {
+    provide { std.tasks.PoolTasks } {
+        for (w, h) in [(WINDOW_W, WINDOW_H), (1180.0f32, 720.0f32)] {
+            let s = session(.Studio)?
+            let scene = ui.Scene.open<Msg>(1024, w, h)
+            let shell = ui.FakeShell {}
+            let script: Vec<Msg> = [
+                .Overlay, .Overlay, .Partition(.Tiles64), .Rotate(1), .Scale(25), .Encoder(.Gif), .Set(.BlurSigma, 6.0)
+                .Flip(.Negate), .Bypass(.Tone), .Wipe(0.0), .Wipe(1.0), .Wipe(0.5), .Pick(.File), .EditPath("/tmp/a.png"), .Reset
+            ]
+            step(mut scene, s, mut shell)
+            for msg in move script {
+                send(mut s, move msg)
+                scene.invalidate()
+                step(mut scene, s, mut shell)
+                for f in ui.lint_layout(scene, ui.LayoutLintConfig {}) { fault(f) }
+            }
+            assert shell.presented >= 15 && shell.quads > 100 && shell.runs > 60 && scene.a11y_count() > 60
+        }
+    }
+}
+
+test "a headless window draws the same scene with readable text" {
+    provide { std.tasks.PoolTasks } {
+        let s = session(.Checker)?
+        let win = ui.Window.headless(.Dark)
+        let scene = ui.Scene.open<Msg>(1024, WINDOW_W, WINDOW_H)
+        let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}) { s, mut v => draw(s, mut v) }
+        let found: Vec<ui.LayoutFinding> = []
+        ui.lint_contrast(scene, ui.ContrastConfig {}, mut found)
+        for f in found { fault(f) }
+    }
+}
+
+test "pointer and keyboard drive the wipe, sliders and switches" {
+    provide { std.tasks.PoolTasks } {
+        let s = session(.Studio)?
+        let scene = ui.Scene.open<Msg>(1024, WINDOW_W, WINDOW_H)
+        let shell = ui.FakeShell {}
+        step(mut scene, s, mut shell)
+        let l = Layout.fit(WINDOW_W, WINDOW_H, s.output.meta)
+        let y = HEADER_H + LEDGER_H + 2.0 + l.y + 80.0
+
+        input(mut scene, mut s, mut shell, .Down { x: l.x + l.w * 0.25, y })
+        std.test.assert_msg(std.f32.abs(s.wipe - 0.25) < 0.002, "press: ${s.wipe}")
+        input(mut scene, mut s, mut shell, .Move { x: l.x + l.w * 0.8, y })
+        std.test.assert_msg(std.f32.abs(s.wipe - 0.8) < 0.002, "drag: ${s.wipe}")
+        input(mut scene, mut s, mut shell, .Move { x: 5000.0, y })
+        assert s.wipe == 1.0
+        input(mut scene, mut s, mut shell, .Up { x: 5000.0, y })
+        input(mut scene, mut s, mut shell, .Move { x: l.x, y })
+        assert s.wipe == 1.0
+
+        input(mut scene, mut s, mut shell, .Key { key: .Home })
+        assert s.wipe == 0.0
+        input(mut scene, mut s, mut shell, .Key { key: .Right, mods: ui.Mods { shift: true } })
+        input(mut scene, mut s, mut shell, .Key { key: .Right })
+        std.test.assert_msg(s.wipe == 0.11, "keys: ${s.wipe}")
+        input(mut scene, mut s, mut shell, .Key { key: .Char { ch: 116 } })
+        assert !s.overlay
+
+        let rack = ["root", "body", "rack", "modules"]
+        let blur = at_path(rack).child("Gaussian blur").child("controls").child("${Param.BlurSigma}").child("track").child("grab")
+        let r = scene.rect_of(blur) ?? ui.Rect.zero()
+        assert r.w > 100.0 && r.h >= 24.0
+        input(mut scene, mut s, mut shell, .Down { x: r.x + r.w * 0.5, y: r.y + 12.0 })
+        input(mut scene, mut s, mut shell, .Up { x: r.x + r.w * 0.5, y: r.y + 12.0 })
+        std.test.assert_msg(s.recipe.blur_sigma == 3.0, "slider: ${s.recipe.blur_sigma}")
+        // The slider has focus now, so arrows step it instead of the wipe.
+        input(mut scene, mut s, mut shell, .Key { key: .Left })
+        assert s.recipe.blur_sigma == 2.9 && s.wipe == 0.11
+        input(mut scene, mut s, mut shell, .Key { key: .Backspace })
+        assert s.recipe.blur_sigma == 0.0
+
+        let sharpen = center(scene, at_path(rack).child("Sharpen").child("head"))
+        input(mut scene, mut s, mut shell, .Down { x: sharpen.0, y: sharpen.1 })
+        input(mut scene, mut s, mut shell, .Up { x: sharpen.0, y: sharpen.1 })
+        assert s.recipe.is_bypassed(.Sharpen)
+
+        let quarter = at_path(["root", "body", "main", "scrub", "ruler", "mark-at"]).index(3).child("mark")
+        input(mut scene, mut s, mut shell, .Activate { id: quarter })
+        assert s.wipe == 0.75
+        let tab = at_path(["root", "header", "tab"]).index(1).child("pick")
+        input(mut scene, mut s, mut shell, .Activate { id: tab })
+        assert s.preset == .Chart && s.stale.source
+    }
+}
+
+test "the window loop loads, renders off-thread, uploads and exits" {
+    provide { ui.WindowHost, std.sys.Host, std.tasks.PoolTasks } {
+        let img = render_sample(.Checker, 120, 80)?
+        let s = State.open()?
+        s.offer(heme.codecs.encode_png(img, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer r.close()
+        drive(mut s, mut r, true)
+        // No GPU surface on this machine, so there is no window to check.
+        if r.open_error_count() > 0 { return }
+        assert s.output.meta.width == 60 && !s.encoded.is_empty() && !s.busy
+        assert s.image != ui.ImageId.none() && !s.frame.rgba.is_empty()
+    }
+}

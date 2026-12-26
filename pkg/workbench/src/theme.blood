@@ -1,0 +1,77 @@
+namespace heme.workbench
+
+// Obsidian surfaces, hairline borders, alabaster and ash text. Crimson marks what is
+// live: the wipe, engaged stages and selections. Emerald and amber are verdicts only.
+pub const OBSIDIAN: u32 = 0x0B0A0D
+pub const PANEL: u32 = 0x121016
+pub const RAISED: u32 = 0x1A161F
+pub const HAIRLINE: u32 = 0x2A2330
+pub const TRACK: u32 = 0x443A4B
+pub const ALABASTER: u32 = 0xF2ECEB
+pub const ASH: u32 = 0x988D96
+pub const CRIMSON: u32 = 0xD91E36
+pub const ARTERIAL: u32 = 0xFF334B
+/// Crimson deep enough for alabaster text to reach 4.5:1 on it.
+pub const VENOUS: u32 = 0xBF182D
+pub const EMERALD: u32 = 0x2BD97C
+pub const AMBER: u32 = 0xF5A623
+
+pub fn hex(rgb: u32, alpha: f32 = 1.0) -> ui.Color { ui.Color.from_rgb(rgb, alpha) }
+
+/// Styles shared across one frame's draw. `StyleId`s do not outlive the frame.
+@derive(Copy)
+pub struct Styles {
+    pub panel: ui.StyleId,
+    pub rule: ui.StyleId,
+    pub title: ui.StyleId,
+    pub title_quiet: ui.StyleId,
+    pub heading: ui.StyleId,
+    pub heading_quiet: ui.StyleId,
+    pub label: ui.StyleId,
+    pub note: ui.StyleId,
+    pub note_right: ui.StyleId,
+    pub value: ui.StyleId,
+    pub reading: ui.StyleId,
+    pub cell: ui.StyleId,
+    pub cell_on: ui.StyleId,
+    pub primary: ui.StyleId,
+}
+
+priv fn ink(mut v: ui.View<Msg>, rgb: u32, size: f32, face: u8, align: ui.TextAlign = .Left) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(hex(rgb)), font: ui.Font.aligned(size, face, align) })
+}
+
+priv fn fill(mut v: ui.View<Msg>, color: ui.Color, radius: f32 = 0.0) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(color), radius })
+}
+
+pub fn Styles.of(mut v: ui.View<Msg>, numerals: u8) -> Styles {
+    let cell = ui.Style {
+        bg: .Some(hex(RAISED)), hover_bg: .Some(hex(HAIRLINE)), radius: 4.0
+        border_w: 1.0, border: .Some(hex(HAIRLINE))
+        color: .Some(hex(ASH)), hover_color: .Some(hex(ALABASTER))
+        font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Center), pad: ui.Insets.zero()
+    }
+    Styles {
+        panel: fill(mut v, hex(PANEL))
+        rule: fill(mut v, hex(HAIRLINE))
+        title: ink(mut v, ALABASTER, 15.0, ui.FACE_SEMIBOLD)
+        title_quiet: ink(mut v, ASH, 15.0, ui.FACE_REGULAR)
+        heading: ink(mut v, ALABASTER, 13.0, ui.FACE_SEMIBOLD)
+        heading_quiet: ink(mut v, ASH, 13.0, ui.FACE_SEMIBOLD)
+        label: ink(mut v, ASH, 12.0, ui.FACE_REGULAR)
+        note: ink(mut v, ASH, 11.0, ui.FACE_REGULAR)
+        note_right: ink(mut v, ASH, 11.0, ui.FACE_REGULAR, .Right)
+        value: ink(mut v, ALABASTER, 13.0, numerals, .Right)
+        reading: ink(mut v, ALABASTER, 22.0, numerals)
+        cell: v.style(cell)
+        cell_on: v.style(ui.Style {
+            bg: .Some(hex(RAISED).over_srgb(hex(CRIMSON), 0.26)), hover_bg: .Some(hex(RAISED).over_srgb(hex(CRIMSON), 0.34))
+            border: .Some(hex(CRIMSON)), color: .Some(hex(ALABASTER)), ..cell
+        })
+        primary: v.style(ui.Style {
+            bg: .Some(hex(VENOUS)), hover_bg: .Some(hex(CRIMSON)), border: .Some(hex(CRIMSON))
+            color: .Some(hex(ALABASTER)), font: ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, .Center), ..cell
+        })
+    }
+}

@@ -1,0 +1,236 @@
+namespace heme.workbench
+
+/// The viewport image: both sides resampled to device pixels and merged at the wipe.
+/// The two sides are cached, so moving the wipe only copies row spans.
+pub struct Frame {
+    pub w: u64 = 0,
+    pub h: u64 = 0,
+    pub rgba: Vec<u8> = [],
+    priv before: Vec<u8> = [],
+    priv after: Vec<u8> = [],
+}
+
+/// First pixel column that shows the processed side.
+pub fn split_column(wipe: f32, w: u64) -> u64 {
+    std.num.min(w, std.f32.round(wipe * w.to_f32()).to_u64())
+}
+
+// Source samples contributing to one output pixel along an axis: a weighted pair
+// when magnifying, an even average over the footprint when minifying.
+@derive(Copy)
+priv struct Taps { at: u64, count: u64, mix: u32 }
+
+priv fn taps(size: u64, target: u64) -> Vec<Taps> {
+    let out = Vec.with_capacity<Taps>(target)
+    for i in 0..target {
+        if size > target {
+            let lo = i * size / target
+            let hi = std.num.max(lo + 1, (i + 1) * size / target)
+            out.push(Taps { at: lo, count: hi - lo, mix: 0 })
+        } else {
+            // Pixel centers in 1/256 steps.
+            let c = std.num.max(0i64, ((2 * i + 1) * size * 128 / target).to_i64() - 128).to_u64()
+            let at = std.num.min(c / 256, size - 1)
+            out.push(Taps { at, count: 1, mix: if at + 1 < size { (c % 256).to_u32() } else { 0 } })
+        }
+    }
+    out
+}
+
+// Read straight-alpha RGBA from any 8-bit layout.
+@inline
+priv fn texel(img: heme.core.RasterImage, x: u64, y: u64) -> [u32; 4] {
+    let n = img.tile.channels.to_u64()
+    let i = y * img.tile.stride_elems + x * n
+    let d = img.tile.u8_data.view_of()
+    let r = d[i].to_u32()
+    match n {
+        1 => [r, r, r, 255],
+        2 => [r, r, r, d[i + 1].to_u32()],
+        3 => [r, d[i + 1].to_u32(), d[i + 2].to_u32(), 255],
+        _ => [r, d[i + 1].to_u32(), d[i + 2].to_u32(), d[i + 3].to_u32()],
+    }
+}
+
+priv fn mix4(a: [u32; 4], b: [u32; 4], t: u32) -> [u32; 4] {
+    let u = 256 - t
+    [(a[0] * u + b[0] * t) / 256, (a[1] * u + b[1] * t) / 256, (a[2] * u + b[2] * t) / 256, (a[3] * u + b[3] * t) / 256]
+}
+
+/// Resample an 8-bit image to `w` by `h` opaque RGBA, over a checkerboard where it is clear.
+pub fn fit_rgba(img: heme.core.RasterImage, w: u64, h: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+    let out = Vec.filled<u8>(w * h * 4, 255)
+    if out.is_empty() { return out }
+    let xs = taps(img.meta.width.to_u64(), w)
+    let ys = taps(img.meta.height.to_u64(), h)
+    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), w * 4) { y, mut row =>
+        let v = ys[y]
+        for x in 0..w {
+            let u = xs[x]
+            let c = [0u32, 0, 0, 0]
+            if u.count == 1 && v.count == 1 {
+                c = texel(img, u.at, v.at)
+                if u.mix > 0 { c = mix4(c, texel(img, u.at + 1, v.at), u.mix) }
+                if v.mix > 0 {
+                    let d = texel(img, u.at, v.at + 1)
+                    if u.mix > 0 { d = mix4(d, texel(img, u.at + 1, v.at + 1), u.mix) }
+                    c = mix4(c, d, v.mix)
+                }
+            } else {
+                for sy in v.at..(v.at + v.count) {
+                    for sx in u.at..(u.at + u.count) {
+                        let t = texel(img, sx, sy)
+                        for k in 0..4 { c[k] += t[k] }
+                    }
+                }
+                let n = (u.count * v.count).to_u32()
+                for k in 0..4 { c[k] = (c[k] + n / 2) / n }
+            }
+            if c[3] < 255 {
+                let tile: u32 = if (x / 16 + y / 16) % 2 == 0 { 30 } else { 44 }
+                for k in 0..3 { c[k] = (c[k] * c[3] + tile * (255 - c[3])) / 255 }
+            }
+            for k in 0..3 { row[4 * x + k] = c[k].to_u8() }
+        }
+    }
+    out
+}
+
+priv fn tint(mut buf: Vec<u8>, w: u64, x0: u64, y0: u64, x1: u64, y1: u64, rgb: u32, alpha: u32) {
+    let color = [(rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255]
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let i = (y * w + x) * 4
+            for k in 0..3 {
+                buf[i + k] = ((buf[i + k].to_u32() * (256 - alpha) + color[k] * alpha) / 256).to_u8()
+            }
+        }
+    }
+}
+
+/// Place each chunk's time on 0..1 between the fastest and the 95th percentile, so one
+/// preempted worker does not wash out the rest.
+pub fn heat_scale(trace: [heme.core.TileTraceEntry]) -> (u64, u64) {
+    if trace.is_empty() { return (0, 1) }
+    let ns = [e.elapsed_ns for e in trace]
+    ns.sort()
+    let hi = ns[(ns.len() - 1) * 95 / 100]
+    (ns[0], std.num.max(hi, ns[0] + 1))
+}
+
+pub fn heat(ns: u64, scale: (u64, u64)) -> f32 {
+    let span = (scale.1 - scale.0).to_f32()
+    std.f32.clamp((std.num.max(ns, scale.0) - scale.0).to_f32() / span, 0.0, 1.0)
+}
+
+// Heat is one hue: wine for the fastest chunk through arterial red to ember.
+priv fn ember(t: f32) -> u32 {
+    let lo: u32 = if t < 0.5 { 0x5A1226 } else { 0xD91E36 }
+    let hi: u32 = if t < 0.5 { 0xD91E36 } else { 0xFF7A5C }
+    let k = ((if t < 0.5 { t } else { t - 0.5 }) * 512.0).to_u32()
+    let out: u32 = 0
+    for shift in [16u32, 8, 0] {
+        let a = (lo >> shift) & 255
+        let b = (hi >> shift) & 255
+        out |= ((a * (256 - k) + b * k) / 256) << shift
+    }
+    out
+}
+
+/// Draw the scheduler's chunks over the processed side: a heat wash, the exact chunk
+/// boundary, and a bar whose length is the chunk's share of the slowest time.
+priv fn mark_chunks(mut buf: Vec<u8>, w: u64, h: u64, bounds: heme.core.TileRect, trace: [heme.core.TileTraceEntry]) {
+    if trace.is_empty() || bounds.is_empty() { return }
+    let scale = heat_scale(trace)
+    let px = std.num.max(1u64, h / 600)
+    let bw = bounds.w.to_u64()
+    let bh = bounds.h.to_u64()
+    for e in trace {
+        let x0 = e.rect.x.to_u64() * w / bw
+        let x1 = e.rect.right().to_u64() * w / bw
+        let y0 = e.rect.y.to_u64() * h / bh
+        let y1 = e.rect.bottom().to_u64() * h / bh
+        let t = heat(e.elapsed_ns, scale)
+        let color = ember(t)
+        // Faint, so the picture under the overlay can still be judged.
+        tint(mut buf, w, x0, y0, x1, y1, color, 4 + (t * 30.0).to_u32())
+        if y1 < h && y1 > y0 + 4 * px { tint(mut buf, w, x0, y1 - px, x1, y1, 0xF2ECEB, 56) }
+        if x1 < w && x1 > x0 + 4 * px { tint(mut buf, w, x1 - px, y0, x1, y1, 0xF2ECEB, 56) }
+        // Bars hang from the right edge of a strip and the left edge of a tile.
+        let is_strip = e.rect.w == bounds.w
+        let room = if is_strip { w / 5 } else { (x1 - x0) * 7 / 10 }
+        let len = std.num.max(2 * px, (room.to_f32() * (0.06 + 0.94 * t)).to_u64())
+        let tall = std.num.min(4 * px, (y1 - y0) / 4)
+        let top = y1 - std.num.min(y1 - y0, tall + 5 * px)
+        let from = if is_strip { x1 - std.num.min(x1, len + 8 * px) } else { x0 + 5 * px }
+        tint(mut buf, w, from, top, std.num.min(from + len, x1), top + tall, color, 244)
+    }
+}
+
+/// Update the viewport image for a `w` by `h` device-pixel stage. Returns true when the
+/// pixels changed and need another upload.
+pub fn State.compose(mut s: State, w: u64, h: u64) -> bool needs { std.tasks.Tasks } {
+    if w == 0 || h == 0 { return false }
+    if s.frame.w != w || s.frame.h != h {
+        s.frame = Frame { w, h, rgba: Vec.filled<u8>(w * h * 4, 255) }
+        s.stale.before = true
+        s.stale.after = true
+    }
+    if s.stale.before { s.frame.before = fit_rgba(s.before(), w, h) }
+    if s.stale.after {
+        s.frame.after = fit_rgba(s.output, w, h)
+        if s.overlay { mark_chunks(mut s.frame.after, w, h, s.output.meta.bounds(), s.telemetry.trace) }
+    }
+    if !(s.stale.before || s.stale.after || s.stale.split) { return false }
+    let cut = split_column(s.wipe, w) * 4
+    let row = w * 4
+    for y in 0..h {
+        let at = y * row
+        s.frame.rgba.copy_from_slice(at, s.frame.before, at, cut)
+        s.frame.rgba.copy_from_slice(at + cut, s.frame.after, at + cut, row - cut)
+    }
+    s.stale.before = false
+    s.stale.after = false
+    s.stale.split = false
+    true
+}
+
+/// What a rendered window frame contains, measured from its pixels.
+@derive(Copy, Eq)
+pub struct Look {
+    pub deviation: f64,
+    /// Share of pixels, in tenths of a percent, near obsidian and near crimson.
+    pub obsidian: u64,
+    pub crimson: u64,
+}
+
+impl std.Show for Look {
+    fn show(l: Look, mut out: str) {
+        out.push("luma deviation ${std.text.fmt_f64_fixed(l.deviation, 1)}, obsidian ${l.obsidian}‰, crimson ${l.crimson}‰")
+    }
+}
+
+/// True when the frame has contrast and both ends of the palette.
+pub fn Look.is_sound(l: Look) -> bool { l.deviation > 8.0 && l.obsidian > 50 && l.crimson > 2 }
+
+/// Measure luma spread and palette coverage of an RGB image.
+pub fn survey(img: heme.core.RasterImage) -> Look {
+    let n = img.meta.bounds().area()
+    let sum: u64 = 0
+    let squares: u64 = 0
+    let dark: u64 = 0
+    let red: u64 = 0
+    for y in 0..img.meta.height.to_u64() {
+        for x in 0..img.meta.width.to_u64() {
+            let c = texel(img, x, y)
+            let luma = ((c[0] * 54 + c[1] * 183 + c[2] * 19) / 256).to_u64()
+            sum += luma
+            squares += luma * luma
+            if c[0] < 32 && c[1] < 28 && c[2] < 36 { dark += 1 }
+            if c[0] > 150 && c[1] < 90 && c[2] < 110 { red += 1 }
+        }
+    }
+    let mean = sum.to_f64() / n.to_f64()
+    let variance = squares.to_f64() / n.to_f64() - mean * mean
+    Look { deviation: std.f64.sqrt(std.f64.max(0.0, variance)), obsidian: dark * 1000 / n, crimson: red * 1000 / n }
+}
