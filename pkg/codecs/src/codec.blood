@@ -1,0 +1,146 @@
+namespace heme.codecs
+
+/// Supported pure-Blood image container / codec formats.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum CodecFormat {
+    Png,
+    Jpeg,
+    Webp,
+    Gif,
+    Tiff,
+    Qoi,
+    Bmp,
+}
+
+/// Shared decode options across all codecs.
+/// `shrink_factor` (1, 2, 4, 8) enables JPEG DCT shrink-on-load inside IDCT for libvips-class thumbnail speed.
+@derive(Copy, Eq, Show)
+pub struct DecodeOptions {
+    pub shrink_factor: u32 = 1u32,
+    pub max_width: u32 = 65536u32,
+    pub max_height: u32 = 65536u32,
+    pub max_pixels: u64 = 268435456u64,
+    pub preserve_metadata: bool = true,
+}
+
+pub fn DecodeOptions.default() -> DecodeOptions {
+    DecodeOptions {}
+}
+
+/// Shared encode options across all codecs.
+@derive(Copy, Eq, Show)
+pub struct EncodeOptions {
+    pub quality: u8 = 85u8,
+    pub compression_level: u8 = 6u8,
+    pub lossless: bool = false,
+    pub strip_metadata: bool = false,
+    pub progressive: bool = false,
+}
+
+pub fn EncodeOptions.default() -> EncodeOptions {
+    EncodeOptions {}
+}
+
+/// Optional preserved metadata blocks carried alongside a decoded or encoded image.
+@derive(Eq, Show)
+pub struct ImageMetadata {
+    pub exif: Vec<u8>,
+    pub icc: Vec<u8>,
+    pub orientation: heme.core.ExifOrientation = .Normal,
+}
+
+pub fn ImageMetadata.empty() -> ImageMetadata {
+    ImageMetadata { exif: [], icc: [], orientation: .Normal }
+}
+
+/// Decoded image together with raw preserved EXIF/ICC blobs (if present).
+@derive(Eq, Show)
+pub struct DecodedImage {
+    pub image: heme.core.RasterImage,
+    pub metadata: ImageMetadata,
+    pub format: CodecFormat,
+}
+
+/// Single frame in an animated image (GIF / WebP).
+@derive(Eq, Show)
+pub struct AnimatedFrame {
+    pub image: heme.core.RasterImage,
+    pub delay_ms: u32,
+    pub offset_x: u32,
+    pub offset_y: u32,
+}
+
+/// Fast magic-byte format sniffer (zero allocation, bounds-checked).
+pub fn sniff_format(data: [u8]) -> Option<CodecFormat> {
+    let n = data.len()
+    if n >= 8u64
+        && data[0u64] == 0x89u8
+        && data[1u64] == 0x50u8
+        && data[2u64] == 0x4Eu8
+        && data[3u64] == 0x47u8
+        && data[4u64] == 0x0Du8
+        && data[5u64] == 0x0Au8
+        && data[6u64] == 0x1Au8
+        && data[7u64] == 0x0Au8
+    {
+        return .Some(.Png)
+    }
+    if n >= 3u64 && data[0u64] == 0xFFu8 && data[1u64] == 0xD8u8 && data[2u64] == 0xFFu8 {
+        return .Some(.Jpeg)
+    }
+    if n >= 12u64
+        && data[0u64] == 0x52u8
+        && data[1u64] == 0x49u8
+        && data[2u64] == 0x46u8
+        && data[3u64] == 0x46u8
+        && data[8u64] == 0x57u8
+        && data[9u64] == 0x45u8
+        && data[10u64] == 0x42u8
+        && data[11u64] == 0x50u8
+    {
+        return .Some(.Webp)
+    }
+    if n >= 6u64
+        && data[0u64] == 0x47u8
+        && data[1u64] == 0x49u8
+        && data[2u64] == 0x46u8
+        && data[3u64] == 0x38u8
+        && (data[4u64] == 0x37u8 || data[4u64] == 0x39u8)
+        && data[5u64] == 0x61u8
+    {
+        return .Some(.Gif)
+    }
+    if n >= 4u64 {
+        let is_ii = data[0u64] == 0x49u8 && data[1u64] == 0x49u8 && data[2u64] == 0x2Au8 && data[3u64] == 0x00u8
+        let is_mm = data[0u64] == 0x4Du8 && data[1u64] == 0x4Du8 && data[2u64] == 0x00u8 && data[3u64] == 0x2Au8
+        if is_ii || is_mm {
+            return .Some(.Tiff)
+        }
+        if data[0u64] == 0x71u8 && data[1u64] == 0x6Fu8 && data[2u64] == 0x69u8 && data[3u64] == 0x66u8 {
+            return .Some(.Qoi)
+        }
+    }
+    if n >= 2u64 && data[0u64] == 0x42u8 && data[1u64] == 0x4Du8 {
+        return .Some(.Bmp)
+    }
+    .None
+}
+
+/// Validate decoded image dimensions against `DecodeOptions` safety limits.
+pub fn validate_decode_dims(
+    width: u32,
+    height: u32,
+    options: DecodeOptions,
+    format_name: str,
+) fails { heme.core.HemeError } {
+    if width == 0u32 || height == 0u32 {
+        fail .CodecError { format: format_name.clone(), detail: "zero image dimension" }
+    }
+    if width > options.max_width || height > options.max_height {
+        fail .LimitExceeded { detail: "image dimensions exceed decode options limit" }
+    }
+    let pixels = width.to_u64() * height.to_u64()
+    if pixels > options.max_pixels {
+        fail .LimitExceeded { detail: "image pixel count exceeds decode options limit" }
+    }
+}
