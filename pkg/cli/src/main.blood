@@ -1,5 +1,62 @@
 namespace heme.cli
 
+priv const VERSION: str = "0.1.0"
+
+priv fn usage() -> str {
+    let s = "heme $VERSION  |  Image processing and HTTP delivery\n\n"
+    s.push("  heme info INPUT [--json]\n")
+    s.push("  heme convert INPUT OUTPUT [encoding options]\n")
+    s.push("  heme resize INPUT OUTPUT --width W [--height H] [--fit contain|cover|fill] [--kernel K]\n")
+    s.push("  heme pipeline INPUT OUTPUT --ops STEPS [--strips H]\n")
+    s.push("  heme pipeline --batch IN_DIR OUT_DIR --ops STEPS [--strips H]\n")
+    s.push("  heme bench [--size 1024] [--iters 5] [--format jpg|tiff|png] [--json]\n")
+    s.push("  heme serve --root DIR [--host 127.0.0.1] [--port 8080] [--cache-max-age 31536000] [--max-pixels 67108864]\n\n")
+    s.push("Encoding options for convert, resize and pipeline\n")
+    s.push("  --format png|jpg|webp|gif|tiff|qoi|bmp  --quality 1..100  --lossless  --progressive  --strip\n")
+    s.push("Kernels  lanczos3 (default), lanczos2, mitchell, bicubic, bilinear, nearest, box\n\n")
+    s.push("Comma-separated steps, e.g. --ops 'orient,resize:800x600,sharpen:1:0.8,gamma:1'\n")
+    s.push("  resize:WxH[:fit|fill|force][:K], crop:X,Y,W,H, rotate:DEG, flip, flop, orient,\n")
+    s.push("  extend:L,T,R,B[:clamp|mirror|wrap|const], blur:S, sharpen:S[:AMOUNT[:THRESH]],\n")
+    s.push("  gamma:G, modulate:BRIGHT,SAT,HUE, grayscale, negate, threshold:T, normalize, trim[:T], levels:LO,HI\n")
+    s.push("HTTP  /health  /rs:fit:800:600/q:85/f:auto/plain/photo.jpg  /img/photo.jpg?w=800&h=600")
+    s
+}
+
+priv fn execute(args: Vec<str>) -> u8 needs {
+    std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks,
+} {
+    try {
+        let report = run(args)?
+        if report.len() > 0 { std.sys.Stdio.write_out("$report\n")? }
+        0u8
+    } catch {
+        heme.core.HemeError.InvalidParameter { detail } => {
+            std.sys.Stdio.eprintln("heme: $detail (see heme --help)")
+            2u8
+        },
+        std.sys.IoError { kind, path } => {
+            let what = match kind {
+                .NotFound => "not found",
+                .Denied => "permission denied",
+                .NotDir => "not a directory",
+                .IsDir => "is a directory",
+                _ => "I/O error",
+            }
+            std.sys.Stdio.eprintln("heme: $what: $path")
+            1u8
+        },
+        err => {
+            std.sys.Stdio.eprintln("heme: ${std.text.show(err)}")
+            1u8
+        },
+    }
+}
+
 pub fn main() -> u8 {
-    0u8
+    provide {
+        std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemFs,
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks,
+    } {
+        execute(std.os.args())
+    }
 }

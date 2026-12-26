@@ -1,0 +1,206 @@
+namespace heme.cli
+
+priv struct Server {
+    root: str,
+    age: u64 = 31536000,
+    pixels: u64 = 67108864,
+}
+
+priv fn ipv4(host: str) -> u32 fails { heme.core.HemeError } {
+    if host == "localhost" { return http.LOOPBACK }
+    let octets = host.split(".")
+    if octets.len() != 4 { fail .InvalidParameter { detail: "expected IPv4 address" } }
+    let addr = 0u32
+    for part in octets { addr = addr * 256 + number(part, 0, 255)?.to_u32() }
+    addr
+}
+
+priv fn serve(args: Vec<str>) needs {
+    std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks,
+} fails { heme.core.HemeError, std.sys.IoError } {
+    let config = Server { root: "" }
+    let addr = http.LOOPBACK
+    let port = 8080u16
+    let i = 1u64
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        let value = argument(args, mut i)?
+        match flag {
+            "--root" => config.root = value,
+            "--host" => addr = ipv4(value)?,
+            "--port" => port = number(value, 1, 65535)?.to_u16(),
+            "--max-pixels" => config.pixels = number(value, 1, std.u64.MAX)?,
+            "--cache-max-age" => config.age = number(value, 0, std.u64.MAX)?,
+            _ => fail .InvalidParameter { detail: "invalid serve option '$flag'" },
+        }
+    }
+    if config.root == "" { fail .InvalidParameter { detail: "expected --root DIR" } }
+    config.root = std.sys.Fs.resolve(config.root)?
+    if std.sys.Fs.stat(config.root)?.kind != .Dir { fail .InvalidParameter { detail: "expected directory" } }
+    provide { Images(move config) } {
+        try {
+            http.serve_with(port, http.ServeOptions { addr }, { _ => .Continue })?
+        } catch {
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+            err => fail .InvalidParameter { detail: std.text.show(err) },
+        }
+    }
+}
+
+priv layer Images(move config: Server): http.App needs { std.sys.Fs, std.tasks.Tasks } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", 1)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.method() != .Get && req.method() != .Head { return http.Response.wrong_method_json("GET, HEAD") }
+        if req.route_id() == 1 {
+            return http.Response.text(200, "{\"status\":\"ok\",\"engine\":\"heme\",\"version\":\"$VERSION\"}").with_content_type("application/json")
+        }
+        image_response(config, req)
+    }
+}
+
+// App.handle also receives unmatched routes. Parse the variable-length prefix
+// here and keep everything after the first /plain/ delimiter as the filename.
+priv fn image_response(config: Server, req: http.Request) -> http.Response needs { std.sys.Fs, std.tasks.Tasks } {
+    try {
+        respond(config, req)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            match kind {
+                .NotFound | .NotDir | .IsDir => http.Response.status_json(404),
+                .Denied => http.Response.status_json(403),
+                _ => http.Response.status_json(500),
+            }
+        },
+        heme.core.HemeError.LimitExceeded { .. } => http.Response.status_json(413),
+        heme.core.HemeError.UnsupportedFormat { .. } => http.Response.status_json(415),
+        heme.core.HemeError.InvalidParameter { detail } => http.Response.error_json(400, "invalid_parameter", detail),
+        err => http.Response.error_json(400, "invalid_image", std.text.show(err)),
+    }
+}
+
+priv fn accepts_webp(req: http.Request) -> bool {
+    let .Some(accept) = req.header("Accept") else { return false }
+    for item in accept.ascii_lower_str().split(",") {
+        let params = item.split(";")
+        if params[0].trim() != "image/webp" { continue }
+        for i in 1..params.len() {
+            let param = params[i].trim()
+            if param.starts_with("q=") {
+                let q = std.num.parse_f32(param[2..]) ?? 0.0f32
+                return q > 0.0f32 && q <= 1.0f32
+            }
+        }
+        return true
+    }
+    false
+}
+
+priv fn url_options(mut job: Job, prefix: str, query: str, req: http.Request) fails { heme.core.HemeError } {
+    let format = "source"
+    if prefix != "" {
+        for token in prefix.split("/") {
+            if token.starts_with("f:") { format = token[2..].clone() }
+            else if token.starts_with("q:") { job.encode.quality = quality(token[2..])? }
+            else { job.steps.push(parse_step(token)?) }
+        }
+    }
+    let w = 0u32
+    let h = 0u32
+    if query != "" {
+        for pair in query.split("&") {
+            let p = pair.split("=")
+            if p.len() != 2 { fail .InvalidParameter { detail: "expected key=value" } }
+            match p[0] {
+                "w" => w = number(p[1], 1, heme.core.MAX_DIMENSION.to_u64())?.to_u32(),
+                "h" => h = number(p[1], 1, heme.core.MAX_DIMENSION.to_u64())?.to_u32(),
+                "q" => job.encode.quality = quality(p[1])?,
+                "f" => format = p[1].clone(),
+                _ => fail .InvalidParameter { detail: "unknown query parameter" },
+            }
+        }
+    }
+    if w > 0 || h > 0 { job.steps.push(.Scale(resize_spec(w, h, "fit", "lanczos3")?)) }
+    if format == "auto" {
+        if accepts_webp(req) { job.format = .Some(.Webp) }
+    } else if format != "source" { job.format = .Some(format_name(format)?) }
+    if job.steps.len() > 32 { fail .LimitExceeded { detail: "too many operations" } }
+}
+
+priv fn url_decode(raw: [u8]) -> str fails { heme.core.HemeError } {
+    let bytes = std.enc.percent_decode_bytes(raw) ?? fail .InvalidParameter { detail: "malformed URL" }
+    std.text.from_utf8(bytes) ?? fail .InvalidParameter { detail: "invalid UTF-8" }
+}
+
+// The configured root is canonical. Reject links at every component, open
+// without following the leaf, and read only from the verified descriptor.
+priv fn read_source(root: str, rel: str) -> std.bytes.Bytes needs { std.sys.Fs }
+    fails { std.sys.IoError, heme.core.HemeError } {
+    let path = root.clone()
+    let parts = rel.split("/")
+    for part in parts {
+        if part == "" || part == "." || part == ".." || part.contains("\\") || part.contains(":") {
+            fail .InvalidParameter { detail: "invalid relative path" }
+        }
+        for i in 0..part.len() {
+            if part.byte(i) == 0 { fail .InvalidParameter { detail: "invalid relative path" } }
+        }
+    }
+    for part in parts {
+        if !path.ends_with("/") { path.push("/") }
+        path.push(part)
+        if std.sys.Fs.lstat(path)?.kind == .Symlink { fail std.sys.io(.Denied, path) }
+    }
+    let expected = std.sys.Fs.stat(path)?
+    if expected.kind != .File { fail std.sys.io(.NotFound, path) }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let actual = std.sys.Fs.stat_fd(fd)?
+    if actual.file_id() is .None || actual.file_id() != expected.file_id() || std.sys.Fs.resolve(path)? != path {
+        fail std.sys.io(.Denied, path)
+    }
+    let cap = 536870912u64
+    if actual.len > cap { fail .LimitExceeded { detail: "input file exceeds 512 MiB" } }
+    std.sys.Fs.read_regular_bounded_fd(fd, cap)?
+}
+
+priv fn respond(config: Server, req: http.Request) -> http.Response needs { std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError, heme.core.HemeError } {
+    let start = std.perf.now_ns()
+    let path = url_decode(req.path())?
+    let query = url_decode(req.query())?
+    let job = Job { steps: [], max_pixels: config.pixels }
+    let rel = ""
+    let prefix = ""
+    if path.starts_with("/img/") {
+        rel = path[5..].clone()
+    } else {
+        let parts = path.split_once("/plain/") ?? return http.Response.status_json(404)
+        if parts.before != "" {
+            if !parts.before.starts_with("/") { return http.Response.status_json(400) }
+            prefix = parts.before[1..].clone()
+        }
+        rel = parts.after
+    }
+    url_options(mut job, prefix, query, req)?
+    let data = read_source(config.root, rel)?
+    let product = transform(data.view_of(), job)?
+    let digest = std.crypto.sha256(product.bytes)
+    let tag = "\""
+    std.enc.push_hex(mut tag, digest, 32)
+    tag.push("\"")
+    let response = match http.check_conditions(req.wire(), req.rx.view_of(), .None, .Some(tag.clone())) {
+        .NotModified => http.Response.empty(304),
+        .PreconditionFailed => return http.Response.status_json(412),
+        .Proceed => http.Response.bytes(200, move product.bytes).with_content_type(product.format.mime_type()),
+    }
+    let us = (std.perf.now_ns() - start) / 1000
+    response.with_header("ETag", tag)
+        .with_header("Cache-Control", "public, max-age=${config.age}")
+        .with_header("Vary", "Accept")
+        .with_header("X-Heme-Elapsed-Us", "$us")
+        .with_header("X-Heme-Dims", "${product.width}x${product.height}")
+}

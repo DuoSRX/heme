@@ -1,0 +1,183 @@
+namespace heme.cli
+
+@derive(Copy, Eq)
+priv enum Fit { Contain, Cover, Force }
+
+@derive(Copy)
+priv struct Resize {
+    width: u32,
+    height: u32,
+    fit: Fit,
+    kernel: heme.core.ResizeKernel,
+}
+
+@derive(Copy)
+priv enum Step {
+    Scale(Resize),
+    Crop(heme.core.TileRect),
+    Rotate(f32),
+    Flip,
+    Flop,
+    Orient,
+    Extend(heme.core.Halo, heme.core.BorderMode),
+    Blur(f32),
+    Sharpen(f32, f32, f32),
+    Gamma(f32),
+    Modulate(f32, f32, f32),
+    Grayscale,
+    Negate,
+    Threshold(f32),
+    Normalize,
+    Trim(f32),
+    Levels(f32, f32),
+}
+
+priv fn number(s: str, low: u64, high: u64) -> u64 fails { heme.core.HemeError } {
+    let n = std.num.parse_u64(s) ?? fail .InvalidParameter { detail: "invalid integer '$s'" }
+    if n < low || n > high { fail .InvalidParameter { detail: "expected $low..$high, got $n" } }
+    n
+}
+
+priv fn dimension(s: str) -> u32 fails { heme.core.HemeError } {
+    number(s, 0, heme.core.MAX_DIMENSION.to_u64())?.to_u32()
+}
+
+priv fn real(s: str) -> f32 fails { heme.core.HemeError } {
+    let v = std.num.parse_f32(s) ?? fail .InvalidParameter { detail: "invalid number '$s'" }
+    if !std.f32.is_finite(v) { fail .InvalidParameter { detail: "number must be finite" } }
+    v
+}
+
+priv fn resize_spec(w: u32, h: u32, mode: str, filter: str) -> Resize fails { heme.core.HemeError } {
+    if w == 0 && h == 0 { fail .InvalidParameter { detail: "missing resize dimensions" } }
+    let fit: Fit = match mode {
+        "fit" | "contain" => .Contain,
+        "fill" | "cover" => .Cover,
+        "force" => .Force,
+        _ => fail .InvalidParameter { detail: "unknown resize mode '$mode'" },
+    }
+    let kernel: heme.core.ResizeKernel = match filter {
+        "lanczos3" => .Lanczos3,
+        "lanczos2" => .Lanczos2,
+        "mitchell" => .Mitchell,
+        "bicubic" => .Bicubic,
+        "bilinear" => .Bilinear,
+        "nearest" => .Nearest,
+        "box" => .Box,
+        _ => fail .InvalidParameter { detail: "unknown kernel '$filter'" },
+    }
+    Resize { width: w, height: h, fit, kernel }
+}
+
+priv fn parse_resize(p: Vec<str>) -> Resize fails { heme.core.HemeError } {
+    let n = p.len()
+    if n >= 4 && n <= 5 && !p[1].contains("x") {
+        let kernel = if n == 5 { p[4].clone() } else { "lanczos3" }
+        return resize_spec(dimension(p[2])?, dimension(p[3])?, p[1], kernel)?
+    }
+    if n >= 2 && n <= 4 {
+        let dims = p[1].split("x")
+        if dims.len() == 2 {
+            let mode = "fit"
+            let filter = "lanczos3"
+            if n == 4 {
+                mode = p[2].clone()
+                filter = p[3].clone()
+            } else if n == 3 {
+                match p[2] {
+                    "fit" | "contain" | "cover" | "fill" | "force" => mode = p[2].clone(),
+                    _ => filter = p[2].clone(),
+                }
+            }
+            return resize_spec(dimension(dims[0])?, dimension(dims[1])?, mode, filter)?
+        }
+    }
+    fail .InvalidParameter { detail: "expected resize:WxH[:mode][:kernel]" }
+}
+
+priv fn parse_step(s: str) -> Step fails { heme.core.HemeError } {
+    let p = s.split(":")
+    let n = p.len()
+    if n == 1 {
+        match s {
+            "flip" => return .Flip,
+            "flop" => return .Flop,
+            "orient" => return .Orient,
+            "grayscale" => return .Grayscale,
+            "negate" => return .Negate,
+            "normalize" => return .Normalize,
+            "trim" => return .Trim(0.04f32),
+            _ => {},
+        }
+    }
+    if n >= 2 {
+        let name = p[0]
+        if name == "resize" || name == "rs" { return .Scale(parse_resize(p)?) }
+        if (name == "sharpen" || name == "sh") && n <= 4 {
+            let amount = if n > 2 { real(p[2])? } else { 1.0f32 }
+            let threshold = if n > 3 { real(p[3])? } else { 0.0f32 }
+            return .Sharpen(real(p[1])?, amount, threshold)
+        }
+        let a = p[1].split(",")
+        if name == "extend" && a.len() == 4 && n <= 3 {
+            let border: heme.core.BorderMode = if n == 2 { .ClampEdge } else {
+                match p[2] {
+                    "clamp" => .ClampEdge,
+                    "mirror" => .Mirror,
+                    "wrap" => .Wrap,
+                    "const" => .Constant,
+                    _ => fail .InvalidParameter { detail: "invalid border" },
+                }
+            }
+            return .Extend(heme.core.Halo {
+                left: dimension(a[0])?, top: dimension(a[1])?, right: dimension(a[2])?, bottom: dimension(a[3])?,
+            }, border)
+        }
+        if n == 2 {
+            match name {
+                "crop" => {
+                    if a.len() == 4 {
+                        return .Crop(heme.core.TileRect {
+                            x: dimension(a[0])?.to_i64(), y: dimension(a[1])?.to_i64(),
+                            w: dimension(a[2])?, h: dimension(a[3])?,
+                        })
+                    }
+                },
+                "modulate" => {
+                    if a.len() == 3 { return .Modulate(real(a[0])?, real(a[1])?, real(a[2])?) }
+                },
+                "levels" => {
+                    if a.len() == 2 { return .Levels(real(a[0])?, real(a[1])?) }
+                },
+                "rotate" => return .Rotate(real(p[1])?),
+                "blur" => return .Blur(real(p[1])?),
+                "gamma" => return .Gamma(real(p[1])?),
+                "threshold" => return .Threshold(real(p[1])?),
+                "trim" => return .Trim(real(p[1])?),
+                _ => {},
+            }
+        }
+    }
+    fail .InvalidParameter { detail: "invalid operation '$s'" }
+}
+
+// Only four operations consume additional comma-delimited fields.
+priv fn parse_ops(s: str) -> Vec<Step> fails { heme.core.HemeError } {
+    let parts = s.split(",")
+    let steps: Vec<Step> = []
+    let i = 0u64
+    while i < parts.len() {
+        let spec = parts[i].trim()
+        let extra = if spec.starts_with("crop:") || spec.starts_with("extend:") { 3u64 }
+            else if spec.starts_with("modulate:") { 2u64 }
+            else if spec.starts_with("levels:") { 1u64 } else { 0u64 }
+        if i + extra >= parts.len() { fail .InvalidParameter { detail: "missing arguments to '$spec'" } }
+        for j in 0..extra {
+            spec.push(",")
+            spec.push(parts[i + j + 1].trim())
+        }
+        steps.push(parse_step(spec)?)
+        i += extra + 1
+    }
+    steps
+}

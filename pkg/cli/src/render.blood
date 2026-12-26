@@ -1,0 +1,174 @@
+namespace heme.cli
+
+priv struct Job {
+    steps: Vec<Step>,
+    format: Option<heme.codecs.CodecFormat> = .None,
+    encode: heme.codecs.EncodeOptions = heme.codecs.EncodeOptions {},
+    strips: u32 = 64,
+    max_pixels: u64 = 268435456,
+}
+
+priv struct Product {
+    bytes: Vec<u8>,
+    format: heme.codecs.CodecFormat,
+    width: u32,
+    height: u32,
+}
+
+@derive(Copy)
+priv struct Size { w: u32, h: u32 }
+
+priv fn scaled(src: Size, spec: Resize) -> Size {
+    let w = spec.width
+    let h = spec.height
+    if w != 0 && h != 0 && spec.fit == .Force { return Size { w, h } }
+    let narrower = w.to_u64() * src.h.to_u64() <= h.to_u64() * src.w.to_u64()
+    if h == 0 || (w != 0 && narrower != (spec.fit == .Cover)) {
+        let height = w.to_f64() * src.h.to_f64() / src.w.to_f64()
+        return Size { w, h: std.num.max(1u32, (height + 0.5f64).to_u32()) }
+    }
+    let width = h.to_f64() * src.w.to_f64() / src.h.to_f64()
+    Size { w: std.num.max(1u32, (width + 0.5f64).to_u32()), h }
+}
+
+// Scan length-delimited JPEG segments through SOS. The decoder remains the
+// authority on malformed input. APP1 may follow SOF.
+priv fn jpeg_header(data: [u8]) -> (Size, bool) {
+    let size = Size { w: 0, h: 0 }
+    let swap = false
+    let i = 2u64
+    while i < data.len() && data[i] == 255 {
+        while i < data.len() && data[i] == 255 { i += 1 }
+        if i + 3 > data.len() { break }
+        let tag = data[i]
+        if tag == 0xda || tag == 0xd9 { break }
+        i += 1
+        let len = data.load_u16_be(i).to_u64()
+        if len < 2 || i + len > data.len() { break }
+        if tag >= 0xc0 && tag <= 0xc2 && len >= 8 {
+            size.h = data.load_u16_be(i + 3).to_u32()
+            size.w = data.load_u16_be(i + 5).to_u32()
+        }
+        if tag == 0xe1 && len >= 8 && data[(i + 2)..(i + len)].starts_with(b"Exif\x00\x00") {
+            swap = heme.codecs.parse_exif_orientation(data[(i + 2)..(i + len)]).swaps_axes()
+        }
+        i += len
+    }
+    (size, swap)
+}
+
+// Preserve the target computed before IDCT rounds source dimensions up.
+// Crops, convolution and other pixel-dependent operations must run at full size.
+priv fn shrink_plan(data: [u8], steps: Vec<Step>) -> (u32, Option<Size>) {
+    if steps.len() == 0 || heme.codecs.sniff_format(data) != .Some(.Jpeg) { return (1, .None) }
+    let header = jpeg_header(data)
+    let src = header.0
+    if src.w == 0 || src.h == 0 { return (1, .None) }
+    let swap = header.1
+    for step in steps {
+        match step {
+            .Orient => {
+                if swap { src = Size { w: src.h, h: src.w } }
+                swap = false
+            },
+            .Flip | .Flop => {},
+            .Rotate(deg) => {
+                let angle = std.f64.rem_euclid(deg.to_f64(), 360.0f64)
+                if angle == 90.0f64 || angle == 270.0f64 {
+                    src = Size { w: src.h, h: src.w }
+                } else if angle != 0.0f64 && angle != 180.0f64 { break }
+            },
+            .Scale(spec) => {
+                let target = scaled(src, spec)
+                for factor in [8u32, 4u32, 2u32] {
+                    if (src.w + factor - 1) / factor >= target.w && (src.h + factor - 1) / factor >= target.h {
+                        return (factor, .Some(target))
+                    }
+                }
+                break
+            },
+            _ => break,
+        }
+    }
+    (1, .None)
+}
+
+priv fn check_pixels(w: u32, h: u32, limit: u64) fails { heme.core.HemeError } {
+    if w.to_u64() * h.to_u64() > limit { fail .LimitExceeded { detail: "pixel budget exceeded" } }
+}
+
+priv fn apply_step(
+    mut pipe: heme.core.Pipeline, input: heme.core.NodeId, step: Step, first: Option<Size>, limit: u64,
+) -> heme.core.NodeId fails { heme.core.HemeError } {
+    let bg = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    match step {
+        .Scale(r) => {
+            let m = pipe.meta_of(input)?
+            let out = match first {
+                .Some(size) => size,
+                .None => scaled(Size { w: m.width, h: m.height }, r),
+            }
+            check_pixels(out.w, out.h, limit)?
+            check_pixels(out.w, m.height, limit)?
+            let id = heme.ops.resize_linear(mut pipe, input, out.w, out.h, r.kernel)?
+            if r.fit == .Cover && r.width > 0 && r.height > 0 {
+                return pipe.add_crop(id, heme.core.TileRect {
+                    x: ((out.w - r.width) / 2).to_i64(), y: ((out.h - r.height) / 2).to_i64(),
+                    w: r.width, h: r.height,
+                })?
+            }
+            id
+        },
+        .Crop(rect) => pipe.add_crop(input, rect)?,
+        .Rotate(deg) => heme.ops.add_rotate_deg(mut pipe, input, deg, .Bicubic, bg)?,
+        .Flip => pipe.add_flip(input)?,
+        .Flop => pipe.add_flop(input)?,
+        .Orient => heme.ops.add_auto_orient(mut pipe, input)?,
+        .Extend(pad, border) => pipe.add_extend(input, pad, border, bg)?,
+        .Blur(sigma) => {
+            // Match the linear-light, premultiplied working space of resize and sharpen.
+            let m = pipe.meta_of(input)?
+            let fp = pipe.add_cast(input, .F32)?
+            let linear = pipe.add_convert_color(fp, m.color_space.to_linear())?
+            let premul = pipe.add_premultiply(linear)?
+            let blurred = pipe.add_gaussian_blur(premul, sigma, .ClampEdge)?
+            let straight = if m.alpha is .Straight { pipe.add_unpremultiply(blurred)? } else { blurred }
+            let encoded = pipe.add_convert_color(straight, m.color_space)?
+            pipe.add_cast(encoded, m.format)?
+        },
+        .Sharpen(sigma, amount, threshold) => heme.ops.add_sharpen(mut pipe, input, sigma, amount, threshold)?,
+        .Gamma(g) => heme.ops.add_gamma(mut pipe, input, g)?,
+        .Modulate(b, s, h) => heme.ops.add_modulate(mut pipe, input, b, s, h)?,
+        .Grayscale => heme.ops.add_grayscale(mut pipe, input)?,
+        .Negate => heme.ops.add_negate(mut pipe, input, false)?,
+        .Threshold(t) => heme.ops.add_threshold(mut pipe, input, t, false)?,
+        .Normalize => heme.ops.add_normalize(mut pipe, input)?,
+        .Trim(t) => heme.ops.add_trim(mut pipe, input, t)?,
+        .Levels(lo, hi) => heme.ops.add_levels(mut pipe, input, lo, hi, 1.0f32)?,
+    }
+}
+
+priv fn transform(data: [u8], job: Job) -> Product needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let plan = shrink_plan(data, job.steps)
+    let decoded = heme.codecs.decode_image(data, heme.codecs.DecodeOptions {
+        shrink_factor: plan.0, max_pixels: job.max_pixels,
+    })?
+    let format = match job.format { .Some(f) => f, .None => decoded.format }
+    let pipe = heme.core.Pipeline.new()
+    let id = pipe.add_raster(move decoded.image)?
+    let first = plan.1
+    for step in job.steps {
+        id = apply_step(mut pipe, id, step, first, job.max_pixels)?
+        if step is .Scale { first = .None }
+        if step is .Orient && decoded.metadata.orientation != .Normal {
+            decoded.metadata.orientation = .Normal
+            decoded.metadata.exif.clear()
+        }
+        let m = pipe.meta_of(id)?
+        check_pixels(m.width, m.height, job.max_pixels)?
+    }
+    let result = heme.core.render_full(heme.ops.FullBackend.new(), pipe, id, heme.core.RenderConfig.strips(job.strips))?
+    let meta = result.0.meta
+    let bytes = heme.codecs.encode_image(result.0, format, decoded.metadata, job.encode)?
+    Product { bytes, format, width: meta.width, height: meta.height }
+}
