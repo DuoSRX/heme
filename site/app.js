@@ -5,27 +5,42 @@
 /* ---------- Benchmark data: README.md, Apple M4, synthetic corpus. [ms, MiB, output] ---------- */
 
 export const WORKLOADS = [
-  { name: "TIFF 5000²", detail: "crop, 0.9× Lanczos3, sharpen", heme: [160.7, 44.0], vips: [268.3, 65.2], im: [1593.4, 798.6], x: 1.7, rss: -33 },
-  { name: "JPEG 5000²", detail: "same pipeline, q90 4:2:0", heme: [226.9, 66.4, "4535 KiB"], vips: [342.9, 72.2, "3732 KiB"], im: [1748.3, 850.1, "4427 KiB"], x: 1.5, rss: -8 },
-  { name: "JPEG thumbnail", detail: "4000×3000 to 400×300, q85", heme: [24.7, 13.8, "22.2 KiB"], vips: [78.3, 34.4, "22.7 KiB"], im: [36.8, 14.1, "21.4 KiB"], sips: [50.7, 18.3], x: 3.2, rss: -60 },
-  { name: "PNG resize", detail: "2048² to 1024², level 6", heme: [53.6, 26.8, "1573 KiB"], vips: [113.4, 36.4, "2769 KiB"], im: [235.5, 105.5, "1575 KiB"], sips: [95.5, 46.3], x: 2.1, rss: -26 },
-  { name: "PNG to WebP", detail: "2048² to 1024², q85", heme: [72.4, 28.8, "115.1 KiB, 41.16 dB"], vips: [142.2, 40.0, "116.2 KiB, 40.98 dB"], im: [150.7, 101.3, "116.4 KiB, 41.05 dB"], x: 2.0, rss: -28 },
-  { name: "TIFF rotate, blur", detail: "2048², 90°, σ 2.0", heme: [28.5, 22.6], vips: [60.9, 41.3], im: [1797.9, 107.4], x: 2.1, rss: -45 },
-  { name: "PNG 5000²", detail: "stream in and out, level 6", heme: [513.3, 39.2, "34.0 MB"], vips: [1157.9, 75.3, "49.0 MB"], im: [3535.3, 796.9, "33.9 MB"], x: 2.3, rss: -48 },
-  { name: "Progressive JPEG 5000²", detail: "SOF2, q90 4:2:0", heme: [231.6, 93.6, "4165 KiB"], vips: [524.9, 179.2, "3458 KiB"], im: [1876.5, 850.2, "4252 KiB"], x: 2.3, rss: -48 },
-  { name: "WebP to WebP", detail: "2048² q90 to 1024² q85", heme: [77.9, 37.2, "107.1 KiB, 41.57 dB"], vips: [152.0, 73.0, "107.2 KiB, 41.46 dB"], im: [157.3, 104.5, "105.8 KiB, 41.36 dB"], x: 2.0, rss: -49 },
-  { name: "PNG to lossless WebP", detail: "2048² to 1024², VP8L", heme: [55.0, 28.3, "1565 KiB"], vips: [285.7, 71.5, "1536 KiB"], im: [295.9, 139.1, "1535 KiB"], x: 5.2, rss: -60 },
-  { name: "PNG to GIF", detail: "1024² to 512², 256 colours", heme: [28.2, 17.5, "120.7 KiB, 37.05 dB"], vips: [137.2, 53.5, "152.6 KiB, 35.93 dB"], im: [63.7, 33.0, "133.9 KiB, 33.56 dB"], x: 4.9, rss: -67 },
-  { name: "SVG to PNG", detail: "2048², 216 paths, 73 gradients", heme: [56.9, 33.5, "1763 KiB"], vips: [210.5, 45.9, "1951 KiB"], im: [1383.2, 222.0, "828 KiB"], x: 3.7, rss: -27 },
+  { name: "TIFF 5000²", detail: "crop, 0.9× Lanczos3, sharpen", heme: [78.2, 44.2], vips: [271.3, 65.1], im: [1573.8, 798.6], x: 3.5, rss: -32 },
+  { name: "JPEG 5000²", detail: "same pipeline, q90 4:2:0", heme: [129.1, 66.6, "4535 KiB"], vips: [345.5, 72.1, "3732 KiB"], im: [1744.5, 850.2, "4427 KiB"], x: 2.7, rss: -8 },
+  { name: "JPEG thumbnail", detail: "4000×3000 to 400×300, q85", heme: [21.6, 13.2, "22.2 KiB"], vips: [78.6, 34.5, "22.7 KiB"], im: [37.0, 14.1, "21.4 KiB"], sips: [52.6, 18.5], x: 3.6, rss: -62 },
+  { name: "PNG resize", detail: "2048² to 1024², level 6", heme: [48.6, 30.0, "1573 KiB"], vips: [111.7, 36.4, "2769 KiB"], im: [234.6, 105.5, "1575 KiB"], sips: [94.9, 46.6], x: 2.3, rss: -18 },
+  { name: "PNG to WebP", detail: "2048² to 1024², q85", heme: [69.2, 30.2, "115.1 KiB, 41.16 dB"], vips: [139.6, 40.1, "116.2 KiB, 40.98 dB"], im: [148.0, 101.3, "116.4 KiB, 41.05 dB"], x: 2.0, rss: -25 },
+  { name: "TIFF rotate, blur", detail: "2048², 90°, σ 2.0", heme: [17.5, 22.4], vips: [59.6, 40.5], im: [1793.7, 107.3], x: 3.4, rss: -45 },
+  { name: "PNG 5000²", detail: "stream in and out, level 6", heme: [376.8, 41.9, "34.0 MB"], vips: [1169.2, 73.8, "49.0 MB"], im: [3504.5, 796.9, "33.9 MB"], x: 3.1, rss: -43 },
+  { name: "Progressive JPEG 5000²", detail: "SOF2, q90 4:2:0", heme: [147.3, 93.7, "4165 KiB"], vips: [528.1, 179.1, "3458 KiB"], im: [1872.9, 850.1, "4252 KiB"], x: 3.6, rss: -48 },
+  { name: "WebP to WebP", detail: "2048² q90 to 1024² q85", heme: [67.3, 38.3, "107.1 KiB, 41.57 dB"], vips: [149.3, 73.0, "107.2 KiB, 41.46 dB"], im: [155.0, 104.5, "105.8 KiB, 41.36 dB"], x: 2.2, rss: -48 },
+  { name: "PNG to lossless WebP", detail: "2048² to 1024², VP8L", heme: [51.9, 29.1, "1565 KiB"], vips: [281.6, 71.5, "1536 KiB"], im: [290.4, 139.2, "1535 KiB"], x: 5.4, rss: -59 },
+  { name: "PNG to GIF", detail: "1024² to 512², 256 colours", heme: [27.4, 17.7, "120.7 KiB, 37.05 dB"], vips: [137.2, 53.4, "152.6 KiB, 35.93 dB"], im: [62.6, 33.1, "133.9 KiB, 33.56 dB"], x: 5.0, rss: -67 },
+  { name: "SVG to PNG", detail: "2048², 216 paths, 73 gradients", heme: [42.2, 35.0, "1763 KiB"], vips: [208.0, 46.0, "1951 KiB"], im: [1346.4, 222.1, "828 KiB"], x: 4.9, rss: -24 },
+  { name: "PNG to AVIF", detail: "1024², q80", heme: [48.7, 30.5, "121.9 KiB, 36.22 dB"], vips: [512.5, 64.6, "195.2 KiB, 35.76 dB"], im: [89.9, 65.2, "196.5 KiB, 35.71 dB"], x: 10.5, rss: -53 },
+  { name: "PNG-8 palette", detail: "1024², 256 colours, level 6", heme: [60.9, 13.9, "458.1 KiB, 37.04 dB"], vips: [342.4, 103.9, "504.5 KiB, 35.71 dB"], im: [201.8, 56.7, "439.5 KiB, 33.33 dB"], x: 5.6, rss: -87 },
+  { name: "JPEG trellis", detail: "2048², progressive q85 4:2:0", heme: [43.8, 32.6, "536.7 KiB, 40.80 dB"], vips: [256.6, 52.4, "513.9 KiB, 40.70 dB"], im: [88.5, 69.3, "582.1 KiB, 40.78 dB"], x: 5.9, rss: -38 },
+  { name: "SmartCrop", detail: "2048×1365 to 512², attention", heme: [25.6, 42.2, "411.7 KiB"], vips: [90.3, 40.2, "707.8 KiB"], x: 3.5, rss: 5 },
+  { name: "Animated GIF to WebP", detail: "512² to 256² q85, 16 frames", heme: [80.5, 42.3, "120.6 KiB"], vips: [135.3, 31.3, "111.2 KiB"], im: [188.5, 142.6, "125.0 KiB"], x: 1.7, rss: 35 },
 ];
 
 const ENGINES = { heme: "heme", vips: "libvips", im: "ImageMagick", sips: "sips" };
 
 const DSLR = [
-  ["heme", "heme", 28.3, "15.0 MiB, 33.8 KiB out"],
-  ["im", "ImageMagick", 41.5, "15.3 MiB, 36.9 KiB out"],
-  ["sips", "sips", 55.9, "21.0 MiB"],
-  ["vips", "vipsthumbnail", 82.9, "35.9 MiB"],
+  ["heme", "heme", 25.2, "15.0 MiB, 33.8 KiB out"],
+  ["im", "ImageMagick", 41.7, "15.3 MiB, 36.9 KiB out"],
+  ["sips", "sips", 54.5, "21.3 MiB"],
+  ["vips", "vipsthumbnail", 84.3, "35.9 MiB"],
+];
+
+const X86 = [
+  ["TIFF 5000²", "29.9 vs 141.0 MiB RSS", 119.5, 297.2, 2.5],
+  ["JPEG 5000²", "80.6 vs 152.2 MiB RSS", 193.3, 353.5, 1.8],
+  ["Progressive JPEG 5000²", "108.7 vs 204.9 MiB RSS", 206.4, 657.5, 3.2],
+  ["PNG 5000²", "43.0 vs 156.5 MiB RSS", 458.5, 1358.7, 3.0],
+  ["JPEG thumbnail", "14.9 vs 40.6 MiB RSS", 33.5, 68.5, 2.0],
+  ["PNG to lossless WebP", "27.8 vs 89.0 MiB RSS", 55.1, 437.1, 7.9],
+  ["SVG to PNG", "35.6 vs 56.9 MiB RSS", 57.6, 265.3, 4.6],
 ];
 
 const RAW = [
@@ -40,7 +55,7 @@ const RAW = [
 const WAVE = [
   {
     id: "avif", tab: "AVIF",
-    text: "A clean-room ISOBMFF parser and an AV1 intra codec, both in Blood, against libvips with libaom. Yosemite at 1024², q80, encoded in memory.",
+    text: "A built-in ISOBMFF parser and AV1 intra codec, both in Blood, against libvips with libaom. Yosemite at 1024², q80, encoded in memory.",
     bars: [
       ["Encode time", "", "ms", [["heme", "heme", 37.6], ["vips", "libvips", 594.5]], "15.8×"],
       ["File size", "", "KB", [["heme", "heme", 235.4], ["vips", "libvips", 271.9]], "−13%"],
@@ -82,7 +97,7 @@ const WAVE = [
     text: "Animated GIF to animated WebP, with full compositing and disposal, against libvips.",
     speed: [["Q85", 7.7], ["Lossless", 8.8]],
     numbers: [["Heme RGB PSNR at Q85", "42.83", "dB"], ["libvips RGB PSNR at Q85", "42.08", "dB"]],
-    note: "Speed costs bytes here. Heme’s Q85 file is 7.5% larger than libvips’, and its lossless file is about twice the size. As a whole process it also needs more memory, 43.5 against 34.7 MiB.",
+    note: "Speed costs bytes here. Heme’s Q85 file is 5–8% larger than libvips’, and its lossless file is about twice the size. As a whole process it also needs more memory: 42.0 against 33.5 MiB on Yosemite, 42.3 against 31.3 MiB on the synthetic corpus.",
   },
 ];
 
@@ -507,8 +522,11 @@ function speedRow(name, detail, value, max, others = "libvips") {
   return `<li><div class="name">${name}${detail ? `<small>${detail}</small>` : ""}</div><div class="bars"><div class="b heme"><span class="track" style="--one:${100 / max}%"><span class="fill" style="--v:${value / max * 100}%"></span></span><span class="val">${value.toFixed(1)}×</span></div></div><span class="sr">times as fast as ${others}</span></li>`;
 }
 
+const fmtRss = r => r <= 0 ? `−${-r}%` : `+${r}%`;
+
 function initBench() {
   const chart = $("#chart"), note = $("#chart-note");
+  const maxSpeed = Math.ceil(Math.max(...WORKLOADS.map(w => w.x)) * 1.05);
 
   function draw() {
     const measure = $("#measure input:checked").value;
@@ -517,7 +535,7 @@ function initBench() {
     chart.classList.toggle("speed", measure === "x");
     if (measure === "x") {
       note.textContent = "One shared scale. The vertical line is libvips at 1×. Longer is better.";
-      chart.innerHTML = [...WORKLOADS].sort((a, b) => b.x - a.x).map(w => speedRow(w.name, w.detail, w.x, 5.5)).join("");
+      chart.innerHTML = [...WORKLOADS].sort((a, b) => b.x - a.x).map(w => speedRow(w.name, w.detail, w.x, maxSpeed)).join("");
       return;
     }
     const at = measure === "ms" ? 0 : 1;
@@ -527,21 +545,27 @@ function initBench() {
       const shown = ["heme", "vips", ...extra].filter(e => w[e]);
       const max = Math.max(...shown.map(e => w[e][at]));
       return row(w.name, w.detail, shown.map(e => bar(e, ENGINES[e], w[e][at], max, unit)).join(""),
-        measure === "ms" ? `${w.x.toFixed(1)}×` : `−${-w.rss}%`);
+        measure === "ms" ? `${w.x.toFixed(1)}×` : fmtRss(w.rss));
     }).join("");
   }
   $("#measure").addEventListener("change", draw);
   $("#engines").addEventListener("change", draw);
   draw();
 
-  $("#chart-dslr").innerHTML = DSLR.map(([engine, label, ms, detail]) => row(label, detail, bar(engine, "", ms, 82.9, "ms"))).join("");
+  const dslrMax = Math.max(...DSLR.map(d => d[2]));
+  $("#chart-dslr").innerHTML = DSLR.map(([engine, label, ms, detail]) => row(label, detail, bar(engine, "", ms, dslrMax, "ms"))).join("");
+  const x86El = $("#chart-x86");
+  if (x86El) {
+    x86El.innerHTML = X86.map(([name, detail, a, b, x]) =>
+      row(name, detail, bar("heme", "heme", a, b, "ms", 1) + bar("vips", "libvips", b, b, "ms", 1), `${x.toFixed(1)}×`)).join("");
+  }
   $("#chart-raw").innerHTML = RAW.map(([name, detail, a, b, x]) =>
     row(name, detail, bar("heme", "heme", a, b, "ms", 2) + bar("vips", "pkg/image", b, b, "ms", 2), `${x.toFixed(2)}×`)).join("");
 }
 
 function initTable() {
   const columns = [
-    ["Workload", w => w.name], ["heme", w => w.heme[0]], ["libvips", w => w.vips[0]], ["ImageMagick", w => w.im[0]], ["sips", w => w.sips?.[0] ?? Infinity],
+    ["Workload", w => w.name], ["heme", w => w.heme[0]], ["libvips", w => w.vips[0]], ["ImageMagick", w => w.im?.[0] ?? Infinity], ["sips", w => w.sips?.[0] ?? Infinity],
     ["heme RSS", w => w.heme[1]], ["libvips RSS", w => w.vips[1]], ["Speedup", w => w.x], ["RSS change", w => w.rss],
   ];
   const table = $("#table"), filter = $("#table-filter");
@@ -559,7 +583,7 @@ function initTable() {
     $$("thead th", table).forEach((th, i) => i === sort.by ? th.setAttribute("aria-sort", sort.dir > 0 ? "ascending" : "descending") : th.removeAttribute("aria-sort"));
     $("tbody", table).innerHTML = rows.map(w => `<tr><th scope="row">${w.name}<small>${w.detail}</small></th>
       <td class="h">${time(w.heme)}</td><td>${time(w.vips)}</td><td>${time(w.im)}</td><td>${time(w.sips)}</td>
-      <td class="h">${w.heme[1].toFixed(1)} MiB</td><td>${w.vips[1].toFixed(1)} MiB</td><td class="h">${w.x.toFixed(1)}×</td><td>−${-w.rss}%</td></tr>`).join("")
+      <td class="h">${w.heme[1].toFixed(1)} MiB</td><td>${w.vips[1].toFixed(1)} MiB</td><td class="h">${w.x.toFixed(1)}×</td><td>${fmtRss(w.rss)}</td></tr>`).join("")
       || `<tr><td colspan="${columns.length}">No workload matches. Try “png” or “5000”.</td></tr>`;
     $("#table-count").textContent = `${rows.length} of ${WORKLOADS.length} workloads`;
   }

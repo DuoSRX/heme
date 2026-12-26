@@ -25,6 +25,8 @@ Inspect metadata, resize, convert formats, run multi-stage pipelines, or batch-p
 ```sh
 ./heme info photo.jpg --json
 ./heme resize photo.jpg thumb.webp --width 800 --kernel lanczos3 --quality 85
+./heme resize photo.jpg card.avif --width 800 --height 800 --smartcrop attention --quality 65
+./heme convert photo.jpg web.jpg --quality 85 --trellis --deringing --progressive
 ./heme pipeline in.jpg out.png --ops "orient,crop:100,100,2000,2000,resize:1024x1024,sharpen:1.0:0.8"
 ```
 
@@ -37,40 +39,69 @@ Run the HTTP image transform server:
 
 ## Benchmarks
 
-Measured on an Apple M4 Mac Mini with [`bench/compare.py`](bench/compare.py) (fresh OS processes against identical on-disk fixtures, 1 warmup followed by 3–5 interleaved timed runs, `/usr/bin/time -l` peak RSS, plus untimed NumPy BT.601 Luma/RGB PSNR and 8×8 SSIM on lossy/quantized workloads).
+Measured on an Apple M4 Mac Mini with [`bench/compare.py`](bench/compare.py) (fresh OS processes against identical on-disk fixtures, 1 warmup followed by 3 interleaved timed runs, `/usr/bin/time -l` peak RSS, plus untimed NumPy BT.601 Luma/RGB PSNR and 8×8 SSIM on lossy/quantized workloads).
 
-Across all 12 workloads on both the synthetic corpus and real DSLR photography, `heme` finishes first in wall-clock time (**1.5×–5.2× faster** than `libvips 8.19`, median **2.2×**) and peak RSS (**8%–67% lower**, median **47%**):
+Across all **17 workloads** on both the synthetic corpus and real DSLR photography, `heme` finishes first in wall-clock time on **17/17** (**1.7×–10.5× faster** than `libvips 8.19` on synthetic, median **3.5×**; **1.5×–13.5× faster** on Yosemite DSLR, median **3.4×**) and uses less peak RSS on **15/17** synthetic (median **43% lower**, up to **87% lower**) and **16/17** DSLR (median **42% lower**, up to **79% lower**):
 
-- `libvips 8.19.0` (Homebrew, compiled C streaming driver [`bench/vips_driver.c`](bench/vips_driver.c) using `VIPS_ACCESS_SEQUENTIAL`, linking `mozjpeg 4.1.5`, `libpng`, `libwebp`, `cgif`, and `librsvg`)
+- `libvips 8.19.0` (Homebrew, compiled C streaming driver [`bench/vips_driver.c`](bench/vips_driver.c) using `VIPS_ACCESS_SEQUENTIAL`, linking `mozjpeg 4.1.5`, `libpng`, `libwebp`, `libheif`/`libaom`, `libimagequant`, `cgif`, and `librsvg`)
 - `ImageMagick 7.1.2-38` (`magick` linking `libjpeg-turbo 3.2.2`, configured with `-define jpeg:size=400x300` and `-sampling-factor 4:2:0` to match DCT shrink and chroma subsampling)
 - Apple `sips`
 
-### 12-Workload Suite (Synthetic Fractal Corpus)
+### 17-Workload Suite (Apple M4, Synthetic Fractal Corpus)
 
 | Workload | `heme` (`blood 0.0.23`) | `libvips 8.19` | `ImageMagick 7.1` | `sips` | vs `libvips` |
 |---|---:|---:|---:|---:|---:|
-| Custom 5000² TIFF (crop → 0.9× Lanczos3 → sharpen) | **160.7 ms** · **44.0 MiB** | 268.3 ms · 65.2 MiB | 1593.4 ms · 798.6 MiB | - | **1.7×** · -33% RSS |
-| Custom 5000² JPEG (q90, matched 4:2:0) | **226.9 ms** · **66.4 MiB** (4535 KiB) | 342.9 ms · 72.2 MiB (3732 KiB) | 1748.3 ms · 850.1 MiB (4427 KiB) | - | **1.5×** · -8% RSS |
-| CDN JPEG Thumb 4000×3000 → 400×300 (q85, 1/8 4:2:0) | **24.7 ms** · **13.8 MiB** (22.2 KiB) | 78.3 ms · 34.4 MiB (22.7 KiB) | 36.8 ms · 14.1 MiB (21.4 KiB) | 50.7 ms · 18.3 MiB | **3.2×** · -60% RSS |
-| PNG Resize 2048² → 1024² (comp=6) | **53.6 ms** · **26.8 MiB** (1573 KiB) | 113.4 ms · 36.4 MiB (2769 KiB) | 235.5 ms · 105.5 MiB (1575 KiB) | 95.5 ms · 46.3 MiB | **2.1×** · -26% RSS |
-| PNG → WebP Lossy Resize 2048² → 1024² (q85) | **72.4 ms** · **28.8 MiB** (115.1 KiB, 41.16 dB Y) | 142.2 ms · 40.0 MiB (116.2 KiB, 40.98 dB) | 150.7 ms · 101.3 MiB (116.4 KiB, 41.05 dB) | - | **2.0×** · -28% RSS |
-| TIFF 2048² Rotate90 → GaussBlur σ=2.0 | **28.5 ms** · **22.6 MiB** | 60.9 ms · 41.3 MiB | 1797.9 ms · 107.4 MiB | - | **2.1×** · -45% RSS |
-| Custom 5000² PNG (stream R+W, comp=6) | **513.3 ms** · **39.2 MiB** (34.0 MB) | 1157.9 ms · 75.3 MiB (49.0 MB) | 3535.3 ms · 796.9 MiB (33.9 MB) | - | **2.3×** · -48% RSS |
-| Custom 5000² Progressive JPEG (`SOF2`, q90, 4:2:0) | **231.6 ms** · **93.6 MiB** (4165 KiB) | 524.9 ms · 179.2 MiB (3458 KiB) | 1876.5 ms · 850.2 MiB (4252 KiB) | - | **2.3×** · -48% RSS |
-| WebP q90 2048² → WebP q85 1024² | **77.9 ms** · **37.2 MiB** (107.1 KiB, 41.57 dB Y) | 152.0 ms · 73.0 MiB (107.2 KiB, 41.46 dB) | 157.3 ms · 104.5 MiB (105.8 KiB, 41.36 dB) | - | **2.0×** · -49% RSS |
-| PNG 2048² → Lossless WebP 1024² (VP8L) | **55.0 ms** · **28.3 MiB** (1565 KiB) | 285.7 ms · 71.5 MiB (1536 KiB) | 295.9 ms · 139.1 MiB (1535 KiB) | - | **5.2×** · -60% RSS |
-| PNG 1024² → 256-color GIF 512² | **28.2 ms** · **17.5 MiB** (120.7 KiB, 37.05 dB Y) | 137.2 ms · 53.5 MiB (152.6 KiB, 35.93 dB) | 63.7 ms · 33.0 MiB (133.9 KiB, 33.56 dB) | - | **4.9×** · -67% RSS |
-| Layered Vector SVG → PNG 2048² (216 paths, 73 grads) | **56.9 ms** · **33.5 MiB** (1763 KiB) | 210.5 ms · 45.9 MiB (1951 KiB) | 1383.2 ms · 222.0 MiB (828 KiB*) | - | **3.7×** · -27% RSS |
+| Custom 5000² TIFF (crop → 0.9× Lanczos3 → sharpen) | **78.2 ms** · **44.2 MiB** | 271.3 ms · 65.1 MiB | 1573.8 ms · 798.6 MiB | - | **3.5×** · -32% RSS |
+| Custom 5000² JPEG (q90, matched 4:2:0) | **129.1 ms** · **66.6 MiB** (4535 KiB) | 345.5 ms · 72.1 MiB (3732 KiB) | 1744.5 ms · 850.2 MiB (4427 KiB) | - | **2.7×** · -8% RSS |
+| CDN JPEG Thumb 4000×3000 → 400×300 (q85, 1/8 4:2:0) | **21.6 ms** · **13.2 MiB** (22.2 KiB) | 78.6 ms · 34.5 MiB (22.7 KiB) | 37.0 ms · 14.1 MiB (21.4 KiB) | 52.6 ms · 18.5 MiB | **3.6×** · -62% RSS |
+| PNG Resize 2048² → 1024² (comp=6) | **48.6 ms** · **30.0 MiB** (1573 KiB) | 111.7 ms · 36.4 MiB (2769 KiB) | 234.6 ms · 105.5 MiB (1575 KiB) | 94.9 ms · 46.6 MiB | **2.3×** · -18% RSS |
+| PNG → WebP Lossy Resize 2048² → 1024² (q85) | **69.2 ms** · **30.2 MiB** (115.1 KiB, 41.16 dB Y) | 139.6 ms · 40.1 MiB (116.2 KiB, 40.98 dB) | 148.0 ms · 101.3 MiB (116.4 KiB, 41.05 dB) | - | **2.0×** · -25% RSS |
+| TIFF 2048² Rotate90 → GaussBlur σ=2.0 | **17.5 ms** · **22.4 MiB** | 59.6 ms · 40.5 MiB | 1793.7 ms · 107.3 MiB | - | **3.4×** · -45% RSS |
+| Custom 5000² PNG (stream R+W, comp=6) | **376.8 ms** · **41.9 MiB** (34.0 MB) | 1169.2 ms · 73.8 MiB (49.0 MB) | 3504.5 ms · 796.9 MiB (33.9 MB) | - | **3.1×** · -43% RSS |
+| Custom 5000² Progressive JPEG (`SOF2`, q90, 4:2:0) | **147.3 ms** · **93.7 MiB** (4165 KiB) | 528.1 ms · 179.1 MiB (3458 KiB) | 1872.9 ms · 850.1 MiB (4252 KiB) | - | **3.6×** · -48% RSS |
+| WebP q90 2048² → WebP q85 1024² | **67.3 ms** · **38.3 MiB** (107.1 KiB, 41.57 dB Y) | 149.3 ms · 73.0 MiB (107.2 KiB, 41.46 dB) | 155.0 ms · 104.5 MiB (105.8 KiB, 41.36 dB) | - | **2.2×** · -48% RSS |
+| PNG 2048² → Lossless WebP 1024² (VP8L) | **51.9 ms** · **29.1 MiB** (1565 KiB) | 281.6 ms · 71.5 MiB (1536 KiB) | 290.4 ms · 139.2 MiB (1535 KiB) | - | **5.4×** · -59% RSS |
+| PNG 1024² → 256-color GIF 512² | **27.4 ms** · **17.7 MiB** (120.7 KiB, 37.05 dB Y) | 137.2 ms · 53.4 MiB (152.6 KiB, 35.93 dB) | 62.6 ms · 33.1 MiB (133.9 KiB, 33.56 dB) | - | **5.0×** · -67% RSS |
+| Layered Vector SVG → PNG 2048² (216 paths, 73 grads) | **42.2 ms** · **35.0 MiB** (1763 KiB) | 208.0 ms · 46.0 MiB (1951 KiB) | 1346.4 ms · 222.1 MiB (828 KiB*) | - | **4.9×** · -24% RSS |
+| PNG 1024² → AVIF (q80) | **48.7 ms** · **30.5 MiB** (121.9 KiB, 36.22 dB RGB) | 512.5 ms · 64.6 MiB (195.2 KiB, 35.76 dB) | 89.9 ms · 65.2 MiB (196.5 KiB, 35.71 dB) | - | **10.5×** · -53% RSS |
+| PNG 1024² → PNG-8 Palette (256 colors, comp=6) | **60.9 ms** · **13.9 MiB** (458.1 KiB, 37.04 dB Y) | 342.4 ms · 103.9 MiB (504.5 KiB, 35.71 dB) | 201.8 ms · 56.7 MiB (439.5 KiB, 33.33 dB) | - | **5.6×** · -87% RSS |
+| PNG 2048² → Progressive Trellis JPEG (q85, 4:2:0) | **43.8 ms** · **32.6 MiB** (536.7 KiB, 40.80 dB Y) | 256.6 ms · 52.4 MiB (513.9 KiB, 40.70 dB) | 88.5 ms · 69.3 MiB (582.1 KiB, 40.78 dB) | - | **5.9×** · -38% RSS |
+| Attention SmartCrop PNG 2048×1365 → 512² | **25.6 ms** · 42.2 MiB (411.7 KiB) | 90.3 ms · **40.2 MiB** (707.8 KiB) | - | - | **3.5×** · +5% RSS |
+| Animated GIF 512² → Animated WebP 256² (16 frames, q85) | **80.5 ms** · 42.3 MiB (120.6 KiB) | 135.3 ms · **31.3 MiB** (111.2 KiB) | 188.5 ms · 142.6 MiB (125.0 KiB) | - | **1.7×** · +35% RSS |
 
-### DSLR Corpus and Methodology Caveats
+### DSLR Corpus (Yosemite) and Methodology Caveats
 
-On real DSLR photography (`--corpus public`, using *Yosemite Tunnel View* by David Iliff, CC BY-SA 3.0 / GFDL via Wikimedia Commons), `heme` again places 12/12 on wall-clock time and 12/12 on OS peak RSS. On the matched 1/8 DCT shrink-on-load Yosemite thumbnail (`4000×3000 → 400×300`, q85, 4:2:0), `heme` runs in **28.3 ms** at **15.0 MiB** peak RSS (33.8 KiB output), compared to matched ImageMagick at 41.5 ms / 15.3 MiB (36.9 KiB), `sips` at 55.9 ms / 21.0 MiB, and `vipsthumbnail` at 82.9 ms / 35.9 MiB.
+On real DSLR photography (`--corpus public`, using *Yosemite Tunnel View* by David Iliff, CC BY-SA 3.0 / GFDL via Wikimedia Commons), `heme` places **17/17** on wall-clock time (**1.5×–13.5× faster** than `libvips`, median **3.4×**) and **16/17** on OS peak RSS (median **42% lower**). Highlights on Yosemite:
 
-This is a custom 12-workload suite, not upstream `libvips/vips-bench`. The 5000² crop-resize-sharpen workloads use Lanczos3 resampling and an unsharp mask rather than upstream `vips-bench`'s bilinear shrink and integer 3×3 convolution. Sharpening follows each engine's native operator (`heme` linear RGB 7-tap unsharp, ImageMagick encoded sRGB unsharp, `libvips` selective Lab lightness sharpen).
+- **CDN JPEG Thumbnail (`4000×3000 → 400×300`, q85, 1/8 4:2:0):** **25.2 ms** · **15.0 MiB** (33.8 KiB) vs ImageMagick 41.7 ms · 15.3 MiB (36.9 KiB), `sips` 54.5 ms · 21.3 MiB, and `vipsthumbnail` 84.3 ms · 35.9 MiB (**3.3×**).
+- **AVIF q80 (`1024²`):** **48.6 ms** · **30.7 MiB** (233.2 KiB, 37.37 dB RGB) vs `libvips`/`libaom` 656.1 ms · 65.8 MiB (272.2 KiB, 37.00 dB RGB) (**13.5×**, -53% RSS, -14% size).
+- **PNG-8 Palette (`1024²`, 256 colors):** **54.2 ms** · **12.1 MiB** (590.4 KiB, 46.29 dB Y / 39.74 dB RGB) vs `libvips`/`libimagequant` 179.3 ms · 58.5 MiB (612.3 KiB, 45.63 dB Y / 39.41 dB RGB) (**3.3×**, -79% RSS).
+- **Progressive Trellis JPEG (`2048²`, q85 4:2:0):** **45.1 ms** · **31.4 MiB** (874.2 KiB, 35.59 dB Y / 33.59 dB RGB) vs `libvips`/`mozjpeg` 405.2 ms · 53.5 MiB (959.4 KiB, 34.58 dB Y / 32.66 dB RGB) (**9.0×**, -41% RSS, -9% size).
+- **Attention SmartCrop (`2048×1365 → 512²`):** **26.9 ms** · **38.6 MiB** vs `libvips` 94.4 ms · 40.6 MiB (**3.5×**, -5% RSS).
+- **Animated GIF → Animated WebP (16 frames, q85):** **92.2 ms** · 42.0 MiB (267.5 KiB) vs `libvips` 141.9 ms · **33.5 MiB** (253.8 KiB) (**1.5×**, +25% RSS).
 
-`heme` resizes in linear light by default while `libvips` and ImageMagick resize in encoded sRGB, so PSNR rankings flip depending on the reference space. On Yosemite `PNG → WebP q85`, `heme` scores 40.40 dB vs `libvips` 37.15 dB against a linear-light Lanczos3 reference, and 37.67 dB vs 39.30 dB against an sRGB reference. On matched 4:2:0 synthetic JPEG, `libvips` (`mozjpeg 4.1.5`) produces smaller files (3.73 vs 4.53 MB baseline; 3.46 vs 4.16 MB progressive); on Yosemite progressive JPEG, `heme` writes smaller output (6.01 vs 6.25 MB) and runs 2.52× faster.
+Methodology notes:
 
-`*` On the SVG workload, `heme` matches `librsvg` (`libvips`) at 43.66 dB RGB PSNR and 0.9989 SSIM. ImageMagick's built-in `MSVG` renderer diverged on this scene at 9.15 dB (14k unique colors vs 82k–87k), producing the 828 KiB file. Unsupported SVG elements (`<clipPath>`, `<use>`, `<mask>`, `<filter>`, `<pattern>`, `<image>`) fail explicitly with `UnsupportedFormat`; `<text>` is omitted.
+- This is a custom 17-workload suite, not upstream `libvips/vips-bench`. The 5000² crop-resize-sharpen workloads use Lanczos3 resampling and an unsharp mask rather than upstream `vips-bench`'s bilinear shrink and integer 3×3 convolution. Sharpening follows each engine's native operator (`heme` linear RGB 7-tap unsharp, ImageMagick encoded sRGB unsharp, `libvips` selective Lab lightness sharpen).
+- `heme` resizes in linear light by default while `libvips` and ImageMagick resize in encoded sRGB, so PSNR rankings flip depending on the reference space. On Yosemite `PNG → WebP q85`, `heme` scores 40.40 dB vs `libvips` 37.15 dB against a linear-light Lanczos3 reference, and 37.67 dB vs 39.30 dB against an sRGB reference.
+- On matched 4:2:0 non-trellis synthetic JPEG, `libvips` (`mozjpeg 4.1.5`) produces smaller files (3.73 vs 4.53 MB baseline; 3.46 vs 4.16 MB progressive); on Yosemite progressive JPEG and trellis JPEG, `heme` writes smaller files (6.01 vs 6.25 MB progressive; 874 vs 959 KiB trellis) and runs 3.9×–9.0× faster.
+- On 16-frame animated GIF → WebP (and marginally on synthetic SmartCrop), `libvips` uses less peak RSS than `heme`, and writes slightly smaller animated WebP output.
+- `*` On the SVG workload, `heme` matches `librsvg` (`libvips`) at 43.66 dB RGB PSNR and 0.9989 SSIM. ImageMagick's built-in `MSVG` renderer diverged on this scene at 9.15 dB (14k unique colors vs 82k–87k), producing the 828 KiB file. Unsupported SVG elements (`<clipPath>`, `<use>`, `<mask>`, `<filter>`, `<pattern>`, `<image>`) fail explicitly with `UnsupportedFormat`; `<text>` is omitted.
+- Inbound AVIF decoding has one known edge case: a `heif-enc` 129×97 file with padded edges fails to decode. Animated AVIF is not yet implemented.
+
+### x86-64 AVX2 (AMD Ryzen 7 5800X3D, Linux / WSL2)
+
+Measured on the 12-workload pre-Wave-1 suite against `libvips 8.19` (Highway AVX2) and `ImageMagick 7.1` (full data and raw codec progression in [`bench/results/x86-64-round3/heme-x86-r3-report.md`](bench/results/x86-64-round3/heme-x86-r3-report.md)). `heme` won **24/24** on both wall-clock time and peak RSS (12 synthetic + 12 Yosemite DSLR), with a median speedup of **2.23×** on synthetic (**53% lower** median RSS) and **2.26×** on Yosemite (**50% lower** median RSS):
+
+| Workload (Yosemite DSLR, 3 runs) | `heme` (AVX2) | `libvips 8.19` | `ImageMagick 7.1` | vs `libvips` |
+|---|---:|---:|---:|---:|
+| Custom 5000² TIFF | **119.5 ms** · **29.9 MiB** | 297.2 ms · 141.0 MiB | 1515.8 ms · 734.9 MiB | **2.5×** · -79% RSS |
+| Custom 5000² JPEG (q90, 4:2:0) | **193.3 ms** · **80.6 MiB** | 353.5 ms · 152.2 MiB | 1673.0 ms · 734.8 MiB | **1.8×** · -47% RSS |
+| Custom 5000² Progressive JPEG (`SOF2`) | **206.4 ms** · **108.7 MiB** | 657.5 ms · 204.9 MiB | 1868.0 ms · 734.9 MiB | **3.2×** · -47% RSS |
+| Custom 5000² PNG (stream R+W, comp=6) | **458.5 ms** · **43.0 MiB** | 1358.7 ms · 156.5 MiB | 4016.7 ms · 734.3 MiB | **3.0×** · -73% RSS |
+| CDN JPEG Thumb `4000×3000 → 400×300` | **33.5 ms** · **14.9 MiB** | 68.5 ms · 40.6 MiB | 53.4 ms · 21.3 MiB | **2.0×** · -63% RSS |
+| PNG 2048² → Lossless WebP 1024² (VP8L) | **55.1 ms** · **27.8 MiB** | 437.1 ms · 89.0 MiB | 462.0 ms · 99.8 MiB | **7.9×** · -69% RSS |
+| Layered Vector SVG → PNG 2048² | **57.6 ms** · **35.6 MiB** | 265.3 ms · 56.9 MiB | 1225.4 ms · 154.0 MiB | **4.6×** · -37% RSS |
 
 ### Raw Codecs vs Blood `pkg/image`
 
@@ -108,10 +139,10 @@ Pipelines compile into an arena-indexed lazy DAG (`heme.core.Pipeline`, includin
 | Package | Path | Role |
 |---|---|---|
 | `heme.core` | `pkg/core/` | `PixelFormat` (`U8`/`U16`/`F32`), `ColorSpace`, `TileRect`/`Halo`, `BorderMode`, flat-slice `TileBuffer`, arena-indexed lazy `Pipeline` DAG, parallel `par_for_chunks_mut` strip/tile scheduler |
-| `heme.ops` | `pkg/ops/` | ~40 `sharp`-parity streaming operators: linear-light separable resize (`BoxShrink`, `Lanczos3`, `Lanczos2`, `Mitchell`, `Bicubic`, `Bilinear`, `Box`, `Nearest`), crop, extend, flip/flop, 90° and affine rotate, trim, Gaussian blur (`blur_linear`), unsharp mask, 20 Porter-Duff and photo blend modes, levels/gamma/modulate/grayscale/threshold/negate/normalize, EXIF auto-orient, ICC v2/v4 (sRGB / Display-P3 / AdobeRGB) and CMYK→sRGB, plus 22 `pkg/verify` differential seam properties |
-| `heme.codecs` | `pkg/codecs/` | 8 pure-Blood image codecs (PNG, JPEG, WebP, GIF, TIFF, SVG, QOI, BMP) with streaming readers/writers |
+| `heme.ops` | `pkg/ops/` | ~40 `sharp`-parity streaming operators: linear-light separable resize (`BoxShrink`, `Lanczos3`, `Lanczos2`, `Mitchell`, `Bicubic`, `Bilinear`, `Box`, `Nearest`), attention/entropy SmartCrop, crop, extend, flip/flop, 90° and affine rotate, trim, Gaussian blur (`blur_linear`), unsharp mask, 20 Porter-Duff and photo blend modes, levels/gamma/modulate/grayscale/threshold/negate/normalize, EXIF auto-orient, ICC v2/v4 (sRGB / Display-P3 / AdobeRGB) and CMYK→sRGB, plus 22 `pkg/verify` differential seam properties |
+| `heme.codecs` | `pkg/codecs/` | 9 pure-Blood image codecs (PNG/PNG-8, JPEG, AVIF, WebP, GIF, TIFF, SVG, QOI, BMP) with streaming readers/writers |
 | `heme.cli` | `pkg/cli/` | `heme` CLI (`info`, `convert`, `resize`, `pipeline`, `bench`, `serve`), batch processing, automatic JPEG DCT shrink-on-load, and `imgproxy`-style HTTP CDN via Blood's `pkg/http` |
-| `heme.wasm` | `pkg/wasm/` | 674 KiB `wasm32-unknown-unknown` `--emit cdylib` module (zero host imports), PSNR/SSIM telemetry, zero-dependency ES module bridge (`pkg/wasm/web/heme-wasm.js`) |
+| `heme.wasm` | `pkg/wasm/` | ~1.6 MiB `wasm32-unknown-unknown` `--emit cdylib` module (all 9 codecs, zero host imports), PSNR/SSIM telemetry, zero-dependency ES module bridge (`pkg/wasm/web/heme-wasm.js`) |
 | `heme.workbench` | `pkg/workbench/` | Split-wipe visual pipeline workbench (`pkg/ui` native desktop binary, `--headless-render`, and browser Wasm playground in `pkg/workbench/web/`) |
 | `heme.bench` | `pkg/bench/` | 5000×5000 `vips-bench` JPEG/TIFF suite, JPEG DCT shrink-on-load benchmarks, codec/operator matrices, `blood bench` microbenchmarks |
 
@@ -119,10 +150,11 @@ Pipelines compile into an arena-indexed lazy DAG (`heme.core.Pipeline`, includin
 
 | Format | Implementation |
 |---|---|
-| PNG | Streaming `Fd` reader via incremental RFC 1950/1951 zlib inflater; parallel SIMD `PngStreamWriter` / `ZlibWriter`; Adam7, 1/2/4/8/16-bit, palette/`tRNS`, `iCCP`/`eXIf` |
-| JPEG | Streaming MCU-row reader; parallel `DRI` strip writer; ITU-T T.81 progressive `SOF2` with 2-pass optimal Huffman; 1/2, 1/4, and 1/8 DCT shrink-on-load; EXIF/ICC |
-| WebP | VP8 lossy with 4×4 RDO; VP8L lossless (adaptive predictors, LZ77, canonical Huffman); `ALPH` chunk |
-| GIF | Variance-weighted quantization with Lloyd refinement; O(1)-reset hash LZW; animated frames |
+| PNG | Streaming `Fd` reader via incremental RFC 1950/1951 zlib inflater; parallel SIMD `PngStreamWriter` / `ZlibWriter`; PNG-8 perceptual palette quantizer; Adam7, 1/2/4/8/16-bit, palette/`tRNS`, `iCCP`/`eXIf` |
+| JPEG | Streaming MCU-row reader; parallel `DRI` strip writer; ITU-T T.81 progressive `SOF2` with 2-pass optimal Huffman, Viterbi trellis quantization, overshoot deringing, and selectable 4:2:0/4:2:2/4:4:4/Gray subsampling; 1/2, 1/4, and 1/8 DCT shrink-on-load; EXIF/ICC |
+| AVIF | Built-in ISOBMFF container parser/muxer and AV1 intra codec: 8/10-bit decode, parallel 8-bit tile encode with RDO and CfL |
+| WebP | VP8 lossy with 4×4 RDO; VP8L lossless (adaptive predictors, LZ77, canonical Huffman); `ALPH` chunk; animated WebP (`ANIM`/`ANMF`) |
+| GIF | Variance-weighted quantization with Lloyd refinement; O(1)-reset hash LZW; animated frames with compositing/disposal and frame-diff encoding |
 | TIFF | Streaming `pread` scanline reader and strip writer; `II`/`MM` byte order, strips/tiles, LZW/Deflate/PackBits, `Predictor=2`, 8/16-bit |
 | SVG | Parallel antialiased SVG 1.1 rasterizer supporting paths, cubic/quadratic Beziers, arcs, linear/radial gradients, and transforms |
 | QOI / BMP | Pure-Blood readers and writers |
@@ -130,7 +162,7 @@ Pipelines compile into an arena-indexed lazy DAG (`heme.core.Pipeline`, includin
 ## Building and Testing
 
 ```sh
-# Fetch locked packages, typecheck, run all 284 release tests (including 100k+ pkg/verify seam trials), and lint
+# Fetch locked packages, typecheck, run all 380 release tests (including 100k+ pkg/verify seam trials), and lint
 blood pkg fetch && blood check && blood test --release && blood lint
 
 # Build and run the native Split-Wipe Workbench (or render a headless frame)
@@ -138,13 +170,13 @@ BLOOD_CPU=native blood build heme.workbench.main --opt 3 -o ./heme-workbench
 ./heme-workbench
 ./heme-workbench --headless-render frame.png
 
-# Build the 674 KiB Wasm module (requires wasm-ld / BLOOD_WASM_LD) and serve the browser playground
+# Build the ~1.6 MiB Wasm module (requires wasm-ld / BLOOD_WASM_LD) and serve the browser playground
 blood build heme.wasm --target wasm32-unknown-unknown --emit cdylib --opt 3 -o pkg/workbench/web/heme.wasm
 python3 -m http.server 8000
 # Open http://localhost:8000/pkg/workbench/web/
 ```
 
-All 7 workspace packages compile with zero `std.Unsafe`, zero C sources, and 0 `blood lint` findings. `284/284` tests pass in `--release` mode, including 22 `pkg/verify` differential tile-seam and boundary properties (100,480 trials per run; 1.88M trials in the release sweep; ThreadSanitizer clean).
+All 7 workspace packages compile with zero `std.Unsafe`, zero C sources, and 0 `blood lint` findings. `380/380` tests pass in `--release` mode, including 22 `pkg/verify` differential tile-seam and boundary properties (100,480 trials per run; 1.88M trials in the release sweep; ThreadSanitizer clean).
 
 Decoders have been fuzzed against 540M+ malformed inputs across PNG, JPEG, QOI, BMP, and EXIF plus 525k inputs across WebP, GIF, and TIFF with 0 traps. Codec interoperability is verified byte-exact against `libpng` (624/624), `libwebp` (3,000/3,000), `libtiff`, and Pillow, and within ±3 against `libjpeg-turbo` (702/702 across 1/2, 1/4, and 1/8 DCT shrink-on-load).
 
