@@ -243,7 +243,9 @@ priv fn av_header(mut b: AvBits, mut f: AvFrame) fails { heme.core.HemeError } {
         let diff = f.separate && b.bits(1, 0)? != 0
         for i in 1..5u64 {
             if i > 2 && !diff { f.delta[i] = f.delta[i - 2] }
-            else if b.bits(1, 0)? != 0 { f.delta[i] = av_s7(mut b)? }
+            else if b.enc {
+                if b.bits(1, av_flag(f.delta[i] != 0))? != 0 { let _ = b.bits(7, (128 + f.delta[i]).to_u64() & 127)? }
+            } else if b.bits(1, 0)? != 0 { f.delta[i] = av_s7(mut b)? }
         }
     }
     if b.bits(1, 0)? != 0 {
@@ -909,7 +911,7 @@ priv fn av_predict(mut t: AvTile, f: AvFrame, tx: AvTx, delta: i64, filter: u64,
     }
 }
 
-priv fn av_transform(mut t: AvTile, f: AvFrame, tx: AvTx, dir: u64) fails { heme.core.HemeError } {
+priv fn av_transform(mut t: AvTile, f: AvFrame, tx: AvTx, dir: u64, cfl: [i64; 3]) fails { heme.core.HemeError } {
     let p = tx.plane
     let uv = av_flag(p > 0)
     let stride = t.planes[p].stride
@@ -941,9 +943,8 @@ priv fn av_transform(mut t: AvTile, f: AvFrame, tx: AvTx, dir: u64) fails { heme
     let category = 0i64
     let last = 0u64
     if t.ec.enc {
-        av_forward(mut t, f, tx)
         av_scan(mut t.scan.view_of_mut(), width, height, 0)
-        for i in 0..width * height { if t.coeff[t.scan[i]] != 0 { last = i + 1 } }
+        last = av_forward(mut t, f, tx, cfl, AV_TXB_SKIP + (ctx * 13 + skip_ctx) * 3)
     }
     if !tx.skip && av_sym(mut t.ec, AV_TXB_SKIP + (ctx * 13 + skip_ctx) * 3, 2, av_flag(last == 0)) == 0 {
         let typ = 0u64
@@ -1039,8 +1040,9 @@ priv fn av_block(mut t: AvTile, f: AvFrame, x: u64, y: u64, w: u64, h: u64) fail
         }
     }
     let modes: [u64; 13] = [0, 1, 2, 3, 4, 4, 4, 4, 3, 0, 1, 2, 0]
-    let want = if t.ec.enc { av_mode(t.planes[0], x, y, w, h) } else { 0u64 }
-    let mode = av_sym(mut t.ec, AV_INTRA_FRAME_Y_MODE + (5 * modes[a.mode] + modes[l.mode]) * 14, 13, want)
+    let mode_off = AV_INTRA_FRAME_Y_MODE + (5 * modes[a.mode] + modes[l.mode]) * 14
+    let want = if t.ec.enc { av_mode(t.planes[0], t.ec, mode_off, f.q, x, y, w, h) } else { 0u64 }
+    let mode = av_sym(mut t.ec, mode_off, 13, want)
     let id = av_block_id(w, h)
     let angle = av_angle(mut t.ec, mode, id)
     let chroma = !f.mono && (f.sub == 0 || ((w > 4 || x % 8 != 0) && (h > 4 || y % 8 != 0)))
@@ -1050,15 +1052,17 @@ priv fn av_block(mut t: AvTile, f: AvFrame, x: u64, y: u64, w: u64, h: u64) fail
     let maxsize = std.num.max(w, h)
     if chroma {
         let allow = if f.q == 0 { maxsize <= (4u64 << f.sub) } else { maxsize <= 32 }
-        uv = if allow { av_sym(mut t.ec, AV_UV_MODE_CFL_ALLOWED + mode * 15, 14, 0) }
+        if t.ec.enc && allow && f.q != 0 { cfl = av_cfl(t, f, x, y, w, h, mode) }
+        let want_uv = if t.ec.enc && (cfl[1] != 0 || cfl[2] != 0) { 13u64 } else { 0u64 }
+        uv = if allow { av_sym(mut t.ec, AV_UV_MODE_CFL_ALLOWED + mode * 15, 14, want_uv) }
             else { av_sym(mut t.ec, AV_UV_MODE_CFL_NOT_ALLOWED + mode * 14, 13, 0) }
         if uv == 13 {
-            let signs = 1 + av_sym(mut t.ec, AV_CFL_SIGN, 8, 0)
+            let signs = 1 + av_sym(mut t.ec, AV_CFL_SIGN, 8, if t.ec.enc { av_cfl_signs(cfl) - 1 } else { 0u64 })
             for i in 1..3u64 {
                 let s = if i == 1 { signs / 3 } else { signs % 3 }
                 let other = if i == 1 { signs % 3 } else { signs / 3 }
                 if s > 0 {
-                    let mag = 1 + av_sym(mut t.ec, AV_CFL_ALPHA + ((s - 1) * 3 + other) * 17, 16, 0).to_i64()
+                    let mag = 1 + av_sym(mut t.ec, AV_CFL_ALPHA + ((s - 1) * 3 + other) * 17, 16, if t.ec.enc { av_abs(cfl[i]).to_u64() - 1 } else { 0u64 }).to_i64()
                     cfl[i] = if s == 1 { -mag } else { mag }
                 }
             }
@@ -1129,7 +1133,7 @@ priv fn av_block(mut t: AvTile, f: AvFrame, x: u64, y: u64, w: u64, h: u64) fail
                         if palette.size[av_flag(p != 0)] == 0 {
                             av_predict(mut t, f, tx, if p == 0 { angle } else { uv_angle }, if p == 0 { filter } else { 0u64 }, cfl[p], smooth)
                         }
-                        av_transform(mut t, f, tx, dir)?
+                        av_transform(mut t, f, tx, dir, cfl)?
                     }
                 }
             }
