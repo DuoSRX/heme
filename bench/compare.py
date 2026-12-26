@@ -9,8 +9,8 @@ Methodology:
   so it gets its full zero-disk-intermediate fused pipeline advantage.
 - ImageMagick gets `-define jpeg:size=...` on thumbnailing so it gets fair DCT shrink-on-load.
 - Interleaved round-robin execution (1 warmup + N timed runs) to cancel thermal/cache drift.
-- External wall-clock time (time.perf_counter) AND external OS peak RSS (/usr/bin/time -l).
-- Untimed quality against an independent NumPy Lanczos3 reference in sRGB.
+- External wall-clock time (time.perf_counter) AND external OS peak RSS (/usr/bin/time).
+- Untimed quality against the source or an independent NumPy Lanczos3 reference in sRGB.
 - Output dimension & file-size validation on every single run.
 """
 
@@ -18,7 +18,9 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import re
+import shutil
 import statistics
 import subprocess
 import sys
@@ -28,8 +30,12 @@ from pathlib import Path
 
 
 def run_timed(cmd, env=None):
-    """Run command under /usr/bin/time -l to capture exact OS wall time and peak RSS (bytes)."""
-    wrapped = ["/usr/bin/time", "-l"] + cmd
+    """Return elapsed milliseconds and peak RSS in bytes on macOS and Linux."""
+    linux = sys.platform.startswith("linux")
+    if linux:
+        # GNU time translates its labels according to the process locale.
+        env = dict(os.environ if env is None else env, LC_ALL="C")
+    wrapped = ["/usr/bin/time", "-v" if linux else "-l"] + cmd
     t0 = time.perf_counter()
     proc = subprocess.run(
         wrapped,
@@ -44,20 +50,35 @@ def run_timed(cmd, env=None):
             f"Command failed ({proc.returncode}): {' '.join(cmd)}\n"
             f"stdout: {proc.stdout}\nstderr: {proc.stderr}"
         )
-    # macOS `/usr/bin/time -l` prints "<bytes>  maximum resident set size"
-    m = re.search(r"(\d+)\s+maximum resident set size", proc.stderr)
+    if linux:
+        m = re.search(r"Maximum resident set size \(kbytes\):\s+(\d+)", proc.stderr)
+    else:
+        m = re.search(r"(\d+)\s+maximum resident set size", proc.stderr)
     if not m:
-        raise RuntimeError("Expected macOS /usr/bin/time -l peak RSS statistics")
-    return dt_ms, int(m.group(1))
+        raise RuntimeError(f"Expected /usr/bin/time {wrapped[1]} peak RSS statistics")
+    return dt_ms, int(m.group(1)) * (1024 if linux else 1)
 
 
 def probe_dims_vips(path, workload=None):
     out = subprocess.check_output(["vipsheader", "-a", str(path)], text=True)
-    w = int(re.search(r"width:\s+(\d+)", out).group(1))
-    h = int(re.search(r"height:\s+(\d+)", out).group(1))
-    if workload == "progressive_jpeg_5000" and not re.search(r"^interlaced:\s+1$", out, re.M):
+    fields = dict(re.findall(r"^([\w-]+):[ \t]+(.*)$", out, re.M))
+    w, h = int(fields["width"]), int(fields["height"])
+    if workload in ("progressive_jpeg_5000", "jpeg_trellis_2048") and fields.get("interlaced") != "1":
         raise RuntimeError(f"{path}: expected progressive JPEG, got sequential output")
-    if workload and path.suffix == ".webp":
+    if workload == "jpeg_trellis_2048" and fields.get("jpeg-chroma-subsample") != "4:2:0":
+        raise RuntimeError(f"{path}: expected 4:2:0 chroma subsampling")
+    if workload == "avif_encode_1024" and fields.get("heif-compression") != "av1":
+        raise RuntimeError(f"{path}: expected AV1-compressed AVIF")
+    if workload == "png_palette_1024":
+        with path.open("rb") as stream:
+            # PNG IHDR bytes 24 and 25 are bit depth and color type.
+            if stream.read(26)[24:26] != b"\x08\x03":
+                raise RuntimeError(f"{path}: expected indexed PNG-8 (color type 3)")
+    if workload == "anim_gif_to_webp":
+        # vipsheader opens one canvas by default and reports the full page count.
+        if fields.get("vips-loader") != "webpload" or fields.get("n-pages") != "16" or (w, h) != (256, 256):
+            raise RuntimeError(f"{path}: expected animated WebP with 16 frames at 256x256")
+    elif workload and path.suffix == ".webp":
         expected = b"VP8L" if workload == "png_to_webp_lossless_2048" else b"VP8 "
         # A VP8X wrapper may carry metadata or a separate alpha plane before
         # the image. Check actual RIFF chunk IDs, never substrings in payloads.
@@ -134,6 +155,21 @@ def file_sha256(path):
     return h.hexdigest()
 
 
+def generate_animation(tif, dest):
+    """Pan a 512² window around the 2048² corpus image in a seamless loop."""
+    with tempfile.TemporaryDirectory(prefix="heme-bench-frames-") as tmp:
+        frames = []
+        for i in range(16):
+            angle = math.tau * i / 16
+            x = round(768 + 640 * math.cos(angle))
+            y = round(768 + 480 * math.sin(angle))
+            frame = str(Path(tmp) / f"{i}.png")
+            subprocess.run(["vips", "crop", str(tif), frame, str(x), str(y), "512", "512"], check=True)
+            frames.append(frame)
+        subprocess.run(["magick", "-delay", "8", *frames, "+repage", "-strip", "-loop", "0", str(dest)],
+                       check=True)
+
+
 def generate_fixtures(directory, sources, corpus="synthetic"):
     """Build only selected fixtures and their dependencies, invalidating cached
     derived files automatically whenever the corpus recipe or source hash changes."""
@@ -160,6 +196,7 @@ def generate_fixtures(directory, sources, corpus="synthetic"):
     if prev_fp != fingerprint:
         for name in ("photo_5000.tif", "photo_5000.jpg", "photo_5000.png",
                      "photo_4000x3000.tif", "photo_4000x3000.jpg",
+                     "photo_2048x1365.tif", "photo_2048x1365.png", "anim_512.gif",
                      "photo_2048.tif", "photo_2048.png", "photo_2048.webp", "photo_1024.png"):
             (directory / name).unlink(missing_ok=True)
         manifest_path.write_text(json.dumps({"corpus": corpus, "fingerprint": fingerprint}, indent=2))
@@ -177,7 +214,7 @@ def generate_fixtures(directory, sources, corpus="synthetic"):
         if dest.exists():
             continue
         size = dest.stem.split("_")[1]
-        base = "2048" if size == "1024" else size
+        base = "2048" if size == "1024" or source == "anim_512.gif" else size
         tif = directory / f"photo_{base}.tif"
         if not tif.exists():
             dims = base if "x" in base else f"{base}x{base}"
@@ -194,7 +231,9 @@ def generate_fixtures(directory, sources, corpus="synthetic"):
                 subprocess.run(["magick", "-size", dims, "-seed", "42", "plasma:fractal",
                                 "-modulate", "100,130,100", "-colorspace", "sRGB", "-depth", "8",
                                 "-type", "TrueColor", "-compress", "None", str(tif)], check=True)
-        if dest != tif:
+        if source == "anim_512.gif":
+            generate_animation(tif, dest)
+        elif dest != tif:
             save = {".jpg": ["jpegsave", str(tif), str(dest), "--Q", "90"],
                     ".png": ["pngsave", str(tif), str(dest), "--compression", "6"],
                     ".webp": ["webpsave", str(tif), str(dest), "--Q", "90"]}[dest.suffix]
@@ -206,6 +245,7 @@ def generate_fixtures(directory, sources, corpus="synthetic"):
 def workloads(args, directory, out_dir):
     """Keep the command lines for each operation and encoder together."""
     cases = []
+    have_sips = shutil.which("sips") is not None
 
     def add(key, title, source, dims, ext, mode, heme, magick, quality=False, thumb=False, sips=False):
         src = str(directory / source)
@@ -219,9 +259,10 @@ def workloads(args, directory, out_dir):
         tools = [
             ("heme", [args.heme, heme[0], src, str(h), *heme[1:]], h),
             ("libvips", vips, v),
-            ("ImageMagick", [*im, src, *magick, str(m)], m),
         ]
-        if sips:
+        if magick is not None:
+            tools.append(("ImageMagick", [*im, src, *magick, str(m)], m))
+        if sips and have_sips:
             options = ["-s", "format", "jpeg", "-s", "formatOptions", "85"] if thumb else ["-s", "format", "png"]
             tools.append(("sips", ["sips", "-z", str(dims[1]), str(dims[0]), *options, src, "--out", str(s)], s))
         cases.append(dict(id=key, title=title, source=source, expected_dims=dims, tools=tools, quality=quality))
@@ -274,18 +315,49 @@ def workloads(args, directory, out_dir):
         (512, 512), "gif", "gif-resize", resize(512, 512), lanczos(512, 512) + ["-colors", "256"], quality=True)
     add("svg_render_2048", "Layered vector scene → PNG 2048² level 6", "scene_2048.svg",
         (2048, 2048), "png", "svg-render", ["convert"], png6)
+    avif_options = None
+    if shutil.which("magick"):
+        formats = subprocess.check_output(["magick", "-list", "format"], text=True)
+        if re.search(r"^\s*AVIF\*?\s+(?:\S+\s+)?rw", formats, re.M):
+            avif_options = ["-quality", "80"]
+    add("avif_encode_1024", "PNG 1024² → AVIF q80", "photo_1024.png",
+        (1024, 1024), "avif", "avif-encode", ["convert", "--quality", "80"],
+        avif_options, quality=True)
+    add("png_palette_1024", "PNG 1024² → indexed PNG-8 (256 colors, compression=6)", "photo_1024.png",
+        (1024, 1024), "png", "png-palette",
+        ["convert", "--palette", "--colors", "256", "--compression", "6"],
+        ["-colors", "256", "-define", "png:color-type=3", "-define", "png:compression-level=6"], quality=True)
+    add("jpeg_trellis_2048", "PNG 2048² → progressive JPEG q85 4:2:0 (trellis where supported)",
+        "photo_2048.png", (2048, 2048), "jpg", "jpeg-trellis",
+        ["convert", "--quality", "85", "--progressive", "--trellis", "--deringing", "--subsampling", "420"],
+        ["-quality", "85", "-interlace", "Plane", "-sampling-factor", "4:2:0",
+         "-define", "jpeg:optimize-coding=true"], quality=True)
+    add("smartcrop_2048", "Attention SmartCrop PNG 2048×1365 → 512² (compression=6)",
+        "photo_2048x1365.png", (512, 512), "png", "smartcrop",
+        ["resize", "--width", "512", "--height", "512", "--smartcrop", "attention", "--compression", "6"],
+        None)
+    add("anim_gif_to_webp", "Animated GIF 512² → WebP 256² q85 (16 frames)",
+        "anim_512.gif", (256, 256), "webp", "anim-gif-webp",
+        ["resize", "--width", "256", "--height", "256", "--quality", "85"],
+        ["-coalesce", "-resize", "256x256", "-quality", "85"])
     return cases
 
 
 def read_rgb(np, path):
     w, h = probe_dims_vips(path)
-    data = subprocess.check_output(["magick", str(path), "-colorspace", "sRGB", "-depth", "8", "rgb:-"])
+    if path.suffix == ".avif":
+        # Quality must also work when ImageMagick has no AVIF delegate.
+        data = subprocess.check_output(["vips", "colourspace", str(path), ".raw", "srgb"])
+    else:
+        data = subprocess.check_output(["magick", str(path), "-colorspace", "sRGB", "-depth", "8", "rgb:-"])
     return np.frombuffer(data, np.uint8).reshape(h, w, 3)
 
 
 def reference_rgb(np, source, size):
     """Independent separable, normalized Lanczos3 with half-pixel centers and clamped edges."""
     data = read_rgb(np, source)
+    if data.shape[:2] == (size, size):
+        return data
     sharpen = size == 4320
     if sharpen:
         data = data[100:-100, 100:-100]
