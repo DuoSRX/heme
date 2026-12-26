@@ -207,12 +207,30 @@ priv fn render_config(job: Job) -> heme.core.RenderConfig {
     }
 }
 
+priv fn can_stream_jpeg_steps(steps: Vec<Step>) -> bool {
+    for step in steps {
+        match step {
+            .Flip | .Rotate(_) | .Orient | .Trim(_) | .Normalize => return false,
+            _ => {},
+        }
+    }
+    true
+}
+
 priv struct FileGraph {
     pipe: heme.core.Pipeline,
     source: heme.core.NodeId,
     root: heme.core.NodeId,
     layout: Option<heme.codecs.TiffStreamLayout>,
+    jpeg: Option<heme.codecs.JpegStreamReader> = .None,
     metadata: heme.codecs.ImageMetadata,
+}
+
+priv fn finish_jpeg_source(mut g: FileGraph) fails { heme.core.HemeError } {
+    let reader_opt = std.mem.replace(mut g.jpeg, .None)
+    if move reader_opt is .Some(reader) {
+        heme.codecs.JpegStreamReader.finish(move reader)?
+    }
 }
 
 priv fn FileGraph.pull(mut g: FileGraph, fd: std.os.Fd, mut stream: heme.core.StripStream,
@@ -229,6 +247,19 @@ priv fn FileGraph.pull(mut g: FileGraph, fd: std.os.Fd, mut stream: heme.core.St
         let prior = g.pipe.take_window(g.source)?
         let tile = heme.codecs.read_tiff_rect_fd(fd, tiff, rect, move prior.u8_data)?
         g.pipe.set_window(g.source, move tile)?
+    } else if g.jpeg is .Some {
+        let rect = g.pipe.source_demand(g.root, g.source, window)?
+        let prior = g.pipe.take_window(g.source)?
+        let reader_opt = std.mem.replace(mut g.jpeg, .None)
+        if move reader_opt is .Some(reader) {
+            let tile_res = try reader.read_window(rect, move prior.u8_data)
+            g.jpeg = .Some(move reader)
+            let tile = match move tile_res {
+                .Ok(t) => move t,
+                .Err(e) => fail e,
+            }
+            g.pipe.set_window(g.source, move tile)?
+        }
     }
     stream.pull(heme.ops.FullBackend.new(), g.pipe)?
 }
@@ -302,7 +333,37 @@ priv fn write_tiff_file(
             let strips = g.pull(input, mut stream, window)?
             for strip in strips { writer.write_strip(fd, strip)? }
         }
+        finish_jpeg_source(mut g)?
         heme.codecs.TiffStreamWriter.finish(move writer, fd, g.metadata)?
+    }
+    std.sys.Fs.rename_os(temp, std.path.OsPath.from_str(output))?
+}
+
+priv fn write_jpeg_file(
+    mut g: FileGraph, input: std.os.Fd, output: str, job: Job,
+) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, heme.core.HemeError } {
+    let meta = g.pipe.meta_of(g.root)?
+    let config = match job.strips {
+        .Some(h) => heme.core.RenderConfig.strips(h),
+        .None => {
+            let c = heme.core.RenderConfig.tiles(192u32, 48u32)
+            c.max_concurrency = std.num.max(std.tasks.Tasks.width(), 1u64)
+            c
+        },
+    }
+    let stream = heme.core.StripStream.new(g.pipe, g.root, config)?
+    let staged = std.sys.AtomicFile.create(output, 0o644)?
+    let (temp, fd) = std.sys.AtomicFile.into_parts(move staged)
+    errdefer { let _ = try std.sys.Fs.remove_os(temp) }
+    {
+        defer std.sys.Fs.close(move fd)?
+        let writer = heme.codecs.JpegStreamWriter.start(fd, meta, g.metadata, job.encode, 128u32)?
+        while stream.window() is .Some(window) {
+            let strips = g.pull(input, mut stream, window)?
+            for strip in strips { writer.write_strip(fd, strip)? }
+        }
+        finish_jpeg_source(mut g)?
+        heme.codecs.JpegStreamWriter.finish(move writer, fd)?
     }
     std.sys.Fs.rename_os(temp, std.path.OsPath.from_str(output))?
 }
