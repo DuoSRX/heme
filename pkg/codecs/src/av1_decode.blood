@@ -755,19 +755,20 @@ priv fn av_edge_strength(n: u64, d: i64, smooth: bool) -> u64 {
     3
 }
 
-priv fn av_edge(mut edge: [i64], n: u64, size: u64, d: i64, smooth: bool, have: bool, maxval: i64) -> i64 {
+priv fn av_edge(mut edge: [i64], n: u64, filtered: u64, size: u64, d: i64,
+    smooth: bool, have: bool, maxval: i64) -> i64 {
     let strength = av_edge_strength(size, d, smooth)
     if have && strength != 0 {
         let weights: [i64; 15] = [0, 4, 8, 4, 0, 0, 5, 6, 5, 0, 2, 4, 4, 4, 2]
-        for i in 0..n {
+        for i in 0..filtered {
             let sum = 8i64
             for k in 0..5u64 {
-                let j = std.num.clamp(i + k, 1u64, n + 1)
+                let j = std.num.clamp(i + k, 1u64, filtered + 1)
                 sum += edge[j] * weights[(strength - 1) * 5 + k]
             }
             edge[264 + i] = sum >> 4
         }
-        for i in 0..n { edge[i + 2] = edge[264 + i] }
+        for i in 0..filtered { edge[i + 2] = edge[264 + i] }
     }
     if d == 0 || d >= 40 || size > 16 || (smooth && size > 8) { return 1 }
     edge[0] = edge[1]
@@ -787,7 +788,8 @@ priv fn av_interpolate(edge: [i64], idx: i64, scale: i64, n: u64) -> i64 {
     ((32 - f) * edge[p] + f * edge[p + 1] + 16) >> 5
 }
 
-priv fn av_predict(mut t: AvTile, f: AvFrame, tx: AvTx, delta: i64, filter: u64, cfl: i64, smooth: bool) {
+priv fn av_predict(mut t: AvTile, f: AvFrame, tx: AvTx, delta: i64, filter: u64, cfl: i64, smooth: bool,
+    luma_end: (u64, u64)) {
     let x = tx.x
     let y = tx.y
     let w = tx.w
@@ -843,18 +845,29 @@ priv fn av_predict(mut t: AvTile, f: AvFrame, tx: AvTx, delta: i64, filter: u64,
                 t.top[1] = v
                 t.side[1] = v
             }
-            sx = av_edge(mut t.top.view_of_mut(), if angle < 90 { n } else { w }, n, av_abs(angle - 90), smooth, up, maxval)
-            sy = av_edge(mut t.side.view_of_mut(), if angle > 180 { n } else { h }, n, av_abs(angle - 180), smooth, left, maxval)
+            // Filter only the available part of the edge plus the directional
+            // extension. Upsampling still covers the full replicated edge.
+            let extra_x = if angle < 90 { h } else { 0u64 }
+            let extra_y = if angle > 180 { w } else { 0u64 }
+            sx = av_edge(mut t.top.view_of_mut(), w + extra_x, std.num.min(w, maxw - x) + extra_x,
+                n, av_abs(angle - 90), smooth, up, maxval)
+            sy = av_edge(mut t.side.view_of_mut(), h + extra_y, std.num.min(h, maxh - y) + extra_y,
+                n, av_abs(angle - 180), smooth, left, maxval)
         }
     }
     let average = 0i64
     if cfl != 0 {
         let step = 1u64 << f.sub
+        // CfL repeats the last complete downsampled group from the
+        // reconstructed luma transforms, including any overhang.
         for i in 0..h {
+            let ly = std.num.min(luma_end.1 - step, (y + i) * step)
             for j in 0..w {
+                let lx = std.num.min(luma_end.0 - step, (x + j) * step)
                 let v = 0i64
                 for di in 0..step {
-                    for dj in 0..step { v += t.planes[0].pixels[std.num.min(t.h - 1, (y + i) * step + di) * t.planes[0].stride + std.num.min(t.w - 1, (x + j) * step + dj)].to_i64() }
+                    let pos = (ly + di) * t.planes[0].stride + lx
+                    for dj in 0..step { v += t.planes[0].pixels[pos + dj].to_i64() }
                 }
                 t.scratch[i * w + j] = v * 8 / (step * step).to_i64()
                 average += t.scratch[i * w + j]
@@ -925,11 +938,16 @@ priv fn av_transform(mut t: AvTile, f: AvFrame, tx: AvTx, dir: u64, cfl: [i64; 3
     let sign = 0i64
     let x4 = tx.x / 4
     let y4 = (stride + tx.y) / 4
-    for k in x4..x4 + tx.w / 4 {
+    // Only 4x4 neighbors inside the mode info grid contribute to all_zero
+    // and dc_sign. A transform can extend past that grid into SB padding.
+    let sub = if p == 0 { 0u64 } else { f.sub }
+    let end_x = std.num.min(tx.x + tx.w, t.w >> sub) / 4
+    let end_y = (stride + std.num.min(tx.y + tx.h, t.h >> sub)) / 4
+    for k in x4..end_x {
         top = std.num.max(top, t.planes[p].levels[k])
         sign += t.planes[p].signs[k]
     }
-    for k in y4..y4 + tx.h / 4 {
+    for k in y4..end_y {
         left = std.num.max(left, t.planes[p].levels[k])
         sign += t.planes[p].signs[k]
     }
@@ -969,11 +987,11 @@ priv fn av_transform(mut t: AvTile, f: AvFrame, tx: AvTx, dir: u64, cfl: [i64; 3
         category = if t.coeff[0] == 0 { 0i64 } else if t.coeff[0] < 0 { -1i64 } else { 1i64 }
         av_inverse(mut t, f, tx, typ)
     }
-    for k in x4..x4 + tx.w / 4 {
+    for k in x4..end_x {
         t.planes[p].levels[k] = total
         t.planes[p].signs[k] = category
     }
-    for k in y4..y4 + tx.h / 4 {
+    for k in y4..end_y {
         t.planes[p].levels[k] = total
         t.planes[p].signs[k] = category
     }
@@ -1112,6 +1130,7 @@ priv fn av_block(mut t: AvTile, f: AvFrame, x: u64, y: u64, w: u64, h: u64) fail
     }
     let dirs: [u64; 6] = [0, 0, 1, 2, 6, 0]
     let dir = if filter == 0 { mode } else { dirs[filter] }
+    let luma_end = (0u64, 0u64)
     for cy in 0..(h + 63) / 64 {
         for cx in 0..(w + 63) / 64 {
             for p in 0..1 + av_flag(chroma) * 2 {
@@ -1129,9 +1148,10 @@ priv fn av_block(mut t: AvTile, f: AvFrame, x: u64, y: u64, w: u64, h: u64) fail
                         let xx = ((x / 4) >> sub) * 4 + ((cx * 64) >> sub) + rx * pw
                         let yy = ((y / 4) >> sub) * 4 + ((cy * 64) >> sub) + ry * ph
                         if xx >= (t.w >> sub) || yy >= (t.h >> sub) { continue }
+                        if p == 0 { luma_end = (xx + pw, yy + ph) }
                         let tx = AvTx { x: xx, y: yy, w: pw, h: ph, plane: p, mode: m, split: pw * ph < bw * bh, skip: skip != 0 }
                         if palette.size[av_flag(p != 0)] == 0 {
-                            av_predict(mut t, f, tx, if p == 0 { angle } else { uv_angle }, if p == 0 { filter } else { 0u64 }, cfl[p], smooth)
+                            av_predict(mut t, f, tx, if p == 0 { angle } else { uv_angle }, if p == 0 { filter } else { 0u64 }, cfl[p], smooth, luma_end)
                         }
                         av_transform(mut t, f, tx, dir, cfl)?
                     }
@@ -1369,7 +1389,11 @@ priv fn av_deblock_line(mut buf: [i32], pos: u64, step: u64, size: u64, uv: bool
     }
 }
 
-priv fn av_deblock(mut plane: AvPlane, f: AvFrame, p: u64, w: u64, h: u64) {
+priv fn av_deblock(mut plane: AvPlane, f: AvFrame, p: u64) {
+    // Filter full four-sample edges only if their origin is on screen.
+    let step4 = 4u64 << if p == 0 { 0u64 } else { f.sub }
+    let cols = (f.w + step4 - 1) / step4
+    let rows = (f.h + step4 - 1) / step4
     let stride = plane.stride
     for pass in 0..2u64 {
         let base = f.levels[if p == 0 { pass } else { p + 1 }]
@@ -1378,8 +1402,8 @@ priv fn av_deblock(mut plane: AvPlane, f: AvFrame, p: u64, w: u64, h: u64) {
         let along = if pass == 0 { stride } else { 1u64 }
         let prev = if pass == 0 { 1u64 } else { stride / 4 }
         let shift = 2 + 2 * pass
-        for y in 0..h / 4 {
-            for x in 0..w / 4 {
+        for y in 0..rows {
+            for x in 0..cols {
                 let k = y * (stride / 4) + x
                 let edge = plane.edges[k].to_u64()
                 let dist = if pass == 0 { x } else { y }
@@ -1461,8 +1485,7 @@ priv fn av_post(mut t: AvTile, f: AvFrame) {
     if f.q == 0 { return }
     let dst: Vec<Vec<i32>> = []
     for p in 0..t.planes.len() {
-        let sub = if p == 0 { 0u64 } else { f.sub }
-        av_deblock(mut t.planes[p], f, p, t.w >> sub, t.h >> sub)
+        av_deblock(mut t.planes[p], f, p)
         if f.cdef { dst.push(t.planes[p].pixels.clone()) }
     }
     if !f.cdef {

@@ -222,6 +222,57 @@ test "AVIF libheif and libvips reference images including Main 10 and High" {
     }
 }
 
+// Keep only the AV1 OBUs from heif-enc 1.23.7. The expected RGB bytes
+// come from heif-dec and vips rawsave with nearest-neighbor chroma.
+priv fn avif_edge_sample(w: u32, h: u32, payload: str) -> heme.core.RasterImage fails { heme.core.HemeError, std.Malformed } {
+    let main = std.enc.base64_decode_vec(payload, .Standard)?
+    let data = av_file(AvItems { width: w, height: h, matrix: 6, main: move main, alpha: [], metadata: ImageMetadata.empty() })
+    decode_avif_raw(data.view_of(), DecodeOptions {})?.image
+}
+
+test "AVIF heif-enc Q95 129x97 clips coefficient contexts at the bottom of the grid" {
+    // RGB channels all equal (5 * max(x - 96, 0) + 3 * max(y - 56, 0)) mod 256.
+    // At (112, 96) only two of the four left neighbors of the 16x16
+    // transform are inside the 136x104 grid. Counting all four loses sync.
+    let image = avif_edge_sample(129, 97,
+        "EgAKCRgdoDA0QENBoTKcAhBAapAAHkAAgM/KKJ2fUU0/5TB4QXDF9OcNRsHut5aH5FG3abCHA7hRce/ns+Nv3nsnEbkJZNFn6hA+DcMGv8e91AUUfZ/QB15x+9/lo96QokV8aAfsVUpxnwJBKOptuIiLOH9zvmSSmfhPtZpvWoYg2FziKcT9EOogw6nqpBTCU3X6NsrL1DU1zhx5sMessPMI7A6DqzxRxKk8YpX3tMr2Ta14CNkbVmBCTc8ytfr6au3BdC+uHynlZo0A1VKqhyYE6sfpDjQ93dH84Brs+h2k/xR/F7nsnaHZckSMAlG3W76Y535gDct61SdhVMIy0JbabHDzwsOJpTa/K9mXqfgVmrVO37Meiy+YzkEHVLWYs9qunXERDSNmhpcC")?
+    assert image.meta.width == 129 && image.meta.height == 97 && image.meta.layout == .Rgb
+    assert std.hash.crc32(image.tile.u8_data.view_of()) == 2923304628
+}
+
+test "AVIF heif-enc partial right edge, chroma from luma and deblocking" {
+    // webp_pattern RGB at Q80 exercises a 16x16 transform at (32, 16)
+    // with only two above neighbors inside the grid.
+    let wide = avif_edge_sample(33, 27,
+        "EgAKCRgVINNEBDQaEDJRE8eHhmUBhhh+EAAACMeSstVX1U9N47e3aHtIfPKPsjbl5mYdwRYZ2O8vkTnDi0d+Y18rpexBywQ0L0TmQIeW5+F/LzldZq2Pf3VrhqkXlzJw")?
+    let corner = (33u64 * 27 - 1) * 3
+    assert wide.tile.u8_data[corner] == 237 && wide.tile.u8_data[corner + 1] == 214 && wide.tile.u8_data[corner + 2] == 147
+
+    // The same pattern at Q50 needs the reconstructed luma overhang for
+    // CfL. Filtering an off-screen edge also changes the last visible row.
+    let narrow = avif_edge_sample(3, 33,
+        "EgAKCRgFaBogIaDQgDIlGUeHhiGHnnnmhRQA5rx6srh3AKszdYpc5ilgBvJ5R6zNxjU2xQ==")?
+    let expected = std.enc.base64_decode_vec(
+        "AwEEBQMGBQUHBwUICAYJCAgKCA0GCQ4HCg8IDhMMDxQNEBUOEB0LER4MESANFSIQFiMRFiUSFSoMFywOGC0PGi8RHDETHTIUHDgSHTkTHDoUIj4YIz8ZIkAaIkgXI0kYJEoXJ00cKU8eKlAdKFUaKVYbKlccLFkeLlsgL1whLWEfLmIgL2QgM2clNGgmNWomM3AiNHEjNHMkOXYoOncpOnkqOH4mOoAoO4EnPYMrPoQsP4UrPosrP4wsQI0tQ5AwRJExRZIyRJovRZswRZ0vSqA1S6E2S6M1TKoyTaszTaw0Ua83UrA4UrE5UbY2Urc3Urg4Vrs7V7w8V709WMQ6WcU7WMc6XspAX8tBXs1AXtI/X9NAX9Y/ZNhFZdlGZNtEZeBHZeBHaOFI", .Standard)?
+    assert narrow.tile.u8_data.len() == expected.len()
+    for i in 0..expected.len() {
+        assert av_abs(narrow.tile.u8_data[i].to_i64() - expected[i].to_i64()) <= 1
+    }
+}
+
+test "AVIF directional edge filtering leaves the replicated extension intact" {
+    let f = AvFrame { w: 23, h: 32, tile_w: 64, tile_h: 64, mono: true, edge: true }
+    let t = av_tile(f, 0, false, b"")
+    let stride = t.planes[0].stride
+    t.planes[0].pixels[15 * stride + 23] = 128
+    let tx = AvTx { x: 16, y: 16, w: 16, h: 16, plane: 0, mode: 4, split: true, skip: false }
+    av_predict(mut t, f, tx, 0, 0, 0, false, (0, 0))
+    // At 135 degrees, these samples come from the last filtered top
+    // reference (10/16 of 128) and the first copy beyond the 24-pixel grid.
+    assert t.planes[0].pixels[16 * stride + 24] == 80
+    assert t.planes[0].pixels[16 * stride + 25] == 128
+}
+
 test "AVIF separate frame header and multiple tile groups" {
     let image = webp_pattern(320, 16, 1)?
     let f = AvFrame { w: 320, h: 16, mono: true, matrix: 6 }
