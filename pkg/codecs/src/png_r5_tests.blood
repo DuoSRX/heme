@@ -1,0 +1,218 @@
+namespace heme.codecs
+
+// Compare both encoders to independently constructed, straight-alpha
+// samples. The streaming decoder reads short windows across band seams.
+priv fn png_r5_roundtrip(source: heme.core.RasterImage, expected: heme.core.RasterImage,
+    level: u8, depth: u8, color: u8, interlace: bool)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, heme.core.HemeError } {
+    let opts = EncodeOptions { compression_level: level, progressive: interlace }
+    let md = ImageMetadata { exif: build_exif_orientation(.Rotate90), orientation: .Rotate90, icc: [] }
+    let serial = encode_png(source, md, opts)?
+    let parallel = encode_png_parallel(source, md, opts)?
+    assert serial == parallel
+    assert serial[24] == depth && serial[25] == color
+    let decoded = decode_png(serial, DecodeOptions {})?
+    let m = expected.meta
+    m.orientation = .Rotate90
+    assert decoded.image.meta == m && decoded.image.tile == expected.tile
+    assert decoded.metadata.orientation == .Rotate90
+    if interlace {
+        assert decode_png_owned(move parallel, DecodeOptions {})? == decoded
+        return
+    }
+    std.sys.Fs.write("parallel.png", parallel)?
+    let input = std.sys.Fs.open("parallel.png", .Read)?
+    defer std.sys.Fs.close_quiet(move input)
+    let .Some(reader) = PngStreamReader.probe_fd(input, DecodeOptions {})? else {
+        fail heme.core.HemeError.InvalidSource { id: 0 }
+    }
+    assert reader.meta() == m
+    let prior = heme.core.TileBuffer.zeros(heme.core.TileRect.empty(), m.format, m.channels())?
+    let y = 0u32
+    while y < m.height {
+        let h = std.num.min(13u32, m.height - y)
+        let bounds = heme.core.TileRect { x: 0, y: y.to_i64(), w: m.width, h }
+        let tile = reader.read_window(input, bounds, move prior)?
+        let want = heme.core.TileBuffer.zeros(bounds, m.format, m.channels())?
+        want.blit_from(expected.tile, bounds)?
+        assert tile == want
+        prior = move tile
+        y += h
+    }
+    assert PngStreamReader.finish(move reader, input)? == decoded.metadata
+}
+
+test "PNG parallel parity for every layout, depth, compression preset and Adam7" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.tasks.PoolTasks } {
+        for layout in [heme.core.ChannelLayout.Gray, .GrayAlpha, .Rgb, .Rgba] {
+            let gray = layout.channels() <= 2
+            let cs = if gray { heme.core.ColorSpace.GraySrgb } else { heme.core.ColorSpace.Srgb }
+            let color: u8 = if gray {
+                if layout.has_alpha() { 4 } else { 0 }
+            } else if layout.has_alpha() { 6 } else { 2 }
+            for format in [heme.core.PixelFormat.U8, .U16, .F32] {
+                let m = heme.core.ImageMeta.new(137, 31, format, cs, layout)?
+                let image = heme.core.RasterImage.zeros(m)?
+                let depth = if format == .U8 { 8u8 } else { 16u8 }
+                let target = if format == .U8 { heme.core.PixelFormat.U8 } else { heme.core.PixelFormat.U16 }
+                let expected = heme.core.RasterImage.zeros(heme.core.ImageMeta.new(m.width, m.height, target, cs, layout)?)?
+                let rng = std.rand.seeded(30491)
+                for i in 0..m.total_samples() {
+                    let v = rng.next().to_u16()
+                    match format {
+                        .U8 => {
+                            image.tile.u8_data[i] = v.to_u8()
+                            expected.tile.u8_data[i] = v.to_u8()
+                        },
+                        .U16 => {
+                            image.tile.u16_data[i] = v
+                            expected.tile.u16_data[i] = v
+                        },
+                        .F32 => {
+                            image.tile.f32_data[i] = v.to_f32() / 65535.0f32
+                            expected.tile.u16_data[i] = v
+                        },
+                    }
+                }
+                for level in [0u8, 1, 3, 6, 9] {
+                    png_r5_roundtrip(image, expected, level, depth, color, false)?
+                    png_r5_roundtrip(image, expected, level, depth, color, true)?
+                }
+            }
+        }
+    }
+}
+
+test "PNG parallel packed gray, palette and transparency with partial final bytes" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.tasks.PoolTasks } {
+        for depth in [1u8, 2, 4, 8] {
+            let colors = 1u64 << depth.to_u64()
+            for layout in [heme.core.ChannelLayout.Gray, .Rgb, .Rgba] {
+                let gray = layout == .Gray
+                let cs = if gray { heme.core.ColorSpace.GraySrgb } else { heme.core.ColorSpace.Srgb }
+                let m = heme.core.ImageMeta.new(101, 33, .U8, cs, layout)?
+                let image = heme.core.RasterImage.zeros(m)?
+                for i in 0..m.total_samples() {
+                    let p = i / m.channels().to_u64() % colors
+                    image.tile.u8_data[i] = if gray { (255 * p / (colors - 1)).to_u8() }
+                        else { (p + 53 * (i % m.channels().to_u64())).to_u8() }
+                }
+                let color = if gray { 0u8 } else { 3u8 }
+                for level in [0u8, 1, 3, 6, 9] {
+                    png_r5_roundtrip(image, image, level, depth, color, false)?
+                    png_r5_roundtrip(image, image, level, depth, color, true)?
+                }
+            }
+        }
+    }
+}
+
+test "PNG parallel multi-band 16-bit tails, padded strides and premultiplied alpha" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.tasks.PoolTasks } {
+        let m = heme.core.ImageMeta.new(701, 149, .U16, .Srgb, .Rgba)?
+        let expected = heme.core.RasterImage.zeros(m)?
+        m.alpha = .Premultiplied
+        let source = heme.core.RasterImage.zeros(m)?
+        let stride = m.row_elems() + 7
+        source.tile.stride_elems = stride
+        source.tile.u16_data = Vec.filled<u16>((m.height.to_u64() - 1) * stride + m.row_elems(), 65535)
+        for y in 0..m.height.to_u64() {
+            for x in 0..m.width.to_u64() {
+                let alpha = ((x + y * 317) % 65536).to_u16()
+                let p = y * stride + x * 4
+                let q = y * m.row_elems() + x * 4
+                for c in 0u64..4 {
+                    let value = alpha / (c + 1).to_u16()
+                    source.tile.u16_data[p + c] = if c == 3 { alpha } else { value }
+                    expected.tile.u16_data[q + c] = if c == 3 { alpha } else if alpha == 0 { 0u16 }
+                        else { ((value.to_u64() * 65535 + alpha.to_u64() / 2) / alpha.to_u64()).to_u16() }
+                }
+            }
+        }
+        for level in [0u8, 1, 3, 6, 9] {
+            png_r5_roundtrip(source, expected, level, 16, 6, false)?
+        }
+    }
+}
+
+test "PNG parallel literal and stored blocks across many bands and a partial final row group" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.tasks.PoolTasks } {
+        let m = heme.core.ImageMeta.rgb_u8(503, 397)?
+        let pixels = png_test_noise(m.total_samples())
+        // Combine a narrow residual alphabet and incompressible rows.
+        for i in 0..pixels.len() / 2 { pixels[i] &= 31 }
+        let source = heme.core.RasterImage.from_u8(m, move pixels)?
+        for level in [0u8, 1, 3, 6, 9] {
+            png_r5_roundtrip(source, source, level, 8, 2, false)?
+        }
+    }
+}
+
+test "PNG parallel hybrid stream changes from zero runs to dictionary compression" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.tasks.PoolTasks } {
+        let m = heme.core.ImageMeta.new(1021, 587, .U8, .GraySrgb, .Gray)?
+        let source = heme.core.RasterImage.zeros(m)?
+        let rng = std.rand.seeded(6127)
+        // Mixed smooth and textured strips, followed by repeated, flat rows.
+        for y in 0u64..260 {
+            for x in 0u64..620 { source.tile.u8_data[y * m.row_elems() + x] = rng.next().to_u8() }
+        }
+        let raw = Vec.filled<u8>((m.row_elems() + 1) * m.height.to_u64(), 0)
+        png_band(mut raw.view_of_mut(), source, 0, m.row_elems(), 1, 6)
+        let split = png_fast_prefix(raw, 6)
+        assert split > 0 && split < raw.len()
+        png_r5_roundtrip(source, source, 6, 8, 0, false)?
+    }
+}
+
+test "PNG run and literal codes join stored blocks and raw DEFLATE tails without padding loss" {
+    provide { std.tasks.PoolTasks } {
+        let data = png_test_noise(3 * DEFLATE_CHUNK + 33)
+        for i in 0..DEFLATE_CHUNK { data[i] &= 15 }
+        for i in 2 * DEFLATE_CHUNK..data.len() {
+            if i % 521 > 5 { data[i] = 0 }
+        }
+        for split in [1u64, 7, 31, 32, 33, 65534, 65535, 65536, 131070, data.len() - 1, data.len()] {
+            let serial: Vec<u8> = []
+            let parallel: Vec<u8> = []
+            png_encode_blocks(mut serial, data, 6, split)
+            png_encode_blocks_parallel(mut parallel, data, 6, split)
+            assert serial == parallel
+            let n = serial.view_of().load_u32_be(0).to_u64()
+            assert n + 12 == serial.len()
+            assert serial.view_of().load_u32_be(n + 8) == std.hash.crc32(serial.view_of()[4..n + 8])
+            let payload = serial.view_of()[8..n + 8]
+            assert png_inflate(payload, data.len(), data.len())? == data
+            assert zlib_stream_all(payload, data.len(), 37)? == data
+        }
+    }
+}
+
+test "PNG parallel validates input before starting work" {
+    provide { std.tasks.PoolTasks } {
+        let m = heme.core.ImageMeta.rgb_u8(123, 41)?
+        let bad = heme.core.RasterImage.zeros(m)?
+        bad.tile.u8_data.truncate(m.total_samples() - 1)
+        let md = ImageMetadata.empty()
+        assert (try encode_png_parallel(bad, md, EncodeOptions {})) is .Err(.BufferTooSmall { .. })
+        bad.tile.stride_elems = 0
+        assert (try encode_png_parallel(bad, md, EncodeOptions {})) is .Err(.InvalidParameter { .. })
+    }
+}
+
+test "PNG SIMD predictor preserves scalar Paeth endpoint and tie choices" {
+    // Include corners both outside and inside the interval, exact thirds
+    // and gaps large enough for the doubled byte difference to saturate.
+    for a in [0u8, 1, 42, 85, 127, 128, 170, 213, 254, 255] {
+        for b in 0u64..256 {
+            for group in 0u64..16 {
+                let corners = [0u8; 16]
+                for i in 0u64..16 { corners[i] = (16 * group + i).to_u8() }
+                let pred = png_predict16(4, std.simd.u8x16.splat(a), std.simd.u8x16.splat(b.to_u8()),
+                    std.simd.u8x16.from_array(corners))
+                let result = std.simd.u8x16.to_array(pred)
+                for i in 0u64..16 { assert result[i] == png_predict(4, a, b.to_u8(), corners[i]) }
+            }
+        }
+    }
+}
