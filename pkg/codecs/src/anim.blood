@@ -1,0 +1,561 @@
+namespace heme.codecs
+
+/// Every frame is a displayed canvas, with straight RGBA samples and zero
+/// offsets. Container-specific rectangles and disposal never reach the ops.
+@derive(Eq, Show)
+pub struct AnimatedImage {
+    pub width: u32,
+    pub height: u32,
+    pub loop_count: u16,
+    pub background_rgba: [u8; 4],
+    pub frames: Vec<AnimatedFrame>,
+    pub format: CodecFormat,
+    pub metadata: ImageMetadata,
+}
+
+priv const ANIM_MAX_FRAMES: u64 = 4096
+
+// Charge the displayed canvas, even for a one-pixel delta. Divide first so
+// callers can safely raise the per-axis limits in DecodeOptions.
+priv fn anim_budget(w: u32, h: u32, count: u64, pixels: u64) fails { heme.core.HemeError } {
+    if count == 0 || w == 0 || h == 0 {
+        fail .InvalidParameter { detail: "empty animation" }
+    }
+    if count > ANIM_MAX_FRAMES || w.to_u64() * h.to_u64() > std.num.min(pixels, heme.core.MAX_BUFFER_SAMPLES / 4) / count {
+        fail .LimitExceeded { detail: "animation exceeds frame or total pixel limit" }
+    }
+}
+
+// Walk sub-block lengths, never search for image separators inside a
+// palette, comment or compressed stream. Probe mode stops at image two.
+// The full pass enforces limits before gif_read allocates any canvases.
+priv fn anim_gif_count(data: [u8], probe: bool) -> u64 fails { heme.core.HemeError } {
+    if data.len() < 13 { fail .MalformedInput { detail: "truncated GIF screen" } }
+    let at = 13u64
+    if data[10] & 128 != 0 { at += 6u64 << (data[10] & 7).to_u64() }
+    let count = 0u64
+    while at < data.len() {
+        let kind = data[at]
+        at += 1
+        if kind == 59 { return count }
+        if kind == 44 && at + 10 <= data.len() {
+            let flags = data[at + 8]
+            at += 10
+            if flags & 128 != 0 { at += 6u64 << (flags & 7).to_u64() }
+            count += 1
+            if count > ANIM_MAX_FRAMES { fail .LimitExceeded { detail: "too many GIF frames" } }
+            if probe && count == 2 && at < data.len() { return count }
+        } else if kind == 33 && at < data.len() {
+            let label = data[at]
+            at += 1
+            if !probe && label == 249 && (at + 6 > data.len() || data[at] != 4 || data[at + 1] & 28 > 12) {
+                fail .MalformedInput { detail: "invalid GIF graphic control or disposal" }
+            }
+        } else { fail .MalformedInput { detail: "bad GIF block" } }
+        let _ = gif_blocks(data, mut at, false)?
+    }
+    fail .MalformedInput { detail: "missing GIF trailer" }
+}
+
+/// Check container framing without decoding image data or allocating pixels.
+pub fn is_animated(data: [u8]) -> bool {
+    match sniff_format(data) {
+        .Some(.Gif) => (anim_gif_count(data, true) ?? 0) > 1,
+        .Some(.Webp) => {
+            let end = 8 + data.load_u32_le(4).to_u64()
+            if end > data.len() { return false }
+            let pos = 12u64
+            while pos + 8 <= end {
+                let tag = data.load_u32_be(pos)
+                let size = data.load_u32_le(pos + 4).to_u64()
+                if pos + webp_chunk_size(size) > end { return false }
+                if tag == 0x414e494d || (tag == 0x56503858 && size == 10 && data[pos + 8] & 2 != 0) { return true }
+                pos += webp_chunk_size(size)
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// Decode GIF89a or GIF87a. Without a looping extension playback runs once.
+pub fn decode_gif_animated_full(data: [u8], options: DecodeOptions) -> AnimatedImage fails { heme.core.HemeError } {
+    if sniff_format(data) != .Some(.Gif) { fail .MalformedInput { detail: "bad GIF signature" } }
+    let count = anim_gif_count(data, false)?
+    let width = data.load_u16_le(6).to_u32()
+    let height = data.load_u16_le(8).to_u32()
+    validate_decode_dims(width, height, options, "GIF")?
+    anim_budget(width, height, count, options.max_pixels)?
+    let seq = gif_read(data, options, false)?
+    let bg = [0u8; 4]
+    let index = data[11].to_u64()
+    if data[10] & 128 != 0 && index < (2u64 << (data[10] & 7).to_u64()) {
+        let at = 13 + 3 * index
+        bg = [data[at], data[at + 1], data[at + 2], 255]
+    }
+    AnimatedImage { width, height, loop_count: seq.loops ?? 1, background_rgba: bg,
+        frames: move seq.frames, format: .Gif, metadata: ImageMetadata.empty() }
+}
+
+pub fn decode_animated(data: [u8], options: DecodeOptions) -> AnimatedImage fails { heme.core.HemeError } {
+    match sniff_format(data) {
+        .Some(.Gif) => decode_gif_animated_full(data, options)?,
+        .Some(.Webp) => decode_webp_animated(data, options)?,
+        _ => fail .UnsupportedFormat { detail: "expected GIF or WebP animation" },
+    }
+}
+
+priv fn anim_rgba(image: heme.core.RasterImage) -> heme.core.RasterImage fails { heme.core.HemeError } {
+    check_raster(image)?
+    let m = heme.core.ImageMeta.rgba_u8(image.meta.width, image.meta.height)?
+    m.orientation = image.meta.orientation
+    m.icc = image.meta.icc
+    let raw = Vec.with_capacity<u8>(m.total_samples())
+    for y in 0..m.height.to_u64() {
+        for x in 0..m.width.to_u64() { raw.push_bytes(raster_rgba_straight(image, x, y)) }
+    }
+    heme.core.RasterImage.from_u8(m, move raw)?
+}
+
+priv fn anim_is_rgba(image: heme.core.RasterImage) -> bool {
+    image.meta.layout == .Rgba && image.meta.format == .U8 && image.meta.alpha != .Premultiplied
+        && image.tile.stride_elems == image.meta.row_elems()
+}
+
+/// Apply the same fallible raster operation to all displayed frames. The
+/// first result defines the output size. Delays and loop settings survive.
+pub fn map_animated_frames(anim: AnimatedImage,
+    transform: |heme.core.RasterImage| -> heme.core.RasterImage from { transform } fails E)
+    -> AnimatedImage fails { heme.core.HemeError, E } {
+    anim_validate(anim)?
+    let out = AnimatedImage { width: 0, height: 0, loop_count: anim.loop_count, background_rgba: anim.background_rgba,
+        frames: [], format: anim.format, metadata: anim.metadata.clone() }
+    for frame in anim.frames.view_of() {
+        let image = transform(frame.image)?
+        check_raster(image)?
+        if out.frames.len() == 0 {
+            out.width = image.meta.width
+            out.height = image.meta.height
+            anim_budget(out.width, out.height, anim.frames.len(), std.u64.MAX)?
+            update_exif_dimensions(mut out.metadata.exif, out.width, out.height)
+            if image.meta.orientation != frame.image.meta.orientation {
+                anim_update_orientation(mut out.metadata, image.meta.orientation)
+            }
+        } else if image.meta.width != out.width || image.meta.height != out.height {
+            fail .InvalidDimensions { width: image.meta.width, height: image.meta.height }
+        }
+        if !anim_is_rgba(image) { image = anim_rgba(image)? }
+        out.frames.push(AnimatedFrame { image: move image, delay_ms: frame.delay_ms, offset_x: 0, offset_y: 0 })
+    }
+    out
+}
+
+// Auto-orientation consumes the tag. Patch it in place so another reader
+// won't rotate the transformed canvases again or lose unrelated EXIF.
+priv fn anim_update_orientation(mut metadata: ImageMetadata, orientation: heme.core.ExifOrientation) {
+    metadata.orientation = orientation
+    if parse_exif_orientation(metadata.exif.view_of()) == .Normal { return }
+    // A non-normal result above validates the TIFF header and IFD0 extent.
+    let start = exif_prefix(metadata.exif.view_of())
+    let d = metadata.exif.slice_mut(start, metadata.exif.len())
+    let little = d.starts_with(b"II")
+    let pos = exif_u32(d, 4, little).to_u64()
+    for i in 0..exif_u16(d, pos, little).to_u64() {
+        let p = pos + 2 + 12 * i
+        if exif_u16(d, p, little) == 0x0112 && exif_u16(d, p + 2, little) == 3 && exif_u32(d, p + 4, little) == 1 {
+            exif_put_u16(mut d, p + 8, little, orientation.to_tag())
+            return
+        }
+    }
+}
+
+@derive(Copy)
+priv struct AnimRect {
+    x: u64 = 0,
+    y: u64 = 0,
+    w: u64 = 0,
+    h: u64 = 0,
+}
+
+// Return the unpadded end. Both the image data and its pad byte must fit
+// the current container (which may itself be a nested ANMF chunk).
+priv fn anim_chunk_end(data: [u8], pos: u64) -> u64 fails { heme.core.HemeError } {
+    if pos + 8 > data.len() { fail .MalformedInput { detail: "short WebP chunk header" } }
+    let size = data.load_u32_le(pos + 4).to_u64()
+    if pos + webp_chunk_size(size) > data.len() { fail .MalformedInput { detail: "short WebP chunk" } }
+    pos + 8 + size
+}
+
+// Validate the embedded keyframe dimensions before entering the raw codec.
+// In particular a tiny ANMF must not hide a much larger VP8L allocation.
+priv fn anim_webp_pixels(data: [u8], rect: AnimRect) -> Vec<u32> fails { heme.core.HemeError } {
+    let pos = 0u64
+    let alpha_end = 0u64
+    let pixels: Vec<u32> = []
+    while pos < data.len() {
+        let end = anim_chunk_end(data, pos)?
+        let tag = data.load_u32_be(pos)
+        let chunk = data[pos + 8..end]
+        match tag {
+            0x414c5048 => {
+                if pos != 0 || chunk.len() < 2 { fail .MalformedInput { detail: "invalid ANMF alpha" } }
+                alpha_end = end
+            },
+            0x5650384c => {
+                if pos != 0 || chunk.len() < 5 || chunk[0] != 47 || chunk[4] & 224 != 0 {
+                    fail .MalformedInput { detail: "invalid ANMF VP8L" }
+                }
+                let header = chunk.load_u32_le(1)
+                if 1 + (header & 16383).to_u64() != rect.w || 1 + ((header >> 14) & 16383).to_u64() != rect.h {
+                    fail .MalformedInput { detail: "ANMF and VP8L dimensions differ" }
+                }
+                pixels = vl_decode(chunk[5..], rect.w, rect.h)?
+            },
+            0x56503820 => {
+                if pixels.len() != 0 || chunk.len() < 10 || chunk[0] & 1 != 0 || chunk.load_u24_be(3) != 0x9d012a
+                    || (chunk.load_u16_le(6) & 16383).to_u64() != rect.w
+                    || (chunk.load_u16_le(8) & 16383).to_u64() != rect.h {
+                    fail .MalformedInput { detail: "invalid ANMF VP8 keyframe" }
+                }
+                pixels = vp_decode(chunk, rect.w, rect.h)?
+                if alpha_end != 0 { vp_alpha(data[8..alpha_end], rect.w, rect.h, mut pixels)? }
+            },
+            _ => {
+                if pixels.len() == 0 { fail .MalformedInput { detail: "expected ANMF image data" } }
+            },
+        }
+        pos = end + end % 2
+    }
+    if pixels.len() == 0 { fail .MalformedInput { detail: "missing ANMF image" } }
+    pixels
+}
+
+// Source-over in straight RGBA. Keep the destination weight unrounded
+// until division so partially transparent destinations retain their color.
+@inline
+priv fn anim_over(mut dst: [u8], at: u64, argb: u32) {
+    let a = argb >> 24
+    if a == 0 { return }
+    let b = dst[at + 3].to_u32() * (255 - a)
+    let weight = a * 255 + b
+    for c in 0..3u64 {
+        let v = (argb >> (16 - 8 * c.to_u32())) & 255
+        dst[at + c] = ((v * a * 255 + dst[at + c].to_u32() * b + weight / 2) / weight).to_u8()
+    }
+    dst[at + 3] = ((weight + 127) / 255).to_u8()
+}
+
+priv fn anim_webp_frame(mut anim: AnimatedImage, data: [u8], clear: AnimRect, options: DecodeOptions)
+    -> AnimRect fails { heme.core.HemeError } {
+    if data.len() < 16 || data[15] > 3 { fail .MalformedInput { detail: "invalid ANMF header" } }
+    let rect = AnimRect { x: 2 * data.load_u24_le(0).to_u64(), y: 2 * data.load_u24_le(3).to_u64(),
+        w: 1 + data.load_u24_le(6).to_u64(), h: 1 + data.load_u24_le(9).to_u64() }
+    let w = anim.width.to_u64()
+    let h = anim.height.to_u64()
+    if rect.x + rect.w > w || rect.y + rect.h > h {
+        fail .MalformedInput { detail: "ANMF outside canvas" }
+    }
+    anim_budget(anim.width, anim.height, anim.frames.len() + 1, options.max_pixels)?
+    let pixels = anim_webp_pixels(data[16..], rect)?
+    let blend = data[15] & 2 == 0
+    let meta = heme.core.ImageMeta.rgba_u8(anim.width, anim.height)?
+    let raw: Vec<u8> = []
+    if !blend && rect.w == w && rect.h == h {
+        raw.reserve(meta.total_samples())
+        for p in pixels.view_of() { raw.push_u32_be((p << 8) | (p >> 24)) }
+    } else {
+        let reset = clear
+        if anim.frames.len() == 0 {
+            raw.resize_u8(meta.total_samples(), 0)
+            if anim.background_rgba != [0u8; 4] { reset = AnimRect { w, h } }
+        } else { raw = anim.frames[anim.frames.len() - 1].image.tile.u8_data.clone() }
+        let bg = std.bytes.load_u32_le(anim.background_rgba, 0)
+        for y in reset.y..reset.y + reset.h {
+            for x in reset.x..reset.x + reset.w { raw.put_u32_le(4 * (y * w + x), bg) }
+        }
+        for y in 0..rect.h {
+            let row = (rect.y + y) * w + rect.x
+            for x in 0..rect.w {
+                let p = pixels[y * rect.w + x]
+                let at = 4 * (row + x)
+                if blend && p >> 24 != 255 { anim_over(mut raw.view_of_mut(), at, p) }
+                else { raw.put_u32_be(at, (p << 8) | (p >> 24)) }
+            }
+        }
+    }
+    let image = heme.core.RasterImage.from_u8(meta, move raw)?
+    anim.frames.push(AnimatedFrame { image, delay_ms: data.load_u24_le(12), offset_x: 0, offset_y: 0 })
+    if data[15] & 1 != 0 { rect } else { AnimRect {} }
+}
+
+/// Decode VP8X/ANIM/ANMF, including mixed lossy and lossless frames. Still
+/// WebP shares the existing decoder and gets an opaque alpha channel if RGB.
+pub fn decode_webp_animated(data: [u8], options: DecodeOptions) -> AnimatedImage fails { heme.core.HemeError } {
+    decode_webp_animated_on(data, options, .None)?
+}
+
+/// Optionally override the initial canvas and disposal fill. Use
+/// .Some([0, 0, 0, 0]) for libwebp/libvips transparent-canvas playback.
+/// The returned background_rgba always preserves the declared ANIM color.
+pub fn decode_webp_animated_on(data: [u8], options: DecodeOptions, background: Option<[u8; 4]>)
+    -> AnimatedImage fails { heme.core.HemeError } {
+    if sniff_format(data) != .Some(.Webp) { fail .MalformedInput { detail: "bad WebP signature" } }
+    let end = 8 + data.load_u32_le(4).to_u64()
+    if end < 12 || end > data.len() { fail .MalformedInput { detail: "invalid WebP RIFF size" } }
+    if !is_animated(data) {
+        let still = decode_webp(data, options)?
+        let image = move still.image
+        if !anim_is_rgba(image) { image = anim_rgba(image)? }
+        let width = image.meta.width
+        let height = image.meta.height
+        let frame = AnimatedFrame { image, delay_ms: 0, offset_x: 0, offset_y: 0 }
+        return AnimatedImage { width, height, loop_count: 1, background_rgba: [0; 4],
+            frames: [move frame], format: .Webp, metadata: move still.metadata }
+    }
+    let anim = AnimatedImage { width: 0, height: 0, loop_count: 0, background_rgba: [0; 4],
+        frames: [], format: .Webp, metadata: ImageMetadata.empty() }
+    let pos = 12u64
+    let started = false
+    let declared = [0u8; 4]
+    let clear = AnimRect {}
+    while pos < end {
+        let stop = anim_chunk_end(data[0..end], pos)?
+        let chunk = data[pos + 8..stop]
+        match data.load_u32_be(pos) {
+            0x56503858 => {
+                if pos != 12 || chunk.len() != 10 || chunk[0] & 2 == 0 {
+                    fail .MalformedInput { detail: "invalid animation VP8X" }
+                }
+                anim.width = 1 + chunk.load_u24_le(4)
+                anim.height = 1 + chunk.load_u24_le(7)
+                validate_decode_dims(anim.width, anim.height, options, "WebP")?
+                anim_budget(anim.width, anim.height, 1, options.max_pixels)?
+            },
+            0x414e494d => {
+                if anim.width == 0 || started || chunk.len() != 6 { fail .MalformedInput { detail: "invalid ANIM" } }
+                started = true
+                declared = [chunk[2], chunk[1], chunk[0], chunk[3]]
+                anim.background_rgba = background ?? declared
+                anim.loop_count = chunk.load_u16_le(4)
+            },
+            0x414e4d46 => {
+                if !started { fail .MalformedInput { detail: "ANMF before ANIM" } }
+                clear = anim_webp_frame(mut anim, chunk, clear, options)?
+            },
+            0x49434350 | 0x45584946 => {
+                if options.preserve_metadata {
+                    if chunk.len() > PROFILE_LIMIT { fail .LimitExceeded { detail: "oversized WebP metadata" } }
+                    if data.load_u32_be(pos) == 0x49434350 {
+                        if anim.metadata.icc.len() == 0 { anim.metadata.icc.push_bytes(chunk) }
+                    } else if anim.metadata.exif.len() == 0 { anim.metadata.exif.push_bytes(chunk) }
+                }
+            },
+            0x56503820 | 0x5650384c | 0x414c5048 => fail .MalformedInput { detail: "unframed image in animated WebP" },
+            _ => {},
+        }
+        pos = stop + stop % 2
+    }
+    if anim.frames.len() == 0 { fail .MalformedInput { detail: "no WebP animation frames" } }
+    anim.background_rgba = declared
+    let meta = anim.frames[0].image.meta
+    attach_profile(mut meta, mut anim.metadata)
+    for frame in mut anim.frames { frame.image.meta = meta }
+    anim
+}
+
+priv fn anim_validate(anim: AnimatedImage) fails { heme.core.HemeError } {
+    anim_budget(anim.width, anim.height, anim.frames.len(), std.u64.MAX)?
+    for frame in anim.frames.view_of() {
+        let m = frame.image.meta
+        if m.width != anim.width || m.height != anim.height || frame.offset_x != 0 || frame.offset_y != 0 {
+            fail .InvalidParameter { detail: "expected full animation canvas at (0, 0)" }
+        }
+        check_raster(frame.image)?
+        if !anim_is_rgba(frame.image) { fail .InvalidParameter { detail: "expected packed straight RGBA animation" } }
+    }
+}
+
+@inline
+priv fn anim_contains(rect: AnimRect, x: u64, y: u64) -> bool {
+    x >= rect.x && x < rect.x + rect.w && y >= rect.y && y < rect.y + rect.h
+}
+
+// GIF cannot paint transparent pixels over opaque ones. Include every
+// pixel that will disappear in this frame's disposal rectangle, even if
+// it did not change since the preceding frame. After disposal, compare
+// against a cleared rectangle inside the preceding displayed canvas.
+priv fn anim_gif_bounds(prev: [u8], curr: [u8], next: [u8], w: u64, h: u64, cleared: AnimRect)
+    -> (AnimRect, bool) {
+    let left = w
+    let top = h
+    let right = 0u64
+    let bottom = 0u64
+    let dispose = false
+    for y in 0..h {
+        for x in 0..w {
+            let pos = (y * w + x) * 4
+            if curr[pos + 3] < 128 { continue }
+            if next[pos + 3] < 128 { dispose = true }
+            else if prev.len() != 0 && !anim_contains(cleared, x, y)
+                && prev.load_u32_le(pos) == curr.load_u32_le(pos) { continue }
+            left = std.num.min(left, x)
+            right = std.num.max(right, x + 1)
+            top = std.num.min(top, y)
+            bottom = y + 1
+        }
+    }
+    // A full first image also defines the canvas for simple GIF readers.
+    if prev.len() == 0 { return (AnimRect { w, h }, dispose) }
+    if right == 0 { return (AnimRect { w: 1, h: 1 }, false) }
+    (AnimRect { x: left, y: top, w: right - left, h: bottom - top }, dispose)
+}
+
+priv fn anim_gif_delta(prev: [u8], curr: [u8], w: u64, rect: AnimRect, cleared: AnimRect)
+    -> heme.core.RasterImage fails { heme.core.HemeError } {
+    let raw = Vec.with_capacity<u8>(rect.w * rect.h * 4)
+    for y in rect.y..rect.y + rect.h {
+        for x in rect.x..rect.x + rect.w {
+            let pos = (y * w + x) * 4
+            let p = curr.load_u32_le(pos)
+            let skip = !anim_contains(cleared, x, y) && prev.load_u32_le(pos) == p
+            raw.push_u32_le(if skip { 0u32 } else { p })
+        }
+    }
+    let meta = heme.core.ImageMeta.rgba_u8(rect.w.to_u32(), rect.h.to_u32())?
+    heme.core.RasterImage.from_u8(meta, move raw)?
+}
+
+/// Encode full canvases as GIF deltas. The original encode_gif_animated
+/// entry point accepts independently positioned partial rasters.
+pub fn encode_gif_animated_full(anim: AnimatedImage, options: EncodeOptions) -> Vec<u8> fails { heme.core.HemeError } {
+    anim_validate(anim)?
+    let w = anim.width.to_u64()
+    let h = anim.height.to_u64()
+    let out = gif_header(w, h)?
+    out.push_bytes(b"\x21\xff\x0bNETSCAPE2.0\x03\x01")
+    out.push_u16_le(anim.loop_count)
+    out.push(0)
+    let cleared = AnimRect {}
+    let frames = anim.frames.view_of()
+    for i in 0..frames.len() {
+        let curr = frames[i].image.tile.u8_data.view_of()
+        let prev = if i == 0 { curr[0..0] } else { frames[i - 1].image.tile.u8_data.view_of() }
+        let next = frames[(i + 1) % frames.len()].image.tile.u8_data.view_of()
+        let (rect, dispose) = anim_gif_bounds(prev, curr, next, w, h, cleared)
+        if i == 0 {
+            gif_write_delta(mut out, frames[i].image, rect, frames[i].delay_ms, dispose, !options.lossless)
+        } else {
+            let delta = anim_gif_delta(prev, curr, w, rect, cleared)?
+            gif_write_delta(mut out, delta, rect, frames[i].delay_ms, dispose, !options.lossless)
+        }
+        cleared = if dispose { rect } else { AnimRect {} }
+    }
+    out.push(59)
+    out
+}
+
+// ANMF stores offsets in units of two pixels. Expanding only the top and
+// left edges preserves the original 4:2:0 sampling grid. No-blend also
+// permits exact replacement of pixels whose alpha decreased.
+priv fn anim_webp_bounds(prev: [u8], curr: [u8], w: u64, h: u64) -> AnimRect {
+    let left = w
+    let top = h
+    let right = 0u64
+    let bottom = 0u64
+    for y in 0..h {
+        let start = y * w * 4
+        let end = start + w * 4
+        if prev[start..end] == curr[start..end] { continue }
+        let a = 0u64
+        while a < left && prev.load_u32_le(start + a * 4) == curr.load_u32_le(start + a * 4) { a += 1 }
+        left = a
+        let b = w
+        while b > right && prev.load_u32_le(start + b * 4 - 4) == curr.load_u32_le(start + b * 4 - 4) { b -= 1 }
+        right = b
+        top = std.num.min(top, y)
+        bottom = y + 1
+    }
+    if right == 0 { return AnimRect {} }
+    left &= ~1u64
+    top &= ~1u64
+    AnimRect { x: left, y: top, w: right - left, h: bottom - top }
+}
+
+/// Write a WebP animation with independent keyframe bitstreams and
+/// no-blend replacement rectangles. ICC precedes ANIM, EXIF follows ANMF.
+pub fn encode_webp_animated(anim: AnimatedImage, options: EncodeOptions) -> Vec<u8> fails { heme.core.HemeError } {
+    anim_validate(anim)?
+    let w = anim.width.to_u64()
+    let h = anim.height.to_u64()
+    let out: Vec<u8> = []
+    out.push_str("RIFF")
+    out.push_u32_le(0)
+    out.push_str("WEBPVP8X")
+    out.push_u32_le(10)
+    out.push_u32_le(2)
+    out.push_u24_le(anim.width - 1)
+    out.push_u24_le(anim.height - 1)
+    if !options.strip_metadata && anim.metadata.icc.len() != 0 {
+        if anim.metadata.icc.len() > PROFILE_LIMIT { fail .LimitExceeded { detail: "oversized WebP ICC profile" } }
+        out[20] |= 32
+        webp_chunk(mut out, "ICCP", anim.metadata.icc.view_of())
+    }
+    out.push_str("ANIM")
+    out.push_u32_le(6)
+    let bg = anim.background_rgba
+    out.push_bytes([bg[2], bg[1], bg[0], bg[3]])
+    out.push_u16_le(anim.loop_count)
+    let frames = anim.frames.view_of()
+    for i in 0..frames.len() {
+        let curr = frames[i].image.tile.u8_data.view_of()
+        let rect = if i == 0 { AnimRect { w, h } } else {
+            anim_webp_bounds(frames[i - 1].image.tile.u8_data.view_of(), curr, w, h)
+        }
+        // A repeated lossy frame must leave the previously decoded pixel
+        // untouched. Encoding its source again as a 1x1 VP8 replacement
+        // can change chroma, so blend a transparent no-op at the origin.
+        let repeated = rect.w == 0
+        if repeated { rect = AnimRect { w: 1, h: 1 } }
+        if frames[i].delay_ms > 0xffffff { fail .LimitExceeded { detail: "WebP duration exceeds 24 bits" } }
+        out.push_str("ANMF")
+        let size_at = out.len()
+        out.push_u32_le(0)
+        out.push_u24_le((rect.x / 2).to_u32())
+        out.push_u24_le((rect.y / 2).to_u32())
+        out.push_u24_le((rect.w - 1).to_u32())
+        out.push_u24_le((rect.h - 1).to_u32())
+        out.push_u24_le(frames[i].delay_ms)
+        out.push(if repeated { 0u8 } else { 2u8 })
+        let alpha = if repeated {
+            anim_write_webp_pixels(mut out, [0u8; 4], 4, rect, options)?
+        } else { anim_write_webp_pixels(mut out, curr, 4 * w, rect, options)? }
+        if alpha { out[20] |= 16 }
+        // Each nested chunk has already been padded to an even size.
+        if out.len() - 8 > 0xfffffffe { fail .LimitExceeded { detail: "WebP RIFF size" } }
+        out.put_u32_le(size_at, (out.len() - size_at - 4).to_u32())
+    }
+    if !options.strip_metadata {
+        let orientation = if anim.metadata.exif.len() == 0 && anim.metadata.orientation != .Normal {
+            build_exif_orientation(anim.metadata.orientation)
+        } else { Vec.new<u8>() }
+        let exif = if orientation.len() != 0 { orientation.view_of()[6..] }
+            else { anim.metadata.exif.view_of()[exif_prefix(anim.metadata.exif)..] }
+        if exif.len() > PROFILE_LIMIT { fail .LimitExceeded { detail: "oversized WebP EXIF" } }
+        if exif.len() != 0 {
+            out[20] |= 8
+            webp_chunk(mut out, "EXIF", exif)
+        }
+    }
+    if out.len() - 8 > 0xfffffffe { fail .LimitExceeded { detail: "WebP RIFF size" } }
+    out.put_u32_le(4, (out.len() - 8).to_u32())
+    out
+}
+
+pub fn encode_animated(anim: AnimatedImage, format: CodecFormat, options: EncodeOptions)
+    -> Vec<u8> fails { heme.core.HemeError } {
+    match format {
+        .Gif => encode_gif_animated_full(anim, options)?,
+        .Webp => encode_webp_animated(anim, options)?,
+        _ => fail .UnsupportedFormat { detail: "animation output requires GIF or WebP" },
+    }
+}
