@@ -1,0 +1,256 @@
+namespace heme.ops
+
+priv fn assert_framed(result: SmartCropResult, x: i64, y: i64, tolerance: i64) {
+    let cx = result.rect.x + result.rect.w.to_i64() / 2
+    let cy = result.rect.y + result.rect.h.to_i64() / 2
+    assert cx >= x - tolerance && cx <= x + tolerance
+    assert cy >= y - tolerance && cy <= y + tolerance
+    assert result.rect.contains_point(result.attention_x.to_i64(), result.attention_y.to_i64())
+    assert result.score > 0.0f32 && std.f32.is_finite(result.score)
+}
+
+test "smartcrop frames off-center checkerboard disks in both corners" {
+    let meta = heme.core.ImageMeta.new(160, 120, .U8, .GraySrgb, .Gray)?
+    for center in [(32i64, 29i64), (127i64, 90i64)] {
+        let img = heme.core.RasterImage.zeros(meta)?
+        for y in 0i64..120i64 {
+            for x in 0i64..160i64 {
+                let dx = x - center.0
+                let dy = y - center.1
+                let inside = dx * dx + dy * dy <= 14 * 14
+                img.tile.u8_data[(160 * y + x).to_u64()] = if inside {
+                    if (x + y) % 2 == 0 { 255u8 } else { 0u8 }
+                } else { 128u8 }
+            }
+        }
+        let result = compute_smartcrop_rect(img, 52, 44, .Attention)?
+        assert_framed(result, center.0, center.1, 1)
+        assert result.attention_x == center.0.to_u32()
+        assert result.attention_y == center.1.to_u32()
+        assert result == compute_smartcrop(img, 52, 44, .Attention)?
+    }
+}
+
+test "smartcrop preserves sub-grid detail against a background of the same mean" {
+    let meta = heme.core.ImageMeta.new(1152, 576, .U8, .GraySrgb, .Gray)?
+    let data = Vec.filled<u8>(meta.total_samples(), 128)
+    for y in 312u64..456u64 {
+        for x in 792u64..936u64 {
+            data[1152 * y + x] = if (x + y) % 2 == 0 { 255u8 } else { 1u8 }
+        }
+    }
+    let img = heme.core.RasterImage.from_u8(meta, move data)?
+    for mode in [SmartCropMode.Attention, SmartCropMode.Entropy] {
+        assert_framed(compute_smartcrop_rect(img, 288, 288, mode)?, 864, 384, 8)
+    }
+}
+
+test "smartcrop portrait keeps eyes and chin in the cover crop" {
+    let img = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(360, 144)?)?
+    for y in 0i64..144i64 {
+        for x in 0i64..360i64 {
+            let dx = x - 292
+            let dy = y - 70
+            let sky = (y / 4).to_u8()
+            let rgb = if y < 90 { [110u8 + sky, 140u8 + sky, 160u8 + sky] } else { [108u8, 134u8, 103u8] }
+            if dx * dx * 9 + dy * dy * 4 <= 84 * 84 {
+                rgb = [208u8, 146u8, 112u8]
+                if ((dx + 11) * (dx + 11) + (dy + 9) * (dy + 9) <= 16)
+                    || ((dx - 11) * (dx - 11) + (dy + 9) * (dy + 9) <= 16) {
+                    rgb = [44u8, 28u8, 17u8]
+                }
+                if dx * dx < 121 && dy >= 14 && dy <= 18 { rgb = [142u8, 52u8, 53u8] }
+            }
+            let j = (y * 360 + x).to_u64() * 3
+            for c in 0u64..3u64 { img.tile.u8_data[j + c] = rgb[c] }
+        }
+    }
+    let centre = compute_smartcrop_aspect(img, 64, 80, .Centre)?
+    assert !centre.rect.contains_point(292, 70)
+    let portrait = compute_smartcrop_aspect(img, 64, 80, .Attention)?
+    assert portrait.rect.w == 115 && portrait.rect.h == 144
+    assert portrait.rect.contains_rect(heme.core.TileRect { x: 264, y: 28, w: 57, h: 85 })
+    assert portrait.attention_x >= 275 && portrait.attention_x <= 309
+}
+
+test "smartcrop uses color contrast even without a significant luminance edge" {
+    let img = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(144, 72)?)?
+    for y in 0u64..72u64 {
+        for x in 0u64..144u64 {
+            let vivid = x >= 100 && x < 124 && y >= 20 && y < 44
+            let i = (144 * y + x) * 3
+            img.tile.u8_data[i] = if vivid { 255u8 } else { 54u8 }
+            img.tile.u8_data[i + 1] = if vivid { 0u8 } else { 54u8 }
+            img.tile.u8_data[i + 2] = if vivid { 0u8 } else { 54u8 }
+        }
+    }
+    assert_framed(compute_smartcrop_rect(img, 54, 54, .Attention)?, 112, 32, 1)
+}
+
+test "smartcrop entropy prefers a textured patch to a smooth gradient" {
+    let meta = heme.core.ImageMeta.new(192, 96, .U16, .GraySrgb, .Gray)?
+    let img = heme.core.RasterImage.zeros(meta)?
+    for y in 0u64..96u64 {
+        for x in 0u64..192u64 {
+            let value = if x >= 124 && x < 172 && y >= 9 && y < 57 {
+                (x + 17 * y) % 64 * 1024
+            } else { 15000 + x * 120 }
+            img.tile.u16_data[y * 192 + x] = value.to_u16()
+        }
+    }
+    let result = compute_smartcrop_rect(img, 48, 48, .Entropy)?
+    assert_framed(result, 148, 33, 1)
+    assert result.score > 5.99f32 && result.score <= 6.0f32
+}
+
+test "smartcrop rolling histogram finds the last window and reports bits" {
+    let meta = heme.core.ImageMeta.new(9, 7, .U8, .GraySrgb, .Gray)?
+    let img = heme.core.RasterImage.zeros(meta)?
+    img.tile.u8_data[5 * 9 + 7] = 64
+    img.tile.u8_data[5 * 9 + 8] = 128
+    img.tile.u8_data[6 * 9 + 8] = 255
+    let best = compute_smartcrop_rect(img, 2, 2, .Entropy)?
+    assert best.rect == heme.core.TileRect { x: 7, y: 5, w: 2, h: 2 }
+    assert best.score == 2.0f32
+}
+
+test "smartcrop ignores invisible texture and handles premultiplied RGBA" {
+    for alpha in [heme.core.AlphaMode.Straight, heme.core.AlphaMode.Premultiplied] {
+        let meta = heme.core.ImageMeta.rgba_f32(120, 60)?.with_alpha(alpha)
+        let img = heme.core.RasterImage.zeros(meta)?
+        for y in 0u64..60u64 {
+            for x in 0u64..120u64 {
+                let i = (y * 120 + x) * 4
+                let v = if (x + y) % 2 == 0 { 1.0f32 } else { 0.0f32 }
+                if x < 52 {
+                    for c in 0u64..3u64 { img.tile.f32_data[i + c] = v }
+                } else if x >= 84 && x < 108 && y >= 18 && y < 42 {
+                    let value = if alpha is .Premultiplied { v * 0.5f32 } else { v }
+                    for c in 0u64..3u64 { img.tile.f32_data[i + c] = value }
+                    img.tile.f32_data[i + 3] = 0.5f32
+                }
+            }
+        }
+        for mode in [SmartCropMode.Attention, SmartCropMode.Entropy] {
+            let result = compute_smartcrop_rect(img, 40, 40, mode)?
+            assert_framed(result, 96, 30, 1)
+        }
+    }
+}
+
+test "smartcrop flat beige and transparent inputs center exactly with odd margins" {
+    let meta = heme.core.ImageMeta.rgba_u8(257, 124)?
+    let img = heme.core.RasterImage.zeros(meta)?
+    for a in [0u8, 255u8] {
+        for i in 0..meta.bounds().area() {
+            img.tile.u8_data[i * 4] = if a == 0 { i.to_u8() } else { 203u8 }
+            img.tile.u8_data[i * 4 + 1] = 168
+            img.tile.u8_data[i * 4 + 2] = 133
+            img.tile.u8_data[i * 4 + 3] = a
+        }
+        for mode in [SmartCropMode.Centre, SmartCropMode.Attention, SmartCropMode.Entropy] {
+            let result = compute_smartcrop_rect(img, 70, 61, mode)?
+            assert result.rect == heme.core.TileRect { x: 93, y: 31, w: 70, h: 61 }
+            assert result.score == 0.0f32
+        }
+    }
+}
+
+test "smartcrop handles one pixel, single-axis images and extreme aspect ratios" {
+    for size in [(1u32, 1u32), (1u32, 4097u32), (4097u32, 1u32)] {
+        let meta = heme.core.ImageMeta.new(size.0, size.1, .F32, .GrayLinear, .GrayAlpha)?
+        let img = heme.core.RasterImage.zeros(meta)?
+        for i in 0..meta.bounds().area() {
+            img.tile.f32_data[2 * i] = if i % 7 == 0 { std.f32.NAN } else { (i % 4).to_f32() - 1.0f32 }
+            img.tile.f32_data[2 * i + 1] = 1.0f32
+        }
+        for mode in [SmartCropMode.Centre, SmartCropMode.Attention, SmartCropMode.Entropy] {
+            let whole = compute_smartcrop_rect(img, size.0, size.1, mode)?
+            assert whole.rect == meta.bounds()
+            assert std.f32.is_finite(whole.score)
+            let one = compute_smartcrop_rect(img, 1, 1, mode)?
+            assert meta.bounds().contains_rect(one.rect)
+            assert one.rect.contains_point(one.attention_x.to_i64(), one.attention_y.to_i64())
+            let tall = compute_smartcrop_aspect(img, 1, std.u32.MAX, mode)?
+            let wide = compute_smartcrop_aspect(img, std.u32.MAX, 1, mode)?
+            assert tall.rect.w == 1 && tall.rect.h == size.1
+            assert wide.rect.h == 1 && wide.rect.w == size.0
+        }
+    }
+}
+
+test "smartcrop distinguishes exact windows from aspect cover and upscaling" {
+    let img = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(11, 7)?)?
+    let exact = compute_smartcrop(img, 3, 2, .Centre)?
+    assert exact.rect == heme.core.TileRect { x: 4, y: 2, w: 3, h: 2 }
+    let cover = compute_smartcrop_aspect(img, 3, 2, .Centre)?
+    assert cover.rect == img.meta.bounds()
+    let square = compute_smartcrop_aspect(img, 4, 4, .Centre)?
+    assert square.rect == heme.core.TileRect { x: 2, y: 0, w: 7, h: 7 }
+    assert square == compute_smartcrop(img, 20, 20, .Centre)?
+    let wide = compute_smartcrop_aspect(img, 4, 1, .Centre)?
+    assert wide.rect == heme.core.TileRect { x: 0, y: 2, w: 11, h: 3 }
+    for i in 0..img.meta.total_samples() { img.tile.u8_data[i] = 179 }
+    let output = smartcrop_image(img, 20, 20, .Centre)?
+    assert output.meta == img.meta.with_size(20, 20)?
+    for v in output.tile.u8_data { assert v == 179 }
+}
+
+test "smartcrop materialization matches a pipeline crop with native samples and padded rows" {
+    let meta = heme.core.ImageMeta.new(15, 9, .U16, .GraySrgb, .GrayAlpha)?
+    let data = Vec.with_capacity<u16>(9 * 32)
+    for i in 0u64..(9u64 * 32) { data.push((11 * i * i + 7).to_u16()) }
+    let img = heme.core.RasterImage.from_u16(meta, move data)?
+    img.tile.stride_elems = 32
+    let selection = compute_smartcrop_rect(img, 7, 4, .Attention)?
+    let cropped = smartcrop_image(img, 7, 4, .Attention)?
+    assert cropped.meta == meta.with_size(7, 4)?
+    let pipe = heme.core.Pipeline.new()
+    let src = pipe.add_raster(move img)?
+    let node = add_smartcrop(mut pipe, src, selection.rect)?
+    let tile = heme.core.pull_tile(FullBackend.new(), pipe, node, cropped.meta.bounds())?
+    assert tile == cropped.tile
+    assert (try add_smartcrop(mut pipe, src, heme.core.TileRect.empty())).is_err()
+}
+
+test "smartcrop rejects zero and out-of-bounds windows before sampling" {
+    let img = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(12, 8)?)?
+    for mode in [SmartCropMode.Centre, SmartCropMode.Attention, SmartCropMode.Entropy] {
+        for size in [(0u32, 1u32), (12u32, 0u32), (13u32, 1u32), (2u32, 9u32), (std.u32.MAX, std.u32.MAX)] {
+            assert (try compute_smartcrop_rect(img, size.0, size.1, mode)).is_err()
+        }
+        assert (try compute_smartcrop_aspect(img, 0, 20, mode)).is_err()
+        assert (try compute_smartcrop_aspect(img, 30, 0, mode)).is_err()
+        assert (try compute_smartcrop(img, 0, 0, mode)).is_err()
+        assert (try smartcrop_image(img, 0, 3, mode)).is_err()
+        assert (try smartcrop_image(img, std.u32.MAX, 1, mode)).is_err()
+    }
+}
+
+test "smartcrop maximizes detail across a group instead of following one peak" {
+    let meta = heme.core.ImageMeta.new(192, 96, .U8, .GraySrgb, .Gray)?
+    let data = Vec.filled<u8>(meta.total_samples(), 128)
+    for y in 0u64..96u64 {
+        for x in 0u64..192u64 {
+            let single = x >= 20 && x < 36 && y >= 22 && y < 38
+            let pair = ((x >= 124 && x < 138) || (x >= 154 && x < 168)) && y >= 58 && y < 72
+            if single || pair { data[y * 192 + x] = if (x + y) % 2 == 0 { 255u8 } else { 1u8 } }
+        }
+    }
+    let img = heme.core.RasterImage.from_u8(meta, move data)?
+    let best = compute_smartcrop_rect(img, 56, 44, .Attention)?
+    assert_framed(best, 146, 65, 1)
+    assert best.rect.contains_rect(heme.core.TileRect { x: 124, y: 58, w: 44, h: 14 })
+}
+
+test "smartcrop rejects malformed storage without overflowing row offsets" {
+    let img = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(4, 2)?)?
+    for stride in [0u64, 11u64, 13u64, std.u64.MAX] {
+        img.tile.stride_elems = stride
+        assert (try compute_smartcrop_rect(img, 1, 1, .Attention)).is_err()
+        assert (try smartcrop_image(img, 1, 1, .Centre)).is_err()
+    }
+    img.tile.stride_elems = 12
+    img.tile.format = .U16
+    assert (try compute_smartcrop_rect(img, 1, 1, .Entropy)).is_err()
+}
