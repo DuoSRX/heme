@@ -1,0 +1,433 @@
+namespace heme.codecs
+
+priv fn ext_gradient(w: u32, h: u32, alpha: bool) -> heme.core.RasterImage fails { heme.core.HemeError } {
+    let m = if alpha { heme.core.ImageMeta.rgba_u8(w, h)? } else { heme.core.ImageMeta.rgb_u8(w, h)? }
+    let raw: Vec<u8> = []
+    for y in 0..h {
+        for x in 0..w {
+            let edge = if x >= w / 2 { 30u32 } else { 0u32 }
+            raw.push((x * 220 / w + edge).to_u8())
+            raw.push((y * 220 / h + edge).to_u8())
+            raw.push((x * 100 / w + y * 100 / h + edge).to_u8())
+            if alpha { raw.push((x * 17 + y * 37).to_u8()) }
+        }
+    }
+    heme.core.RasterImage.from_u8(m, move raw)?
+}
+
+test "extended GIF palette and LZW" {
+    let src = ext_gradient(80, 67, false)?
+    let bytes = encode_gif(src, EncodeOptions.default())?
+    let got = decode_gif(bytes.view_of(), DecodeOptions.default())?
+    let sum = 0i64
+    for i in 0..5360u64 {
+        for c in 0..3u64 {
+            let d = got.image.tile.u8_data[4 * i + c].to_i64() - src.tile.u8_data[3 * i + c].to_i64()
+            sum += d * d
+        }
+    }
+    assert sum < 5360 * 3 * 100
+    for width in 2..=8u64 {
+        let v: Vec<u8> = []
+        let state = 1u64
+        for _ in 0..35000u64 {
+            state = (state * 48271) % 2147483647
+            v.push((state % (1u64 << width)).to_u8())
+        }
+        let encoded = gif_compress(v.view_of(), width)
+        assert unpack_lzw(encoded.view_of(), width, false, v.len())? == v
+    }
+}
+
+test "extended GIF animation" {
+    let src = ext_gradient(4, 3, true)?
+    let frames: Vec<AnimatedFrame> = [
+        AnimatedFrame { image: ext_gradient(5, 4, false)?, delay_ms: 120, offset_x: 0, offset_y: 0 },
+        AnimatedFrame { image: src, delay_ms: 80, offset_x: 1, offset_y: 1 },
+    ]
+    let bytes = encode_gif_animated(frames.view_of(), 3)?
+    let got = decode_gif_animated(bytes.view_of(), DecodeOptions.default())?
+    assert got.len() == 2
+    assert got[0].delay_ms == 120 && got[1].delay_ms == 80
+    assert got[1].image.tile.u8_data[3] == 0
+    assert got[1].image.tile.u8_data[27] == 0
+    assert gif_read(bytes.view_of(), DecodeOptions.default(), true)?.loops == .Some(3u16)
+}
+
+test "extended TIFF strips predictor and metadata" {
+    let metadata = ImageMetadata { orientation: .Rotate90, icc: [7, 8, 9, 10, 11], exif: [] }
+    for channels in 1..=4u8 {
+        for depth in 0..2u64 {
+            let layout = heme.core.ChannelLayout.from_channels(channels)?
+            let format: heme.core.PixelFormat = if depth == 0 { .U8 } else { .U16 }
+            let space: heme.core.ColorSpace = if channels < 3 { .GraySrgb } else { .Srgb }
+            let m = heme.core.ImageMeta.new(137, 83, format, space, layout)?
+            let image = heme.core.RasterImage.zeros(m)?
+            for i in 0..m.total_samples() {
+                if depth == 0 { image.tile.u8_data[i] = (i * 119).to_u8() }
+                else { image.tile.u16_data[i] = (i * 1973).to_u16() }
+            }
+            for level in 0..2u8 {
+                let bytes = encode_tiff(image, metadata, EncodeOptions { compression_level: level })?
+                let got = decode_tiff(bytes.view_of(), DecodeOptions.default())?
+                assert got.image.tile == image.tile
+                assert got.metadata == metadata
+                assert got.image.meta.orientation == .Rotate90
+            }
+        }
+    }
+}
+
+test "extended TIFF tiled PackBits, MSB LZW and big endian" {
+    let mm: Vec<u8> = [77, 77, 0, 42, 0, 0, 0, 8, 0, 5,
+        1, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 2, 1, 1, 0, 3, 0, 0, 0, 1, 0, 1, 0, 0,
+        1, 2, 0, 3, 0, 0, 0, 1, 0, 16, 0, 0, 1, 17, 0, 4, 0, 0, 0, 1, 0, 0, 0, 74]
+    mm.push_u16_be(279)
+    mm.push_u16_be(4)
+    mm.push_u32_be(1)
+    mm.push_u32_be(4)
+    mm.push_u32_be(0)
+    mm.push_u32_be(0x1234abcd)
+    let big = decode_tiff(mm.view_of(), DecodeOptions.default())?
+    assert big.image.tile.u16_data[0] == 0x1234 && big.image.tile.u16_data[1] == 0xabcd
+    for kind in 0..2u64 {
+        let d: Vec<u8> = [73, 73, 42, 0, 8, 0, 0, 0, 8, 0]
+        tif_tag(mut d, 256, 4, 1, 3)
+        tif_tag(mut d, 257, 4, 1, 1)
+        tif_tag(mut d, 258, 3, 1, 8)
+        tif_tag(mut d, 259, 3, 1, if kind == 0 { 5u64 } else { 32773u64 })
+        tif_tag(mut d, 322, 4, 1, 4)
+        tif_tag(mut d, 323, 4, 1, 1)
+        tif_tag(mut d, 324, 4, 1, 110)
+        tif_tag(mut d, 325, 4, 1, if kind == 0 { 7u64 } else { 2u64 })
+        d.push_u32_le(0)
+        if kind == 0 {
+            // Nine-bit codes 256, 42, 42, 42, 42, 257.
+            let codes: Vec<u8> = [128, 10, 133, 66, 161, 84, 4]
+            d.append_copy(codes)
+        } else {
+            d.push(253)
+            d.push(42)
+        }
+        let got = decode_tiff(d.view_of(), DecodeOptions.default())?
+        let expected: Vec<u8> = [42, 42, 42]
+        assert got.image.tile.u8_data == expected
+    }
+}
+
+test "extended VP8L exact RGBA RGB flat and palette" {
+    for i in 0..4u64 {
+        let src = ext_gradient(57, 43, i % 2 == 0)?
+        if i >= 2 {
+            for j in 0..src.tile.u8_data.len() {
+                src.tile.u8_data[j] = if i == 2 { 42u8 } else { ((j / 13) % 3 * 80).to_u8() }
+            }
+        }
+        let md = ImageMetadata { exif: [1, 2, 3], icc: [42, 37, 15], orientation: .Normal }
+        let bytes = encode_webp(src, md, EncodeOptions { lossless: true })?
+        let got = decode_webp(bytes.view_of(), DecodeOptions.default())?
+        assert got.image == src
+        assert got.metadata == md
+    }
+}
+
+// libwebp fixtures generated from 19x13 synthetic patterns. Checksums
+// cover the uncompressed interleaved bytes, including hidden RGB.
+test "extended independent VP8L RGBA" {
+    let bytes: Vec<u8> = [
+        82, 73, 70, 70, 54, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 76, 42, 0, 0, 0, 47, 18,
+        0, 3, 16, 185, 140, 232, 127, 236, 34, 162, 255, 1, 181, 109, 163, 64, 247, 194, 254, 91, 211, 209,
+        14, 197, 36, 168, 105, 219, 128, 13, 41, 87, 58, 38, 0, 144, 61, 92, 255, 34,
+    ]
+    let got = decode_webp(bytes.view_of(), DecodeOptions.default())?
+    assert std.hash.crc32(got.image.tile.u8_data.view_of()) == 1275739566u32
+}
+
+test "extended independent VP8L two colors" {
+    let bytes: Vec<u8> = [
+        82, 73, 70, 70, 46, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 76, 33, 0, 0, 0, 47, 18,
+        0, 3, 0, 15, 48, 90, 49, 120, 243, 31, 14, 136, 180, 109, 202, 238, 95, 241, 240, 29, 68, 244,
+        159, 96, 146, 166, 218, 142, 65, 237, 63, 0,
+    ]
+    let got = decode_webp(bytes.view_of(), DecodeOptions.default())?
+    assert std.hash.crc32(got.image.tile.u8_data.view_of()) == 2427427963u32
+}
+
+test "extended independent VP8L six colors" {
+    let bytes: Vec<u8> = [
+        82, 73, 70, 70, 70, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 76, 57, 0, 0, 0, 47, 18,
+        0, 3, 0, 47, 48, 90, 2, 129, 36, 166, 253, 25, 102, 26, 188, 249, 15, 22, 34, 140, 129, 154,
+        70, 82, 160, 59, 158, 30, 11, 120, 192, 2, 10, 240, 239, 230, 90, 250, 136, 254, 43, 76, 218, 128,
+        233, 238, 43, 101, 173, 15, 123, 163, 47, 191, 5, 0,
+    ]
+    let got = decode_webp(bytes.view_of(), DecodeOptions.default())?
+    assert std.hash.crc32(got.image.tile.u8_data.view_of()) == 2373883254u32
+}
+
+test "extended VP8 gradient PSNR and lossless ALPH" {
+    for i in 0..2u64 {
+        let src = ext_gradient(65, 53, i == 1)?
+        let bytes = encode_webp(src, ImageMetadata.empty(), EncodeOptions { quality: 88 })?
+        let got = decode_webp(bytes.view_of(), DecodeOptions.default())?
+        assert got.image.meta == src.meta
+        let ch = src.meta.channels().to_u64()
+        let sum = 0i64
+        for j in 0..src.meta.total_samples() {
+            let delta = src.tile.u8_data[j].to_i64() - got.image.tile.u8_data[j].to_i64()
+            if j % ch == 3 { assert delta == 0 }
+            else { sum += delta * delta }
+        }
+        let mse = sum.to_f64() / (65.0 * 53.0 * 3.0)
+        let psnr = 10.0 * std.f64.ln(65025.0 / mse) / std.f64.ln(10.0)
+        assert psnr > 35.0
+    }
+}
+
+// Independent libwebp keyframe with VP8L-compressed alpha.
+test "extended VP8 independent keyframe and compressed alpha" {
+    let bytes: Vec<u8> = [
+        82, 73, 70, 70, 94, 1, 0, 0, 87, 69, 66, 80, 86, 80, 56, 88, 10, 0, 0, 0, 16, 0,
+        0, 0, 27, 0, 0, 20, 0, 0, 65, 76, 80, 72, 19, 0, 0, 0, 5, 80, 218, 182, 1, 83,
+        54, 255, 63, 186, 180, 40, 34, 38, 0, 92, 246, 46, 0, 0, 86, 80, 56, 32, 36, 1, 0, 0,
+        80, 8, 0, 157, 1, 42, 28, 0, 21, 0, 62, 185, 86, 164, 77, 167, 36, 163, 162, 40, 8, 0,
+        224, 23, 9, 108, 0, 157, 50, 132, 117, 7, 163, 113, 73, 105, 175, 123, 182, 132, 76, 151, 28, 190,
+        217, 160, 200, 61, 9, 127, 85, 122, 205, 72, 134, 77, 52, 176, 7, 218, 9, 217, 200, 138, 49, 100,
+        95, 135, 7, 115, 151, 50, 30, 239, 192, 0, 254, 253, 29, 142, 214, 111, 155, 10, 169, 78, 246, 204,
+        180, 122, 75, 249, 204, 28, 126, 143, 36, 113, 21, 192, 165, 210, 0, 161, 195, 62, 1, 58, 244, 88,
+        136, 19, 209, 149, 10, 30, 242, 212, 22, 206, 82, 178, 2, 80, 26, 73, 157, 90, 94, 15, 186, 217,
+        132, 89, 30, 248, 168, 81, 85, 181, 208, 102, 141, 154, 189, 228, 229, 134, 163, 86, 190, 236, 66, 4,
+        29, 230, 220, 39, 38, 253, 247, 110, 195, 160, 188, 111, 175, 80, 45, 236, 135, 100, 205, 9, 8, 101,
+        97, 70, 234, 201, 81, 98, 243, 209, 174, 72, 129, 252, 177, 222, 208, 224, 55, 224, 229, 67, 229, 222,
+        48, 181, 6, 199, 246, 211, 243, 63, 207, 47, 137, 148, 224, 179, 66, 40, 87, 246, 119, 159, 213, 44,
+        71, 73, 84, 201, 215, 248, 17, 131, 172, 167, 225, 173, 156, 172, 37, 57, 192, 36, 143, 132, 155, 121,
+        39, 234, 55, 63, 233, 149, 213, 233, 191, 235, 180, 201, 172, 187, 41, 218, 233, 145, 103, 136, 72, 124,
+        8, 190, 155, 143, 108, 35, 174, 196, 186, 82, 123, 108, 138, 225, 222, 75, 21, 65, 254, 180, 115, 255,
+        136, 0, 60, 92, 192, 0,
+    ]
+    let got = decode_webp(bytes.view_of(), DecodeOptions.default())?
+    assert std.hash.crc32(got.image.tile.u8_data.view_of()) == 2016961937u32
+}
+
+test "extended GIF global palette interlace and restore previous" {
+    // Two-color screen, 1x5 pixels. GIF pass order is 0,4,2,1,3.
+    let bytes: Vec<u8> = [71, 73, 70, 56, 57, 97, 1, 0, 5, 0, 128, 0, 0, 10, 20, 30, 90, 80, 70]
+    for i in 0..3u64 {
+        bytes.push_u24_le(0x04f921)
+        bytes.push(if i == 1 { 12u8 } else { 5u8 })
+        bytes.push_u32_le(0)
+        bytes.push(44)
+        bytes.push_u32_le(0)
+        bytes.push_u16_le(1)
+        bytes.push_u16_le(5)
+        bytes.push(64)
+        bytes.push(2)
+        let indices: Vec<u8> = if i == 0 { [1, 1, 0, 0, 1] } else if i == 1 { [0, 0, 0, 0, 0] } else { [0, 0, 0, 1, 0] }
+        let stream = gif_compress(indices.view_of(), 2)
+        bytes.push(stream.len().to_u8())
+        bytes.append_copy(stream)
+        bytes.push(0)
+    }
+    bytes.push(59)
+    let frames = decode_gif_animated(bytes.view_of(), DecodeOptions.default())?
+    assert frames.len() == 3
+    let first: Vec<u8> = [90, 80, 70, 255, 0, 0, 0, 0, 0, 0, 0, 0, 90, 80, 70, 255, 90, 80, 70, 255]
+    assert frames[0].image.tile.u8_data == first
+    assert frames[1].image.tile.u8_data[0] == 10
+    assert frames[2].image.tile.u8_data[0] == 90
+    assert frames[2].image.tile.u8_data[4] == 90
+    assert frames[2].image.tile.u8_data[11] == 0
+}
+
+test "extended TIFF planar RGB predictor" {
+    let d: Vec<u8> = [73, 73, 42, 0, 8, 0, 0, 0, 9, 0]
+    tif_tag(mut d, 256, 4, 1, 2)
+    tif_tag(mut d, 257, 4, 1, 1)
+    tif_tag(mut d, 258, 3, 3, 122)
+    tif_tag(mut d, 262, 3, 1, 2)
+    tif_tag(mut d, 273, 4, 3, 128)
+    tif_tag(mut d, 277, 3, 1, 3)
+    tif_tag(mut d, 279, 4, 3, 140)
+    tif_tag(mut d, 284, 3, 1, 2)
+    tif_tag(mut d, 317, 3, 1, 2)
+    d.push_u32_le(0)
+    for _ in 0..3u64 { d.push_u16_le(8) }
+    for c in 0..3u32 { d.push_u32_le(152 + 2 * c) }
+    for _ in 0..3u64 { d.push_u32_le(2) }
+    let planes: Vec<u8> = [250, 7, 50, 254, 1, 3]
+    d.append_copy(planes)
+    let got = decode_tiff(d.view_of(), DecodeOptions.default())?
+    let expected: Vec<u8> = [250, 50, 1, 1, 48, 4]
+    assert got.image.tile.u8_data == expected
+}
+
+test "extended malformed and truncated streams" {
+    let source = ext_gradient(9, 7, true)?
+    let opts = DecodeOptions { max_width: 64, max_height: 64, max_pixels: 4096 }
+    let md = ImageMetadata.empty()
+    let gif = encode_gif(source, EncodeOptions.default())?
+    let tiff = encode_tiff(source, md, EncodeOptions.default())?
+    for pos in 0..gif.len() {
+        let result = try decode_gif_animated(gif.view_of()[0..pos], opts)
+        assert result.is_err()
+    }
+    for pos in 0..tiff.len() {
+        let result = try decode_tiff(tiff.view_of()[0..pos], opts)
+        assert result.is_err()
+    }
+    for kind in 0..2u64 {
+        let bytes = encode_webp(source, md, EncodeOptions { lossless: kind == 0 })?
+        for pos in 0..bytes.len() {
+            let result = try decode_webp(bytes.view_of()[0..pos], opts)
+            assert result.is_err()
+        }
+        // Shorten the bitstream, repairing the outer chunk lengths so
+        // truncations also exercise the entropy decoders.
+        let start = if kind == 0 { 20u64 } else { 110u64 }
+        let short = bytes.slice(0, start + 12)
+        short.put_u32_le(4, (start + 4).to_u32())
+        short.put_u32_le(start - 4, 12)
+        let result = try decode_webp(short.view_of(), opts)
+        assert result.is_err()
+    }
+    let illegal: Vec<u8> = [252, 255, 255]
+    let bad = try unpack_lzw(illegal.view_of(), 2, false, 1)
+    assert bad.is_err()
+}
+
+test "extended decoder bit mutations" (seed: u64) {
+    let src = ext_gradient(12, 11, true)?
+    let md = ImageMetadata.empty()
+    let opts = DecodeOptions { max_width: 64, max_height: 64, max_pixels: 4096 }
+    for which in 0..4u64 {
+        let bytes = match which {
+            0 => encode_gif(src, EncodeOptions.default())?,
+            1 => encode_tiff(src, md, EncodeOptions.default())?,
+            _ => encode_webp(src, md, EncodeOptions { lossless: which == 2 })?,
+        }
+        for j in 0..32u64 {
+            let i = (j * 71 + seed % 257) % bytes.len()
+            let mask = 1u8 << ((seed % 8 + j) % 8).to_u8()
+            bytes[i] ^= mask
+            // Mutations in payload data may still produce valid pixels.
+            if which == 0 { let _ = try decode_gif_animated(bytes.view_of(), opts) }
+            else if which == 1 { let _ = try decode_tiff(bytes.view_of(), opts) }
+            else { let _ = try decode_webp(bytes.view_of(), opts) }
+            bytes[i] ^= mask
+        }
+    }
+}
+
+test "extended TIFF early change LZW code widths" {
+    // A literal-only stream crosses the three early-change boundaries
+    // after 254, 766 and 1790 literals, respectively.
+    let encoded: Vec<u8> = []
+    let value = 0u64
+    let count = 0u64
+    for i in 0..3002u64 {
+        let code = if i == 0 { 256u64 } else if i == 3001 { 257u64 } else { i % 256 }
+        let width = if i <= 254 { 9u64 } else if i <= 766 { 10u64 } else if i <= 1790 { 11u64 } else { 12u64 }
+        value = (value << width) | code
+        count += width
+        while count >= 8 {
+            count -= 8
+            encoded.push((value >> count).to_u8())
+            value &= (1u64 << count) - 1
+        }
+    }
+    if count > 0 { encoded.push((value << (8 - count)).to_u8()) }
+    let decoded = unpack_lzw(encoded.view_of(), 8, true, 3000)?
+    for i in 0..3000u64 { assert decoded[i] == (i + 1).to_u8() }
+}
+
+test "extended TIFF palette gray and separated samples" {
+    for i in 0..3u64 {
+        let d: Vec<u8> = [73, 73, 42, 0, 8, 0, 0, 0, 8, 0]
+        let photo = if i == 0 { 0u64 } else if i == 1 { 3u64 } else { 5u64 }
+        let n = if i == 2 { 4u64 } else { 1u64 }
+        tif_tag(mut d, 256, 4, 1, 1)
+        tif_tag(mut d, 257, 4, 1, 1)
+        tif_tag(mut d, 258, 3, 1, 8)
+        tif_tag(mut d, 262, 3, 1, photo)
+        tif_tag(mut d, 273, 4, 1, 110)
+        tif_tag(mut d, 277, 3, 1, n)
+        tif_tag(mut d, 279, 4, 1, n)
+        if i == 1 { tif_tag(mut d, 320, 3, 768, 114) }
+        else { tif_tag(mut d, 34675, 7, 3, 0x562312) }
+        d.push_u32_le(0)
+        d.push_u32_le(0x30201007)
+        if i == 1 {
+            d.resize_u8(1650, 0)
+            d.put_u16_le(128, 65535)
+            d.put_u16_le(640, 257)
+            d.put_u16_le(1152, 0)
+        }
+        let got = decode_tiff(d.view_of(), DecodeOptions.default())?
+        let expected: Vec<u8> = if i == 0 { [248] } else if i == 1 { [255, 1, 0] } else { [7, 16, 32, 48] }
+        assert got.image.tile.u8_data == expected
+        if i == 2 {
+            assert got.image.meta.layout == .Cmyk
+            assert got.metadata.icc.len() == 3 && got.metadata.icc[2] == 86
+        }
+    }
+}
+
+test "extended alpha filter boundaries" {
+    // Each plane decodes to rows [10,20,30] and [50,65,25].
+    for mode in 0..4u64 {
+        let plane: Vec<u8> = match mode {
+            0 => [0, 10, 20, 30, 50, 65, 25],
+            1 => [4, 10, 10, 10, 40, 15, 216],
+            2 => [8, 10, 10, 10, 40, 45, 251],
+            _ => [12, 10, 10, 10, 40, 5, 206],
+        }
+        let pixels = Vec.filled<u32>(6, 0x123456)
+        vp_alpha(plane.view_of(), 3, 2, mut pixels)?
+        let expected: [u32; 6] = [10, 20, 30, 50, 65, 25]
+        for i in 0..6u64 { assert pixels[i] == (expected[i] << 24) | 0x123456 }
+    }
+}
+
+test "extended VP8L two prefix groups share a color cache" {
+    let b = LowBits { bytes: [] }
+    low_put(mut b, 0, 1) // no transforms
+    low_put(mut b, 1, 1)
+    low_put(mut b, 1, 4) // two cache slots
+    low_put(mut b, 1, 1)
+    low_put(mut b, 0, 3) // 4x4 meta blocks
+
+    // Two meta pixels with green values zero and one.
+    low_put(mut b, 0, 1)
+    low_put(mut b, 3, 4)
+    low_put(mut b, 1, 8)
+    for _ in 0..4u64 { low_put(mut b, 1, 4) }
+    low_put(mut b, 2, 2)
+
+    // The first group is a solid run of four identical literals.
+    let channels: [u64; 5] = [23, 12, 34, 255, 0]
+    for c in channels {
+        low_put(mut b, 5, 3)
+        low_put(mut b, c, 8)
+    }
+    // The second group only references the first group's cached color.
+    vl_write_tree(mut b, 282, 8)
+    for _ in 0..4u64 { low_put(mut b, 1, 4) }
+    let color = 0xff0c1722u32
+    for _ in 0..4u64 { vl_write_symbol(mut b, 280 + vl_hash(color, 1), 230, 8) }
+    low_finish(mut b)
+    let got = vl_decode(b.bytes.view_of(), 8, 1)?
+    assert got == Vec.filled<u32>(8, color)
+    let duplicate: Vec<u8> = [45]
+    let invalid = try vl_decode(duplicate.view_of(), 8, 1)
+    assert invalid.is_err()
+}
+
+test "extended GIF transparent threshold and palette accuracy" {
+    let pixels: Vec<u8> = [15, 25, 35, 127, 16, 26, 36, 128, 44, 55, 66, 255]
+    let src = heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgba_u8(3, 1)?, move pixels)?
+    let expected: Vec<u8> = [0, 0, 0, 0, 16, 26, 36, 255, 44, 55, 66, 255]
+    for i in 0..2u64 {
+        let data = encode_gif_with_dither(src, i != 0)?
+        let got = decode_gif(data.view_of(), DecodeOptions.default())?
+        assert got.image.tile.u8_data == expected
+    }
+}
