@@ -207,3 +207,447 @@ priv fn raster_rgba_straight(image: heme.core.RasterImage, x: u64, y: u64) -> [u
         c
     }
 }
+
+// Editable classic TIFF metadata. Directory links are derived from membership,
+// never exposed as ordinary tags whose offsets could become stale after edits.
+@derive(Copy, Eq, Show)
+pub enum ExifIfd { Ifd0, ExifIFD, GpsIFD, InteropIFD }
+
+/// Array lengths are TIFF component counts. Ascii retains ALL bytes (including
+/// embedded/trailing NULs). Use get_ascii/set_ascii for ordinary strings.
+@derive(Eq, Show)
+pub enum ExifValue {
+    Byte(Vec<u8>),
+    Ascii(Vec<u8>),
+    Short(Vec<u16>),
+    Long(Vec<u32>),
+    Rational(Vec<(u32, u32)>),
+    SByte(Vec<i8>),
+    Undefined(Vec<u8>),
+    SShort(Vec<i16>),
+    SLong(Vec<i32>),
+    SRational(Vec<(i32, i32)>),
+    Float(Vec<f32>),
+    Double(Vec<f64>),
+}
+
+@derive(Eq, Show)
+pub struct ExifTag {
+    pub ifd: ExifIfd,
+    pub tag: u16,
+    pub value: ExifValue,
+}
+
+@derive(Eq, Show)
+pub struct ExifDocument {
+    pub little_endian: bool = true,
+    pub tags: Vec<ExifTag> = [],
+}
+
+pub fn ExifDocument.empty() -> ExifDocument { ExifDocument {} }
+
+pub fn ExifDocument.get_tag(doc: ExifDocument, ifd: ExifIfd, tag: u16) -> Option<ExifValue> {
+    for t in doc.tags.view_of() {
+        if t.ifd == ifd && t.tag == tag { return .Some(t.value.clone()) }
+    }
+    .None
+}
+
+pub fn ExifDocument.set_tag(mut doc: ExifDocument, ifd: ExifIfd, tag: u16, value: ExifValue) {
+    for t in mut doc.tags {
+        if t.ifd == ifd && t.tag == tag {
+            t.value = value.clone()
+            return
+        }
+    }
+    doc.tags.push(ExifTag { ifd, tag, value: value.clone() })
+}
+
+pub fn ExifDocument.remove_tag(mut doc: ExifDocument, ifd: ExifIfd, tag: u16) -> bool {
+    let before = doc.tags.len()
+    doc.tags.retain { t => t.ifd != ifd || t.tag != tag }
+    doc.tags.len() != before
+}
+
+priv const EXIF_WIDTH: [u64; 13] = [0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8]
+priv const EXIF_IFDS: [ExifIfd; 4] = [.Ifd0, .ExifIFD, .GpsIFD, .InteropIFD]
+
+priv fn exif_link(ifd: ExifIfd, tag: u16) -> u64 {
+    if ifd == .Ifd0 && tag == 0x8769 { return 1 }
+    if ifd == .Ifd0 && tag == 0x8825 { return 2 }
+    if ifd == .ExifIFD && tag == 0xa005 { return 3 }
+    0
+}
+
+priv fn exif_read_value(d: [u8], kind: u16, le: bool) -> ExifValue {
+    match kind {
+        1 => .Byte(std.slice.to_vec(d)),
+        2 => .Ascii(std.slice.to_vec(d)),
+        3 => {
+            let a = Vec.with_capacity<u16>(d.len() / 2)
+            for i in 0..d.len() / 2 {
+                let p = i * 2
+                a.push(exif_u16(d, p, le))
+            }
+            .Short(move a)
+        },
+        4 => {
+            let a = Vec.with_capacity<u32>(d.len() / 4)
+            for i in 0..d.len() / 4 {
+                let p = i * 4
+                a.push(exif_u32(d, p, le))
+            }
+            .Long(move a)
+        },
+        5 => {
+            let a = Vec.with_capacity<(u32, u32)>(d.len() / 8)
+            for i in 0..d.len() / 8 {
+                let p = i * 8
+                a.push((exif_u32(d, p, le), exif_u32(d, p + 4, le)))
+            }
+            .Rational(move a)
+        },
+        6 => {
+            let a = Vec.with_capacity<i8>(d.len())
+            for byte in d { a.push(byte.to_i8()) }
+            .SByte(move a)
+        },
+        7 => .Undefined(std.slice.to_vec(d)),
+        8 => {
+            let a = Vec.with_capacity<i16>(d.len() / 2)
+            for i in 0..d.len() / 2 {
+                let p = i * 2
+                a.push(exif_u16(d, p, le).to_i16())
+            }
+            .SShort(move a)
+        },
+        9 => {
+            let a = Vec.with_capacity<i32>(d.len() / 4)
+            for i in 0..d.len() / 4 {
+                let p = i * 4
+                a.push(exif_u32(d, p, le).to_i32())
+            }
+            .SLong(move a)
+        },
+        10 => {
+            let a = Vec.with_capacity<(i32, i32)>(d.len() / 8)
+            for i in 0..d.len() / 8 {
+                let p = i * 8
+                a.push((exif_u32(d, p, le).to_i32(), exif_u32(d, p + 4, le).to_i32()))
+            }
+            .SRational(move a)
+        },
+        11 => {
+            let a = Vec.with_capacity<f32>(d.len() / 4)
+            for i in 0..d.len() / 4 {
+                let p = i * 4
+                a.push(std.f32.from_bits(exif_u32(d, p, le)))
+            }
+            .Float(move a)
+        },
+        _ => {
+            let a = Vec.with_capacity<f64>(d.len() / 8)
+            for i in 0..d.len() / 8 {
+                let p = i * 8
+                a.push(std.f64.from_bits(if le { d.load_u64_le(p) } else { d.load_u64_be(p) }))
+            }
+            .Double(move a)
+        },
+    }
+}
+
+/// Parse raw TIFF or JPEG APP1 EXIF. IFD1 and later image/thumbnail directories
+/// are outside the editable metadata tree. Check their links without recursing.
+pub fn parse_exif(data: [u8]) -> ExifDocument fails { heme.core.HemeError } {
+    let d = data[exif_prefix(data)..]
+    let le = d.starts_with(b"II")
+    if d.len() < 8 || (!le && !d.starts_with(b"MM")) || exif_u16(d, 2, le) != 42 {
+        fail .MalformedInput { detail: "invalid EXIF TIFF header" }
+    }
+    let doc = ExifDocument { little_endian: le }
+    let offsets = [exif_u32(d, 4, le).to_u64(), 0u64, 0u64, 0u64]
+    let visited: Vec<u64> = []
+    // Charge each dereference, even when many fields alias the same region.
+    let remaining = PROFILE_LIMIT
+    for index in 0u64..4 {
+        let ifd = EXIF_IFDS[index]
+        let pos = offsets[index]
+        if index > 0 && pos == 0 { continue }
+        let first = true
+        loop {
+            if pos < 8 || pos + 2 > d.len() || visited.len() >= 64 || visited.contains(pos) {
+                fail .MalformedInput { detail: "invalid or cyclic EXIF directory" }
+            }
+            visited.push(pos)
+            let count = exif_u16(d, pos, le).to_u64()
+            let end = pos + 2 + 12 * count
+            if end + 4 > d.len() { fail .MalformedInput { detail: "short EXIF directory" } }
+            if first {
+                let seen = Vec.filled<u8>(8192, 0)
+                for i in 0..count {
+                    let p = pos + 2 + i * 12
+                    let tag = exif_u16(d, p, le)
+                    let slot = tag.to_u64() / 8
+                    let bit = 1u8 << (tag.to_u8() & 7)
+                    if seen[slot] & bit != 0 { fail .MalformedInput { detail: "duplicate EXIF tag" } }
+                    seen[slot] |= bit
+                    let kind = exif_u16(d, p + 2, le)
+                    let n = exif_u32(d, p + 4, le).to_u64()
+                    let link = exif_link(ifd, tag)
+                    if link != 0 {
+                        if kind != 4 || n != 1 || exif_u32(d, p + 8, le) < 8 {
+                            fail .MalformedInput { detail: "bad EXIF sub-IFD pointer" }
+                        }
+                        offsets[link] = exif_u32(d, p + 8, le).to_u64()
+                        continue
+                    }
+                    if kind == 0 || kind > 12 { fail .MalformedInput { detail: "unknown TIFF field type" } }
+                    let size = n * EXIF_WIDTH[kind.to_u64()]
+                    let at = if size <= 4 { p + 8 } else { exif_u32(d, p + 8, le).to_u64() }
+                    if at < 8 || at + size > d.len() { fail .MalformedInput { detail: "short EXIF value" } }
+                    if size + 64 > remaining { fail .LimitExceeded { detail: "EXIF values too large" } }
+                    remaining -= size + 64
+                    doc.tags.push(ExifTag { ifd, tag, value: exif_read_value(d[at..at + size], kind, le) })
+                }
+            }
+            pos = exif_u32(d, end, le).to_u64()
+            if pos == 0 { break }
+            first = false
+        }
+    }
+    doc
+}
+
+priv fn exif_shape(v: ExifValue) -> (u16, u64) {
+    match v {
+        .Byte(a) => (1, a.len()),
+        .Ascii(a) => (2, a.len()),
+        .Short(a) => (3, a.len()),
+        .Long(a) => (4, a.len()),
+        .Rational(a) => (5, a.len()),
+        .SByte(a) => (6, a.len()),
+        .Undefined(a) => (7, a.len()),
+        .SShort(a) => (8, a.len()),
+        .SLong(a) => (9, a.len()),
+        .SRational(a) => (10, a.len()),
+        .Float(a) => (11, a.len()),
+        .Double(a) => (12, a.len()),
+    }
+}
+
+priv fn exif_write_value(mut dst: [u8], v: ExifValue, le: bool) {
+    match v {
+        .Byte(a) => { let _ = std.slice.copy_bytes(mut dst, a) },
+        .Ascii(a) => { let _ = std.slice.copy_bytes(mut dst, a) },
+        .Undefined(a) => { let _ = std.slice.copy_bytes(mut dst, a) },
+        .SByte(a) => { for i in 0..a.len() { dst[i] = a[i].to_u8() } },
+        .Short(a) => { for i in 0..a.len() { exif_put_u16(mut dst, i * 2, le, a[i]) } },
+        .SShort(a) => { for i in 0..a.len() { exif_put_u16(mut dst, i * 2, le, a[i].to_u16()) } },
+        .Long(a) => { for i in 0..a.len() { exif_put_u32(mut dst, i * 4, le, a[i]) } },
+        .SLong(a) => { for i in 0..a.len() { exif_put_u32(mut dst, i * 4, le, a[i].to_u32()) } },
+        .Rational(a) => {
+            for i in 0..a.len() {
+                exif_put_u32(mut dst, i * 8, le, a[i].0)
+                exif_put_u32(mut dst, i * 8 + 4, le, a[i].1)
+            }
+        },
+        .SRational(a) => {
+            for i in 0..a.len() {
+                exif_put_u32(mut dst, i * 8, le, a[i].0.to_u32())
+                exif_put_u32(mut dst, i * 8 + 4, le, a[i].1.to_u32())
+            }
+        },
+        .Float(a) => { for i in 0..a.len() { exif_put_u32(mut dst, i * 4, le, std.f32.to_bits(a[i])) } },
+        .Double(a) => {
+            for i in 0..a.len() {
+                let bits = std.f64.to_bits(a[i])
+                if le { std.bytes.store_u64_le_slice(mut dst, i * 8, bits) }
+                else { std.bytes.store_u64_be_slice(mut dst, i * 8, bits) }
+            }
+        },
+    }
+}
+
+// Sort compact (tag, index) keys, never the payloads. Reserved index
+// sentinels represent the generated LONG links to child directories.
+priv const EXIF_CHILD: u64 = 0xfffffff0
+
+/// Rebuild sorted, word-aligned directories and values in the document's
+/// byte order. All offsets are relative to the TIFF header, even in APP1.
+pub fn serialize_exif(doc: ExifDocument, app1: bool) -> Vec<u8> fails { heme.core.HemeError } {
+    let le = doc.little_endian
+    let keys: Vec<Vec<u64>> = [[], [], [], []]
+    let remaining = PROFILE_LIMIT
+    for i in 0..doc.tags.len() {
+        let t = doc.tags[i]
+        if exif_link(t.ifd, t.tag) != 0 {
+            fail .InvalidParameter { detail: "EXIF directory pointers are generated" }
+        }
+        let shape = exif_shape(t.value)
+        let cost = shape.1 * EXIF_WIDTH[shape.0.to_u64()] + 64
+        if cost > remaining { fail .LimitExceeded { detail: "EXIF values too large" } }
+        remaining -= cost
+        let index = match t.ifd { .Ifd0 => 0u64, .ExifIFD => 1u64, .GpsIFD => 2u64, .InteropIFD => 3u64 }
+        keys[index].push((t.tag.to_u64() << 32) | i)
+    }
+    if !keys[3].is_empty() { keys[1].push((0xa005u64 << 32) | (EXIF_CHILD + 3)) }
+    if !keys[1].is_empty() { keys[0].push((0x8769u64 << 32) | (EXIF_CHILD + 1)) }
+    if !keys[2].is_empty() { keys[0].push((0x8825u64 << 32) | (EXIF_CHILD + 2)) }
+    let offsets = [0u64; 4]
+    let size = 8u64
+    for i in 0u64..4 {
+        if i > 0 && keys[i].is_empty() { continue }
+        if keys[i].len() > 65535 { fail .LimitExceeded { detail: "too many EXIF tags" } }
+        offsets[i] = size
+        size += 6 + 12 * keys[i].len()
+        keys[i].sort_u64()
+    }
+    let base = if app1 { 6u64 } else { 0u64 }
+    let out: Vec<u8> = []
+    if app1 { out.push_bytes(b"Exif\x00\x00") }
+    if le { out.push_bytes(b"II") } else { out.push_bytes(b"MM") }
+    out.resize_u8(base + size, 0)
+    exif_put_u16(mut out.view_of_mut(), base + 2, le, 42)
+    exif_put_u32(mut out.view_of_mut(), base + 4, le, 8)
+    for i in 0u64..4 {
+        if offsets[i] == 0 { continue }
+        let pos = base + offsets[i]
+        exif_put_u16(mut out.view_of_mut(), pos, le, keys[i].len().to_u16())
+        for j in 0..keys[i].len() {
+            let p = pos + 2 + 12 * j
+            let key = keys[i][j]
+            if j > 0 && keys[i][j - 1] >> 32 == key >> 32 {
+                fail .InvalidParameter { detail: "duplicate EXIF tag" }
+            }
+            exif_put_u16(mut out.view_of_mut(), p, le, (key >> 32).to_u16())
+            let index = key & 0xffffffff
+            if index >= EXIF_CHILD {
+                exif_put_u16(mut out.view_of_mut(), p + 2, le, 4)
+                exif_put_u32(mut out.view_of_mut(), p + 4, le, 1)
+                exif_put_u32(mut out.view_of_mut(), p + 8, le, offsets[index - EXIF_CHILD].to_u32())
+                continue
+            }
+            let shape = exif_shape(doc.tags[index].value)
+            exif_put_u16(mut out.view_of_mut(), p + 2, le, shape.0)
+            exif_put_u32(mut out.view_of_mut(), p + 4, le, shape.1.to_u32())
+            let bytes = shape.1 * EXIF_WIDTH[shape.0.to_u64()]
+            let at = p + 8
+            if bytes > 4 {
+                at = out.len()
+                exif_put_u32(mut out.view_of_mut(), p + 8, le, (at - base).to_u32())
+                out.resize_u8(at + bytes + bytes % 2, 0)
+            }
+            exif_write_value(mut out.slice_mut(at, at + bytes), doc.tags[index].value, le)
+        }
+    }
+    out
+}
+
+pub fn ExifDocument.get_ascii(doc: ExifDocument, ifd: ExifIfd, tag: u16) -> Option<str> {
+    let .Some(.Ascii(bytes)) = doc.get_tag(ifd, tag) else { return .None }
+    let end = bytes.view_of().find_byte(0, bytes.len(), 0)
+    .Some(std.bytes.to_str(bytes.view_of()[..end]) ?? return .None)
+}
+
+pub fn ExifDocument.set_ascii(mut doc: ExifDocument, ifd: ExifIfd, tag: u16, text: str) {
+    let bytes = std.bytes.of_str(text)
+    bytes.push(0)
+    doc.set_tag(ifd, tag, .Ascii(move bytes))
+}
+
+pub fn ExifDocument.camera_make(doc: ExifDocument) -> Option<str> { doc.get_ascii(.Ifd0, 0x010f) }
+pub fn ExifDocument.set_make(mut doc: ExifDocument, text: str) { doc.set_ascii(.Ifd0, 0x010f, text) }
+
+pub fn ExifDocument.model(doc: ExifDocument) -> Option<str> { doc.get_ascii(.Ifd0, 0x0110) }
+pub fn ExifDocument.set_model(mut doc: ExifDocument, text: str) { doc.set_ascii(.Ifd0, 0x0110, text) }
+
+pub fn ExifDocument.software(doc: ExifDocument) -> Option<str> { doc.get_ascii(.Ifd0, 0x0131) }
+pub fn ExifDocument.set_software(mut doc: ExifDocument, text: str) { doc.set_ascii(.Ifd0, 0x0131, text) }
+
+pub fn ExifDocument.date_time_original(doc: ExifDocument) -> Option<str> { doc.get_ascii(.ExifIFD, 0x9003) }
+pub fn ExifDocument.set_date_time_original(mut doc: ExifDocument, text: str) { doc.set_ascii(.ExifIFD, 0x9003, text) }
+
+pub fn ExifDocument.artist(doc: ExifDocument) -> Option<str> { doc.get_ascii(.Ifd0, 0x013b) }
+pub fn ExifDocument.set_artist(mut doc: ExifDocument, text: str) { doc.set_ascii(.Ifd0, 0x013b, text) }
+
+pub fn ExifDocument.copyright(doc: ExifDocument) -> Option<str> { doc.get_ascii(.Ifd0, 0x8298) }
+pub fn ExifDocument.set_copyright(mut doc: ExifDocument, text: str) { doc.set_ascii(.Ifd0, 0x8298, text) }
+
+pub fn ExifDocument.image_description(doc: ExifDocument) -> Option<str> { doc.get_ascii(.Ifd0, 0x010e) }
+pub fn ExifDocument.set_image_description(mut doc: ExifDocument, text: str) { doc.set_ascii(.Ifd0, 0x010e, text) }
+
+priv fn exif_short(doc: ExifDocument, ifd: ExifIfd, tag: u16) -> Option<u16> {
+    let .Some(.Short(a)) = doc.get_tag(ifd, tag) else { return .None }
+    if a.is_empty() { .None } else { .Some(a[0]) }
+}
+
+pub fn ExifDocument.orientation(doc: ExifDocument) -> heme.core.ExifOrientation {
+    if exif_short(doc, .Ifd0, 0x0112) is .Some(n) { return heme.core.ExifOrientation.from_tag(n) }
+    .Normal
+}
+
+pub fn ExifDocument.set_orientation(mut doc: ExifDocument, o: heme.core.ExifOrientation) {
+    doc.set_tag(.Ifd0, 0x0112, .Short([o.to_tag()]))
+}
+
+pub fn ExifDocument.iso(doc: ExifDocument) -> Option<u16> { exif_short(doc, .ExifIFD, 0x8827) }
+pub fn ExifDocument.set_iso(mut doc: ExifDocument, iso: u16) { doc.set_tag(.ExifIFD, 0x8827, .Short([iso])) }
+
+priv fn exif_fraction(doc: ExifDocument, tag: u16) -> Option<(u32, u32)> {
+    let .Some(.Rational(a)) = doc.get_tag(.ExifIFD, tag) else { return .None }
+    if a.is_empty() { .None } else { .Some(a[0]) }
+}
+
+pub fn ExifDocument.exposure_time(doc: ExifDocument) -> Option<(u32, u32)> { exif_fraction(doc, 0x829a) }
+pub fn ExifDocument.set_exposure_time(mut doc: ExifDocument, n: u32, d: u32) {
+    doc.set_tag(.ExifIFD, 0x829a, .Rational([(n, d)]))
+}
+
+pub fn ExifDocument.f_number(doc: ExifDocument) -> Option<(u32, u32)> { exif_fraction(doc, 0x829d) }
+pub fn ExifDocument.set_f_number(mut doc: ExifDocument, n: u32, d: u32) {
+    doc.set_tag(.ExifIFD, 0x829d, .Rational([(n, d)]))
+}
+
+pub fn ExifDocument.focal_length(doc: ExifDocument) -> Option<(u32, u32)> { exif_fraction(doc, 0x920a) }
+pub fn ExifDocument.set_focal_length(mut doc: ExifDocument, n: u32, d: u32) {
+    doc.set_tag(.ExifIFD, 0x920a, .Rational([(n, d)]))
+}
+
+priv fn exif_coordinate(doc: ExifDocument, tag: u16, positive: str, negative: str, limit: f64) -> Option<f64> {
+    let .Some(dir) = doc.get_ascii(.GpsIFD, tag - 1) else { return .None }
+    let .Some(.Rational(a)) = doc.get_tag(.GpsIFD, tag) else { return .None }
+    if a.len() != 3 || (dir != positive && dir != negative) { return .None }
+    let degrees = 0.0f64
+    let scale = 1.0f64
+    for i in 0u64..3 {
+        if a[i].1 == 0 { return .None }
+        let v = a[i].0.to_f64() / a[i].1.to_f64()
+        if i > 0 && v >= 60.0 { return .None }
+        degrees += v / scale
+        scale *= 60.0
+    }
+    if degrees > limit { return .None }
+    .Some(if dir == negative { -degrees } else { degrees })
+}
+
+pub fn ExifDocument.gps_latitude(doc: ExifDocument) -> Option<f64> { exif_coordinate(doc, 2, "N", "S", 90.0) }
+pub fn ExifDocument.gps_longitude(doc: ExifDocument) -> Option<f64> { exif_coordinate(doc, 4, "E", "W", 180.0) }
+
+priv fn exif_set_coordinate(mut doc: ExifDocument, tag: u16, dir: str, value: f64) {
+    let units = (std.f64.abs(value) * 36000000.0 + 0.5).to_u64()
+    doc.set_ascii(.GpsIFD, tag - 1, dir)
+    doc.set_tag(.GpsIFD, tag, .Rational([
+        ((units / 36000000).to_u32(), 1), ((units / 600000 % 60).to_u32(), 1), ((units % 600000).to_u32(), 10000),
+    ]))
+}
+
+/// Signed decimal degrees, positive north and east.
+pub fn ExifDocument.set_gps(mut doc: ExifDocument, latitude: f64, longitude: f64) fails { heme.core.HemeError } {
+    if !std.f64.is_finite(latitude) || !std.f64.is_finite(longitude)
+        || std.f64.abs(latitude) > 90.0 || std.f64.abs(longitude) > 180.0 {
+        fail .InvalidParameter { detail: "invalid EXIF GPS coordinates" }
+    }
+    doc.set_tag(.GpsIFD, 0, .Byte([2, 3, 0, 0]))
+    exif_set_coordinate(mut doc, 2, if latitude < 0.0 { "S" } else { "N" }, latitude)
+    exif_set_coordinate(mut doc, 4, if longitude < 0.0 { "W" } else { "E" }, longitude)
+}

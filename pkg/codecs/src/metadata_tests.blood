@@ -1,0 +1,362 @@
+namespace heme.codecs
+
+test "metadata EXIF all twelve types across four IFDs in both byte orders" {
+    for le in [true, false] {
+        let doc = ExifDocument { little_endian: le }
+        doc.set_make("Élan")
+        doc.set_model("M2")
+        doc.set_orientation(.Rotate90)
+        doc.set_software("Heme")
+        doc.set_artist("Ada")
+        doc.set_copyright("Ada 2026")
+        doc.set_image_description("Winter")
+        doc.set_date_time_original("2026:01:01 12:34:56")
+        doc.set_iso(400)
+        doc.set_exposure_time(1, 125)
+        doc.set_f_number(28, 10)
+        doc.set_focal_length(50, 1)
+        doc.set_gps(-45.5, 73.25)?
+        doc.set_tag(.InteropIFD, 1, .Ascii(b"R98\x00"))
+        doc.set_tag(.Ifd0, 0xc000, .Byte([0, 1, 255]))
+        doc.set_tag(.Ifd0, 0xc001, .Ascii(b"a\x00b\x00\x00"))
+        doc.set_tag(.Ifd0, 0xc002, .Short([1, 65535, 0]))
+        doc.set_tag(.Ifd0, 0xc003, .Long([0x80000000, 0xffffffff]))
+        doc.set_tag(.Ifd0, 0xc004, .Rational([(1, 0), (0xffffffff, 2)]))
+        doc.set_tag(.Ifd0, 0xc005, .SByte([-1, 0, 127]))
+        doc.set_tag(.Ifd0, 0xc006, .Undefined([1, 2, 0, 0, 255]))
+        doc.set_tag(.Ifd0, 0xc007, .SShort([-32767, 123]))
+        doc.set_tag(.Ifd0, 0xc008, .SLong([-2147483647, 2147483647]))
+        doc.set_tag(.Ifd0, 0xc009, .SRational([(-1, 2), (10, -3)]))
+        doc.set_tag(.Ifd0, 0xc00a, .Float([1.25]))
+        doc.set_tag(.Ifd0, 0xc00b, .Double([-1.25, 1.0e100]))
+        for app1 in [false, true] {
+            let bytes = serialize_exif(doc, app1)?
+            assert bytes.view_of().starts_with(b"Exif\x00\x00") == app1
+            assert parse_exif_orientation(bytes) == .Rotate90
+            let parsed = parse_exif(bytes)?
+            assert parsed.tags.len() == doc.tags.len()
+            for tag in doc.tags.view_of() {
+                assert parsed.get_tag(tag.ifd, tag.tag) == .Some(tag.value.clone())
+            }
+            assert serialize_exif(parsed, app1)? == bytes
+            assert parsed.camera_make() == .Some("Élan") && parsed.model() == .Some("M2")
+            assert parsed.iso() == .Some(400) && parsed.exposure_time() == .Some((1, 125))
+            assert parsed.gps_latitude() == .Some(-45.5) && parsed.gps_longitude() == .Some(73.25)
+            parsed.set_artist("X")
+            assert parsed.remove_tag(.InteropIFD, 1) && !parsed.remove_tag(.InteropIFD, 1)
+            let edited = parse_exif(serialize_exif(parsed, app1)?)?
+            assert edited.artist() == .Some("X") && edited.get_tag(.InteropIFD, 1) == .None
+            assert edited.get_tag(.Ifd0, 0xc006) == doc.get_tag(.Ifd0, 0xc006)
+        }
+    }
+}
+
+test "metadata EXIF rejects cyclic, out of bounds, truncated and amplified values" {
+    let doc = ExifDocument.empty()
+    doc.set_iso(100)
+    let d = serialize_exif(doc, false)?
+    for n in 0..d.len() { assert (try parse_exif(d.view_of()[..n])).is_err() }
+    for offset in [8u32, 7u32, 0xffffffffu32] {
+        d.put_u32_le(18, offset)
+        assert (try parse_exif(d)).is_err()
+    }
+    let raw = build_exif_orientation(.Normal)
+    raw.put_u32_le(28, 8)
+    assert (try parse_exif(raw)).is_err()
+    raw.put_u32_le(28, 0)
+    raw.put_u32_le(20, 0xffffffff)
+    assert (try parse_exif(raw)).is_err()
+    let alias: Vec<u8> = b"II*\x00\x08\x00\x00\x00"
+    alias.push_u16_le(257)
+    for i in 0u16..257 {
+        alias.push_u16_le(i)
+        alias.push_u16_le(7)
+        alias.push_u32_le(65536)
+        alias.push_u32_le(4096)
+    }
+    alias.resize_u8(4096 + 65536, 0)
+    assert (try parse_exif(alias)).is_err()
+}
+
+test "metadata XMP escaped text, RDF arrays, custom schemas and container envelopes" {
+    let packet = XmpPacket.empty()
+    let text = "Été > < & \" ' \t\n🐾"
+    packet.set_title(text)?
+    packet.set_description("Résumé")?
+    packet.set_creators(["Alice", "Bob"])?
+    packet.set_creator("A & B")?
+    packet.set_rights("©")?
+    packet.set_subjects(["a < b", "deux"])?
+    packet.set_creator_tool("Heme")?
+    packet.set_create_date("2026-01-01")?
+    packet.set_modify_date("2026-12-23")?
+    packet.set_credit("Photographer")?
+    packet.set_marked(true)?
+    packet.set_ns("mine:Test", "https://example.org/a?x=1&y=2", "Value")?
+    assert packet.xml.contains("&gt; &lt; &amp; &quot; &apos;")
+    assert packet.xml.contains("xmlns:mine=\"https://example.org/a?x=1&amp;y=2\"")
+    assert packet.xml.contains("<rdf:li xml:lang=\"x-default\">")
+    assert packet.title() == .Some(text) && packet.description() == .Some("Résumé")
+    let authors: Vec<str> = ["A & B", "Bob"]
+    let words: Vec<str> = ["a < b", "deux"]
+    assert packet.creators() == authors && packet.subjects() == words
+    assert packet.marked() == .Some(true) && packet.rights() == .Some("©")
+    assert packet.get("mine:Test") == .Some("Value")
+    assert packet.remove("photoshop:Credit")? && !packet.remove("photoshop:Credit")?
+    assert packet.credit() == .None && packet.creator_tool() == .Some("Heme")
+    for envelope in [false, true] {
+        assert parse_xmp(serialize_xmp(packet, envelope))? == packet
+        assert parse_xmp_box(build_xmp_box(packet, envelope)?)? == packet
+    }
+    assert parse_xmp_itxt(build_xmp_itxt(packet)?)? == packet
+    let original = packet.clone()
+    assert (try packet.set("bad:name/>", "X")).is_err()
+    assert (try packet.set("bad:name", "X\x00")).is_err()
+    assert packet == original
+}
+
+test "metadata XMP preserves padding, translations, qualifiers and attribute quoting" {
+    let xml = "<?xpacket begin=' '?>\n<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><rdf:Description xmlns:dc='http://purl.org/dc/elements/1.1/' xmlns:xmp='http://ns.adobe.com/xap/1.0/' xmp:CreatorTool = 'a&gt;b'><!--<dc:title>ignored</dc:title>--><dc:title><rdf:Alt><rdf:li xml:lang='fr'>Été</rdf:li><rdf:li xml:lang='x-default'>&#65;&#x1F43E;</rdf:li></rdf:Alt></dc:title><dc:description><![CDATA[x < y & z]]></dc:description><xmp:ModifyDate/></rdf:Description></rdf:RDF>    <?xpacket end='w'?>"
+    let p = parse_xmp(xml)?
+    assert p.title() == .Some("A🐾")
+    assert p.description() == .Some("x < y & z")
+    assert p.creator_tool() == .Some("a>b")
+    p.set_title("New")?
+    p.set_creator_tool("Foo'Bar")?
+    p.set_modify_date("now")?
+    assert p.xml.contains("xmp:CreatorTool = 'Foo&apos;Bar'")
+    assert p.xml.contains("<rdf:li xml:lang='fr'>Été</rdf:li><rdf:li xml:lang='x-default'>New</rdf:li>")
+    assert p.xml.contains("<!--<dc:title>ignored</dc:title>-->")
+    assert p.xml.contains("</rdf:RDF>    <?xpacket end='w'?>")
+    assert p.modify_date() == .Some("now")
+    assert p.remove("xmp:CreatorTool")?
+    assert p.creator_tool() == .None
+    assert (try parse_xmp("<rdf:Description>&#x110000;</rdf:Description>")).is_err()
+    assert (try parse_xmp("<!DOCTYPE a><rdf:Description/>")).is_err()
+    assert (try parse_xmp("<rdf:Description x='&xxe;'/>")).is_err()
+    assert (try parse_xmp("<rdf:Description><a></b></rdf:Description>")).is_err()
+}
+
+test "metadata IPTC raw extended and repeatable binary datasets" {
+    let doc = IptcDocument.empty()
+    doc.set_title("Original")
+    doc.set_title("Final")
+    doc.set_author("García")
+    doc.set_keywords(["a", "é", "b"])
+    doc.set_city("Montréal")
+    doc.set_state("QC")
+    doc.set_country("Canada")
+    doc.set_headline("Headline")
+    doc.set_credit("Credit")
+    doc.set_source("Source")
+    doc.set_copyright_notice("©")
+    doc.set_caption("Caption")
+    doc.add_dataset(9, 255, Vec.filled<u8>(65537, 201))
+    let raw = serialize_iptc(doc)?
+    let parsed = parse_iptc(raw)?
+    assert parsed == doc
+    let words: Vec<str> = ["a", "é", "b"]
+    assert parsed.keywords() == words
+    assert parsed.title() == .Some("Final") && parsed.author() == .Some("García")
+    assert parsed.city() == .Some("Montréal") && parsed.caption() == .Some("Caption")
+    assert parsed.get_dataset(1, 90) == .Some(b"\x1b%G")
+    assert parsed.remove_dataset(9, 255)
+    assert !parsed.remove_dataset(9, 255)
+    assert parse_iptc(b"\x1c\x02\x05\x80\x01\x02ab")?.title() == .Some("ab")
+    assert (try parse_iptc(b"\x1c\x02\x05\x80\x00")).is_err()
+    assert (try parse_iptc(b"\x1c\x02\x05\x80\x04\xff\xff\xff\xff")).is_err()
+}
+
+test "metadata IPTC 8BIM Pascal names, odd padding and other resources" {
+    let resources: Vec<u8> = b"8BIM\x04\x00\x00\x00\x00\x00\x00\x01A\x008BIM\x04\x04\x02xy\x00\x00\x00\x00\x07\x1c\x02\x05\x00\x02Hi\x008BIM\x05\x05\x01n\x00\x00\x00\x00"
+    let doc = parse_iptc(resources)?
+    assert doc.title() == .Some("Hi")
+    assert serialize_iptc_irb(doc, false)? == resources
+    doc.set_title("hello")
+    let wrapped = serialize_iptc_irb(doc, true)?
+    assert wrapped.view_of().starts_with(b"Photoshop 3.0\x008BIM")
+    assert parse_iptc(wrapped)? == doc
+    assert (try parse_iptc(resources.view_of()[..resources.len() - 1])).is_err()
+}
+
+test "metadata PNG exact Latin-1, zlib and international text payloads" {
+    let text = TextEntry { keyword: "Clé", text: "café" }
+    let plain: Vec<u8> = b"Cl\xe9\x00caf\xe9"
+    assert build_png_text_chunk(b"tEXt", text)? == plain
+    assert parse_png_text_chunk(b"tEXt", plain)? == text
+    text.compressed = true
+    let z = build_png_text_chunk(b"zTXt", text)?
+    assert z.view_of().starts_with(b"Cl\xe9\x00\x00")
+    assert png_inflate(z.view_of()[5..], 20, 0)? == b"caf\xe9"
+    assert parse_png_text_chunk(b"zTXt", z)? == text
+    for compress in [false, true] {
+        let entry = TextEntry { keyword: "Title", text: "雪 & ☀", language_tag: "fr-CA",
+            translated_keyword: "Titre", compressed: compress }
+        let data = build_png_text_chunk(b"iTXt", entry)?
+        assert data[6] == (if compress { 1u8 } else { 0u8 }) && data[7] == 0
+        assert data.view_of()[8..].starts_with(b"fr-CA\x00Titre\x00")
+        assert parse_png_text_chunk(b"iTXt", data)? == entry
+        assert (try build_png_text_chunk(b"tEXt", entry)).is_err()
+    }
+    z[z.len() - 1] ^= 1
+    assert (try parse_png_text_chunk(b"zTXt", z)).is_err()
+    assert (try parse_png_text_chunk(b"tEXt", b"no terminator")).is_err()
+    assert (try parse_png_text_chunk(b"tEXt", b"a  b\x00c")).is_err()
+    assert (try parse_png_text_chunk(b"iTXt", b"K\x00\x02\x00\x00\x00")).is_err()
+    assert (try parse_png_text_chunk(b"iTXt", b"K\x00\x00\x01\x00\x00")).is_err()
+    assert (try parse_png_text_chunk(b"iTXt", b"K\x00\x00\x00\x00\x00\xff")).is_err()
+}
+
+test "metadata PNG chunk replacement preserves IDAT and validates text CRC" {
+    let image = sample_raster(.Rgba, .U8)?
+    let original = encode_png(image, ImageMetadata.empty(), EncodeOptions {})?
+    let entries: Vec<TextEntry> = [
+        TextEntry { keyword: "Author", text: "André" },
+        TextEntry { keyword: "Comment", text: "Hi", compressed: true },
+        TextEntry { keyword: "Title", text: "雪", compressed: true, language_tag: "zh" },
+        TextEntry { keyword: XMP_PNG_KEYWORD, text: XMP_MINIMAL },
+    ]
+    let png = inject_png_text_chunks(original, entries)?
+    assert extract_png_text_chunks(png)? == entries
+    assert inject_png_text_chunks(png, [])? == original
+    assert decode_png(png, DecodeOptions {})?.image == image
+    png[png.len() - 13] ^= 1
+    assert (try extract_png_text_chunks(png)).is_err()
+}
+
+test "metadata GIF comments span sub-blocks and do not leak out of other extensions" {
+    let long = Vec.filled<u8>(511, 255)
+    let ext = build_gif_comment(long)?
+    assert ext.len() == 517 && ext[2] == 255 && ext[258] == 255 && ext[514] == 1
+    assert parse_gif_comment(ext)? == long
+    for n in 0..ext.len() { assert (try parse_gif_comment(ext.view_of()[..n])).is_err() }
+    let original = encode_gif(sample_raster(.Rgb, .U8)?, EncodeOptions {})?
+    original.truncate(original.len() - 1)
+    original.push_bytes(b"\x21\xff\x03\x21\xfe\x00\x00\x3b")
+    let comments: Vec<Vec<u8>> = [b"", b"one\x00two", long]
+    let gif = inject_gif_comments(original, comments)?
+    assert extract_gif_comments(gif)? == comments
+    assert inject_gif_comments(gif, [])? == original
+    assert decode_gif(gif, DecodeOptions {})?.image == decode_gif(original, DecodeOptions {})?.image
+}
+
+priv fn metadata_packets() -> MetadataPackets fails { heme.core.HemeError } {
+    let exif = ExifDocument.empty()
+    exif.set_make("Test Camera")
+    exif.set_orientation(.Rotate90)
+    exif.set_iso(200)
+    exif.set_exposure_time(1, 100)
+    exif.set_gps(45.5, -73.5)?
+    let xmp = XmpPacket.empty()
+    xmp.set_title("A & B")?
+    xmp.set_creator("Artist")?
+    xmp.set_creator_tool("Heme")?
+    let doc = IptcDocument.empty()
+    doc.set_title("Test Photo")
+    doc.set_author("Author")
+    doc.set_keywords(["cat", "dog"])
+    MetadataPackets { exif: serialize_exif(exif, true)?, xmp: serialize_xmp(xmp, false), iptc: serialize_iptc(doc)? }
+}
+
+test "metadata JPEG APP1 and APP13 replacement preserves JFIF, ICC and scans" {
+    let packets = metadata_packets()?
+    let meta = ImageMetadata { exif: [], icc: [1, 2, 3, 4] }
+    let original = encode_jpeg(sample_raster(.Rgb, .U8)?, meta, EncodeOptions { progressive: true })?
+    let jpeg = inject_jpeg_metadata_segments(original, packets)?
+    assert extract_jpeg_metadata_segments(jpeg)? == packets
+    assert inject_jpeg_metadata_segments(jpeg, packets)? == jpeg
+    assert inject_jpeg_metadata_segments(jpeg, MetadataPackets {})? == original
+    let decoded = decode_jpeg(jpeg, DecodeOptions {})?
+    assert decoded.metadata.exif == packets.exif && decoded.metadata.icc == meta.icc
+    assert decoded.image.tile == decode_jpeg(original, DecodeOptions {})?.image.tile
+    packets.xmp = Vec.filled<u8>(65533, 42)
+    assert (try inject_jpeg_metadata_segments(original, packets)).is_err()
+}
+
+test "metadata WebP simple and extended canvas flags, padding and removal" {
+    let packets = metadata_packets()?
+    packets.iptc.clear()
+    if packets.xmp.len() % 2 == 0 { packets.xmp.push(32) }
+    for lossless in [true, false] {
+        for alpha in [true, false] {
+            let image = sample_raster(if alpha { .Rgba } else { .Rgb }, .U8)?
+            let original = encode_webp(image, ImageMetadata.empty(), EncodeOptions { lossless })?
+            let webp = inject_webp_metadata_chunks(original, packets)?
+            assert webp.view_of()[12..].starts_with(b"VP8X") && webp[20] & 12 == 12
+            assert webp.view_of().load_u32_le(4).to_u64() + 8 == webp.len()
+            assert webp[webp.len() - 1] == 0
+            assert extract_webp_metadata_chunks(webp)? == packets
+            assert inject_webp_metadata_chunks(webp, packets)? == webp
+            assert decode_webp(webp, DecodeOptions {})?.image.tile == decode_webp(original, DecodeOptions {})?.image.tile
+            let stripped = inject_webp_metadata_chunks(webp, MetadataPackets {})?
+            assert stripped[20] & 12 == 0 && extract_webp_metadata_chunks(stripped)? == MetadataPackets {}
+        }
+    }
+}
+
+priv fn metadata_probe(d: [u8]) -> bool {
+    let _ = try parse_xmp_box(d)
+    let _ = try parse_xmp_itxt(d)
+    let _ = try parse_png_text_chunk(b"tEXt", d)
+    let _ = try parse_png_text_chunk(b"zTXt", d)
+    let _ = try parse_png_text_chunk(b"iTXt", d)
+    let _ = try parse_gif_comment(d)
+    let _ = try extract_gif_comments(d)
+    let _ = try extract_png_text_chunks(d)
+    let _ = try extract_jpeg_metadata_segments(d)
+    let _ = try extract_webp_metadata_chunks(d)
+    let _ = try inject_gif_comments(d, [])
+    let _ = try inject_png_text_chunks(d, [])
+    let _ = try inject_jpeg_metadata_segments(d, MetadataPackets {})
+    let _ = try inject_webp_metadata_chunks(d, MetadataPackets {})
+    if (try parse_xmp(d)) is .Ok(packet) {
+        let _ = packet.title()
+        let _ = try packet.set_title("a & b")
+        let _ = try packet.remove("dc:title")
+    }
+    if (try parse_exif(d)) is .Ok(doc) {
+        let raw = serialize_exif(doc, false) ?? return false
+        if (try parse_exif(raw)).is_err() { return false }
+    }
+    if (try parse_iptc(d)) is .Ok(iptc) {
+        let raw = serialize_iptc(iptc) ?? return false
+        if (try parse_iptc(raw)).is_err() { return false }
+    }
+    true
+}
+
+test "metadata hostile length, offset, malformed XML and compressed payload mutations never trap" (seed: u64) {
+    let packets = metadata_packets()?
+    let image = sample_raster(.Rgb, .U8)?
+    let xml = parse_xmp(packets.xmp)?
+    let text = TextEntry { keyword: "Tag", text: "❄", compressed: true }
+    let jpeg = encode_jpeg(image, ImageMetadata.empty(), EncodeOptions {})?
+    let png = encode_png(image, ImageMetadata.empty(), EncodeOptions {})?
+    let gif = encode_gif(image, EncodeOptions {})?
+    let webp = encode_webp(image, ImageMetadata.empty(), EncodeOptions { lossless: true })?
+    let seeds: Vec<Vec<u8>> = [
+        packets.exif.clone(), packets.xmp.clone(), packets.iptc.clone(),
+        serialize_iptc_irb(parse_iptc(packets.iptc)?, true)?,
+        build_xmp_itxt(xml)?, build_xmp_box(xml, true)?,
+        build_png_text_chunk(b"zTXt", TextEntry { keyword: "Text", text: "hello" })?,
+        build_png_text_chunk(b"iTXt", text)?, build_gif_comment(b"test")?,
+        inject_jpeg_metadata_segments(jpeg, packets)?, inject_png_text_chunks(png, [text])?,
+        inject_gif_comments(gif, [b"one", b"two"])?,
+        inject_webp_metadata_chunks(webp, MetadataPackets { xmp: packets.xmp.clone() })?,
+    ]
+    verify.property(seed: 0xeda1u64 ^ seed, trials: 500) { mut t =>
+        let d = seeds[t.pick(seeds.len())].clone()
+        audit_mutate(mut t, mut d)
+        metadata_probe(d) && metadata_probe(t.bytes(96))
+    }
+}
+
+test "metadata XMP setting a missing default preserves the only translation" {
+    let p = parse_xmp("<rdf:Description xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#' xmlns:dc='http://purl.org/dc/elements/1.1/'><dc:title><rdf:Alt><rdf:li xml:lang='fr'>Titre</rdf:li></rdf:Alt></dc:title></rdf:Description>")?
+    assert p.title() == .Some("Titre")
+    p.set_title("Default")?
+    p.set_title("New default")?
+    let expected: Vec<str> = ["New default", "Titre"]
+    assert p.get_all("dc:title") == expected
+    assert p.xml.contains("<rdf:li xml:lang='fr'>Titre</rdf:li>")
+}

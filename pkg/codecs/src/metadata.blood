@@ -1,0 +1,1244 @@
+namespace heme.codecs
+
+// Bound both payloads and the number of small allocations per container.
+priv const METADATA_ITEMS: u64 = 65535
+
+priv fn metadata_limit(n: u64) fails { heme.core.HemeError } {
+    if n > PROFILE_LIMIT { fail .LimitExceeded { detail: "metadata exceeds 16 MiB" } }
+}
+
+priv fn metadata_utf8(d: [u8]) -> str fails { heme.core.HemeError } {
+    std.bytes.to_str(d) ?? fail .MalformedInput { detail: "invalid UTF-8 in metadata" }
+}
+
+priv fn metadata_latin1(d: [u8]) -> str {
+    let b = Vec.with_capacity<u8>(d.len())
+    for c in d {
+        if c < 128 { b.push(c) }
+        else {
+            b.push(192 | (c >> 6))
+            b.push(128 | (c & 63))
+        }
+    }
+    std.Vec.into_str(move b) ?? ""
+}
+
+// IPTC-IIM. Keep record order and opaque values, including non-text datasets.
+@derive(Eq, Show)
+pub struct IptcDataset {
+    pub record: u8,
+    pub dataset: u8,
+    pub value: Vec<u8>,
+}
+
+@derive(Eq, Show)
+pub struct IptcDocument {
+    pub datasets: Vec<IptcDataset> = [],
+    // Complete non-IPTC resources on either side plus the original Pascal name.
+    priv before: Vec<u8> = [],
+    priv name: Vec<u8> = [0, 0],
+    priv after: Vec<u8> = [],
+}
+
+pub fn IptcDocument.empty() -> IptcDocument { IptcDocument {} }
+
+pub fn IptcDocument.get_dataset(doc: IptcDocument, record: u8, dataset: u8) -> Option<Vec<u8>> {
+    for field in doc.datasets.view_of() {
+        if field.record == record && field.dataset == dataset { return .Some(field.value.clone()) }
+    }
+    .None
+}
+
+pub fn IptcDocument.add_dataset(mut doc: IptcDocument, record: u8, dataset: u8, data: [u8]) {
+    doc.datasets.push(IptcDataset { record, dataset, value: std.slice.to_vec(data) })
+}
+
+pub fn IptcDocument.remove_dataset(mut doc: IptcDocument, record: u8, dataset: u8) -> bool {
+    let n = doc.datasets.len()
+    doc.datasets.retain { f => f.record != record || f.dataset != dataset }
+    n != doc.datasets.len()
+}
+
+/// Replace all occurrences, retaining the first one's position within the record.
+pub fn IptcDocument.set_dataset(mut doc: IptcDocument, record: u8, dataset: u8, data: [u8]) {
+    let pos = doc.datasets.len()
+    for i in 0..doc.datasets.len() {
+        let f = doc.datasets[i]
+        if f.record > record || (f.record == record && f.dataset == dataset) {
+            pos = i
+            break
+        }
+    }
+    let _ = doc.remove_dataset(record, dataset)
+    let field = IptcDataset { record, dataset, value: std.slice.to_vec(data) }
+    doc.datasets.push(move field)
+    let i = doc.datasets.len() - 1
+    while i > pos {
+        doc.datasets.swap(i, i - 1)
+        i -= 1
+    }
+}
+
+priv fn iptc_text(d: [u8]) -> str {
+    std.bytes.to_str(d) ?? metadata_latin1(d)
+}
+
+pub fn IptcDocument.get_text(doc: IptcDocument, dataset: u8) -> Option<str> {
+    let .Some(bytes) = doc.get_dataset(2, dataset) else { return .None }
+    .Some(iptc_text(bytes))
+}
+
+priv fn iptc_charset(mut doc: IptcDocument, text: [u8]) {
+    for c in text {
+        if c >= 128 {
+            doc.set_dataset(1, 90, b"\x1b%G")
+            return
+        }
+    }
+}
+
+pub fn IptcDocument.set_text(mut doc: IptcDocument, dataset: u8, text: str) {
+    iptc_charset(mut doc, text)
+    doc.set_dataset(2, dataset, text)
+}
+
+pub fn IptcDocument.title(doc: IptcDocument) -> Option<str> { doc.get_text(5) }
+pub fn IptcDocument.set_title(mut doc: IptcDocument, text: str) { doc.set_text(5, text) }
+
+pub fn IptcDocument.author(doc: IptcDocument) -> Option<str> { doc.get_text(80) }
+pub fn IptcDocument.set_author(mut doc: IptcDocument, text: str) { doc.set_text(80, text) }
+
+pub fn IptcDocument.city(doc: IptcDocument) -> Option<str> { doc.get_text(90) }
+pub fn IptcDocument.set_city(mut doc: IptcDocument, text: str) { doc.set_text(90, text) }
+
+pub fn IptcDocument.state(doc: IptcDocument) -> Option<str> { doc.get_text(95) }
+pub fn IptcDocument.set_state(mut doc: IptcDocument, text: str) { doc.set_text(95, text) }
+
+pub fn IptcDocument.country(doc: IptcDocument) -> Option<str> { doc.get_text(101) }
+pub fn IptcDocument.set_country(mut doc: IptcDocument, text: str) { doc.set_text(101, text) }
+
+pub fn IptcDocument.headline(doc: IptcDocument) -> Option<str> { doc.get_text(105) }
+pub fn IptcDocument.set_headline(mut doc: IptcDocument, text: str) { doc.set_text(105, text) }
+
+pub fn IptcDocument.credit(doc: IptcDocument) -> Option<str> { doc.get_text(110) }
+pub fn IptcDocument.set_credit(mut doc: IptcDocument, text: str) { doc.set_text(110, text) }
+
+pub fn IptcDocument.source(doc: IptcDocument) -> Option<str> { doc.get_text(115) }
+pub fn IptcDocument.set_source(mut doc: IptcDocument, text: str) { doc.set_text(115, text) }
+
+pub fn IptcDocument.copyright_notice(doc: IptcDocument) -> Option<str> { doc.get_text(116) }
+pub fn IptcDocument.set_copyright_notice(mut doc: IptcDocument, text: str) { doc.set_text(116, text) }
+
+pub fn IptcDocument.caption(doc: IptcDocument) -> Option<str> { doc.get_text(120) }
+pub fn IptcDocument.set_caption(mut doc: IptcDocument, text: str) { doc.set_text(120, text) }
+
+pub fn IptcDocument.keywords(doc: IptcDocument) -> Vec<str> {
+    let words: Vec<str> = []
+    for f in doc.datasets.view_of() {
+        if f.record == 2 && f.dataset == 25 { words.push(iptc_text(f.value)) }
+    }
+    words
+}
+
+pub fn IptcDocument.add_keyword(mut doc: IptcDocument, text: str) {
+    iptc_charset(mut doc, text)
+    doc.add_dataset(2, 25, text)
+}
+
+pub fn IptcDocument.set_keywords(mut doc: IptcDocument, words: [str]) {
+    let _ = doc.remove_dataset(2, 25)
+    for word in words { doc.add_keyword(word) }
+}
+
+priv fn iptc_iim(d: [u8], mut doc: IptcDocument) fails { heme.core.HemeError } {
+    let p = 0u64
+    while p < d.len() {
+        if p + 5 > d.len() || d[p] != 0x1c { fail .MalformedInput { detail: "invalid IPTC-IIM header" } }
+        let record = d[p + 1]
+        let dataset = d[p + 2]
+        let n = d.load_u16_be(p + 3).to_u64()
+        p += 5
+        if n >= 32768 {
+            let octets = n & 32767
+            if octets == 0 || octets > 4 || p + octets > d.len() {
+                fail .MalformedInput { detail: "invalid extended IPTC length" }
+            }
+            n = 0
+            for _ in 0..octets {
+                n = n * 256 + d[p].to_u64()
+                p += 1
+            }
+        }
+        if n > d.len() - p { fail .MalformedInput { detail: "short IPTC dataset" } }
+        if doc.datasets.len() >= METADATA_ITEMS { fail .LimitExceeded { detail: "too many IPTC datasets" } }
+        doc.add_dataset(record, dataset, d[p..p + n])
+        p += n
+    }
+}
+
+priv const PHOTOSHOP_HEADER: str = "Photoshop 3.0\x00"
+
+/// Raw IIM, an 8BIM resource sequence, or a Photoshop APP13 payload.
+pub fn parse_iptc(data: [u8]) -> IptcDocument fails { heme.core.HemeError } {
+    metadata_limit(data.len())?
+    let doc = IptcDocument.empty()
+    if !data.starts_with(PHOTOSHOP_HEADER) && !data.starts_with(b"8BIM") {
+        iptc_iim(data, mut doc)?
+        return doc
+    }
+    let base = if data.starts_with(PHOTOSHOP_HEADER) { PHOTOSHOP_HEADER.len() } else { 0u64 }
+    let p = base
+    let found = false
+    while p < data.len() {
+        if p + 7 > data.len() || !data[p..].starts_with(b"8BIM") {
+            fail .MalformedInput { detail: "invalid Photoshop resource" }
+        }
+        let name = p + 6
+        let length = name + 2 * (1 + data[name].to_u64() / 2)
+        if length + 4 > data.len() { fail .MalformedInput { detail: "short Photoshop resource name" } }
+        let n = data.load_u32_be(length).to_u64()
+        let end = length + 4 + n
+        let next = end + n % 2
+        if next > data.len() { fail .MalformedInput { detail: "short Photoshop resource" } }
+        if data.load_u16_be(p + 4) == 0x0404 {
+            if found { fail .MalformedInput { detail: "duplicate IPTC resource" } }
+            found = true
+            doc.before = std.slice.to_vec(data[base..p])
+            doc.name = std.slice.to_vec(data[name..length])
+            doc.after = std.slice.to_vec(data[next..])
+            iptc_iim(data[length + 4..end], mut doc)?
+        }
+        p = next
+    }
+    if !found { doc.before = std.slice.to_vec(data[base..]) }
+    doc
+}
+
+/// Raw IPTC-IIM. Use the four-octet extended length form above 32767.
+pub fn serialize_iptc(doc: IptcDocument) -> Vec<u8> fails { heme.core.HemeError } {
+    if doc.datasets.len() > METADATA_ITEMS { fail .LimitExceeded { detail: "too many IPTC datasets" } }
+    let out: Vec<u8> = []
+    for field in doc.datasets.view_of() {
+        let n = field.value.len()
+        metadata_limit(out.len() + n + (if n < 32768 { 5u64 } else { 9u64 }))?
+        out.push(0x1c)
+        out.push(field.record)
+        out.push(field.dataset)
+        if n < 32768 { out.push_u16_be(n.to_u16()) }
+        else {
+            out.push_u16_be(0x8004)
+            out.push_u32_be(n.to_u32())
+        }
+        out.push_bytes(field.value)
+    }
+    out
+}
+
+/// Photoshop resource sequence, optionally prefixed for JPEG APP13.
+pub fn serialize_iptc_irb(doc: IptcDocument, app13: bool) -> Vec<u8> fails { heme.core.HemeError } {
+    let raw = serialize_iptc(doc)?
+    let out: Vec<u8> = []
+    if app13 { out.push_str(PHOTOSHOP_HEADER) }
+    metadata_limit(out.len() + doc.before.len() + 10 + doc.name.len() + raw.len() + raw.len() % 2 + doc.after.len())?
+    out.push_bytes(doc.before)
+    out.push_bytes(b"8BIM\x04\x04")
+    out.push_bytes(doc.name)
+    out.push_u32_be(raw.len().to_u32())
+    out.push_bytes(raw)
+    if raw.len() % 2 != 0 { out.push(0) }
+    out.push_bytes(doc.after)
+    out
+}
+
+// PNG keywords, tEXt and zTXt use ISO-8859-1. iTXt uses UTF-8 except for
+// its keyword and its ASCII language tag.
+@derive(Eq, Show)
+pub struct TextEntry {
+    pub keyword: str,
+    pub text: str,
+    pub language_tag: str = "",
+    pub translated_keyword: str = "",
+    pub compressed: bool = false,
+}
+
+priv fn png_latin1(text: [u8]) -> Vec<u8> fails { heme.core.HemeError } {
+    let out = Vec.with_capacity<u8>(text.len())
+    let p = 0u64
+    while p < text.len() {
+        let c = text[p]
+        if c < 128 { out.push(c) }
+        else {
+            if c > 195 || c < 194 || p + 1 == text.len() {
+                fail .InvalidParameter { detail: "PNG text outside Latin-1 requires iTXt" }
+            }
+            p += 1
+            out.push(((c & 3) << 6) | (text[p] & 63))
+        }
+        p += 1
+    }
+    out
+}
+
+priv fn png_keyword(k: [u8]) fails { heme.core.HemeError } {
+    if k.len() == 0 || k.len() > 79 || k[k.len() - 1] == 32 {
+        fail .MalformedInput { detail: "invalid PNG keyword length or trailing space" }
+    }
+    let space = true
+    for c in k {
+        if c < 32 || (c > 126 && c < 161) || (space && c == 32) {
+            fail .MalformedInput { detail: "invalid PNG keyword" }
+        }
+        space = c == 32
+    }
+}
+
+priv fn png_language(tag: [u8]) fails { heme.core.HemeError } {
+    let dash = true
+    for c in tag {
+        if !(svg_letter(c) || svg_digit(c) || (c == 45 && !dash)) {
+            fail .MalformedInput { detail: "invalid PNG language tag" }
+        }
+        dash = c == 45
+    }
+    if dash && tag.len() != 0 { fail .MalformedInput { detail: "incomplete PNG language tag" } }
+}
+
+priv fn png_no_nul(text: [u8]) fails { heme.core.HemeError } {
+    if text.find_byte(0, text.len(), 0) != text.len() { fail .MalformedInput { detail: "NUL in PNG text" } }
+}
+
+priv fn png_text_kind(kind: [u8]) -> bool {
+    kind.len() == 4 && (kind.starts_with(b"tEXt") || kind.starts_with(b"zTXt") || kind.starts_with(b"iTXt"))
+}
+
+/// Parse the chunk payload only (no length, fourcc or CRC).
+pub fn parse_png_text_chunk(kind: [u8], data: [u8]) -> TextEntry fails { heme.core.HemeError } {
+    metadata_limit(data.len())?
+    if !png_text_kind(kind) { fail .InvalidParameter { detail: "unknown PNG text chunk" } }
+    let end = data.find_byte(0, data.len(), 0)
+    if end == data.len() { fail .MalformedInput { detail: "missing PNG keyword terminator" } }
+    png_keyword(data[..end])?
+    let entry = TextEntry { keyword: metadata_latin1(data[..end]), text: "" }
+    let p = end + 1
+    let international = kind[0] == 105
+    if international {
+        if p + 2 > data.len() || data[p] > 1 || data[p + 1] != 0 {
+            fail .MalformedInput { detail: "invalid PNG iTXt compression" }
+        }
+        entry.compressed = data[p] == 1
+        p += 2
+        let language = data.find_byte(p, data.len(), 0)
+        if language == data.len() { fail .MalformedInput { detail: "missing PNG language terminator" } }
+        png_language(data[p..language])?
+        entry.language_tag = metadata_utf8(data[p..language])?
+        p = language + 1
+        let name = data.find_byte(p, data.len(), 0)
+        if name == data.len() { fail .MalformedInput { detail: "missing PNG translated keyword terminator" } }
+        entry.translated_keyword = metadata_utf8(data[p..name])?
+        p = name + 1
+    } else if kind[0] == 122 {
+        if p == data.len() || data[p] != 0 { fail .MalformedInput { detail: "invalid PNG zTXt compression" } }
+        entry.compressed = true
+        p += 1
+    }
+    let inflated: Vec<u8> = if entry.compressed { png_inflate(data[p..], PROFILE_LIMIT, 0)? } else { [] }
+    let body = if entry.compressed { inflated.view_of() } else { data[p..] }
+    png_no_nul(body)?
+    entry.text = if international { metadata_utf8(body)? } else { metadata_latin1(body) }
+    entry
+}
+
+/// Build a payload. The fourcc selects compression for tEXt/zTXt, while
+/// iTXt uses entry.compressed. Neither language field is silently discarded.
+pub fn build_png_text_chunk(kind: [u8], entry: TextEntry) -> Vec<u8> fails { heme.core.HemeError } {
+    if !png_text_kind(kind) { fail .InvalidParameter { detail: "unknown PNG text chunk" } }
+    metadata_limit(entry.keyword.len() + entry.text.len() + entry.language_tag.len() + entry.translated_keyword.len())?
+    let out = png_latin1(entry.keyword)?
+    png_keyword(out)?
+    out.push(0)
+    png_no_nul(entry.text)?
+    let international = kind[0] == 105
+    let compressed = kind[0] == 122 || (international && entry.compressed)
+    if international {
+        png_language(entry.language_tag)?
+        png_no_nul(entry.translated_keyword)?
+        out.push(if compressed { 1u8 } else { 0u8 })
+        out.push(0)
+        out.push_str(entry.language_tag)
+        out.push(0)
+        out.push_str(entry.translated_keyword)
+        out.push(0)
+    } else {
+        if entry.language_tag != "" || entry.translated_keyword != "" {
+            fail .InvalidParameter { detail: "PNG language fields require iTXt" }
+        }
+        if compressed { out.push(0) }
+    }
+    let bytes = if international { std.bytes.of_str(entry.text) } else { png_latin1(entry.text)? }
+    if compressed { out.push_bytes(std.compress.deflate.deflate_zlib(bytes)) }
+    else { out.push_bytes(bytes) }
+    metadata_limit(out.len())?
+    out
+}
+
+pub fn TextEntry.png_kind(entry: TextEntry) -> str {
+    if entry.keyword == "XML:com.adobe.xmp" || entry.language_tag != "" || entry.translated_keyword != "" {
+        return "iTXt"
+    }
+    let bytes: [u8] = entry.text
+    for c in bytes { if c >= 196 { return "iTXt" } }
+    if entry.compressed { "zTXt" } else { "tEXt" }
+}
+
+priv fn png_text_size(entry: TextEntry) -> u64 {
+    entry.keyword.len() + entry.text.len() + entry.language_tag.len() + entry.translated_keyword.len()
+}
+
+priv fn png_text_scan(data: [u8], rewrite: bool, mut out: Vec<u8>) -> Vec<TextEntry> fails { heme.core.HemeError } {
+    if !data.starts_with(b"\x89PNG\r\n\x1a\n") { fail .MalformedInput { detail: "bad PNG signature" } }
+    let entries: Vec<TextEntry> = []
+    let total = 0u64
+    let p = 8u64
+    if rewrite { out.push_bytes(data[..8]) }
+    while p + 12 <= data.len() {
+        let n = data.load_u32_be(p).to_u64()
+        let end = p + 8 + n
+        if end + 4 > data.len() { fail .MalformedInput { detail: "short PNG chunk" } }
+        let kind = data[p + 4..p + 8]
+        if kind.starts_with(b"IEND") {
+            if n != 0 { fail .MalformedInput { detail: "bad PNG IEND" } }
+            return entries
+        }
+        if png_text_kind(kind) {
+            if !rewrite {
+                if entries.len() >= METADATA_ITEMS { fail .LimitExceeded { detail: "too many PNG text chunks" } }
+                if std.hash.crc32(data[p + 4..end]) != data.load_u32_be(end) {
+                    fail .MalformedInput { detail: "bad PNG text CRC" }
+                }
+                let entry = parse_png_text_chunk(kind, data[p + 8..end])?
+                total += png_text_size(entry)
+                metadata_limit(total)?
+                entries.push(move entry)
+            }
+        } else if rewrite { out.push_bytes(data[p..end + 4]) }
+        p = end + 4
+    }
+    fail .MalformedInput { detail: "missing PNG IEND" }
+}
+
+pub fn extract_png_text_chunks(data: [u8]) -> Vec<TextEntry> fails { heme.core.HemeError } {
+    let unused: Vec<u8> = []
+    png_text_scan(data, false, mut unused)?
+}
+
+/// Replace all text chunks, preserving all other chunks through IEND.
+pub fn inject_png_text_chunks(data: [u8], entries: [TextEntry]) -> Vec<u8> fails { heme.core.HemeError } {
+    if entries.len() > METADATA_ITEMS { fail .LimitExceeded { detail: "too many PNG text chunks" } }
+    let out: Vec<u8> = []
+    let _ = png_text_scan(data, true, mut out)?
+    let total = 0u64
+    for entry in entries {
+        total += png_text_size(entry)
+        metadata_limit(total)?
+        let kind = entry.png_kind()
+        png_chunk(mut out, kind, build_png_text_chunk(kind, entry)?)
+    }
+    png_chunk(mut out, b"IEND", b"")
+    out
+}
+
+// GIF comments are binary-safe. Do not interpret palette bytes or the
+// contents of another extension or compressed frame as top-level markers.
+pub fn build_gif_comment(comment: [u8]) -> Vec<u8> fails { heme.core.HemeError } {
+    metadata_limit(comment.len())?
+    let out: Vec<u8> = b"\x21\xfe"
+    let at = 0u64
+    while at < comment.len() {
+        let n = std.num.min(comment.len() - at, 255u64)
+        out.push(n.to_u8())
+        out.push_bytes(comment[at..at + n])
+        at += n
+    }
+    out.push(0)
+    out
+}
+
+pub fn parse_gif_comment(data: [u8]) -> Vec<u8> fails { heme.core.HemeError } {
+    if !data.starts_with(b"\x21\xfe") { fail .MalformedInput { detail: "bad GIF comment extension" } }
+    let at = 2u64
+    let bytes: Vec<u8> = []
+    while at < data.len() {
+        let n = data[at].to_u64()
+        at += 1
+        if n == 0 {
+            if at != data.len() { fail .MalformedInput { detail: "trailing GIF comment bytes" } }
+            return bytes
+        }
+        if at + n > data.len() { fail .MalformedInput { detail: "short GIF comment" } }
+        metadata_limit(bytes.len() + n)?
+        bytes.push_bytes(data[at..at + n])
+        at += n
+    }
+    fail .MalformedInput { detail: "unterminated GIF comment" }
+}
+
+priv fn gif_comment_scan(data: [u8], rewrite: bool, mut out: Vec<u8>) -> Vec<Vec<u8>> fails { heme.core.HemeError } {
+    if data.len() < 13 || sniff_format(data) != .Some(.Gif) { fail .MalformedInput { detail: "bad GIF header" } }
+    let at = 13u64
+    if data[10] & 128 != 0 { at += 6u64 << (data[10] & 7).to_u64() }
+    let comments: Vec<Vec<u8>> = []
+    let total = 0u64
+    let last = 0u64
+    while at < data.len() {
+        let start = at
+        let kind = data[at]
+        at += 1
+        if kind == 59 {
+            if rewrite { out.push_bytes(data[last..start]) }
+            return comments
+        }
+        if kind == 33 && at < data.len() {
+            let label = data[at]
+            at += 1
+            let _ = gif_blocks(data, mut at, false)?
+            if label == 254 {
+                if rewrite {
+                    out.push_bytes(data[last..start])
+                    last = at
+                } else {
+                    if comments.len() >= METADATA_ITEMS { fail .LimitExceeded { detail: "too many GIF comments" } }
+                    let comment = parse_gif_comment(data[start..at])?
+                    total += comment.len()
+                    metadata_limit(total)?
+                    comments.push(move comment)
+                }
+            }
+        } else if kind == 44 && at + 9 <= data.len() {
+            let flags = data[at + 8]
+            at += 9
+            if flags & 128 != 0 { at += 6u64 << (flags & 7).to_u64() }
+            at += 1
+            let _ = gif_blocks(data, mut at, false)?
+        } else { fail .MalformedInput { detail: "invalid GIF block" } }
+    }
+    fail .MalformedInput { detail: "missing GIF trailer" }
+}
+
+pub fn extract_gif_comments(data: [u8]) -> Vec<Vec<u8>> fails { heme.core.HemeError } {
+    let unused: Vec<u8> = []
+    gif_comment_scan(data, false, mut unused)?
+}
+
+pub fn inject_gif_comments(data: [u8], comments: [Vec<u8>]) -> Vec<u8> fails { heme.core.HemeError } {
+    if comments.len() > METADATA_ITEMS { fail .LimitExceeded { detail: "too many GIF comments" } }
+    let out: Vec<u8> = []
+    let _ = gif_comment_scan(data, true, mut out)?
+    if comments.len() != 0 { out[4] = 57 }
+    let total = 0u64
+    for c in comments {
+        total += c.len()
+        metadata_limit(total)?
+        out.push_bytes(build_gif_comment(c)?)
+    }
+    out.push(59)
+    out
+}
+
+// XMP. Index byte spans instead of serializing a DOM. Unknown markup,
+// whitespace, namespace bindings and the packet envelope survive edits.
+pub const XMP_JPEG_HEADER: str = "http://ns.adobe.com/xap/1.0/\x00"
+pub const XMP_PNG_KEYWORD: str = "XML:com.adobe.xmp"
+priv const XMP_MINIMAL: str = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description rdf:about=\"\"/></rdf:RDF></x:xmpmeta>"
+priv const XMP_ROOT: u64 = std.u64.MAX
+
+@derive(Eq, Show)
+pub struct XmpPacket {
+    pub xml: str = XMP_MINIMAL,
+}
+
+pub fn XmpPacket.empty() -> XmpPacket { XmpPacket {} }
+
+priv struct XmpNode {
+    name: str,
+    parent: u64,
+    start: u64,
+    content: u64 = 0,
+    close: u64 = 0,
+    end: u64 = 0,
+    attribute: bool = false,
+}
+
+priv fn xmp_characters(d: [u8]) fails { heme.core.HemeError } {
+    for c in d {
+        if c < 32 && c != 9 && c != 10 && c != 13 { fail .MalformedInput { detail: "control byte in XMP" } }
+    }
+    if d.find(0, d.len(), b"\xef\xbf\xbe") < d.len() || d.find(0, d.len(), b"\xef\xbf\xbf") < d.len() {
+        fail .MalformedInput { detail: "invalid XML character" }
+    }
+}
+
+priv fn xmp_escape(text: [u8]) -> str fails { heme.core.HemeError } {
+    metadata_limit(text.len())?
+    xmp_characters(text)?
+    let out = Vec.with_capacity<u8>(text.len())
+    for c in text {
+        match c {
+            38 => out.push_str("&amp;"),
+            60 => out.push_str("&lt;"),
+            62 => out.push_str("&gt;"),
+            34 => out.push_str("&quot;"),
+            39 => out.push_str("&apos;"),
+            13 => out.push_str("&#13;"),
+            10 => out.push_str("&#10;"),
+            9 => out.push_str("&#9;"),
+            _ => out.push(c),
+        }
+        metadata_limit(out.len())?
+    }
+    std.Vec.into_str(move out) ?? fail .MalformedInput { detail: "invalid XMP property" }
+}
+
+priv fn xmp_entity(key: [u8], mut out: Vec<u8>) fails { heme.core.HemeError } {
+    if key.starts_with(b"#") {
+        let hex = key.starts_with(b"#x")
+        let first = if hex { 2u64 } else { 1u64 }
+        let cp = 0u32
+        for c in key[first..] {
+            let n = if c >= 48 && c <= 57 { c - 48 }
+                else if hex && (c | 32) >= 97 && (c | 32) <= 102 { (c | 32) - 87 }
+                else { fail .MalformedInput { detail: "invalid XML character reference" } }
+            cp = cp * (if hex { 16u32 } else { 10u32 }) + n.to_u32()
+            if cp > 0x10ffff { fail .MalformedInput { detail: "invalid XML character reference" } }
+        }
+        if (cp < 32 && cp != 9 && cp != 10 && cp != 13) || cp == 65534 || cp == 65535 {
+            fail .MalformedInput { detail: "invalid XML code point" }
+        }
+        let bytes = [0u8; 4]
+        let n = std.bytes.encode_utf8_at(mut bytes, 0, cp) ?? fail .MalformedInput { detail: "bad XML code point" }
+        out.push_bytes(bytes[..n])
+        return
+    }
+    if key.len() > 4 { fail .MalformedInput { detail: "unknown XMP entity" } }
+    out.push(match metadata_utf8(key)? {
+        "amp" => 38, "lt" => 60, "gt" => 62, "quot" => 34, "apos" => 39,
+        _ => fail .MalformedInput { detail: "unknown XMP entity" },
+    })
+}
+
+// Only predefined and numeric references. No external resolution or DTDs.
+priv fn xmp_unescape(d: [u8]) -> str fails { heme.core.HemeError } {
+    let bytes: Vec<u8> = []
+    let p = 0u64
+    while p < d.len() {
+        if d[p] == 38 {
+            let end = d.find_byte(p + 1, d.len(), 59)
+            if end == d.len() { fail .MalformedInput { detail: "unterminated XMP entity" } }
+            xmp_entity(d[p + 1..end], mut bytes)?
+            p = end + 1
+        } else if d[p] == 60 {
+            let start = p
+            if !svg_misc(d, mut p, false)? { fail .MalformedInput { detail: "structured XMP value" } }
+            if d[start..].starts_with(b"<![CDATA[") { bytes.push_bytes(d[start + 9..p - 3]) }
+        } else {
+            bytes.push(d[p])
+            p += 1
+        }
+    }
+    std.Vec.into_str(move bytes) ?? fail .MalformedInput { detail: "invalid XMP text" }
+}
+
+priv fn xmp_validate_text(d: [u8]) fails { heme.core.HemeError } {
+    if d.find_byte(0, d.len(), 38) < d.len() { let _ = xmp_unescape(d)? }
+}
+
+priv fn xmp_index(d: [u8]) -> Vec<XmpNode> fails { heme.core.HemeError } {
+    metadata_limit(d.len())?
+    xmp_characters(d)?
+    let nodes: Vec<XmpNode> = []
+    let p = if d.starts_with(b"\xef\xbb\xbf") { 3u64 } else { 0u64 }
+    let parent = XMP_ROOT
+    let depth = 0u64
+    let description = false
+    while p < d.len() {
+        if parent == XMP_ROOT {
+            svg_skip(d, mut p)
+            if p == d.len() { break }
+            if d[p] != 60 || d[p..].starts_with(b"<![CDATA[") {
+                fail .MalformedInput { detail: "unexpected text outside XMP root" }
+            }
+        }
+        if d[p] != 60 {
+            let end = d.find_byte(p, d.len(), 60)
+            xmp_validate_text(d[p..end])?
+            p = end
+            continue
+        }
+        if svg_misc(d, mut p, false)? { continue }
+        let start = p
+        p += 1
+        if p < d.len() && d[p] == 47 {
+            p += 1
+            let name = svg_name(d, mut p)?
+            svg_skip(d, mut p)
+            if p == d.len() || d[p] != 62 || parent == XMP_ROOT || nodes[parent].name != name {
+                fail .MalformedInput { detail: "mismatched XMP closing tag" }
+            }
+            p += 1
+            nodes[parent].close = start
+            nodes[parent].end = p
+            parent = nodes[parent].parent
+            depth -= 1
+            continue
+        }
+        if parent == XMP_ROOT && !nodes.is_empty() { fail .MalformedInput { detail: "multiple XMP roots" } }
+        if depth >= 128 || nodes.len() >= METADATA_ITEMS { fail .LimitExceeded { detail: "XMP tree too large" } }
+        let name = svg_name(d, mut p)?
+        if name == "rdf:Description" { description = true }
+        let index = nodes.len()
+        nodes.push(XmpNode { name, parent, start })
+        let attrs = Map.new<str, bool>()
+        loop {
+            let before = p
+            svg_skip(d, mut p)
+            if p == d.len() { fail .MalformedInput { detail: "short XMP tag" } }
+            if d[p] == 62 {
+                p += 1
+                nodes[index].content = p
+                parent = index
+                depth += 1
+                break
+            }
+            if d[p..].starts_with(b"/>") {
+                nodes[index].close = p
+                p += 2
+                nodes[index].content = p
+                nodes[index].end = p
+                break
+            }
+            if p == before || nodes.len() >= METADATA_ITEMS { fail .MalformedInput { detail: "bad XMP attributes" } }
+            let key = svg_name(d, mut p)?
+            svg_skip(d, mut p)
+            if p == d.len() || d[p] != 61 || attrs.contains(key) {
+                fail .MalformedInput { detail: "invalid or duplicate XMP attribute" }
+            }
+            attrs.insert(key.clone(), true)
+            p += 1
+            svg_skip(d, mut p)
+            if p == d.len() || (d[p] != 34 && d[p] != 39) { fail .MalformedInput { detail: "unquoted XMP value" } }
+            let content = p + 1
+            let close = d.find_byte(content, d.len(), d[p])
+            if close == d.len() || d.find_byte(content, close, 60) < close {
+                fail .MalformedInput { detail: "invalid XMP attribute value" }
+            }
+            xmp_validate_text(d[content..close])?
+            p = close + 1
+            nodes.push(XmpNode { name: key, parent: index, start: before, content, close, end: p, attribute: true })
+        }
+    }
+    if parent != XMP_ROOT || !description { fail .MalformedInput { detail: "missing or unclosed XMP description" } }
+    nodes
+}
+
+pub fn parse_xmp(data: [u8]) -> XmpPacket fails { heme.core.HemeError } {
+    let raw = if data.starts_with(XMP_JPEG_HEADER) { data[XMP_JPEG_HEADER.len()..] } else { data }
+    metadata_limit(raw.len())?
+    let xml = metadata_utf8(raw)?
+    let _ = xmp_index(raw)?
+    XmpPacket { xml }
+}
+
+pub fn serialize_xmp(packet: XmpPacket, app1: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if app1 { out.push_str(XMP_JPEG_HEADER) }
+    out.push_str(packet.xml)
+    out
+}
+
+pub fn parse_xmp_itxt(data: [u8]) -> XmpPacket fails { heme.core.HemeError } {
+    let entry = parse_png_text_chunk(b"iTXt", data)?
+    if entry.keyword != XMP_PNG_KEYWORD { fail .MalformedInput { detail: "missing XMP keyword" } }
+    parse_xmp(entry.text)?
+}
+
+pub fn build_xmp_itxt(packet: XmpPacket) -> Vec<u8> fails { heme.core.HemeError } {
+    build_png_text_chunk(b"iTXt", TextEntry { keyword: XMP_PNG_KEYWORD, text: packet.xml.clone() })?
+}
+
+/// ISO BMFF/JP2 XML, XMP_ or Adobe UUID box, including extended sizes.
+pub fn parse_xmp_box(data: [u8]) -> XmpPacket fails { heme.core.HemeError } {
+    if data.len() < 8 { fail .MalformedInput { detail: "short XMP box" } }
+    let n = data.load_u32_be(0).to_u64()
+    let p = 8u64
+    if n == 1 {
+        if data.len() < 16 { fail .MalformedInput { detail: "short extended XMP box" } }
+        n = data.load_u64_be(8)
+        p = 16
+    } else if n == 0 { n = data.len() }
+    if n != data.len() { fail .MalformedInput { detail: "wrong XMP box size" } }
+    if data[4..].starts_with(b"uuid") && data[p..].starts_with(b"\xbe\x7a\xcf\xcb\x97\xa9\x42\xe8\x9c\x71\x99\x94\x91\xe3\xaf\xac") {
+        p += 16
+    } else if !data[4..].starts_with(b"xml ") && !data[4..].starts_with(b"XMP_") {
+        fail .MalformedInput { detail: "not an XMP box" }
+    }
+    parse_xmp(data[p..])?
+}
+
+pub fn build_xmp_box(packet: XmpPacket, uuid: bool) -> Vec<u8> fails { heme.core.HemeError } {
+    metadata_limit(packet.xml.len())?
+    let out: Vec<u8> = []
+    out.push_u32_be(0)
+    if uuid { out.push_bytes(b"uuid\xbe\x7a\xcf\xcb\x97\xa9\x42\xe8\x9c\x71\x99\x94\x91\xe3\xaf\xac") }
+    else { out.push_bytes(b"xml ") }
+    out.push_str(packet.xml)
+    out.put_u32_be(0, out.len().to_u32())
+    out
+}
+
+priv fn xmp_property(nodes: [XmpNode], key: str) -> Option<u64> {
+    for i in 0..nodes.len() {
+        let parent = nodes[i].parent
+        if parent != XMP_ROOT && nodes[parent].name == "rdf:Description" && nodes[i].name == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn xmp_value_nodes(d: [u8], nodes: [XmpNode], index: u64) -> Vec<u64> {
+    let indices: Vec<u64> = []
+    let container = XMP_ROOT
+    let preferred = 0u64
+    for i in index + 1..nodes.len() {
+        let n = nodes[i]
+        if n.start >= nodes[index].end { break }
+        if n.parent == index {
+            if n.name == "rdf:resource" || n.name == "rdf:value" { return [i] }
+            if !n.attribute && (n.name == "rdf:Alt" || n.name == "rdf:Seq" || n.name == "rdf:Bag") { container = i }
+        } else if n.parent == container && !n.attribute && n.name == "rdf:li" {
+            indices.push(i)
+        } else if n.attribute && n.name == "xml:lang" && !indices.is_empty() && n.parent == indices[indices.len() - 1] {
+            if d[n.content..n.close].starts_with(b"x-default") && n.close - n.content == 9 {
+                preferred = indices.len() - 1
+            }
+        }
+    }
+    if container == XMP_ROOT { return [index] }
+    if preferred > 0 { indices.swap(0, preferred) }
+    indices
+}
+
+pub fn XmpPacket.get_all(packet: XmpPacket, key: str) -> Vec<str> {
+    let d: [u8] = packet.xml
+    let nodes = xmp_index(d) ?? return []
+    let .Some(index) = xmp_property(nodes, key) else { return [] }
+    let values: Vec<str> = []
+    for i in xmp_value_nodes(d, nodes, index) {
+        let node = nodes[i]
+        if node.content > node.close { values.push("") }
+        else { values.push(xmp_unescape(d[node.content..node.close]) ?? return []) }
+    }
+    values
+}
+
+pub fn XmpPacket.get(packet: XmpPacket, key: str) -> Option<str> {
+    let values = packet.get_all(key)
+    if values.is_empty() { .None } else { .Some(values[0].clone()) }
+}
+
+priv fn xmp_splice(mut packet: XmpPacket, start: u64, end: u64, replacement: str) fails { heme.core.HemeError } {
+    metadata_limit(packet.xml.len() - (end - start) + replacement.len())?
+    let xml = packet.xml[..start].clone()
+    xml.push(replacement)
+    xml.push(packet.xml[end..])
+    let _ = xmp_index(xml)?
+    packet.xml = move xml
+}
+
+pub fn XmpPacket.remove(mut packet: XmpPacket, key: str) -> bool fails { heme.core.HemeError } {
+    if key.starts_with("xmlns:") || key == "rdf:about" { return false }
+    let nodes = xmp_index(packet.xml)?
+    let .Some(i) = xmp_property(nodes, key) else { return false }
+    xmp_splice(mut packet, nodes[i].start, nodes[i].end, "")?
+    true
+}
+
+priv fn xmp_namespace(prefix: str) -> str {
+    match prefix {
+        "dc" => "http://purl.org/dc/elements/1.1/",
+        "xmp" => "http://ns.adobe.com/xap/1.0/",
+        "photoshop" => "http://ns.adobe.com/photoshop/1.0/",
+        "xmpRights" => "http://ns.adobe.com/xap/1.0/rights/",
+        "exif" => "http://ns.adobe.com/exif/1.0/",
+        "tiff" => "http://ns.adobe.com/tiff/1.0/",
+        "aux" => "http://ns.adobe.com/exif/1.0/aux/",
+        "iptcCore" | "Iptc4xmpCore" => "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/",
+        _ => "urn:xmp:$prefix:",
+    }
+}
+
+priv fn xmp_check_key(key: str) -> str fails { heme.core.HemeError } {
+    if key.len() > 256 { fail .InvalidParameter { detail: "oversized XMP name" } }
+    let parts = key.split_once(":") ?? fail .InvalidParameter { detail: "expected prefix:property" }
+    if parts.before == "xmlns" || parts.before == "xml" || parts.before == "rdf" {
+        fail .InvalidParameter { detail: "reserved XMP name" }
+    }
+    for part in [parts.before.clone(), parts.after.clone()] {
+        let p = 0u64
+        if part.contains(":") || (svg_name(part, mut p) ?? "") == "" || p != part.len() {
+            fail .InvalidParameter { detail: "invalid XMP property name" }
+        }
+    }
+    parts.before
+}
+
+priv fn xmp_content(key: str, values: [str]) -> str fails { heme.core.HemeError } {
+    let kind = match key {
+        "dc:title" | "dc:description" | "dc:rights" => "Alt",
+        "dc:creator" => "Seq",
+        "dc:subject" => "Bag",
+        _ => "",
+    }
+    if kind == "" { return xmp_escape(values[0])? }
+    let xml = "<rdf:$kind>"
+    for value in values {
+        if kind == "Alt" { xml.push("<rdf:li xml:lang=\"x-default\">") }
+        else { xml.push("<rdf:li>") }
+        xml.push(xmp_escape(value)?)
+        xml.push("</rdf:li>")
+        metadata_limit(xml.len())?
+    }
+    xml.push("</rdf:$kind>")
+    xml
+}
+
+priv fn xmp_add(mut packet: XmpPacket, nodes: [XmpNode], key: str, uri: str, content: str)
+    fails { heme.core.HemeError } {
+    let index = 0u64
+    while index < nodes.len() && nodes[index].name != "rdf:Description" { index += 1 }
+    if index == nodes.len() { fail .MalformedInput { detail: "no XMP description" } }
+    let prefix = xmp_check_key(key)?
+    let binding = "xmlns:$prefix"
+    let ancestor = index
+    let declared = false
+    while ancestor != XMP_ROOT {
+        for i in ancestor + 1..nodes.len() {
+            if !nodes[i].attribute || nodes[i].parent != ancestor { break }
+            if nodes[i].name == binding { declared = true }
+        }
+        ancestor = nodes[ancestor].parent
+    }
+    let attribute = ""
+    if !declared {
+        let value = if uri == "" { xmp_namespace(prefix) } else { xmp_escape(uri)? }
+        attribute = " $binding=\"$value\""
+    }
+    let property = "<$key$attribute>$content</$key>"
+    let desc = nodes[index]
+    if desc.content > desc.close {
+        xmp_splice(mut packet, desc.close, desc.end, ">$property</rdf:Description>")?
+    } else { xmp_splice(mut packet, desc.close, desc.close, property)? }
+}
+
+priv fn xmp_update(mut packet: XmpPacket, key: str, uri: str, values: [str], replace_list: bool)
+    fails { heme.core.HemeError } {
+    let _ = xmp_check_key(key)?
+    if values.len() == 0 {
+        let _ = packet.remove(key)?
+        return
+    }
+    let nodes = xmp_index(packet.xml)?
+    let .Some(index) = xmp_property(nodes, key) else {
+        xmp_add(mut packet, nodes, key, uri, xmp_content(key, values)?)?
+        return
+    }
+    let items = xmp_value_nodes(packet.xml, nodes, index)
+    let list = replace_list || items.is_empty()
+    let i = if list { index } else { items[0] }
+    let node = nodes[i]
+    let content = if list { xmp_content(key, values)? } else { xmp_escape(values[0])? }
+    // Setting the default must never overwrite a different language just
+    // because the packet had no x-default entry to begin with.
+    if !list && node.name == "rdf:li" && nodes[node.parent].name == "rdf:Alt" {
+        for j in i + 1..nodes.len() {
+            let attr = nodes[j]
+            if !attr.attribute || attr.parent != i { break }
+            if attr.name == "xml:lang" && packet.xml[attr.content..attr.close] != "x-default" {
+                let at = nodes[node.parent].content
+                xmp_splice(mut packet, at, at, "<rdf:li xml:lang=\"x-default\">$content</rdf:li>")?
+                return
+            }
+        }
+    }
+    if node.attribute && list {
+        // Convert an abbreviated scalar to an RDF array in a single logical edit.
+        let edited = packet.clone()
+        let _ = edited.remove(key)?
+        let updated = xmp_index(edited.xml)?
+        xmp_add(mut edited, updated, key, uri, content)?
+        packet = move edited
+    } else if node.content > node.close {
+        let name = node.name
+        xmp_splice(mut packet, node.close, node.end, ">$content</$name>")?
+    } else { xmp_splice(mut packet, node.content, node.close, content)? }
+}
+
+/// Update a scalar, the default translation, or the first array entry. Existing
+/// namespace bindings win. Unknown prefixes default to urn:xmp:<prefix>:.
+/// Use set_ns to supply the actual namespace URI of a new custom schema.
+pub fn XmpPacket.set(mut packet: XmpPacket, key: str, text: str) fails { heme.core.HemeError } {
+    xmp_update(mut packet, key, "", [text.clone()], false)?
+}
+
+pub fn XmpPacket.set_ns(mut packet: XmpPacket, key: str, uri: str, text: str) fails { heme.core.HemeError } {
+    xmp_update(mut packet, key, uri, [text.clone()], false)?
+}
+
+pub fn XmpPacket.title(packet: XmpPacket) -> Option<str> { packet.get("dc:title") }
+pub fn XmpPacket.set_title(mut packet: XmpPacket, text: str) fails { heme.core.HemeError } {
+    packet.set("dc:title", text)?
+}
+
+pub fn XmpPacket.description(packet: XmpPacket) -> Option<str> { packet.get("dc:description") }
+pub fn XmpPacket.set_description(mut packet: XmpPacket, text: str) fails { heme.core.HemeError } {
+    packet.set("dc:description", text)?
+}
+
+pub fn XmpPacket.creator(packet: XmpPacket) -> Option<str> { packet.get("dc:creator") }
+pub fn XmpPacket.set_creator(mut packet: XmpPacket, text: str) fails { heme.core.HemeError } {
+    packet.set("dc:creator", text)?
+}
+
+pub fn XmpPacket.rights(packet: XmpPacket) -> Option<str> { packet.get("dc:rights") }
+pub fn XmpPacket.set_rights(mut packet: XmpPacket, text: str) fails { heme.core.HemeError } {
+    packet.set("dc:rights", text)?
+}
+
+pub fn XmpPacket.subject(packet: XmpPacket) -> Option<str> { packet.get("dc:subject") }
+pub fn XmpPacket.set_subject(mut packet: XmpPacket, text: str) fails { heme.core.HemeError } {
+    packet.set("dc:subject", text)?
+}
+
+pub fn XmpPacket.creator_tool(packet: XmpPacket) -> Option<str> { packet.get("xmp:CreatorTool") }
+pub fn XmpPacket.set_creator_tool(mut packet: XmpPacket, text: str) fails { heme.core.HemeError } {
+    packet.set("xmp:CreatorTool", text)?
+}
+
+pub fn XmpPacket.create_date(packet: XmpPacket) -> Option<str> { packet.get("xmp:CreateDate") }
+pub fn XmpPacket.set_create_date(mut packet: XmpPacket, text: str) fails { heme.core.HemeError } {
+    packet.set("xmp:CreateDate", text)?
+}
+
+pub fn XmpPacket.modify_date(packet: XmpPacket) -> Option<str> { packet.get("xmp:ModifyDate") }
+pub fn XmpPacket.set_modify_date(mut packet: XmpPacket, text: str) fails { heme.core.HemeError } {
+    packet.set("xmp:ModifyDate", text)?
+}
+
+pub fn XmpPacket.credit(packet: XmpPacket) -> Option<str> { packet.get("photoshop:Credit") }
+pub fn XmpPacket.set_credit(mut packet: XmpPacket, text: str) fails { heme.core.HemeError } {
+    packet.set("photoshop:Credit", text)?
+}
+
+pub fn XmpPacket.marked(packet: XmpPacket) -> Option<bool> {
+    let .Some(value) = packet.get("xmpRights:Marked") else { return .None }
+    match value {
+        "True" | "true" | "1" => .Some(true),
+        "False" | "false" | "0" => .Some(false),
+        _ => .None,
+    }
+}
+
+pub fn XmpPacket.set_marked(mut packet: XmpPacket, marked: bool) fails { heme.core.HemeError } {
+    packet.set("xmpRights:Marked", if marked { "True" } else { "False" })?
+}
+
+pub fn XmpPacket.subjects(packet: XmpPacket) -> Vec<str> { packet.get_all("dc:subject") }
+pub fn XmpPacket.set_subjects(mut packet: XmpPacket, words: [str]) fails { heme.core.HemeError } {
+    xmp_update(mut packet, "dc:subject", "", words, true)?
+}
+
+pub fn XmpPacket.creators(packet: XmpPacket) -> Vec<str> { packet.get_all("dc:creator") }
+pub fn XmpPacket.set_creators(mut packet: XmpPacket, names: [str]) fails { heme.core.HemeError } {
+    xmp_update(mut packet, "dc:creator", "", names, true)?
+}
+
+// Container helpers operate on encoded bytes. Keep the codec's EXIF convention
+// (APP1 payload for JPEG, chunk contents for WebP), raw UTF-8 XMP and raw IIM.
+// ICC profiles, other APP segments and non-IPTC Photoshop resources stay put.
+@derive(Eq, Show)
+pub struct MetadataPackets {
+    pub exif: Vec<u8> = [],
+    pub xmp: Vec<u8> = [],
+    pub iptc: Vec<u8> = [],
+}
+
+priv fn jpeg_write_packets(mut out: Vec<u8>, packets: MetadataPackets) fails { heme.core.HemeError } {
+    if !packets.exif.is_empty() {
+        if packets.exif.len() > 65533 { fail .LimitExceeded { detail: "JPEG EXIF too large" } }
+        jpeg_metadata(mut out, ImageMetadata { exif: packets.exif.clone(), icc: [] })?
+    }
+    if !packets.xmp.is_empty() {
+        if packets.xmp.len() + XMP_JPEG_HEADER.len() > 65533 { fail .LimitExceeded { detail: "JPEG XMP too large" } }
+        let body = std.bytes.of_str(XMP_JPEG_HEADER)
+        body.push_bytes(packets.xmp)
+        jpeg_segment(mut out, 0xe1, body)
+    }
+    if !packets.iptc.is_empty() {
+        let body = serialize_iptc_irb(parse_iptc(packets.iptc)?, true)?
+        if body.len() > 65533 { fail .LimitExceeded { detail: "JPEG IPTC too large" } }
+        jpeg_segment(mut out, 0xed, body)
+    }
+}
+
+priv fn jpeg_packet_scan(data: [u8], rewrite: bool, packets: MetadataPackets, mut out: Vec<u8>)
+    -> MetadataPackets fails { heme.core.HemeError } {
+    if !data.starts_with(b"\xff\xd8") { fail .MalformedInput { detail: "bad JPEG signature" } }
+    let result = MetadataPackets {}
+    let pos = 2u64
+    let insert = rewrite
+    if rewrite { out.push_bytes(data[..2]) }
+    while pos < data.len() {
+        let start = pos
+        let marker = jpeg_marker(data, mut pos)?
+        if insert && marker != 0xe0 {
+            jpeg_write_packets(mut out, packets)?
+            insert = false
+        }
+        if marker == 0xd9 {
+            if rewrite { out.push_bytes(data[start..]) }
+            return result
+        }
+        if marker == 1 || (marker >= 0xd0 && marker <= 0xd7) {
+            if rewrite { out.push_bytes(data[start..pos]) }
+            continue
+        }
+        if pos + 2 > data.len() { fail .MalformedInput { detail: "missing JPEG segment length" } }
+        let len = data.load_u16_be(pos).to_u64()
+        if len < 2 || pos + len > data.len() { fail .MalformedInput { detail: "invalid JPEG segment length" } }
+        let payload = data[pos + 2..pos + len]
+        pos += len
+        if marker == 0xda {
+            // The remainder contains entropy-coded data, including escaped FFs.
+            if rewrite { out.push_bytes(data[start..]) }
+            return result
+        }
+        if marker == 0xe1 && payload.starts_with(b"Exif\x00\x00") {
+            if !rewrite && result.exif.is_empty() { result.exif.push_bytes(payload) }
+            continue
+        }
+        if marker == 0xe1 && payload.starts_with(XMP_JPEG_HEADER) {
+            if !rewrite && result.xmp.is_empty() { result.xmp.push_bytes(payload[XMP_JPEG_HEADER.len()..]) }
+            continue
+        }
+        if marker == 0xed && (payload.starts_with(PHOTOSHOP_HEADER) || payload.starts_with(b"8BIM")) {
+            let doc = parse_iptc(payload)?
+            if !doc.datasets.is_empty() {
+                if rewrite {
+                    if !doc.before.is_empty() || !doc.after.is_empty() {
+                        let rest: Vec<u8> = []
+                        if payload.starts_with(PHOTOSHOP_HEADER) { rest.push_str(PHOTOSHOP_HEADER) }
+                        rest.push_bytes(doc.before)
+                        rest.push_bytes(doc.after)
+                        jpeg_segment(mut out, marker, rest)
+                    }
+                } else if result.iptc.is_empty() { result.iptc = serialize_iptc(doc)? }
+                continue
+            }
+        }
+        if rewrite { out.push_bytes(data[start..pos]) }
+    }
+    fail .MalformedInput { detail: "missing JPEG scan" }
+}
+
+pub fn extract_jpeg_metadata_segments(data: [u8]) -> MetadataPackets fails { heme.core.HemeError } {
+    let unused: Vec<u8> = []
+    jpeg_packet_scan(data, false, MetadataPackets {}, mut unused)?
+}
+
+/// Replace EXIF, standard XMP and IPTC before the first scan. Empty fields remove.
+pub fn inject_jpeg_metadata_segments(data: [u8], packets: MetadataPackets) -> Vec<u8> fails { heme.core.HemeError } {
+    let out: Vec<u8> = []
+    let _ = jpeg_packet_scan(data, true, packets, mut out)?
+    out
+}
+
+// A simple VP8/VP8L file needs a canvas header when adding metadata.
+priv fn webp_add_canvas(mut out: Vec<u8>, kind: u32, chunk: [u8], flags: u8) fails { heme.core.HemeError } {
+    let w = 0u32
+    let h = 0u32
+    let features = flags
+    if kind == 0x5650384c && chunk.len() >= 5 && chunk[0] == 47 && chunk[4] & 224 == 0 {
+        let header = chunk.load_u32_le(1)
+        w = 1 + (header & 16383)
+        h = 1 + ((header >> 14) & 16383)
+        if header & 0x10000000 != 0 { features |= 16 }
+    } else if kind == 0x56503820 && chunk.len() >= 10 && chunk[0] & 1 == 0 && std.bytes.load_u24_be(chunk, 3) == 0x9d012a {
+        w = (chunk.load_u16_le(6) & 16383).to_u32()
+        h = (chunk.load_u16_le(8) & 16383).to_u32()
+    }
+    if w == 0 || h == 0 { fail .MalformedInput { detail: "invalid simple WebP header" } }
+    out.push_str("VP8X")
+    out.push_u32_le(10)
+    out.push_u32_le(features.to_u32())
+    out.push_u24_le(w - 1)
+    out.push_u24_le(h - 1)
+}
+
+priv fn webp_packet_scan(data: [u8], rewrite: bool, flags: u8, mut out: Vec<u8>)
+    -> MetadataPackets fails { heme.core.HemeError } {
+    if data.len() < 12 || !data.starts_with(b"RIFF") || !data[8..].starts_with(b"WEBP") {
+        fail .MalformedInput { detail: "bad WebP signature" }
+    }
+    let limit = data.load_u32_le(4).to_u64() + 8
+    if limit > data.len() || limit < 20 { fail .MalformedInput { detail: "bad WebP length" } }
+    let result = MetadataPackets {}
+    if rewrite { out.push_bytes(data[..12]) }
+    let p = 12u64
+    while p < limit {
+        if p + 8 > limit { fail .MalformedInput { detail: "short WebP chunk header" } }
+        let kind = data.load_u32_be(p)
+        let size = data.load_u32_le(p + 4).to_u64()
+        let end = p + 8 + size
+        let next = end + size % 2
+        if next > limit { fail .MalformedInput { detail: "truncated WebP chunk" } }
+        let chunk = data[p + 8..end]
+        if rewrite && flags != 0 && p == 12 && kind != 0x56503858 {
+            webp_add_canvas(mut out, kind, chunk, flags)?
+        }
+        if kind == 0x45584946 || kind == 0x584d5020 {
+            if !rewrite {
+                metadata_limit(size)?
+                if kind == 0x45584946 && result.exif.is_empty() { result.exif.push_bytes(chunk) }
+                if kind == 0x584d5020 && result.xmp.is_empty() { result.xmp.push_bytes(chunk) }
+            }
+        } else if kind == 0x56503858 {
+            if p != 12 || size != 10 { fail .MalformedInput { detail: "invalid VP8X chunk" } }
+            if rewrite {
+                out.push_bytes(data[p..next])
+                out[20] = (out[20] & 0xf3) | flags
+            }
+        } else if rewrite { out.push_bytes(data[p..next]) }
+        p = next
+    }
+    result
+}
+
+pub fn extract_webp_metadata_chunks(data: [u8]) -> MetadataPackets fails { heme.core.HemeError } {
+    let unused: Vec<u8> = []
+    webp_packet_scan(data, false, 0, mut unused)?
+}
+
+pub fn inject_webp_metadata_chunks(data: [u8], packets: MetadataPackets) -> Vec<u8> fails { heme.core.HemeError } {
+    if !packets.iptc.is_empty() { fail .UnsupportedFormat { detail: "WebP has no IPTC-IIM chunk" } }
+    metadata_limit(packets.exif.len())?
+    metadata_limit(packets.xmp.len())?
+    let flags = 0u8
+    if !packets.exif.is_empty() { flags |= 8 }
+    if !packets.xmp.is_empty() { flags |= 4 }
+    let out: Vec<u8> = []
+    let _ = webp_packet_scan(data, true, flags, mut out)?
+    if flags & 8 != 0 { webp_chunk(mut out, "EXIF", packets.exif) }
+    if flags & 4 != 0 { webp_chunk(mut out, "XMP ", packets.xmp) }
+    if out.len() - 8 > 0xffffffff { fail .LimitExceeded { detail: "WebP RIFF too large" } }
+    out.put_u32_le(4, (out.len() - 8).to_u32())
+    out
+}
