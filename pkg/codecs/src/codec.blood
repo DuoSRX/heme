@@ -180,6 +180,31 @@ pub fn encode_image(
     }
 }
 
+/// Auto-detect format via magic bytes and decode using parallel workers when available (e.g. JPEG).
+pub fn decode_image_parallel(data: [u8], options: DecodeOptions) -> DecodedImage needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let fmt = match sniff_format(data) {
+        .Some(f) => f,
+        .None => fail .UnsupportedFormat { detail: "unrecognized image magic bytes" },
+    }
+    match fmt {
+        .Jpeg => decode_jpeg_parallel(data, options)?,
+        _ => decode_image(data, options)?,
+    }
+}
+
+/// Encode a `RasterImage` using parallel workers when available (e.g. JPEG DRI bands).
+pub fn encode_image_parallel(
+    image: heme.core.RasterImage,
+    format: CodecFormat,
+    metadata: ImageMetadata,
+    options: EncodeOptions,
+) -> Vec<u8> needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    match format {
+        .Jpeg => encode_jpeg_parallel(image, metadata, options)?,
+        _ => encode_image(image, format, metadata, options)?,
+    }
+}
+
 /// Map a lowercase or mixed-case format name or file extension (with or without leading `.`) to `CodecFormat`.
 pub fn format_from_name(raw: str) -> Option<CodecFormat> {
     let s = raw.trim()
