@@ -1468,6 +1468,15 @@ priv fn png_deflated_chunk(mut out: Vec<u8>, tag: [u8], prefix: [u8], data: [u8]
     out.push_u32_be(crc)
 }
 
+// Grayscale PNGs (color 0 or 4) may only embed GRAY ICC profiles; RGB/indexed
+// PNGs (2, 3, 6) may only embed RGB profiles. Short/opaque test blobs pass through.
+priv fn png_icc_compatible(icc: [u8], color: u8) -> bool {
+    if icc.is_empty() { return false }
+    if icc.len() < 40u64 || std.bytes.load_u32_be(icc, 36u64) != 0x61637370u32 { return true }
+    let space = std.bytes.load_u32_be(icc, 16u64)
+    if color == 0u8 || color == 4u8 { space == 0x47524159u32 } else { space == 0x52474220u32 }
+}
+
 priv fn png_prepare(image: heme.core.RasterImage, metadata: ImageMetadata, options: EncodeOptions)
     -> (PngHeader, PngPalette, Vec<u8>) fails { heme.core.HemeError } {
     check_raster(image)?
@@ -1498,7 +1507,7 @@ priv fn png_prepare(image: heme.core.RasterImage, metadata: ImageMetadata, optio
         if metadata.icc.len() > PROFILE_LIMIT || metadata.exif.len() > PROFILE_LIMIT {
             fail .LimitExceeded { detail: "PNG metadata exceeds limit" }
         }
-        if metadata.icc.len() != 0 {
+        if png_icc_compatible(metadata.icc, hdr.color) {
             let scratch = std.compress.deflate.CompressScratch.new()
             png_deflated_chunk(mut out, b"iCCP", b"ICC\x00\x00", metadata.icc, options.compression_level, mut scratch)
         }

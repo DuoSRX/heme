@@ -51,7 +51,7 @@ pub fn PngStreamWriter.start(fd: std.os.Fd, meta: heme.core.ImageMeta, metadata:
         if metadata.icc.len() > PROFILE_LIMIT || metadata.exif.len() > PROFILE_LIMIT {
             fail .LimitExceeded { detail: "PNG metadata exceeds limit" }
         }
-        if !metadata.icc.is_empty() {
+        if png_icc_compatible(metadata.icc, color) {
             let scratch = std.compress.deflate.CompressScratch.new()
             let start = header.len()
             png_deflated_chunk(mut header, b"iCCP", b"ICC\x00\x00", metadata.icc, options.compression_level, mut scratch)

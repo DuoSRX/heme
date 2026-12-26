@@ -216,3 +216,33 @@ test "PNG SIMD predictor preserves scalar Paeth endpoint and tie choices" {
         }
     }
 }
+
+test "PNG omits mismatched RGB ICC profile on grayscale output and keeps GRAY profile" {
+    let rgb_icc = Vec.filled<u8>(132u64, 0u8)
+    rgb_icc.put_u32_be(0u64, 132u32)
+    rgb_icc.put_u32_be(16u64, 0x52474220u32) // 'RGB '
+    rgb_icc.put_u32_be(36u64, 0x61637370u32) // 'acsp'
+
+    let gray_icc = rgb_icc.clone()
+    gray_icc.put_u32_be(16u64, 0x47524159u32) // 'GRAY'
+
+    let gray_img = heme.core.RasterImage.zeros(heme.core.ImageMeta.new(8, 8, .U8, .GraySrgb, .Gray)?)?
+    let rgb_img = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(8, 8)?)?
+
+    let md_rgb = ImageMetadata { exif: [], icc: rgb_icc.clone(), orientation: .Normal }
+    let md_gray = ImageMetadata { exif: [], icc: gray_icc.clone(), orientation: .Normal }
+
+    // Grayscale PNG must drop an RGB ICC profile and keep a GRAY ICC profile.
+    let g_from_rgb = encode_png(gray_img, md_rgb, EncodeOptions {})?
+    assert decode_png(g_from_rgb, DecodeOptions {})?.metadata.icc.is_empty()
+
+    let g_from_gray = encode_png(gray_img, md_gray, EncodeOptions {})?
+    assert decode_png(g_from_gray, DecodeOptions {})?.metadata.icc == gray_icc
+
+    // RGB PNG must keep an RGB ICC profile and drop a GRAY ICC profile.
+    let r_from_rgb = encode_png(rgb_img, md_rgb, EncodeOptions {})?
+    assert decode_png(r_from_rgb, DecodeOptions {})?.metadata.icc == rgb_icc
+
+    let r_from_gray = encode_png(rgb_img, md_gray, EncodeOptions {})?
+    assert decode_png(r_from_gray, DecodeOptions {})?.metadata.icc.is_empty()
+}
