@@ -1,0 +1,352 @@
+namespace heme.codecs
+
+priv fn anim_sample(w: u32, h: u32, color: u32, count: u64) -> AnimatedImage fails { heme.core.HemeError } {
+    let anim = AnimatedImage { width: w, height: h, loop_count: 7, background_rgba: [12, 34, 56, 78],
+        frames: [], format: .Gif, metadata: ImageMetadata.empty() }
+    let m = heme.core.ImageMeta.rgba_u8(w, h)?
+    for i in 0..count {
+        let raw = Vec.with_capacity<u8>(m.total_samples())
+        for _ in 0..m.total_samples() / 4 { raw.push_u32_be(color) }
+        let image = heme.core.RasterImage.from_u8(m, move raw)?
+        anim.frames.push(AnimatedFrame { image, delay_ms: i.to_u32() * 40, offset_x: 0, offset_y: 0 })
+    }
+    anim
+}
+
+priv fn anim_edit(mut anim: AnimatedImage, i: u64, x: u64, y: u64, rgba: u32) {
+    anim.frames[i].image.tile.u8_data.put_u32_be((y * anim.width.to_u64() + x) * 4, rgba)
+}
+
+priv fn anim_pixel(anim: AnimatedImage, i: u64, x: u64, y: u64) -> u32 {
+    anim.frames[i].image.tile.u8_data.view_of().load_u32_be((y * anim.width.to_u64() + x) * 4)
+}
+
+test "animation probes skip comment payloads and wrap still GIF and WebP as RGBA" {
+    let image = ext_gradient(5, 3, false)?
+    for format in [CodecFormat.Gif, CodecFormat.Webp] {
+        let bytes = encode_image(image, format, ImageMetadata.empty(), EncodeOptions.default())?
+        assert !is_animated(bytes.view_of())
+        let a = decode_animated(bytes.view_of(), DecodeOptions.default())?
+        assert a.width == 5 && a.height == 3 && a.frames.len() == 1
+        assert a.frames[0].image.meta.layout == .Rgba && a.frames[0].image.tile.u8_data[3] == 255
+        assert a.format == format && a.loop_count == 1
+    }
+    let gif = audit_screen(1, 1)
+    gif.push_bytes(b"\x21\xfe\x04,,,,\x00")
+    audit_frame(mut gif, 0, [0, 0, 1, 1], 0, [1])
+    gif.push(59)
+    assert !is_animated(gif.view_of())
+    let riff = audit_riff(b"JUNK\x04\x00\x00\x00ANIM")
+    assert !is_animated(riff.view_of())
+    assert is_animated(audit_riff(b"ANIM\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00").view_of())
+    assert !is_animated(b"")
+    assert (try decode_animated(b"", DecodeOptions.default())).is_err()
+}
+
+test "animation GIF subrectangles keep, restore previous, clear to transparent and retain GCE delays" {
+    let gif = audit_screen(4, 2)
+    gif.push_bytes(b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x05\x00\x00")
+    audit_frame(mut gif, 1, [0, 0, 2, 1], 0, [1, 0])
+    let gce = gif.len()
+    audit_frame(mut gif, 5, [1, 0, 1, 1], 0, [1])
+    gif[gce + 4] = 13
+    audit_frame(mut gif, 13, [1, 0, 3, 1], 0, [0, 1, 1])
+    audit_frame(mut gif, 9, [0, 0, 1, 2], 0, [0, 1])
+    audit_frame(mut gif, 5, [3, 1, 1, 1], 0, [1])
+    gif.push(59)
+    assert is_animated(gif.view_of())
+    let a = decode_gif_animated_full(gif.view_of(), DecodeOptions.default())?
+    assert a.loop_count == 5 && a.frames.len() == 5 && a.background_rgba == [0, 0, 0, 255]
+    assert a.frames[0].delay_ms == 0 && a.frames[1].delay_ms == 130 && a.frames[2].delay_ms == 0
+    let red = 0x090807ffu32
+    assert anim_pixel(a, 1, 0, 0) == red && anim_pixel(a, 1, 1, 0) == red
+    assert anim_pixel(a, 2, 1, 0) == red && anim_pixel(a, 2, 3, 0) == red
+    assert anim_pixel(a, 3, 3, 0) == 0 && anim_pixel(a, 3, 0, 1) == red
+    assert anim_pixel(a, 4, 0, 0) == 0 && anim_pixel(a, 4, 0, 1) == 0
+    assert anim_pixel(a, 4, 1, 0) == red && anim_pixel(a, 4, 3, 1) == red
+    let bytes = encode_animated(a, .Gif, EncodeOptions.default())?
+    let b = decode_animated(bytes.view_of(), DecodeOptions.default())?
+    assert a.frames == b.frames && a.loop_count == b.loop_count
+}
+
+test "animation GIF dirty rectangles omit unchanged interior and clear disappearing pixels" {
+    let a = anim_sample(11, 9, 0x7090a0ff, 4)?
+    for i in 1..4u64 {
+        anim_edit(mut a, i, 3, 5, 0x305070ff)
+        anim_edit(mut a, i, 7, 6, 0xf090b0ff)
+    }
+    anim_edit(mut a, 3, 1, 1, 0)
+    let bytes = encode_animated(a, .Gif, EncodeOptions.default())?
+    let b = decode_animated(bytes.view_of(), DecodeOptions.default())?
+    assert a.frames == b.frames && a.loop_count == b.loop_count
+    let d = bytes.view_of()
+    // GIF header + Netscape extension + GCE + descriptor + two colors + LZW size.
+    let pos = 32u64 + 8 + 10 + 6 + 1
+    let _ = gif_blocks(d, mut pos, false)?
+    assert d[pos + 3] == 5
+    assert d.load_u16_le(pos + 9) == 3 && d.load_u16_le(pos + 11) == 5
+    assert d.load_u16_le(pos + 13) == 5 && d.load_u16_le(pos + 15) == 2
+    let transparent = d[pos + 6]
+    let stream = pos + 18 + (6u64 << (d[pos + 17] & 7).to_u64())
+    let minimum = d[stream].to_u64()
+    stream += 1
+    let packed = gif_blocks(d, mut stream, true)?
+    let pixels = unpack_lzw(packed.view_of(), minimum, false, 10)?
+    assert pixels[0] != transparent && pixels[4] == transparent && pixels[9] != transparent
+    assert d[stream + 3] >> 2 == 2
+}
+
+test "animation WebP VP8L exact RGBA including hidden colors, even offsets, duration and metadata" {
+    let a = anim_sample(13, 11, 0x806040ff, 4)?
+    a.frames[0].delay_ms = 0xffffff
+    a.metadata = ImageMetadata { exif: [], icc: [1, 2, 3], orientation: .Rotate90 }
+    anim_edit(mut a, 1, 5, 3, 0x11223377)
+    anim_edit(mut a, 2, 5, 3, 0xabcdef00)
+    anim_edit(mut a, 3, 5, 3, 0xabcdef00)
+    let bytes = encode_animated(a, .Webp, EncodeOptions { lossless: true })?
+    let d = bytes.view_of()
+    assert is_animated(d) && d[20] == 58
+    assert d.load_u32_le(4).to_u64() + 8 == d.len() && d[41] == 0
+    let pos = 56u64
+    for i in 0..4u64 {
+        let end = anim_chunk_end(d, pos)?
+        assert d[pos..pos + 4] == b"ANMF" && d[pos + 24..pos + 28] == b"VP8L"
+        if i == 1 {
+            assert d.load_u24_le(pos + 8) == 2 && d.load_u24_le(pos + 11) == 1
+            assert d.load_u24_le(pos + 14) == 1 && d.load_u24_le(pos + 17) == 1
+        }
+        let stop = anim_chunk_end(d, pos + 24)?
+        assert stop + stop % 2 == end
+        if stop % 2 != 0 { assert d[stop] == 0 }
+        pos = end
+    }
+    assert d[pos..pos + 4] == b"EXIF"
+    let b = decode_animated(d, DecodeOptions.default())?
+    assert b.format == .Webp && b.loop_count == a.loop_count && b.background_rgba == a.background_rgba
+    assert b.metadata.icc == a.metadata.icc && b.metadata.orientation == .Rotate90
+    for i in 0..4u64 {
+        assert b.frames[i].image.tile == a.frames[i].image.tile
+        assert b.frames[i].delay_ms == a.frames[i].delay_ms && b.frames[i].image.meta.orientation == .Rotate90
+    }
+    let c = decode_webp_animated(d, DecodeOptions { preserve_metadata: false })?
+    assert c.metadata == ImageMetadata.empty()
+    let stripped = encode_webp_animated(b, EncodeOptions { lossless: true, strip_metadata: true })?
+    assert stripped[20] == 18
+    assert decode_animated(stripped.view_of(), DecodeOptions.default())?.metadata == ImageMetadata.empty()
+}
+
+test "animation lossy VP8, raw odd ALPH padding and compressed ALPH" {
+    let a = anim_sample(20, 16, 0x486888ff, 3)?
+    anim_edit(mut a, 1, 2, 2, 0x48688801)
+    anim_edit(mut a, 1, 3, 3, 0x48688880)
+    for y in 0..16u64 { for x in 0..20u64 { anim_edit(mut a, 2, x, y, 0x48688840) } }
+    let bytes = encode_animated(a, .Webp, EncodeOptions { quality: 84 })?
+    let d = bytes.view_of()
+    assert d[20] == 18 && d[68..72] == b"VP8 "
+    let second = anim_chunk_end(d, 44)?
+    assert d[second + 24..second + 28] == b"ALPH" && d.load_u32_le(second + 28) == 5
+    assert d[second + 32] == 0 && d[second + 37] == 0 && d[second + 38..second + 42] == b"VP8 "
+    let third = anim_chunk_end(d, second)?
+    assert d[third + 24..third + 28] == b"ALPH" && d[third + 32] == 1
+    let b = decode_animated(d, DecodeOptions.default())?
+    for i in 0..3u64 {
+        for j in 0..1280u64 {
+            let delta = b.frames[i].image.tile.u8_data[j].to_i32() - a.frames[i].image.tile.u8_data[j].to_i32()
+            assert vp_abs(delta) <= (if j % 4 == 3 { 0i32 } else { 5i32 })
+        }
+    }
+}
+
+// Assemble ANMF headers by hand, independently of the animation encoder.
+// The still encoder supplies only the VP8L sub-bitstream.
+priv fn anim_test_patch(mut chunks: Vec<u8>, x: u32, y: u32, rgba: u32, flags: u8) fails { heme.core.HemeError } {
+    let a = anim_sample(1, 1, rgba, 1)?
+    let still = encode_webp(a.frames[0].image, ImageMetadata.empty(), EncodeOptions { lossless: true })?
+    let patch: Vec<u8> = []
+    patch.push_u24_le(x / 2)
+    patch.push_u24_le(y / 2)
+    patch.push_u24_le(0)
+    patch.push_u24_le(0)
+    patch.push_u24_le(123)
+    patch.push(flags)
+    patch.push_bytes(still.view_of()[12..])
+    webp_chunk(mut chunks, "ANMF", patch.view_of())
+}
+
+test "animation WebP blends straight alpha, replaces transparent pixels and disposes only its own rectangle" {
+    let chunks: Vec<u8> = []
+    webp_chunk(mut chunks, "VP8X", [18, 0, 0, 0, 4, 0, 0, 2, 0, 0])
+    webp_chunk(mut chunks, "ANIM", [90, 70, 50, 255, 0, 0])
+    anim_test_patch(mut chunks, 0, 0, 0x112233ff, 2)?
+    anim_test_patch(mut chunks, 2, 2, 0xff000080, 2)?
+    anim_test_patch(mut chunks, 2, 2, 0x0000ff80, 1)?
+    anim_test_patch(mut chunks, 4, 0, 0xff000000, 0)?
+    anim_test_patch(mut chunks, 4, 0, 0xff000000, 2)?
+    let bytes = audit_riff(chunks.view_of())
+    let a = decode_webp_animated(bytes.view_of(), DecodeOptions.default())?
+    assert a.frames.len() == 5 && a.frames[1].delay_ms == 123 && a.loop_count == 0
+    assert a.background_rgba == [50, 70, 90, 255]
+    assert anim_pixel(a, 1, 2, 2) == 0xff000080
+    assert anim_pixel(a, 2, 2, 2) == 0x5500aac0
+    assert anim_pixel(a, 3, 2, 2) == 0x32465aff
+    assert anim_pixel(a, 3, 0, 0) == 0x112233ff
+    assert anim_pixel(a, 3, 4, 0) == 0x32465aff
+    assert anim_pixel(a, 4, 4, 0) == 0xff000000
+}
+
+test "animation GIF to WebP and WebP to GIF retain composited frames and timing" {
+    let a = anim_sample(21, 17, 0, 8)?
+    a.loop_count = 0
+    for i in 0..8u64 {
+        for x in i..i + 7 {
+            for y in i..i + 4 { anim_edit(mut a, i, x, y, 0x947031ff) }
+        }
+        anim_edit(mut a, i, 10, 3, 0x08f7c0ff)
+    }
+    let options = EncodeOptions { lossless: true }
+    let encoded = encode_animated(a, .Gif, options)?
+    let b = decode_animated(encoded.view_of(), DecodeOptions.default())?
+    let webp = encode_animated(b, .Webp, options)?
+    let c = decode_animated(webp.view_of(), DecodeOptions.default())?
+    let gif = encode_animated(c, .Gif, options)?
+    let d = decode_animated(gif.view_of(), DecodeOptions.default())?
+    assert b.frames == a.frames && c.frames == a.frames && d.frames == a.frames
+    assert c.loop_count == 0 && d.loop_count == 0
+}
+
+test "animation transform maps every frame and rejects inconsistent dimensions" {
+    let a = anim_sample(7, 5, 0x449977ff, 3)?
+    anim_edit(mut a, 1, 2, 0, 0xff0000ff)
+    let col = 2u64
+    let out = map_animated_frames(a, { image =>
+        let raw = image.tile.u8_data.slice(4 * col, 4 * col + 4)
+        heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgba_u8(1, 1)?, move raw)?
+    })?
+    assert out.width == 1 && out.height == 1 && out.frames.len() == 3
+    assert anim_pixel(out, 1, 0, 0) == 0xff0000ff && anim_pixel(out, 2, 0, 0) == 0x449977ff
+    assert out.frames[2].delay_ms == 80 && out.loop_count == 7
+    let bad = try map_animated_frames(a, { image =>
+        let width = if image.tile.u8_data[8] == 255 { 1u32 } else { 3u32 }
+        heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(width, 2)?)?
+    })
+    assert bad.is_err()
+}
+
+test "animation rejects truncated and invalid GIF and WebP framing before allocating canvases" {
+    let a = anim_sample(4, 3, 0x123456ff, 2)?
+    let options = DecodeOptions.default()
+    let webp = encode_webp_animated(a, EncodeOptions { lossless: true })?
+    let gif = encode_animated(a, .Gif, EncodeOptions.default())?
+    for data in [gif.view_of(), webp.view_of()] {
+        for end in 0..data.len() {
+            let _ = is_animated(data[0..end])
+            assert (try decode_animated(data[0..end], options)).is_err()
+        }
+        assert (try decode_animated(data, DecodeOptions { max_pixels: 23 })).is_err()
+        assert (try decode_animated(data, DecodeOptions { max_width: 3 })).is_err()
+    }
+    // Mismatched embedded width, invalid flags, frame beyond right/bottom,
+    // excessive canvas, and a missing or oversized ANMF/VP8L subchunk.
+    for p in [26u64, 29, 52, 55, 58, 61, 67, 76, 77] {
+        let bad = webp.clone()
+        bad[p] = 255
+        std.test.assert_msg((try decode_animated(bad.view_of(), options)).is_err(), "byte $p")
+    }
+    for p in [16u64, 34, 48, 72] {
+        for size in [0u32, 1, 0xffffffff] {
+            let bad = webp.clone()
+            bad.put_u32_le(p, size)
+            assert (try decode_animated(bad.view_of(), options)).is_err()
+        }
+    }
+    let bad = gif.clone()
+    bad[35] = 28
+    assert (try decode_animated(bad.view_of(), options)).is_err()
+    let many = audit_screen(1, 1)
+    for _ in 0..4097u64 { audit_frame(mut many, 4, [0, 0, 1, 1], 0, [1]) }
+    many.push(59)
+    assert (try decode_animated(many.view_of(), options)).is_err()
+    let wrong = a.clone()
+    wrong.frames[1].offset_x = 1
+    assert (try encode_animated(wrong, .Webp, EncodeOptions.default())).is_err()
+    assert (try encode_animated(a, .Png, EncodeOptions.default())).is_err()
+}
+
+test "animation mutated GIF, VP8, ALPH and VP8L inputs never trap" {
+    let a = anim_sample(9, 7, 0x6090c0ff, 3)?
+    anim_edit(mut a, 1, 5, 3, 0)
+    anim_edit(mut a, 2, 6, 1, 0x40185080)
+    let seeds: Vec<Vec<u8>> = [
+        encode_animated(a, .Gif, EncodeOptions.default())?,
+        encode_animated(a, .Webp, EncodeOptions.default())?,
+        encode_animated(a, .Webp, EncodeOptions { lossless: true })?,
+    ]
+    verify.property(seed: 42531, trials: 2000, name: "mutated animation containers") { mut t =>
+        let bytes = seeds[t.pick(seeds.len())].clone()
+        ext_audit_mutate(mut t, mut bytes)
+        let _ = is_animated(bytes.view_of())
+        let valid = true
+        if (try decode_animated(bytes.view_of(), AUDIT_LIMITS)) is .Ok(anim) {
+            valid = anim.frames.len() >= 1 && anim.frames.len() <= ANIM_MAX_FRAMES
+            for f in anim.frames.view_of() {
+                valid = valid && audit_consistent(f.image) && f.image.meta.layout == .Rgba
+                    && anim.width == f.image.meta.width && anim.height == f.image.meta.height
+            }
+        }
+        valid
+    }
+}
+
+test "animation GIF restores transparency after an opaque patch even with a full palette" {
+    for colors in [1u64, 2, 255, 256, 257] {
+        let a = anim_sample(257, 1, 0, 2)?
+        for x in 0..257u64 {
+            let c = (x % colors).to_u32()
+            anim_edit(mut a, 0, x, 0, (c << 8) | 255)
+        }
+        anim_edit(mut a, 1, 8, 0, 0x2761acff)
+        let gif = encode_gif_animated_full(a, EncodeOptions.default())?
+        assert gif[35] == 9
+        let b = decode_animated(gif.view_of(), DecodeOptions.default())?
+        assert b.frames[1] == a.frames[1]
+        for x in 0..257u64 { assert b.frames[0].image.tile.u8_data[4 * x + 3] == 255 }
+    }
+}
+
+test "animation duplicate lossy frames preserve decoded pixels without a 1x1 chroma change" {
+    let a = anim_sample(4, 4, 0x00ff00ff, 2)?
+    for i in 0..2u64 { anim_edit(mut a, i, 0, 0, 0xff0000ff) }
+    let bytes = encode_webp_animated(a, EncodeOptions.default())?
+    let b = decode_animated(bytes.view_of(), DecodeOptions.default())?
+    assert b.frames[0].image == b.frames[1].image && b.frames[1].delay_ms == 40
+}
+
+test "animation transform consumes orientation without removing other EXIF or ICC bytes" {
+    let a = anim_sample(8, 3, 0x804020ff, 2)?
+    a.metadata.orientation = .Rotate90
+    a.metadata.icc = [1, 2, 3]
+    a.metadata.exif = build_exif_orientation(.Rotate90)
+    for frame in mut a.frames { frame.image.meta.orientation = .Rotate90 }
+    let out = map_animated_frames(a, { image =>
+        let m = heme.core.ImageMeta.rgba_u8(image.meta.height, image.meta.width)?
+        heme.core.RasterImage.zeros(m)?
+    })?
+    assert out.metadata.orientation == .Normal && out.metadata.icc == a.metadata.icc
+    assert out.metadata.exif == build_exif_orientation(.Normal)
+    let bytes = encode_animated(out, .Webp, EncodeOptions { lossless: true })?
+    let b = decode_animated(bytes.view_of(), DecodeOptions.default())?
+    assert b.width == 3 && b.height == 8 && b.metadata.orientation == .Normal
+}
+
+test "animation WebP can use transparent disposal while retaining the ANIM background hint" {
+    let chunks: Vec<u8> = []
+    webp_chunk(mut chunks, "VP8X", [18, 0, 0, 0, 2, 0, 0, 0, 0, 0])
+    webp_chunk(mut chunks, "ANIM", [255, 255, 255, 255, 0, 0])
+    anim_test_patch(mut chunks, 0, 0, 0x112233ff, 3)?
+    anim_test_patch(mut chunks, 2, 0, 0xff000080, 0)?
+    let bytes = audit_riff(chunks.view_of())
+    let a = decode_webp_animated_on(bytes.view_of(), DecodeOptions.default(), .Some([0, 0, 0, 0]))?
+    assert a.background_rgba == [255, 255, 255, 255]
+    assert anim_pixel(a, 0, 2, 0) == 0 && anim_pixel(a, 1, 0, 0) == 0
+    assert anim_pixel(a, 1, 2, 0) == 0xff000080
+}

@@ -3099,3 +3099,67 @@ priv fn vp_encode(input: VpInput, quality: u8) -> (Vec<u8>, Vec<u8>) fails { hem
     if control.bytes.len() >= 524288 { fail .LimitExceeded { detail: "VP8 mode partition exceeds 19 bits" } }
     (move control.bytes, std.mem.take(mut parts[0].bytes))
 }
+
+// ALPH compression method 1 is a headerless VP8L stream carrying alpha
+// in green. Keep the raw plane when compression would increase its size.
+priv fn anim_write_alpha(mut out: Vec<u8>, src: VpInput) {
+    let count = src.w * src.h
+    if count >= 32 {
+        let plane = Vec.with_capacity<u32>(count)
+        for y in 0..src.h {
+            for x in 0..src.w { plane.push(0xff000000 | (src.alpha_at(x, y).to_u32() << 8)) }
+        }
+        let packed = vl_encode(move plane, src.w, src.h, false, false)
+        if packed.len() < count + 5 {
+            packed[4] = 1
+            webp_chunk(mut out, "ALPH", packed.view_of()[4..])
+            return
+        }
+    }
+    out.push_str("ALPH")
+    out.push_u32_le((count + 1).to_u32())
+    out.push(0)
+    for y in 0..src.h {
+        for x in 0..src.w { out.push(src.alpha_at(x, y)) }
+    }
+    if out.len() % 2 != 0 { out.push(0) }
+}
+
+// Borrow a strided rectangle of the full canvas. Only VP8L needs a
+// private packed pixel buffer for its in-place predictor transforms.
+priv fn anim_write_webp_pixels(mut out: Vec<u8>, data: [u8], stride: u64, rect: AnimRect, options: EncodeOptions)
+    -> bool fails { heme.core.HemeError } {
+    let lossless = options.lossless || options.quality >= 100
+    let limit = if lossless { 16384u64 } else { 16383u64 }
+    if rect.w > limit || rect.h > limit { fail .LimitExceeded { detail: "WebP frame dimensions" } }
+    let src = VpInput { w: rect.w, h: rect.h, data: data[rect.y * stride + 4 * rect.x..],
+        stride, channels: 4, packed: [] }
+    let alpha = false
+    if lossless {
+        let pixels = Vec.with_capacity<u32>(rect.w * rect.h)
+        for y in 0..rect.h {
+            for x in 0..rect.w {
+                let rgba = src.data.load_u32_be(y * stride + 4 * x)
+                if rgba & 255 != 255 { alpha = true }
+                pixels.push((rgba >> 8) | (rgba << 24))
+            }
+        }
+        let payload = vl_encode(move pixels, rect.w, rect.h, alpha, false)
+        webp_chunk(mut out, "VP8L", payload.view_of())
+    } else {
+        alpha = src.has_alpha()
+        if alpha { anim_write_alpha(mut out, src) }
+        let (control, payload) = vp_encode(src, options.quality)?
+        let size = 10 + control.len() + payload.len()
+        out.push_str("VP8 ")
+        out.push_u32_le(size.to_u32())
+        out.push_u24_le((control.len().to_u32() << 5) | 16)
+        out.push_u24_be(0x9d012a)
+        out.push_u16_le(rect.w.to_u16())
+        out.push_u16_le(rect.h.to_u16())
+        out.append_copy(control)
+        out.append_copy(payload)
+        if size % 2 != 0 { out.push(0) }
+    }
+    alpha
+}

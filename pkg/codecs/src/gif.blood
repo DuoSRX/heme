@@ -944,3 +944,46 @@ pub fn encode_gif_animated(frames: [AnimatedFrame], loop_count: u16) -> Vec<u8> 
     out.push(59)
     out
 }
+
+// An opaque patch can still need a transparent disposal color. Some GIF
+// readers choose an RGB canvas if no GCE advertises transparency, so a
+// disappearing solid sprite must explicitly reserve a transparent index.
+priv fn gif_write_delta(mut out: Vec<u8>, image: heme.core.RasterImage, rect: AnimRect,
+    delay: u32, dispose: bool, dither: bool) {
+    let src = GifSource { data: image.tile.u8_data.view_of(), packed: [], channels: 4,
+        stride: image.tile.stride_elems, w: rect.w, h: rect.h }
+    let frame = GifIndexed { table: [], indices: Vec.with_capacity<u8>(rect.w * rect.h) }
+    if !gif_exact(src, mut frame) || (dispose && frame.transparent == 256 && frame.table.len() == 256) {
+        frame.indices.clear()
+        if dispose { frame.transparent = 0 }
+        frame.table = gif_palette(src, mut frame.transparent)
+        gif_indices(src, frame.table.view_of(), dither, mut frame.indices)
+    } else if dispose && frame.transparent == 256 {
+        frame.transparent = frame.table.len()
+        frame.table.push(0)
+    }
+    let bits = 1u64
+    while (1u64 << bits) < frame.table.len() { bits += 1 }
+    out.push_u24_le(0x04f921)
+    let control = if dispose { 8u8 } else { 4u8 }
+    if frame.transparent < 256 { control |= 1 }
+    out.push(control)
+    out.push_u16_le(std.num.min((delay.to_u64() + 5) / 10, 65535u64).to_u16())
+    out.push(frame.transparent.to_u8())
+    out.push(0)
+    out.push(44)
+    out.push_u16_le(rect.x.to_u16())
+    out.push_u16_le(rect.y.to_u16())
+    out.push_u16_le(rect.w.to_u16())
+    out.push_u16_le(rect.h.to_u16())
+    out.push(127 + bits.to_u8())
+    for p in frame.table.view_of() { out.push_u24_be(p & 0xffffff) }
+    for _ in frame.table.len()..(1u64 << bits) { out.push_u24_be(0) }
+    bits = std.num.max(bits, 2u64)
+    out.push(bits.to_u8())
+    out.push(255)
+    let block_end = out.len() + 255
+    let writer = LowBits { bytes: std.mem.take(mut out), block_end }
+    gif_lzw(mut writer, frame.indices.view_of(), bits)
+    out = writer.bytes
+}
