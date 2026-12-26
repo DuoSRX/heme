@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta name="description" content="Resize, filter and transcode images with Heme's pure Blood pipeline, entirely in this browser tab.">
+<title>Heme Workbench</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='6' fill='none' stroke='%23D91E36' stroke-width='2'/%3E%3Ccircle cx='8' cy='8' r='2.5' fill='%23FF334B'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="styles.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+
+<header class="bar">
+  <div class="brand">
+    <svg class="emblem" viewBox="-14 -14 28 28" aria-hidden="true">
+      <defs>
+        <path id="ring" d="M0-4.9-3.1-7.2-2.1-11.4H2.1L3.1-7.2ZM3.1-7.2 7-7 7.2-3.1"/>
+      </defs>
+      <use href="#ring"/><use href="#ring" transform="rotate(90)"/><use href="#ring" transform="rotate(180)"/><use href="#ring" transform="rotate(270)"/>
+      <circle r="3"/>
+    </svg>
+    <h1>Heme <span>Workbench</span></h1>
+  </div>
+  <div class="tabs" role="group" aria-label="Source image">
+    <button type="button" data-source="studio" aria-pressed="true">Studio Gradient</button>
+    <button type="button" data-source="chart" aria-pressed="false">High-Freq Chart</button>
+    <button type="button" data-source="checker" aria-pressed="false">Color Checker</button>
+    <button type="button" data-source="file" aria-pressed="false">Load File…</button>
+    <input id="file" type="file" accept="image/*,.qoi,.tif,.tiff,.bmp" hidden>
+  </div>
+  <div class="view">
+    <label class="lamp">Tile-strip overlay <input id="overlay" type="checkbox" role="switch" checked></label>
+    <p class="wipe-readout">Wipe <output id="wipe-value">50.0</output> %</p>
+  </div>
+</header>
+
+<main>
+  <dl class="ledger" id="ledger">
+    <div data-cell="latency" title="Time inside heme.wasm for one run. Green at one second or less."><dt>Latency</dt><dd><b>…</b> <i>ms</i></dd></div>
+    <div data-cell="psnr" title="Peak signal-to-noise ratio of the picture as shown, against the source. Green at 25 dB or more."><dt>PSNR</dt><dd><b>…</b> <i>dB</i></dd></div>
+    <div data-cell="ssim" title="Structural similarity of the picture as shown, against the source. Green at 0.9 or more."><dt>SSIM</dt><dd><b>…</b></dd></div>
+    <div data-cell="chunks"><dt>Tile strips</dt><dd><b>…</b></dd></div>
+    <div data-cell="peak"><dt>Peak strip</dt><dd><b>…</b> <i>KiB</i></dd></div>
+    <div data-cell="input"><dt>Input</dt><dd><b>…</b> <i>KiB</i></dd></div>
+    <div data-cell="output"><dt>Output</dt><dd><b>…</b> <i>KiB</i></dd></div>
+  </dl>
+
+  <section class="stage" id="stage" aria-label="Before and after comparison">
+    <div class="frame" id="frame">
+      <canvas id="picture"></canvas>
+      <p class="badge before">BEFORE <span id="before-size"></span></p>
+      <p class="badge after">AFTER <span id="after-size"></span></p>
+      <div class="blade" id="blade" role="slider" tabindex="0" aria-label="Split wipe" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">
+        <svg viewBox="0 0 26 44" aria-hidden="true"><path d="M10.5 18 6.5 22l4 4M15.5 18l4 4-4 4"/></svg>
+      </div>
+    </div>
+    <div class="setup" id="setup" hidden>
+      <h2>Build <code>heme.wasm</code> to run the pipeline</h2>
+      <p>The compiled module is not checked in. Build it from the repository root, then reload this page.</p>
+      <pre id="build-command">blood build heme.wasm --target wasm32-unknown-unknown --emit cdylib -o pkg/wasm/web/heme.wasm</pre>
+      <button type="button" class="cell" data-copy="build-command">Copy command</button>
+    </div>
+  </section>
+
+  <div class="ruler" id="ruler">
+    <canvas id="ticks" aria-hidden="true"></canvas>
+    <button type="button" data-wipe="0">0</button>
+    <button type="button" data-wipe="0.25">25</button>
+    <button type="button" data-wipe="0.5">50</button>
+    <button type="button" data-wipe="0.75">75</button>
+    <button type="button" data-wipe="1">100</button>
+  </div>
+
+  <p class="status" id="status" role="status">Starting Heme…</p>
+</main>
+
+<form class="rack" id="rack" aria-label="Operations" autocomplete="off">
+  <section class="module on">
+    <div class="head"><span class="node"></span><h2>Source</h2><output id="source-note"></output><button type="button" class="link" id="reset">Reset all</button></div>
+  </section>
+
+  <section class="module" data-stage="geometry">
+    <label class="head"><input type="checkbox" name="geometry" checked><span class="node"></span><h2>Geometry</h2><output></output></label>
+    <div class="row split">
+      <div class="row" role="radiogroup" aria-label="Rotate clockwise">
+        <label class="cell"><input type="radio" name="turns" value="0" checked data-neutral>0°</label>
+        <label class="cell"><input type="radio" name="turns" value="1">90°</label>
+        <label class="cell"><input type="radio" name="turns" value="2">180°</label>
+        <label class="cell"><input type="radio" name="turns" value="3">270°</label>
+      </div>
+      <div class="row">
+        <label class="cell"><input type="checkbox" name="flip">Flip</label>
+        <label class="cell"><input type="checkbox" name="flop">Flop</label>
+      </div>
+    </div>
+  </section>
+
+  <section class="module" data-stage="resize">
+    <label class="head"><input type="checkbox" name="resize" checked><span class="node"></span><h2>Resize</h2><output></output></label>
+    <div class="row" role="radiogroup" aria-label="Scale">
+      <label class="cell"><input type="radio" name="scale" value="100" data-neutral>100 %</label>
+      <label class="cell"><input type="radio" name="scale" value="75">75 %</label>
+      <label class="cell"><input type="radio" name="scale" value="50" checked>50 %</label>
+      <label class="cell"><input type="radio" name="scale" value="25">25 %</label>
+    </div>
+    <div class="row thirds" role="radiogroup" aria-label="Kernel">
+      <label class="cell"><input type="radio" name="kernel" value="lanczos3" checked data-neutral>Lanczos3</label>
+      <label class="cell"><input type="radio" name="kernel" value="lanczos2">Lanczos2</label>
+      <label class="cell"><input type="radio" name="kernel" value="mitchell">Mitchell</label>
+      <label class="cell"><input type="radio" name="kernel" value="bicubic">Bicubic</label>
+      <label class="cell"><input type="radio" name="kernel" value="bilinear">Bilinear</label>
+      <label class="cell"><input type="radio" name="kernel" value="nearest">Nearest</label>
+    </div>
+  </section>
+
+  <section class="module" data-stage="blur">
+    <label class="head"><input type="checkbox" name="blur" checked><span class="node"></span><h2>Gaussian blur</h2><output></output></label>
+    <label class="slider">Sigma<input type="range" name="blurSigma" min="0" max="6" step="0.1" value="0" data-neutral="0"><output></output></label>
+  </section>
+
+  <section class="module" data-stage="sharpen">
+    <label class="head"><input type="checkbox" name="sharpen" checked><span class="node"></span><h2>Sharpen</h2><output></output></label>
+    <label class="slider">Amount<input type="range" name="sharpenAmount" min="0" max="2" step="0.05" value="0.6" data-neutral="0"><output></output></label>
+    <label class="slider">Sigma<input type="range" name="sharpenSigma" min="0.3" max="4" step="0.1" value="1" data-neutral="1"><output></output></label>
+  </section>
+
+  <section class="module" data-stage="tone">
+    <label class="head"><input type="checkbox" name="tone" checked><span class="node"></span><h2>Color and tone</h2><output></output></label>
+    <label class="slider">Brightness<input type="range" name="brightness" min="0.2" max="1.8" step="0.02" value="1" data-neutral="1"><output></output></label>
+    <label class="slider">Saturation<input type="range" name="saturation" min="0" max="2" step="0.02" value="1.2" data-neutral="1"><output></output></label>
+    <label class="slider">Hue<input type="range" name="hue" min="-180" max="180" step="2" value="0" data-neutral="0"><output></output></label>
+    <label class="slider">Gamma<input type="range" name="gamma" min="0.4" max="2.4" step="0.02" value="1" data-neutral="1"><output></output></label>
+    <div class="row">
+      <label class="cell"><input type="checkbox" name="grayscale">Grayscale</label>
+      <label class="cell"><input type="checkbox" name="negate">Negate</label>
+    </div>
+  </section>
+
+  <section class="module on" data-stage="execution">
+    <div class="head"><span class="node"></span><h2>Execution</h2><output></output></div>
+    <div class="row" role="radiogroup" aria-label="Strip height">
+      <label class="cell"><input type="radio" name="strip" value="16">16 rows</label>
+      <label class="cell"><input type="radio" name="strip" value="32" checked>32 rows</label>
+      <label class="cell"><input type="radio" name="strip" value="64">64 rows</label>
+      <label class="cell"><input type="radio" name="strip" value="128">128 rows</label>
+    </div>
+    <div class="ops"><code id="ops" tabindex="0" aria-label="Operations string"></code><button type="button" class="link" data-copy="ops">Copy ops</button></div>
+  </section>
+
+  <section class="module on" data-stage="export">
+    <div class="head"><span class="node"></span><h2>Export</h2><output></output></div>
+    <div class="row formats" role="radiogroup" aria-label="Format">
+      <label class="cell"><input type="radio" name="format" value="png">PNG</label>
+      <label class="cell"><input type="radio" name="format" value="jpeg">JPEG</label>
+      <label class="cell"><input type="radio" name="format" value="webp" checked>WebP</label>
+      <label class="cell"><input type="radio" name="format" value="qoi">QOI</label>
+      <label class="cell"><input type="radio" name="format" value="gif">GIF</label>
+      <label class="cell"><input type="radio" name="format" value="tiff">TIFF</label>
+      <label class="cell"><input type="radio" name="format" value="bmp">BMP</label>
+      <label class="cell" id="lossless"><input type="checkbox" name="lossless">Lossless</label>
+    </div>
+    <label class="slider" id="quality">Quality<input type="range" name="quality" min="1" max="100" step="1" value="85"><output></output></label>
+    <button type="button" class="primary" id="download" disabled>Download WebP</button>
+  </section>
+</form>
+
+<div class="drop" id="drop" hidden><p>Drop an image to open it</p></div>
+
+<noscript><p class="fallback">Heme Workbench runs its pipeline in this page, so it needs JavaScript.</p></noscript>
+<script>
+  // Browsers block modules and Wasm on file: pages, so say how to serve the folder.
+  if (location.protocol === "file:") {
+    document.getElementById("status").textContent =
+      "Open this page over HTTP: run “python3 -m http.server” in the repository root, then visit localhost:8000/pkg/workbench/web/";
+  }
+</script>
+</body>
+</html>
