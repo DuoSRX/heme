@@ -11,7 +11,7 @@ pub fn add_auto_orient(
 }
 
 priv fn orient(
-    src: heme.core.TileBuffer, mut dst: heme.core.TileBuffer, meta: heme.core.ImageMeta, ox: i64, oy: i64, tag: heme.core.ExifOrientation,
+    src: heme.core.TileBuffer, mut dst: heme.core.TileWriter, meta: heme.core.ImageMeta, ox: i64, oy: i64, tag: heme.core.ExifOrientation,
 ) {
     let w = meta.width.to_i64() - 1i64
     let h = meta.height.to_i64() - 1i64
@@ -113,7 +113,7 @@ priv fn footprint(pos: f32, k: heme.core.ResizeKernel) -> Footprint {
     Footprint { start, count, weights }
 }
 
-priv fn affine(inputs: [heme.core.TileBuffer], mut dst: heme.core.TileBuffer, ap: heme.core.AffineParams) {
+priv fn affine(inputs: [heme.core.TileBuffer], mut dst: heme.core.TileWriter, ap: heme.core.AffineParams) {
     let r = dst.rect
     for y in r.y..r.bottom() {
         for x in r.x..r.right() {

@@ -1,5 +1,16 @@
 namespace heme.ops
 
+/// Gaussian blur in premultiplied linear light, preserving the input gamut,
+/// storage format and alpha convention.
+pub fn blur_linear(
+    mut pipe: heme.core.Pipeline, input: heme.core.NodeId, sigma: f32, border: heme.core.BorderMode,
+) -> heme.core.NodeId fails { heme.core.HemeError } {
+    let meta = pipe.meta_of(input)?
+    let linear = begin_linear(mut pipe, input)?
+    let blurred = pipe.add_gaussian_blur(linear, sigma, border)?
+    end_linear(mut pipe, blurred, meta)?
+}
+
 pub fn add_box_blur(
     mut pipe: heme.core.Pipeline, input: heme.core.NodeId, radius: u32,
 ) -> heme.core.NodeId fails { heme.core.HemeError } {

@@ -49,6 +49,17 @@ pub trait OpBackend {
         inputs: [TileBuffer],
         mut dst: TileBuffer,
     ) fails { HemeError };
+
+    /// Override to write into the final strip directly. Existing backends that
+    /// require an owned destination use at most one output tile per worker.
+    fn eval_into(
+        b: Self, pipe: Pipeline, node_id: NodeId, out_rect: TileRect,
+        inputs: [TileBuffer], mut dst: TileWriter,
+    ) fails { HemeError } {
+        let buf = TileBuffer.zeros(out_rect, dst.format, dst.channels)?
+        b.eval_node(pipe, node_id, out_rect, inputs, mut buf)?
+        dst.blit_from(buf, out_rect)?
+    }
 }
 
 /// Default Phase 0 backend implementing Sources, Crop, Extend, Flip, Flop, Rotate90,
@@ -73,6 +84,14 @@ impl OpBackend for DefaultBackend {
         let _ = b
         eval_default_node(pipe, node_id, out_rect, inputs, mut dst)?
     }
+
+    fn eval_into(
+        b: DefaultBackend, pipe: Pipeline, node_id: NodeId, out_rect: TileRect,
+        inputs: [TileBuffer], mut dst: TileWriter,
+    ) fails { HemeError } {
+        let _ = b
+        eval_default_into(pipe, node_id, out_rect, inputs, mut dst)?
+    }
 }
 
 /// Evaluate any Phase 0 core primitive op into `dst`.
@@ -82,6 +101,14 @@ pub fn eval_default_node(
     out_rect: TileRect,
     inputs: [TileBuffer],
     mut dst: TileBuffer,
+) fails { HemeError } {
+    let writer = dst.writer()
+    eval_default_into(pipe, node_id, out_rect, inputs, mut writer)?
+}
+
+/// Evaluate a core primitive directly into borrowed pixel storage.
+pub fn eval_default_into(
+    pipe: Pipeline, node_id: NodeId, out_rect: TileRect, inputs: [TileBuffer], mut dst: TileWriter,
 ) fails { HemeError } {
     if out_rect.is_empty() {
         return
@@ -109,27 +136,18 @@ pub fn eval_default_node(
         },
         .CastFormat { .. } => {
             let src = inputs[0u64]
-            for y in out_rect.y..out_rect.bottom() {
-                for x in out_rect.x..out_rect.right() {
-                    for c in 0..ch.to_u64() {
-                        let cu = c.to_u8()
-                        dst.set_f32(x, y, cu, src.sample_f32(x, y, cu))
-                    }
-                }
+            match (src.format, dst.format) {
+                (.U8, .F32) => cast_samples(src.u8_data.view_of(), mut dst.f32_data[..]),
+                (.F32, .U8) => cast_samples(src.f32_data.view_of(), mut dst.u8_data[..]),
+                (.U16, .F32) => cast_samples(src.u16_data.view_of(), mut dst.f32_data[..]),
+                (.F32, .U16) => cast_samples(src.f32_data.view_of(), mut dst.u16_data[..]),
+                (.U8, .U16) => cast_samples(src.u8_data.view_of(), mut dst.u16_data[..]),
+                (.U16, .U8) => cast_samples(src.u16_data.view_of(), mut dst.u8_data[..]),
+                _ => dst.blit_from(src, out_rect)?,
             }
         },
         .Crop { rect, .. } => {
-            let src = inputs[0u64]
-            for y in out_rect.y..out_rect.bottom() {
-                for x in out_rect.x..out_rect.right() {
-                    let sx = x + rect.x
-                    let sy = y + rect.y
-                    for c in 0..ch.to_u64() {
-                        let cu = c.to_u8()
-                        dst.set_f32(x, y, cu, src.sample_f32(sx, sy, cu))
-                    }
-                }
-            }
+            copy_rect_from(mut dst, inputs[0], out_rect, out_rect.x + rect.x, out_rect.y + rect.y)?
         },
         .Extend { input, pad, border, bg } => {
             let in_bounds = pipe.meta_of(input)?.bounds()
@@ -210,47 +228,11 @@ pub fn eval_default_node(
                 }
             }
         },
-        .ConvH { input, kernel, radius, border, bg } => {
-            let in_bounds = pipe.meta_of(input)?.bounds()
+        .ConvH { input, kernel, radius, border, bg }
+        | .ConvV { input, kernel, radius, border, bg } => {
+            let bounds = pipe.meta_of(input)?.bounds()
             let k = pipe.get_kernel_view(kernel)?
-            let src = inputs[0u64]
-            let rad = radius.to_i64()
-            let klen = k.len()
-            for y in out_rect.y..out_rect.bottom() {
-                for x in out_rect.x..out_rect.right() {
-                    for c in 0..ch.to_u64() {
-                        let cu = c.to_u8()
-                        let acc: f32 = 0.0f32
-                        for ki in 0..klen {
-                            let dx = ki.to_i64() - rad
-                            let s = src.sample_border_f32(x + dx, y, cu, border, in_bounds, bg)
-                            acc = std.f32.fma(s, k[ki], acc)
-                        }
-                        dst.set_f32(x, y, cu, acc)
-                    }
-                }
-            }
-        },
-        .ConvV { input, kernel, radius, border, bg } => {
-            let in_bounds = pipe.meta_of(input)?.bounds()
-            let k = pipe.get_kernel_view(kernel)?
-            let src = inputs[0u64]
-            let rad = radius.to_i64()
-            let klen = k.len()
-            for y in out_rect.y..out_rect.bottom() {
-                for x in out_rect.x..out_rect.right() {
-                    for c in 0..ch.to_u64() {
-                        let cu = c.to_u8()
-                        let acc: f32 = 0.0f32
-                        for ki in 0..klen {
-                            let dy = ki.to_i64() - rad
-                            let s = src.sample_border_f32(x, y + dy, cu, border, in_bounds, bg)
-                            acc = std.f32.fma(s, k[ki], acc)
-                        }
-                        dst.set_f32(x, y, cu, acc)
-                    }
-                }
-            }
+            convolve(inputs[0], mut dst, k, radius.to_i64(), border, bg, bounds, node.op is .ConvH { .. })
         },
         .BoxShrink { input, factor_x, factor_y } => {
             let in_bounds = pipe.meta_of(input)?.bounds()
@@ -279,28 +261,158 @@ pub fn eval_default_node(
             }
         },
         .UnsharpMask { amount, threshold, .. } => {
-            let orig = inputs[0u64]
-            let blur = inputs[1u64]
-            let color_ch: u64 = if node.meta.layout.has_alpha() { (ch - 1u8).to_u64() } else { ch.to_u64() }
-            for y in out_rect.y..out_rect.bottom() {
-                for x in out_rect.x..out_rect.right() {
-                    for c in 0..color_ch {
-                        let cu = c.to_u8()
-                        let o = orig.sample_f32(x, y, cu)
-                        let bl = blur.sample_f32(x, y, cu)
-                        let diff = o - bl
-                        let abs_diff = if diff < 0.0f32 { -diff } else { diff }
-                        let out_v = if abs_diff >= threshold { o + amount * diff } else { o }
-                        dst.set_f32(x, y, cu, out_v)
-                    }
-                    if node.meta.layout.has_alpha() {
-                        let ac = ch - 1u8
-                        dst.set_f32(x, y, ac, orig.sample_f32(x, y, ac))
+            let orig = inputs[0]
+            let blur = inputs[1]
+            let alpha = node.meta.layout.has_alpha()
+            let step = ch.to_u64()
+            // Custom graphs may supply a blur in a different storage format.
+            if orig.format != dst.format || blur.format != dst.format {
+                for y in out_rect.y..out_rect.bottom() {
+                    for x in out_rect.x..out_rect.right() {
+                        for c in 0u8..ch {
+                            let o = orig.sample_f32(x, y, c)
+                            let v = if alpha && c == ch - 1u8 { o }
+                                else { sharpen_sample(o, blur.sample_f32(x, y, c), amount, threshold) }
+                            dst.set_f32(x, y, c, v)
+                        }
                     }
                 }
+                return
+            }
+            match dst.format {
+                .U8 => unsharp(orig.u8_data.view_of(), blur.u8_data.view_of(),
+                    mut dst.u8_data[..], step, alpha, amount, threshold),
+                .U16 => unsharp(orig.u16_data.view_of(), blur.u16_data.view_of(),
+                    mut dst.u16_data[..], step, alpha, amount, threshold),
+                .F32 => unsharp(orig.f32_data.view_of(), blur.f32_data.view_of(),
+                    mut dst.f32_data[..], step, alpha, amount, threshold),
             }
         },
         _ => fail .UnsupportedOp { op: "op requires heme.ops backend" },
+    }
+}
+
+priv fn cast_samples<S: FilterSample, D: FilterSample>(src: [S], mut dst: [D]) {
+    for i in 0..dst.len() { dst[i] = FilterSample.quantized(src[i].normalized()) }
+}
+
+@inline
+priv fn sharpen_sample(o: f32, b: f32, amount: f32, threshold: f32) -> f32 {
+    let diff = o - b
+    if std.f32.abs(diff) >= threshold { o + amount * diff } else { o }
+}
+
+@overflow(wrap)
+priv fn unsharp<T: FilterSample + std.Copy>(
+    orig: [T], blur: [T], mut dst: [T], ch: u64, alpha: bool, amount: f32, threshold: f32,
+) {
+    if !alpha {
+        for i in 0..dst.len() {
+            let v = sharpen_sample(orig[i].normalized(), blur[i].normalized(), amount, threshold)
+            dst[i] = FilterSample.quantized(v)
+        }
+        return
+    }
+    for p in 0..dst.len() / ch {
+        let base = p * ch
+        for c in 0..ch - 1u64 {
+            let i = base + c
+            let v = sharpen_sample(orig[i].normalized(), blur[i].normalized(), amount, threshold)
+            dst[i] = FilterSample.quantized(v)
+        }
+        dst[base + ch - 1] = orig[base + ch - 1]
+    }
+}
+
+// The taps are shared across adjacent interleaved samples on both axes.
+// Keep each lane's original tap order, including the scalar tail.
+@overflow(wrap)
+priv fn convolve_rows<T: FilterSample>(
+    src: [T], mut dst: [T], k: [f32], step: u64, in_stride: u64, out_stride: u64, count: u64, rows: u64,
+) {
+    for y in 0..rows {
+        let start = y * in_stride
+        let out = y * out_stride
+        let x = 0u64
+        while x + 4u64 <= count {
+            let sum = std.simd.f32x4.splat(0.0f32)
+            for i in 0..k.len() {
+                let v = FilterSample.load4(src, start + x + i * step)
+                sum = std.simd.f32x4.fma(v, std.simd.f32x4.splat(k[i]), sum)
+            }
+            FilterSample.store4(mut dst, out + x, sum)
+            x += 4u64
+        }
+        while x < count {
+            let sum = 0.0f32
+            for i in 0..k.len() {
+                sum = std.f32.fma(src[start + x + i * step].normalized(), k[i], sum)
+            }
+            dst[out + x] = FilterSample.quantized(sum)
+            x += 1u64
+        }
+    }
+}
+
+priv fn convolve_edge(
+    src: TileBuffer, mut dst: TileWriter, k: [f32], radius: i64, border: BorderMode,
+    bg: [f32; 4], bounds: TileRect, horizontal: bool, r: TileRect,
+) {
+    for y in r.y..r.bottom() {
+        for x in r.x..r.right() {
+            for c in 0u8..dst.channels {
+                let sum = 0.0f32
+                for i in 0..k.len() {
+                    let delta = i.to_i64() - radius
+                    let sx = if horizontal { x + delta } else { x }
+                    let sy = if horizontal { y } else { y + delta }
+                    let v = src.sample_border_f32(sx, sy, c, border, bounds, bg)
+                    sum = std.f32.fma(v, k[i], sum)
+                }
+                dst.set_f32(x, y, c, sum)
+            }
+        }
+    }
+}
+
+priv fn convolve(
+    src: TileBuffer, mut dst: TileWriter, k: [f32], radius: i64, border: BorderMode,
+    bg: [f32; 4], bounds: TileRect, horizontal: bool,
+) {
+    let r = dst.rect
+    let lo = if horizontal { r.x } else { r.y }
+    let hi = if horizontal { r.right() } else { r.bottom() }
+    let limit = if horizontal { bounds.right() } else { bounds.bottom() }
+    let left = std.num.max(lo, radius)
+    let right = std.num.min(hi, limit - radius)
+    if src.format != dst.format || left >= right || k.len() != 2u64 * radius.to_u64() + 1u64 {
+        convolve_edge(src, mut dst, k, radius, border, bg, bounds, horizontal, r)
+        return
+    }
+    if left > lo {
+        let edge = if horizontal { TileRect { w: (left - lo).to_u32(), ..r } }
+            else { TileRect { h: (left - lo).to_u32(), ..r } }
+        convolve_edge(src, mut dst, k, radius, border, bg, bounds, horizontal, edge)
+    }
+    if right < hi {
+        let edge = if horizontal { TileRect { x: right, w: (hi - right).to_u32(), ..r } }
+            else { TileRect { y: right, h: (hi - right).to_u32(), ..r } }
+        convolve_edge(src, mut dst, k, radius, border, bg, bounds, horizontal, edge)
+    }
+    let ch = dst.channels.to_u64()
+    let step = if horizontal { ch } else { src.stride_elems }
+    let start = if horizontal { src.pixel_offset(left - radius, r.y) } else { src.pixel_offset(r.x, left - radius) }
+    let out = (left - lo).to_u64() * (if horizontal { ch } else { dst.stride_elems })
+    let count = if horizontal { (right - left).to_u64() * ch } else { dst.stride_elems }
+    let rows = if horizontal { r.h.to_u64() } else { (right - left).to_u64() }
+    let stride = dst.stride_elems
+    match dst.format {
+        .F32 => convolve_rows(src.f32_data.view_of()[start..], mut dst.f32_data[out..],
+            k, step, src.stride_elems, stride, count, rows),
+        .U8 => convolve_rows(src.u8_data.view_of()[start..], mut dst.u8_data[out..],
+            k, step, src.stride_elems, stride, count, rows),
+        .U16 => convolve_rows(src.u16_data.view_of()[start..], mut dst.u16_data[out..],
+            k, step, src.stride_elems, stride, count, rows),
     }
 }
 
@@ -311,46 +423,90 @@ priv struct PullKey {
     rect: TileRect,
 }
 
-/// Pull a single demand-driven tile recursively from `root` for `out_rect`,
-/// memoizing identical `(node, rect)` pulls within this tile for diamond DAGs.
-/// `out_rect` must lie inside the node's bounds: border sampling clamps into the pulled tile,
-/// so an out-of-bounds pull would otherwise trap or return fabricated pixels.
+// Walk only the graph feeding this root. Unrelated outputs still in the arena
+// must not turn a single-use intermediate into a cache entry.
+priv fn consumer_counts(pipe: Pipeline, root: NodeId) -> Vec<u64> {
+    let n = root.id.to_u64() + 1u64
+    let uses = Vec.filled<u64>(n, 0u64)
+    uses[n - 1u64] = 1u64
+    for back in 0..n {
+        let at = n - 1u64 - back
+        if uses[at] == 0u64 { continue }
+        let ids = pipe.nodes[at].op.inputs()
+        if ids.0 is .Some(id) { uses[id.id.to_u64()] += 1u64 }
+        if ids.1 is .Some(id) { uses[id.id.to_u64()] += 1u64 }
+    }
+    uses
+}
+
+/// Pull a single demand-driven tile recursively from `root` for `out_rect`.
+/// Only nodes with multiple consumers need per-pull memoization.
 pub fn pull_tile<B: OpBackend>(
-    backend: B,
-    pipe: Pipeline,
-    root: NodeId,
-    out_rect: TileRect,
+    backend: B, pipe: Pipeline, root: NodeId, out_rect: TileRect,
 ) -> TileBuffer fails { HemeError } {
     if !pipe.meta_of(root)?.bounds().contains_rect(out_rect) {
         fail .InvalidRect { x: out_rect.x, y: out_rect.y, w: out_rect.w, h: out_rect.h }
     }
+    let uses = consumer_counts(pipe, root)
     let cache = Map.new<PullKey, TileBuffer>()
-    pull_tile_cached(backend, pipe, root, out_rect, mut cache)?
+    pull_tile_cached(backend, pipe, root, out_rect, uses.view_of(), mut cache)?
+}
+
+priv fn pull_inputs<B: OpBackend>(
+    backend: B, pipe: Pipeline, node_id: NodeId, out_rect: TileRect, uses: [u64],
+    mut cache: Map<PullKey, TileBuffer>,
+) -> Vec<TileBuffer> fails { HemeError } {
+    let demands = pipe.input_demands(node_id, out_rect)?
+    let pulled = Vec.with_capacity<TileBuffer>(demands.len())
+    // Evaluate the halo branch first. Its cached input covers the smaller
+    // original, so even a chain of resizes upstream is evaluated only once.
+    if demands.len() == 2u64 && pipe.get_node(node_id)?.op is .UnsharpMask { .. } {
+        let blurred = pull_tile_cached(backend, pipe, demands[1].node, demands[1].rect, uses, mut cache)?
+        let original = pull_tile_cached(backend, pipe, demands[0].node, demands[0].rect, uses, mut cache)?
+        pulled.push(move original)
+        pulled.push(move blurred)
+    } else {
+        for d in demands {
+            let buf = pull_tile_cached(backend, pipe, d.node, d.rect, uses, mut cache)?
+            pulled.push(move buf)
+        }
+    }
+    pulled
 }
 
 priv fn pull_tile_cached<B: OpBackend>(
-    backend: B,
-    pipe: Pipeline,
-    node_id: NodeId,
-    out_rect: TileRect,
+    backend: B, pipe: Pipeline, node_id: NodeId, out_rect: TileRect, uses: [u64],
     mut cache: Map<PullKey, TileBuffer>,
 ) -> TileBuffer fails { HemeError } {
+    let shared = uses[node_id.id.to_u64()] > 1u64
     let key = PullKey { node: node_id, rect: out_rect }
-    if cache.get_view(key) is .Some(hit) {
-        return hit.to_owned()
+    if shared {
+        if cache.get_view(key) is .Some(hit) { return hit.to_owned() }
+        for prior in cache.keys_view() {
+            if prior.node == node_id && prior.rect.contains_rect(out_rect) {
+                if cache.get_view(prior) is .Some(hit) {
+                    let part = TileBuffer.zeros(out_rect, hit.format, hit.channels)?
+                    part.blit_from(hit, out_rect)?
+                    return part
+                }
+            }
+        }
     }
     let node = pipe.get_node(node_id)?
-    let demands = pipe.input_demands(node_id, out_rect)?
-    let pulled = Vec.with_capacity<TileBuffer>(demands.len())
-    for d in demands {
-        let buf = pull_tile_cached(backend, pipe, d.node, d.rect, mut cache)?
-        pulled.push(move buf)
-    }
+    let pulled = pull_inputs(backend, pipe, node_id, out_rect, uses, mut cache)?
     let dst = TileBuffer.zeros(out_rect, node.meta.format, node.meta.channels())?
     backend.eval_node(pipe, node_id, out_rect, pulled.view_of(), mut dst)?
-    // Only memoize if this node could be pulled again in a diamond (skip caching root-only leaf when single)
-    cache.insert(key, dst.clone())
+    if shared { cache.insert(key, dst.clone()) }
     dst
+}
+
+priv fn pull_into<B: OpBackend>(
+    backend: B, pipe: Pipeline, root: NodeId, uses: [u64], mut dst: TileWriter,
+) fails { HemeError } {
+    let cache = Map.new<PullKey, TileBuffer>()
+    let inputs = pull_inputs(backend, pipe, root, dst.rect, uses, mut cache)?
+    let rect = dst.rect
+    backend.eval_into(pipe, root, rect, inputs.view_of(), mut dst)?
 }
 
 /// Single-threaded demand-driven strip/tile renderer (no `Tasks` service required).
@@ -368,18 +524,25 @@ pub fn render_sequential<B: OpBackend>(
     }
     let dst = TileBuffer.zeros(target_rect, root_meta.format, root_meta.channels())?
     let plan = StripPlan.new(target_rect, config.partition)?
+    let uses = consumer_counts(pipe, root)
     let peak_bytes: u64 = 0u64
     let trace: Vec<TileTraceEntry> = []
     for i in 0..plan.total_chunks.to_u64() {
         let r = plan.rect_at(i.to_u32())
         let ct0 = std.perf.now_ns()
-        let chunk = pull_tile(backend, pipe, root, r)?
+        if plan.cols == 1u32 {
+            let writer = strip_writer(mut dst, r)
+            pull_into(backend, pipe, root, uses.view_of(), mut writer)?
+        } else {
+            let cache = Map.new<PullKey, TileBuffer>()
+            let chunk = pull_tile_cached(backend, pipe, root, r, uses.view_of(), mut cache)?
+            dst.blit_from(chunk, r)?
+        }
         let ct1 = std.perf.now_ns()
-        let cb = chunk.byte_len()
+        let cb = r.area() * root_meta.bytes_per_pixel()
         if cb > peak_bytes {
             peak_bytes = cb
         }
-        dst.blit_from(chunk, r)?
         if config.trace_tiles {
             trace.push(TileTraceEntry { rect: r, elapsed_ns: ct1 - ct0, chunk_index: i.to_u32() })
         }
@@ -395,7 +558,36 @@ pub fn render_sequential<B: OpBackend>(
     (move dst, move stats)
 }
 
-/// Parallel demand-driven strip/tile pull renderer using `std.tasks.all_n`.
+// Only errors and optional timings cross the worker boundary. The normal
+// untraced success path never locks and never allocates a root tile.
+priv struct StripResults {
+    error: Option<(u64, HemeError)>,
+    trace: Vec<TileTraceEntry>,
+}
+
+priv fn render_strip<B: OpBackend>(
+    backend: B, pipe: Pipeline, root: NodeId, uses: [u64], idx: u64, trace: bool,
+    results: std.sync.Mutex<StripResults>, mut dst: TileWriter,
+) {
+    let start = if trace { std.perf.now_ns() } else { 0u64 }
+    let outcome = try pull_into(backend, pipe, root, uses, mut dst)
+    match move outcome {
+        .Ok(_) => {
+            if trace {
+                let entry = TileTraceEntry { rect: dst.rect, elapsed_ns: std.perf.now_ns() - start, chunk_index: idx.to_u32() }
+                results.with { mut state => state.trace[idx] = entry }
+            }
+        },
+        .Err(e) => {
+            results.with { mut state =>
+                if state.error is .Some(prior) && prior.0 <= idx { return }
+                state.error = .Some((idx, e.clone()))
+            }
+        },
+    }
+}
+
+/// Parallel demand-driven strip/tile pull renderer.
 /// Falls back cleanly to single-threaded execution when `workers == 1` (e.g. `wasm32`)
 /// or when there is only a single chunk.
 pub fn render_rect<B: OpBackend + std.Shareable>(
@@ -421,10 +613,70 @@ pub fn render_rect<B: OpBackend + std.Shareable>(
         fail .InvalidRect { x: target_rect.x, y: target_rect.y, w: target_rect.w, h: target_rect.h }
     }
     let n = plan.total_chunks.to_u64()
+    let uses = consumer_counts(pipe, root)
+    let dst = TileBuffer.zeros(target_rect, root_meta.format, root_meta.channels())?
+    if config.partition is .Strips { strip_height } {
+        let channels = dst.channels
+        let stride_elems = dst.stride_elems
+        let len = stride_elems * strip_height.to_u64()
+        let trace = Vec.filled<TileTraceEntry>(if config.trace_tiles { n } else { 0u64 },
+            TileTraceEntry { rect: TileRect.empty(), elapsed_ns: 0u64, chunk_index: 0u32 })
+        let results = std.sync.Mutex.new(StripResults { error: .None, trace: move trace })
+        // par_for_chunks_mut uses the whole pool. Bound each batch when the
+        // caller sets a smaller limit, retaining the requested strip geometry.
+        let batch = if workers < width { workers } else { n }
+        let first = 0u64
+        while first < n {
+            let last = std.num.min(first + batch, n)
+            let lo = first * len
+            let hi = std.num.min(last * len, dst.sample_len())
+            match dst.format {
+                .U8 => std.tasks.par_for_chunks_mut(mut dst.u8_data.slice_mut(lo, hi), len, { i, mut chunk =>
+                    let idx = first + i
+                    let empty_u16: Vec<u16> = []
+                    let empty_f32: Vec<f32> = []
+                    let writer = TileWriter {
+                        rect: plan.rect_at(idx.to_u32()), format: .U8, channels, stride_elems,
+                        u8_data: chunk, u16_data: empty_u16.view_of_mut(), f32_data: empty_f32.view_of_mut(),
+                    }
+                    render_strip(backend, pipe, root, uses.view_of(), idx, config.trace_tiles, results, mut writer)
+                }),
+                .U16 => std.tasks.par_for_chunks_mut(mut dst.u16_data.slice_mut(lo, hi), len, { i, mut chunk =>
+                    let idx = first + i
+                    let empty_u8: Vec<u8> = []
+                    let empty_f32: Vec<f32> = []
+                    let writer = TileWriter {
+                        rect: plan.rect_at(idx.to_u32()), format: .U16, channels, stride_elems,
+                        u16_data: chunk, u8_data: empty_u8.view_of_mut(), f32_data: empty_f32.view_of_mut(),
+                    }
+                    render_strip(backend, pipe, root, uses.view_of(), idx, config.trace_tiles, results, mut writer)
+                }),
+                .F32 => std.tasks.par_for_chunks_mut(mut dst.f32_data.slice_mut(lo, hi), len, { i, mut chunk =>
+                    let idx = first + i
+                    let empty_u8: Vec<u8> = []
+                    let empty_u16: Vec<u16> = []
+                    let writer = TileWriter {
+                        rect: plan.rect_at(idx.to_u32()), format: .F32, channels, stride_elems,
+                        f32_data: chunk, u8_data: empty_u8.view_of_mut(), u16_data: empty_u16.view_of_mut(),
+                    }
+                    render_strip(backend, pipe, root, uses.view_of(), idx, config.trace_tiles, results, mut writer)
+                }),
+            }
+            first = last
+        }
+        let completed = std.sync.Mutex.into_inner(move results)
+        if move completed.error is .Some(err) { fail err.1 }
+        let stats = RenderStats {
+            chunks_rendered: n, total_pixels: target_rect.area(), elapsed_ns: std.perf.now_ns() - t0,
+            peak_chunk_bytes: plan.rect_at(0u32).area() * root_meta.bytes_per_pixel(), trace: move completed.trace,
+        }
+        return (move dst, move stats)
+    }
     let res = std.tasks.all_n<(TileBuffer, TileTraceEntry), HemeError>(n, workers, { idx =>
         let r = plan.rect_at(idx.to_u32())
         let ct0 = std.perf.now_ns()
-        let chunk_res = try pull_tile(backend, pipe, root, r)
+        let cache = Map.new<PullKey, TileBuffer>()
+        let chunk_res = try pull_tile_cached(backend, pipe, root, r, uses.view_of(), mut cache)
         let ct1 = std.perf.now_ns()
         match move chunk_res {
             .Ok(buf) => .Ok((move buf, TileTraceEntry { rect: r, elapsed_ns: ct1 - ct0, chunk_index: idx.to_u32() })),
@@ -435,7 +687,6 @@ pub fn render_rect<B: OpBackend + std.Shareable>(
         .Ok(v) => move v,
         .Err(e) => fail e,
     }
-    let dst = TileBuffer.zeros(target_rect, root_meta.format, root_meta.channels())?
     let peak_bytes: u64 = 0u64
     let trace: Vec<TileTraceEntry> = []
     for item in move items {

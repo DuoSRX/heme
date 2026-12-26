@@ -335,6 +335,21 @@ pub fn Pipeline.add_convert_color(mut p: Pipeline, input: NodeId, target: ColorS
         _ => if in_meta.layout.has_alpha() { .Rgba } else { .Rgb },
     }
     let out_meta = in_meta.with_color_space(target).with_layout(out_layout)
+    out_meta.icc = match target {
+        .Srgb | .LinearSrgb => .Srgb,
+        .DisplayP3 | .LinearDisplayP3 => .DisplayP3,
+        .AdobeRgb | .LinearAdobeRgb => .AdobeRgb,
+        .Cmyk => .Cmyk,
+        .GraySrgb | .GrayLinear => .None,
+    }
+    // A U8 -> F32 cast followed by a transfer decode can read the bytes
+    // directly. The output keeps the requested F32 precision.
+    if target.is_linear() && !(in_meta.alpha is .Premultiplied)
+        && in_meta.color_space is .Srgb | .DisplayP3 | .AdobeRgb {
+        if p.get_node(input)?.op is .CastFormat { input: raw, target: .F32 } && p.meta_of(raw)?.format is .U8 {
+            return push_node(mut p, out_meta, .ConvertColor { input: raw, target })?
+        }
+    }
     push_node(mut p, out_meta, .ConvertColor { input, target })?
 }
 

@@ -342,3 +342,49 @@ test "affine interpolation rejects hidden color at transparent edges" {
     assert pixel.u8_data[1] == 0u8
     assert pixel.u8_data[3] == 128u8
 }
+
+test "linear Gaussian blur ignores hidden color and restores straight encoded alpha" {
+    let pipe = heme.core.Pipeline.new()
+    let meta = heme.core.ImageMeta.rgba_u8(3u32, 1u32)?
+    let data: Vec<u8> = [255, 0, 0, 255, 0, 255, 255, 0, 0, 0, 0, 255]
+    let src = pipe.add_raster(heme.core.RasterImage.from_u8(meta, move data)?)?
+    let blurred = blur_linear(mut pipe, src, 1.0f32, .ClampEdge)?
+    let out = pipe.meta_of(blurred)?
+    assert out.color_space == .Srgb && out.format == .U8 && out.alpha == .Straight
+    let result = frame(pipe, blurred)?
+    // Symmetric opaque red and black contribute equal linear intensity.
+    assert result.u8_data[4] == 188u8
+    assert result.u8_data[5] == 0u8 && result.u8_data[6] == 0u8
+    assert result.u8_data[7] > 0u8 && result.u8_data[7] < 255u8
+    assert (try blur_linear(mut pipe, src, 0.0f32, .Mirror)).is_err()
+}
+
+test "U8 transfer tables decode all 256 levels exactly, including through an F32 cast" {
+    let spaces: [heme.core.ColorSpace; 3] = [.Srgb, .DisplayP3, .AdobeRgb]
+    for space in spaces {
+        let pipe = heme.core.Pipeline.new()
+        let meta = heme.core.ImageMeta.new(256, 1, .U8, space, .Rgba)?
+        let data = [((i / 4u64 + i % 4u64) % 256u64).to_u8() for i in 0u64..1024u64]
+        let src = pipe.add_raster(heme.core.RasterImage.from_u8(meta, data.clone())?)?
+        let cast = pipe.add_cast(src, .F32)?
+        let linear = pipe.add_convert_color(cast, space.to_linear())?
+        let quantized = pipe.add_convert_color(src, space.to_linear())?
+        let fp = frame(pipe, linear)?
+        let bytes = frame(pipe, quantized)?
+        for i in 0..data.len() {
+            let v = data[i].to_f32() * (1.0f32 / 255.0f32)
+            let expected = if i % 4u64 == 3u64 { v } else { transfer(v, space, true) }
+            assert fp.f32_data[i] == expected
+            assert bytes.u8_data[i] == heme.core.f32_to_u8_round(expected)
+        }
+    }
+}
+
+test "custom resize nodes can change storage without rounding the source" {
+    let pipe = heme.core.Pipeline.new()
+    let meta = heme.core.ImageMeta.new(2, 1, .U8, .GrayLinear, .Gray)?
+    let src = pipe.add_raster(heme.core.RasterImage.from_u8(meta, [0u8, 255u8])?)?
+    let out = meta.with_size(1, 1)?.with_format(.F32)
+    let id = pipe.add_custom_op(out, .ResizeH { input: src, out_w: 1, kernel: .Bilinear })?
+    assert frame(pipe, id)?.f32_data[0] == 0.5f32
+}
