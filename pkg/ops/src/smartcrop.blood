@@ -1,0 +1,448 @@
+namespace heme.ops
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SmartCropMode {
+    Attention,
+    Entropy,
+    Centre,
+}
+
+/// Coordinates are source pixels. Attention reports the saliency centroid
+/// inside the winning window and its composition-weighted saliency per cell.
+/// Entropy reports bits per sample in 64 luminance bins. Entropy and
+/// Centre report the window midpoint. A blank image has zero score.
+@derive(Copy, Eq, Show)
+pub struct SmartCropResult {
+    pub rect: heme.core.TileRect,
+    pub attention_x: u32,
+    pub attention_y: u32,
+    pub score: f32,
+}
+
+priv fn crop_result(x: u32, y: u32, w: u32, h: u32, score: f32) -> SmartCropResult {
+    SmartCropResult {
+        rect: heme.core.TileRect { x: x.to_i64(), y: y.to_i64(), w, h },
+        attention_x: x + w / 2, attention_y: y + h / 2, score,
+    }
+}
+
+/// Find an exact, unscaled window. Search every placement on a grid of
+/// at most 192 x 192 cells, then map the winning origin to source pixels.
+/// Reject empty or out-of-bounds sizes.
+/// Centre rounds an odd number of spare pixels towards the top left.
+pub fn compute_smartcrop_rect(
+    img: heme.core.RasterImage, crop_w: u32, crop_h: u32, mode: SmartCropMode,
+) -> SmartCropResult fails { heme.core.HemeError } {
+    let meta = img.meta
+    meta.validate()?
+    if crop_w == 0 || crop_h == 0 || crop_w > meta.width || crop_h > meta.height {
+        fail .InvalidParameter { detail: "smartcrop window must be positive and fit the image" }
+    }
+    // Establish bounds for the unchecked index arithmetic in the sampling
+    // loops. Allow row padding and no trailing padding after the last row.
+    let stride = img.tile.stride_elems
+    let row = meta.row_elems()
+    let len = img.tile.sample_len()
+    if img.tile.rect != meta.bounds() || img.tile.format != meta.format || img.tile.channels != meta.channels()
+        || stride < row || len < row || (len - row) / stride < meta.height.to_u64() - 1 {
+        fail .InvalidParameter { detail: "smartcrop requires a complete raster matching its metadata" }
+    }
+    let centre = crop_result((meta.width - crop_w) / 2, (meta.height - crop_h) / 2, crop_w, crop_h, 0.0f32)
+    if mode is .Centre { return centre }
+
+    let grid = crop_grid(meta, crop_w, crop_h)
+    let best = match meta.format {
+        .U8 => crop_search(img.tile.u8_data.view_of(), meta, stride, grid, mode),
+        .U16 => crop_search(img.tile.u16_data.view_of(), meta, stride, grid, mode),
+        .F32 => crop_search(img.tile.f32_data.view_of(), meta, stride, grid, mode),
+    }
+    if best.score <= 0.0f64 { return centre }
+    let x = crop_origin(best.x, grid.w - grid.cw, meta.width - crop_w)
+    let y = crop_origin(best.y, grid.h - grid.ch, meta.height - crop_h)
+    let result = crop_result(x, y, crop_w, crop_h, best.score.to_f32())
+    if mode is .Attention {
+        result.attention_x = std.num.clamp((best.cx * meta.width.to_f64() / grid.w.to_f64()).to_u32(), x, x + crop_w - 1)
+        result.attention_y = std.num.clamp((best.cy * meta.height.to_f64() / grid.h.to_f64()).to_u32(), y, y + crop_h - 1)
+    }
+    result
+}
+
+/// Largest cover crop for the target aspect ratio. Keep one whole axis
+/// and round the other to the nearest pixel, with a minimum of one.
+pub fn compute_smartcrop_aspect(
+    img: heme.core.RasterImage, target_w: u32, target_h: u32, mode: SmartCropMode,
+) -> SmartCropResult fails { heme.core.HemeError } {
+    if target_w == 0 || target_h == 0 {
+        fail .InvalidParameter { detail: "smartcrop aspect dimensions must be positive" }
+    }
+    let w = img.meta.width
+    let h = img.meta.height
+    let across = h.to_u64() * target_w.to_u64()
+    let down = w.to_u64() * target_h.to_u64()
+    if across < down {
+        let cw = (across + target_h.to_u64() / 2) / target_h.to_u64()
+        return compute_smartcrop_rect(img, std.num.max(1u32, cw.to_u32()), h, mode)?
+    }
+    let ch = (down + target_w.to_u64() / 2) / target_w.to_u64()
+    compute_smartcrop_rect(img, w, std.num.max(1u32, ch.to_u32()), mode)?
+}
+
+/// Select the exact size when it fits, otherwise select by aspect ratio.
+/// For thumbnail generation at any scale use compute_smartcrop_aspect.
+pub fn compute_smartcrop(
+    img: heme.core.RasterImage, target_w: u32, target_h: u32, mode: SmartCropMode,
+) -> SmartCropResult fails { heme.core.HemeError } {
+    if target_w <= img.meta.width && target_h <= img.meta.height {
+        return compute_smartcrop_rect(img, target_w, target_h, mode)?
+    }
+    compute_smartcrop_aspect(img, target_w, target_h, mode)?
+}
+
+pub fn add_smartcrop(
+    mut pipe: heme.core.Pipeline, src: heme.core.NodeId, rect: heme.core.TileRect,
+) -> heme.core.NodeId fails { heme.core.HemeError } {
+    pipe.add_crop(src, rect)?
+}
+
+/// Materialize compute_smartcrop's selection at exactly the requested size.
+/// Copy the selected rows once, preserving native samples and metadata.
+/// Only targets exceeding the source need a linear-light Lanczos resize.
+pub fn smartcrop_image(
+    img: heme.core.RasterImage, target_w: u32, target_h: u32, mode: SmartCropMode,
+) -> heme.core.RasterImage fails { heme.core.HemeError } {
+    let target = img.meta.with_size(target_w, target_h)?
+    if target.total_samples() > heme.core.MAX_BUFFER_SAMPLES {
+        fail .LimitExceeded { detail: "smartcrop target exceeds MAX_BUFFER_SAMPLES" }
+    }
+    let rect = compute_smartcrop(img, target_w, target_h, mode)?.rect
+    let meta = img.meta.with_size(rect.w, rect.h)?
+    let tile = heme.core.TileBuffer.zeros(rect, meta.format, meta.channels())?
+    tile.blit_from(img.tile, rect)?
+    tile.rect = meta.bounds()
+    let cropped = heme.core.RasterImage { meta, tile: move tile }
+    if rect.w == target_w && rect.h == target_h { return move cropped }
+    let pipe = heme.core.Pipeline.new()
+    let src = pipe.add_raster(move cropped)?
+    let id = resize_linear(mut pipe, src, target_w, target_h, .Lanczos3)?
+    let out = heme.core.render_sequential(FullBackend.new(), pipe, id, target.bounds(), heme.core.RenderConfig.strips(32))?
+    heme.core.RasterImage { meta: target, tile: move out.0 }
+}
+
+@derive(Copy)
+priv struct CropGrid {
+    w: u64,
+    h: u64,
+    cw: u64,
+    ch: u64,
+}
+
+@derive(Copy)
+priv struct CropChoice {
+    x: u64 = 0,
+    y: u64 = 0,
+    cx: f64 = 0.0,
+    cy: f64 = 0.0,
+    score: f64 = 0.0,
+}
+
+// Keep some resolution across the short axis of panoramas. Never upsample.
+priv fn crop_grid(meta: heme.core.ImageMeta, crop_w: u32, crop_h: u32) -> CropGrid {
+    let width = meta.width.to_u64()
+    let height = meta.height.to_u64()
+    let side = std.num.max(width, height)
+    let w = std.num.min(width, std.num.max(32u64, (width * 192 + side / 2) / side))
+    let h = std.num.min(height, std.num.max(32u64, (height * 192 + side / 2) / side))
+    CropGrid {
+        w, h,
+        cw: std.num.max(1u64, (crop_w.to_u64() * w + width / 2) / width),
+        ch: std.num.max(1u64, (crop_h.to_u64() * h + height / 2) / height),
+    }
+}
+
+// Map both endpoints exactly, including windows that touch the far edge.
+priv fn crop_origin(pos: u64, steps: u64, spare: u32) -> u32 {
+    if steps == 0 { return spare / 2 }
+    ((pos * spare.to_u64() + steps / 2) / steps).to_u32()
+}
+
+// One tap in each equal-area stratum. Vary the phase deterministically when
+// skipping pixels so a periodic texture doesn't always hit the same phase.
+priv fn crop_taps(size: u64, count: u64, stride: u64) -> Vec<u64> {
+    let taps = Vec.with_capacity<u64>(count)
+    for i in 0..count {
+        let phase = if size >= 2 * count { (i * 157 + 127) % 256 } else { 128u64 }
+        taps.push(((256 * i + phase) * size / (256 * count)) * stride)
+    }
+    taps
+}
+
+@inline
+priv fn crop_channel<T: heme.core.FilterSample>(v: T, floating: bool) -> f32 {
+    let sample = heme.core.FilterSample.normalized(v)
+    if floating { std.f32.min(1.0f32, std.f32.max(0.0f32, sample)) } else { sample }
+}
+
+// Composite onto middle gray so invisible detail cannot attract a crop,
+// while both black and white opaque silhouettes retain their edges.
+@inline(always)
+@overflow(wrap)
+priv fn crop_rgb<T: heme.core.FilterSample>(src: [T], i: u64, meta: heme.core.ImageMeta) -> [f32; 3] {
+    let fp = meta.format is .F32
+    let r = crop_channel(src[i], fp)
+    let g = r
+    let b = r
+    if meta.layout is .Rgb | .Rgba | .Cmyk {
+        g = crop_channel(src[i + 1], fp)
+        b = crop_channel(src[i + 2], fp)
+    }
+    if meta.layout is .Cmyk {
+        let k = 1.0f32 - crop_channel(src[i + 3], fp)
+        return [(1.0f32 - r) * k, (1.0f32 - g) * k, (1.0f32 - b) * k]
+    }
+    if meta.layout is .GrayAlpha | .Rgba {
+        let a = crop_channel(src[i + (if meta.layout is .Rgba { 3u64 } else { 1u64 })], fp)
+        let bg = (1.0f32 - a) * 0.5f32
+        if meta.alpha is .Premultiplied {
+            return [std.f32.min(a, r) + bg, std.f32.min(a, g) + bg, std.f32.min(a, b) + bg]
+        }
+        return [r * a + bg, g * a + bg, b * a + bg]
+    }
+    [r, g, b]
+}
+
+@inline
+priv fn crop_luma(rgb: [f32; 3]) -> f32 {
+    0.2126f32 * rgb[0] + 0.7152f32 * rgb[1] + 0.0722f32 * rgb[2]
+}
+
+@derive(Copy)
+priv struct CropCell {
+    light: f32,
+    rg: f32,
+    gb: f32,
+    spread: f32,
+}
+
+@overflow(wrap)
+priv fn crop_search<T: heme.core.FilterSample>(
+    src: [T], meta: heme.core.ImageMeta, stride: u64, grid: CropGrid, mode: SmartCropMode,
+) -> CropChoice {
+    let width = meta.width.to_u64()
+    let height = meta.height.to_u64()
+    if mode is .Entropy {
+        // Preserve the distribution of source luminances. Averaging a
+        // fine checkerboard first would give a single gray histogram bin.
+        let xs = crop_taps(width, grid.w, meta.channels().to_u64())
+        let ys = crop_taps(height, grid.h, stride)
+        let bins = Vec.with_capacity<u8>(grid.w * grid.h)
+        for row in ys {
+            for col in xs {
+                let light = crop_luma(crop_rgb(src, row + col, meta))
+                bins.push(std.num.min(63u8, (light * 64.0f32).to_u8()))
+            }
+        }
+        return entropy_window(bins.view_of(), grid)
+    }
+
+    // Approximate each box by up to 3 x 3 stratified samples. Store the
+    // within-box range as well as the mean so sub-grid texture survives.
+    let nx = std.num.min(3u64, (width + grid.w - 1) / grid.w)
+    let ny = std.num.min(3u64, (height + grid.h - 1) / grid.h)
+    let xs = crop_taps(width, grid.w * nx, meta.channels().to_u64())
+    let ys = crop_taps(height, grid.h * ny, stride)
+    let scale = 1.0f32 / (nx * ny).to_f32()
+    let cells = Vec.with_capacity<CropCell>(grid.w * grid.h)
+    let sum_rg = 0.0f64
+    let sum_gb = 0.0f64
+    for y in 0..grid.h {
+        for x in 0..grid.w {
+            let r = 0.0f32
+            let g = 0.0f32
+            let b = 0.0f32
+            let lo = 1.0f32
+            let hi = 0.0f32
+            for j in 0..ny {
+                let row = ys[y * ny + j]
+                for i in 0..nx {
+                    let p = crop_rgb(src, row + xs[x * nx + i], meta)
+                    r += p[0]
+                    g += p[1]
+                    b += p[2]
+                    let v = crop_luma(p)
+                    lo = std.f32.min(lo, v)
+                    hi = std.f32.max(hi, v)
+                }
+            }
+            let light = crop_luma([r, g, b]) * scale
+            let rg = (r - g) * scale
+            let gb = (g - b) * scale
+            sum_rg += rg.to_f64()
+            sum_gb += gb.to_f64()
+            cells.push(CropCell { light, rg, gb, spread: hi - lo })
+        }
+    }
+    let n = cells.len().to_f64()
+    attention_window(cells.view_of(), grid, (sum_rg / n).to_f32(), (sum_gb / n).to_f32())
+}
+
+// Edge-replicated Sobel plus a high-pass residual. The latter responds to
+// one-pixel alternation, where Sobel's opposite neighbors cancel exactly.
+@inline(always)
+@overflow(wrap)
+priv fn saliency(cells: [CropCell], grid: CropGrid, x: u64, y: u64, mean_rg: f32, mean_gb: f32) -> f64 {
+    let left = if x > 0 { x - 1 } else { x }
+    let right = std.num.min(x + 1, grid.w - 1)
+    let mid = y * grid.w
+    let top = if y > 0 { mid - grid.w } else { mid }
+    let bottom = std.num.min(y + 1, grid.h - 1) * grid.w
+    let p = cells[mid + x]
+    let tl = cells[top + left].light
+    let tr = cells[top + right].light
+    let bl = cells[bottom + left].light
+    let br = cells[bottom + right].light
+    let l = cells[mid + left].light
+    let r = cells[mid + right].light
+    let t = cells[top + x].light
+    let b = cells[bottom + x].light
+    let dx = (tr - tl) + 2.0f32 * (r - l) + (br - bl)
+    let dy = (bl - tl) + 2.0f32 * (b - t) + (br - tr)
+    let high = std.f32.abs(p.light - ((l + r) + (t + b)) * 0.25f32)
+    let detail = (std.f32.abs(dx) + std.f32.abs(dy)) * 0.25f32 + high + p.spread * 0.75f32
+
+    // Warm, moderately saturated tones boost existing detail only. Do
+    // not give a flat beige background an area-proportional skin bonus.
+    let skin = std.f32.clamp(p.rg * 10.0f32, 0.0f32, 1.0f32)
+        * std.f32.clamp((p.gb + 0.02f32) * 12.0f32, 0.0f32, 1.0f32)
+        * std.f32.clamp((0.65f32 - p.rg - p.gb) * 5.0f32, 0.0f32, 1.0f32)
+    let rg = p.rg - mean_rg
+    let gb = p.gb - mean_gb
+    let chroma = (rg * rg + gb * gb) * (std.f32.abs(p.rg) + std.f32.abs(p.gb))
+    (detail * (1.0f32 + 2.5f32 * skin) + 0.5f32 * chroma).to_f64()
+}
+
+@derive(Copy)
+priv struct CropMoments {
+    mass: f64 = 0.0,
+    mx: f64 = 0.0,
+    my: f64 = 0.0,
+}
+
+// The three summed-area tables share an index. Accumulate in f64 so
+// subtracting large prefixes retains weak detail near the bottom right.
+@overflow(wrap)
+priv fn attention_window(cells: [CropCell], grid: CropGrid, mean_rg: f32, mean_gb: f32) -> CropChoice {
+    let stride = grid.w + 1
+    let sat = Vec.filled<CropMoments>(stride * (grid.h + 1), CropMoments {})
+    for y in 0..grid.h {
+        let row = CropMoments {}
+        for x in 0..grid.w {
+            let mass = saliency(cells, grid, x, y, mean_rg, mean_gb)
+            row.mass += mass
+            row.mx += mass * (x.to_f64() + 0.5f64)
+            row.my += mass * (y.to_f64() + 0.5f64)
+            let i = y * stride + x + 1
+            let above = sat[i]
+            sat[i + stride] = CropMoments {
+                mass: above.mass + row.mass, mx: above.mx + row.mx, my: above.my + row.my,
+            }
+        }
+    }
+    let best = CropChoice {}
+    let width = grid.cw.to_f64()
+    let height = grid.ch.to_f64()
+    for y in 0..=grid.h - grid.ch {
+        let top = y * stride
+        let bottom = (y + grid.ch) * stride
+        for x in 0..=grid.w - grid.cw {
+            let a = sat[top + x]
+            let b = sat[top + x + grid.cw]
+            let c = sat[bottom + x]
+            let d = sat[bottom + x + grid.cw]
+            let mass = (d.mass - c.mass) - (b.mass - a.mass)
+            if mass <= best.score { continue }
+            let cx = ((d.mx - c.mx) - (b.mx - a.mx)) / mass
+            let cy = ((d.my - c.my) - (b.my - a.my)) / mass
+            // Among windows capturing the same detail, prefer framing
+            // that detail near the middle, then the image center.
+            let dx = (cx - x.to_f64()) / width - 0.5f64
+            let dy = (cy - y.to_f64()) / height - 0.5f64
+            let px = (x.to_f64() + width * 0.5f64) / grid.w.to_f64() - 0.5f64
+            let py = (y.to_f64() + height * 0.5f64) / grid.h.to_f64() - 0.5f64
+            let score = mass * (1.0f64 - 0.20f64 * (dx * dx + dy * dy) - 0.002f64 * (px * px + py * py))
+            if score > best.score { best = CropChoice { x, y, cx, cy, score } }
+        }
+    }
+    best.score /= width * height
+    best
+}
+
+// Entropy has plateaus when many windows include the exact same patch
+// and differ only by a strip of solid background. Break ties by proximity
+// to the center of the luminance changes, independent of their direction.
+priv fn texture_center(bins: [u8], grid: CropGrid) -> (f64, f64) {
+    let sum = CropMoments {}
+    for y in 0..grid.h {
+        for x in 0..grid.w {
+            let i = y * grid.w + x
+            let v = bins[i].to_f64()
+            let dx = if x > 0 { v - bins[i - 1].to_f64() } else { 0.0f64 }
+            let dy = if y > 0 { v - bins[i - grid.w].to_f64() } else { 0.0f64 }
+            let mass = dx * dx + dy * dy
+            sum.mass += mass
+            sum.mx += mass * x.to_f64() + 0.5f64 * dy * dy
+            sum.my += mass * y.to_f64() + 0.5f64 * dx * dx
+        }
+    }
+    if sum.mass == 0.0f64 { return (grid.w.to_f64() * 0.5f64, grid.h.to_f64() * 0.5f64) }
+    (sum.mx / sum.mass, sum.my / sum.mass)
+}
+
+// Sliding vertical strips cost 64 counters per column. Add the incoming
+// strip and subtract the outgoing one to evaluate every window, looking
+// up each bin's Shannon contribution instead of logging in the hot loop.
+@overflow(wrap)
+priv fn entropy_window(bins: [u8], grid: CropGrid) -> CropChoice {
+    let n = grid.cw * grid.ch
+    let terms = Vec.with_capacity<f64>(n + 1)
+    terms.push(0.0f64)
+    for i in 1u64..=n {
+        let p = i.to_f64() / n.to_f64()
+        terms.push(-p * std.f64.log2(p))
+    }
+    let focus = texture_center(bins, grid)
+    let columns = Vec.filled<u32>(64 * grid.w, 0u32)
+    let hist = Vec.filled<u32>(64, 0u32)
+    let best = CropChoice {}
+    let distance = std.f64.MAX
+    for y in 0..grid.h {
+        for x in 0..grid.w {
+            if y >= grid.ch {
+                let drop = 64 * x + bins[(y - grid.ch) * grid.w + x].to_u64()
+                columns[drop] -= 1
+            }
+            columns[64 * x + bins[y * grid.w + x].to_u64()] += 1
+        }
+        if y + 1 < grid.ch { continue }
+        let top = y + 1 - grid.ch
+        for k in 0u64..64u64 { hist[k] = 0 }
+        for x in 0..grid.w {
+            let score = 0.0f64
+            for k in 0u64..64u64 {
+                let count = hist[k] + columns[64 * x + k]
+                if x >= grid.cw { count -= columns[64 * (x - grid.cw) + k] }
+                hist[k] = count
+                score += terms[count.to_u64()]
+            }
+            if x + 1 < grid.cw || score < best.score { continue }
+            let left = x + 1 - grid.cw
+            let dx = left.to_f64() + 0.5f64 * grid.cw.to_f64() - focus.0
+            let dy = top.to_f64() + 0.5f64 * grid.ch.to_f64() - focus.1
+            let d = dx * dx + dy * dy
+            if score > best.score || d < distance {
+                best = CropChoice { x: left, y: top, score }
+                distance = d
+            }
+        }
+    }
+    best
+}
