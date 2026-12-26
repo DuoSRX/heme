@@ -1,0 +1,321 @@
+namespace heme.core
+
+/// Asymmetric spatial neighborhood halo (in pixels) required around an output tile.
+@derive(Copy, Eq, Hash, Show)
+pub struct Halo {
+    pub left: u32,
+    pub top: u32,
+    pub right: u32,
+    pub bottom: u32,
+}
+
+pub fn Halo.zero() -> Halo {
+    Halo { left: 0u32, top: 0u32, right: 0u32, bottom: 0u32 }
+}
+
+pub fn Halo.uniform(r: u32) -> Halo {
+    Halo { left: r, top: r, right: r, bottom: r }
+}
+
+pub fn Halo.separable(rx: u32, ry: u32) -> Halo {
+    Halo { left: rx, top: ry, right: rx, bottom: ry }
+}
+
+pub fn Halo.is_zero(h: Halo) -> bool {
+    h.left == 0u32 && h.top == 0u32 && h.right == 0u32 && h.bottom == 0u32
+}
+
+/// Additive composition of halos across cascaded spatial ops (saturating to MAX_DIMENSION).
+pub fn Halo.combine(a: Halo, b: Halo) -> Halo {
+    let max_d = MAX_DIMENSION.to_u64()
+    Halo {
+        left: std.num.min(a.left.to_u64() + b.left.to_u64(), max_d).to_u32(),
+        top: std.num.min(a.top.to_u64() + b.top.to_u64(), max_d).to_u32(),
+        right: std.num.min(a.right.to_u64() + b.right.to_u64(), max_d).to_u32(),
+        bottom: std.num.min(a.bottom.to_u64() + b.bottom.to_u64(), max_d).to_u32(),
+    }
+}
+
+/// Per-side maximum of two halos (for branching/union demand bounds).
+pub fn Halo.max_of(a: Halo, b: Halo) -> Halo {
+    Halo {
+        left: std.num.max(a.left, b.left),
+        top: std.num.max(a.top, b.top),
+        right: std.num.max(a.right, b.right),
+        bottom: std.num.max(a.bottom, b.bottom),
+    }
+}
+
+/// Out-of-bounds sampling policy for spatial kernels and `Extend`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum BorderMode {
+    ClampEdge,
+    Mirror,
+    Wrap,
+    Constant,
+}
+
+/// Canonical 1D coordinate mapping for any signed coordinate against `[0, limit)`.
+/// Returns `.None` only when `mode == .Constant` and `coord` falls outside `[0, limit)`.
+/// Guaranteed to produce a valid index `< limit` whenever `.Some(idx)` is returned.
+pub fn BorderMode.map_coord(mode: BorderMode, coord: i64, limit: u32) -> Option<u32> {
+    if limit == 0u32 {
+        return .None
+    }
+    let lim = limit.to_i64()
+    if coord >= 0i64 && coord < lim {
+        return .Some(coord.to_u32())
+    }
+    match mode {
+        .Constant => .None,
+        .ClampEdge => {
+            if coord < 0i64 {
+                .Some(0u32)
+            } else {
+                .Some(limit - 1u32)
+            }
+        },
+        .Wrap => {
+            let m = std.i64.rem_floor(coord, lim)
+            .Some(m.to_u32())
+        },
+        .Mirror => {
+            if limit == 1u32 {
+                return .Some(0u32)
+            }
+            // Half-sample symmetric reflection (matches OpenCV BORDER_REFLECT_101 / libvips mirror):
+            // ..., 2, 1, | 0, 1, ..., N-1 |, N-2, N-3, ...
+            let period = 2i64 * (lim - 1i64)
+            let m = std.i64.rem_floor(coord, period)
+            let mapped = if m < lim { m } else { period - m }
+            .Some(mapped.to_u32())
+        },
+    }
+}
+
+/// Integer image-space rectangle representing a tile, strip, crop, or full bounds.
+/// Note: Named `TileRect` (never `region`, which is a reserved keyword in Blood).
+@derive(Copy, Eq, Hash, Show)
+pub struct TileRect {
+    pub x: i64,
+    pub y: i64,
+    pub w: u32,
+    pub h: u32,
+}
+
+pub fn TileRect.empty() -> TileRect {
+    TileRect { x: 0i64, y: 0i64, w: 0u32, h: 0u32 }
+}
+
+pub fn TileRect.from_size(w: u32, h: u32) -> TileRect {
+    TileRect { x: 0i64, y: 0i64, w, h }
+}
+
+pub fn TileRect.is_empty(r: TileRect) -> bool {
+    r.w == 0u32 || r.h == 0u32
+}
+
+pub fn TileRect.right(r: TileRect) -> i64 {
+    r.x + r.w.to_i64()
+}
+
+pub fn TileRect.bottom(r: TileRect) -> i64 {
+    r.y + r.h.to_i64()
+}
+
+pub fn TileRect.area(r: TileRect) -> u64 {
+    r.w.to_u64() * r.h.to_u64()
+}
+
+pub fn TileRect.contains_point(r: TileRect, px: i64, py: i64) -> bool {
+    px >= r.x && py >= r.y && px < r.right() && py < r.bottom()
+}
+
+pub fn TileRect.contains_rect(outer: TileRect, inner: TileRect) -> bool {
+    if inner.is_empty() {
+        return true
+    }
+    if outer.is_empty() {
+        return false
+    }
+    inner.x >= outer.x && inner.y >= outer.y && inner.right() <= outer.right() && inner.bottom() <= outer.bottom()
+}
+
+/// Exact intersection of two rectangles; returns an empty rect if disjoint.
+pub fn TileRect.intersect(a: TileRect, b: TileRect) -> TileRect {
+    if a.is_empty() || b.is_empty() {
+        return TileRect.empty()
+    }
+    let x0 = std.num.max(a.x, b.x)
+    let y0 = std.num.max(a.y, b.y)
+    let x1 = std.num.min(a.right(), b.right())
+    let y1 = std.num.min(a.bottom(), b.bottom())
+    if x1 <= x0 || y1 <= y0 {
+        return TileRect.empty()
+    }
+    TileRect {
+        x: x0,
+        y: y0,
+        w: (x1 - x0).to_u32(),
+        h: (y1 - y0).to_u32(),
+    }
+}
+
+/// Bounding union of two rectangles.
+pub fn TileRect.union_bounds(a: TileRect, b: TileRect) -> TileRect {
+    if a.is_empty() {
+        return b
+    }
+    if b.is_empty() {
+        return a
+    }
+    let x0 = std.num.min(a.x, b.x)
+    let y0 = std.num.min(a.y, b.y)
+    let x1 = std.num.max(a.right(), b.right())
+    let y1 = std.num.max(a.bottom(), b.bottom())
+    TileRect {
+        x: x0,
+        y: y0,
+        w: (x1 - x0).to_u32(),
+        h: (y1 - y0).to_u32(),
+    }
+}
+
+/// Expand `r` outward by `h` (may produce negative `x`/`y` or extend past image bounds).
+pub fn TileRect.expand(r: TileRect, h: Halo) -> TileRect {
+    if r.is_empty() {
+        return r
+    }
+    let nx = r.x - h.left.to_i64()
+    let ny = r.y - h.top.to_i64()
+    let nw = std.num.min(r.w.to_u64() + h.left.to_u64() + h.right.to_u64(), MAX_DIMENSION.to_u64() * 3u64).to_u32()
+    let nh = std.num.min(r.h.to_u64() + h.top.to_u64() + h.bottom.to_u64(), MAX_DIMENSION.to_u64() * 3u64).to_u32()
+    TileRect { x: nx, y: ny, w: nw, h: nh }
+}
+
+/// Expand `r` by `h` and clamp to `bounds`.
+/// This is the canonical upstream pull rect for clamped-edge, constant, and interior-mirror kernels.
+pub fn TileRect.expand_clamped(r: TileRect, h: Halo, bounds: TileRect) -> TileRect {
+    if r.is_empty() || bounds.is_empty() {
+        return TileRect.empty()
+    }
+    let x0 = std.num.max(r.x - h.left.to_i64(), bounds.x)
+    let y0 = std.num.max(r.y - h.top.to_i64(), bounds.y)
+    let x1 = std.num.min(r.right() + h.right.to_i64(), bounds.right())
+    let y1 = std.num.min(r.bottom() + h.bottom.to_i64(), bounds.bottom())
+    if x1 <= x0 || y1 <= y0 {
+        return TileRect.empty()
+    }
+    TileRect {
+        x: x0,
+        y: y0,
+        w: (x1 - x0).to_u32(),
+        h: (y1 - y0).to_u32(),
+    }
+}
+
+/// Exact per-side out-of-bounds padding between an un-clamped `requested` rect and its `clamped` intersection.
+pub fn TileRect.padding_in(requested: TileRect, clamped: TileRect) -> Halo {
+    if requested.is_empty() || clamped.is_empty() {
+        return Halo.zero()
+    }
+    let left = std.num.max(clamped.x - requested.x, 0i64).to_u32()
+    let top = std.num.max(clamped.y - requested.y, 0i64).to_u32()
+    let right = std.num.max(requested.right() - clamped.right(), 0i64).to_u32()
+    let bottom = std.num.max(requested.bottom() - clamped.bottom(), 0i64).to_u32()
+    Halo { left, top, right, bottom }
+}
+
+/// Partitioning strategy for demand-driven evaluation.
+@derive(Copy, Eq, Show)
+pub enum PartitionMode {
+    Strips { strip_height: u32 },
+    Tiles { tile_w: u32, tile_h: u32 },
+}
+
+/// Deterministic grid/strip partition plan covering `bounds` with zero overlap and zero gaps.
+@derive(Copy, Eq, Show)
+pub struct StripPlan {
+    pub bounds: TileRect,
+    pub mode: PartitionMode,
+    pub cols: u32,
+    pub rows: u32,
+    pub total_chunks: u32,
+}
+
+pub fn StripPlan.new(bounds: TileRect, mode: PartitionMode) -> StripPlan fails { HemeError } {
+    if bounds.is_empty() {
+        return StripPlan { bounds, mode, cols: 0u32, rows: 0u32, total_chunks: 0u32 }
+    }
+    match mode {
+        .Strips { strip_height } => {
+            if strip_height == 0u32 {
+                fail .InvalidParameter { detail: "strip_height must be > 0" }
+            }
+            let rows = ((bounds.h.to_u64() + strip_height.to_u64() - 1u64) / strip_height.to_u64()).to_u32()
+            StripPlan { bounds, mode, cols: 1u32, rows, total_chunks: rows }
+        },
+        .Tiles { tile_w, tile_h } => {
+            if tile_w == 0u32 || tile_h == 0u32 {
+                fail .InvalidParameter { detail: "tile_w and tile_h must be > 0" }
+            }
+            let cols = ((bounds.w.to_u64() + tile_w.to_u64() - 1u64) / tile_w.to_u64()).to_u32()
+            let rows = ((bounds.h.to_u64() + tile_h.to_u64() - 1u64) / tile_h.to_u64()).to_u32()
+            let total = cols.to_u64() * rows.to_u64()
+            if total > std.u32.MAX.to_u64() {
+                fail .LimitExceeded { detail: "strip plan chunk count overflow" }
+            }
+            StripPlan { bounds, mode, cols, rows, total_chunks: total.to_u32() }
+        },
+    }
+}
+
+pub fn StripPlan.strips(bounds: TileRect, strip_height: u32) -> StripPlan fails { HemeError } {
+    StripPlan.new(bounds, .Strips { strip_height })?
+}
+
+pub fn StripPlan.tiles(bounds: TileRect, tile_w: u32, tile_h: u32) -> StripPlan fails { HemeError } {
+    StripPlan.new(bounds, .Tiles { tile_w, tile_h })?
+}
+
+/// Exact image-space `TileRect` for chunk `index` in `0..plan.total_chunks`.
+pub fn StripPlan.rect_at(plan: StripPlan, index: u32) -> TileRect {
+    if index >= plan.total_chunks || plan.bounds.is_empty() {
+        return TileRect.empty()
+    }
+    match plan.mode {
+        .Strips { strip_height } => {
+            let y_off = index.to_u64() * strip_height.to_u64()
+            let rem_h = plan.bounds.h.to_u64() - y_off
+            let h = std.num.min(strip_height.to_u64(), rem_h).to_u32()
+            TileRect {
+                x: plan.bounds.x,
+                y: plan.bounds.y + y_off.to_i64(),
+                w: plan.bounds.w,
+                h,
+            }
+        },
+        .Tiles { tile_w, tile_h } => {
+            let row = index / plan.cols
+            let col = index % plan.cols
+            let x_off = col.to_u64() * tile_w.to_u64()
+            let y_off = row.to_u64() * tile_h.to_u64()
+            let w = std.num.min(tile_w.to_u64(), plan.bounds.w.to_u64() - x_off).to_u32()
+            let h = std.num.min(tile_h.to_u64(), plan.bounds.h.to_u64() - y_off).to_u32()
+            TileRect {
+                x: plan.bounds.x + x_off.to_i64(),
+                y: plan.bounds.y + y_off.to_i64(),
+                w,
+                h,
+            }
+        },
+    }
+}
+
+pub fn StripPlan.rects(plan: StripPlan) -> Vec<TileRect> {
+    let out = Vec.with_capacity<TileRect>(plan.total_chunks.to_u64())
+    for i in 0..plan.total_chunks.to_u64() {
+        out.push(plan.rect_at(i.to_u32()))
+    }
+    out
+}

@@ -1,0 +1,17 @@
+# Blood compiler store & build caches
+.blood/
+*.profdata
+*.profraw
+
+# Built binaries & wasm artifacts
+/target/
+/dist/
+/heme
+*.wasm
+*.dylib
+*.so
+*.a
+
+# macOS / editor
+.DS_Store
+*.swp

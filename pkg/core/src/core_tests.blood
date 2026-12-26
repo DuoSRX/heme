@@ -1,0 +1,198 @@
+namespace heme.core
+
+priv fn make_gradient_rgba_u8(w: u32, h: u32) -> RasterImage fails { HemeError } {
+    let meta = ImageMeta.rgba_u8(w, h)?
+    let data = Vec.with_capacity<u8>(meta.total_samples())
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            let r = ((x * 7u64 + y * 13u64) % 256u64).to_u8()
+            let g = ((x * 19u64 + y * 3u64 + 41u64) % 256u64).to_u8()
+            let b = ((x * 5u64 + y * 29u64 + 97u64) % 256u64).to_u8()
+            let a = (128u64 + ((x + y) % 128u64)).to_u8()
+            data.push(r)
+            data.push(g)
+            data.push(b)
+            data.push(a)
+        }
+    }
+    RasterImage.from_u8(meta, move data)?
+}
+
+test "format and meta validation" {
+    assert PixelFormat.U8.bytes_per_sample() == 1u64
+    assert PixelFormat.U16.bytes_per_sample() == 2u64
+    assert PixelFormat.F32.bytes_per_sample() == 4u64
+    assert ColorSpace.Srgb.is_linear() == false
+    assert ColorSpace.Srgb.to_linear() == .LinearSrgb
+    assert ColorSpace.DisplayP3.to_linear() == .LinearDisplayP3
+    assert ColorSpace.LinearAdobeRgb.to_gamma() == .AdobeRgb
+
+    let m = ImageMeta.rgba_u8(64u32, 32u32)?
+    assert m.channels() == 4u8
+    assert m.bytes_per_pixel() == 4u64
+    assert m.row_bytes() == 256u64
+    assert m.total_bytes() == 8192u64
+
+    let bad_zero = try ImageMeta.rgba_u8(0u32, 10u32)
+    assert bad_zero.is_err()
+    let bad_huge = try ImageMeta.rgba_u8(MAX_DIMENSION + 1u32, 10u32)
+    assert bad_huge.is_err()
+
+    for tag in 1u16..=8u16 {
+        assert ExifOrientation.from_tag(tag).to_tag() == tag
+    }
+}
+
+test "border mode coordinate mapping" {
+    // ClampEdge
+    assert BorderMode.ClampEdge.map_coord(-5i64, 10u32) == .Some(0u32)
+    assert BorderMode.ClampEdge.map_coord(0i64, 10u32) == .Some(0u32)
+    assert BorderMode.ClampEdge.map_coord(9i64, 10u32) == .Some(9u32)
+    assert BorderMode.ClampEdge.map_coord(42i64, 10u32) == .Some(9u32)
+
+    // Constant
+    assert BorderMode.Constant.map_coord(-1i64, 10u32) == .None
+    assert BorderMode.Constant.map_coord(10i64, 10u32) == .None
+    assert BorderMode.Constant.map_coord(5i64, 10u32) == .Some(5u32)
+
+    // Wrap
+    assert BorderMode.Wrap.map_coord(-1i64, 5u32) == .Some(4u32)
+    assert BorderMode.Wrap.map_coord(-6i64, 5u32) == .Some(4u32)
+    assert BorderMode.Wrap.map_coord(5i64, 5u32) == .Some(0u32)
+    assert BorderMode.Wrap.map_coord(12i64, 5u32) == .Some(2u32)
+
+    // Mirror (half-sample symmetric: ..., 2, 1 | 0, 1, 2, 3 | 2, 1, ...)
+    assert BorderMode.Mirror.map_coord(-1i64, 4u32) == .Some(1u32)
+    assert BorderMode.Mirror.map_coord(-2i64, 4u32) == .Some(2u32)
+    assert BorderMode.Mirror.map_coord(-3i64, 4u32) == .Some(3u32)
+    assert BorderMode.Mirror.map_coord(4i64, 4u32) == .Some(2u32)
+    assert BorderMode.Mirror.map_coord(5i64, 4u32) == .Some(1u32)
+    assert BorderMode.Mirror.map_coord(6i64, 4u32) == .Some(0u32)
+    assert BorderMode.Mirror.map_coord(-7i64, 1u32) == .Some(0u32)
+}
+
+test "tile rect halo and strip plan partition coverage" {
+    let bounds = TileRect.from_size(37u32, 29u32)
+    let tile = TileRect { x: 2i64, y: 1i64, w: 8u32, h: 6u32 }
+    let halo = Halo { left: 4u32, top: 3u32, right: 5u32, bottom: 2u32 }
+    let req = tile.expand(halo)
+    assert req == TileRect { x: -2i64, y: -2i64, w: 17u32, h: 11u32 }
+    let clamped = tile.expand_clamped(halo, bounds)
+    assert clamped == TileRect { x: 0i64, y: 0i64, w: 15u32, h: 9u32 }
+    let pad = TileRect.padding_in(req, clamped)
+    assert pad == Halo { left: 2u32, top: 2u32, right: 0u32, bottom: 0u32 }
+
+    // Strip plan exact coverage without overlap or gaps
+    let splan = StripPlan.strips(bounds, 7u32)?
+    assert splan.total_chunks == 5u32
+    let area_sum: u64 = 0u64
+    for r in splan.rects() {
+        assert bounds.contains_rect(r)
+        area_sum = area_sum + r.area()
+    }
+    assert area_sum == bounds.area()
+
+    // Tile plan exact coverage without overlap or gaps
+    let tplan = StripPlan.tiles(bounds, 10u32, 11u32)?
+    assert tplan.cols == 4u32
+    assert tplan.rows == 3u32
+    assert tplan.total_chunks == 12u32
+    let t_area: u64 = 0u64
+    let rects = tplan.rects()
+    for i in 0..rects.len() {
+        assert bounds.contains_rect(rects[i])
+        t_area = t_area + rects[i].area()
+        for j in (i + 1u64)..rects.len() {
+            assert rects[i].intersect(rects[j]).is_empty()
+        }
+    }
+    assert t_area == bounds.area()
+}
+
+test "separable gaussian blur zero seam across border modes and partitions" {
+    let img = make_gradient_rgba_u8(29u32, 23u32)?
+    let borders: [BorderMode; 4] = [.ClampEdge, .Mirror, .Wrap, .Constant]
+    for b in borders {
+        let pipe = Pipeline.new()
+        let src = pipe.add_raster(img.clone())?
+        let flt = pipe.add_cast(src, .F32)?
+        let blurred = pipe.add_gaussian_blur(flt, 1.6f32, b)?
+        let out_u8 = pipe.add_cast(blurred, .U8)?
+        let bounds = pipe.meta_of(out_u8)?.bounds()
+        let backend = DefaultBackend.new()
+
+        let ref_tile = pull_tile(backend, pipe, out_u8, bounds)?
+
+        // Strip heights 1, 3, 7, 16 must match full-frame reference bit-for-bit
+        let heights: [u32; 4] = [1u32, 3u32, 7u32, 16u32]
+        for sh in heights {
+            let res = render_sequential(backend, pipe, out_u8, bounds, RenderConfig.strips(sh))?
+            assert res.0 == ref_tile
+        }
+
+        // 2D tile partitions must also match full-frame reference bit-for-bit
+        let t_res = render_sequential(backend, pipe, out_u8, bounds, RenderConfig.tiles(7u32, 5u32))?
+        assert t_res.0 == ref_tile
+    }
+}
+
+test "diamond dag unsharp mask plus geometry and parallel pool equivalence" {
+    let img = make_gradient_rgba_u8(48u32, 36u32)?
+    let pipe = Pipeline.new()
+    let src = pipe.add_raster(move img)?
+    let cropped = pipe.add_crop(src, TileRect { x: 3i64, y: 2i64, w: 40u32, h: 30u32 })?
+    let extended = pipe.add_extend(
+        cropped,
+        Halo { left: 2u32, top: 3u32, right: 4u32, bottom: 1u32 },
+        .ClampEdge,
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+    )?
+    let flipped = pipe.add_flip(extended)?
+    let flopped = pipe.add_flop(flipped)?
+    let rotated = pipe.add_rotate90(flopped, .Deg90)?
+    let shrunk = pipe.add_box_shrink(rotated, 2u32, 2u32)?
+    let f32_node = pipe.add_cast(shrunk, .F32)?
+    let sharpened = pipe.add_unsharp_mask(f32_node, 1.2f32, 0.75f32, 0.02f32)?
+    let gained = pipe.add_gain_offset(
+        sharpened,
+        [1.05f32, 0.98f32, 1.02f32, 1.0f32],
+        [0.01f32, -0.01f32, 0.0f32, 0.0f32],
+    )?
+    let final_u8 = pipe.add_cast(gained, .U8)?
+
+    let backend = DefaultBackend.new()
+    let bounds = pipe.meta_of(final_u8)?.bounds()
+    let ref_full = pull_tile(backend, pipe, final_u8, bounds)?
+
+    // Parallel PoolTasks execution across strips and tiles
+    provide { std.tasks.PoolTasks } {
+        let strip_cfg = RenderConfig {
+            partition: .Strips { strip_height: 4u32 },
+            max_concurrency: 4u64,
+            trace_tiles: true,
+        }
+        let par_strip = render_full(backend, pipe, final_u8, strip_cfg)?
+        assert par_strip.0.tile == ref_full
+        assert par_strip.1.trace.len() == par_strip.1.chunks_rendered
+
+        let tile_cfg = RenderConfig {
+            partition: .Tiles { tile_w: 5u32, tile_h: 7u32 },
+            max_concurrency: 4u64,
+            trace_tiles: true,
+        }
+        let par_tile = render_full(backend, pipe, final_u8, tile_cfg)?
+        assert par_tile.0.tile == ref_full
+    }
+}
+
+test "shrink hint recommends jpeg dct factors" {
+    let pipe = Pipeline.new()
+    let meta = ImageMeta.rgb_u8(4000u32, 3000u32)?
+    let src = pipe.add_solid(meta, [0.5f32, 0.5f32, 0.5f32, 1.0f32])?
+    let r2 = pipe.add_resize(src, 1800u32, 1350u32, .Lanczos3)?
+    let r4 = pipe.add_resize(src, 800u32, 600u32, .Lanczos3)?
+    let r8 = pipe.add_resize(src, 400u32, 300u32, .Lanczos3)?
+    assert pipe.shrink_hint_for(r2, src) == 2u32
+    assert pipe.shrink_hint_for(r4, src) == 4u32
+    assert pipe.shrink_hint_for(r8, src) == 8u32
+}

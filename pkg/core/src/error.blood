@@ -1,0 +1,23 @@
+namespace heme.core
+
+/// Unified error type across Heme's core pipeline, ops, codecs, and servers.
+@derive(Eq, Show)
+pub enum HemeError {
+    InvalidDimensions { width: u32, height: u32 },
+    InvalidChannels { channels: u8 },
+    InvalidRect { x: i64, y: i64, w: u32, h: u32 },
+    OutOfBounds { x: i64, y: i64, width: u32, height: u32 },
+    InvalidNode { id: u32 },
+    InvalidSource { id: u32 },
+    InvalidKernel { id: u32 },
+    InvalidLut { id: u32 },
+    FormatMismatch { expected: PixelFormat, actual: PixelFormat },
+    ChannelMismatch { expected: u8, actual: u8 },
+    BufferTooSmall { needed: u64, actual: u64 },
+    UnsupportedOp { op: str },
+    UnsupportedFormat { detail: str },
+    MalformedInput { detail: str },
+    LimitExceeded { detail: str },
+    InvalidParameter { detail: str },
+    CodecError { format: str, detail: str },
+}

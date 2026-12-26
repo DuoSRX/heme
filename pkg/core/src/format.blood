@@ -1,0 +1,304 @@
+namespace heme.core
+
+/// Safety limit on single-axis image dimension (1,000,000 px) to guard against
+/// decompression bombs and integer overflow in coordinate/stride arithmetic.
+pub const MAX_DIMENSION: u32 = 1000000u32
+
+/// Maximum single-allocation sample count for a single buffer (2 GiB of f32 = 536M samples).
+pub const MAX_BUFFER_SAMPLES: u64 = 536870912u64
+
+/// Sample storage type per channel.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum PixelFormat {
+    U8,
+    U16,
+    F32,
+}
+
+pub fn PixelFormat.bytes_per_sample(f: PixelFormat) -> u64 {
+    match f {
+        .U8 => 1u64,
+        .U16 => 2u64,
+        .F32 => 4u64,
+    }
+}
+
+pub fn PixelFormat.bits_per_sample(f: PixelFormat) -> u8 {
+    match f {
+        .U8 => 8u8,
+        .U16 => 16u8,
+        .F32 => 32u8,
+    }
+}
+
+pub fn PixelFormat.max_nominal(f: PixelFormat) -> f32 {
+    match f {
+        .U8 => 255.0f32,
+        .U16 => 65535.0f32,
+        .F32 => 1.0f32,
+    }
+}
+
+/// Color space / transfer function tag carried by every image node.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ColorSpace {
+    Srgb,
+    LinearSrgb,
+    DisplayP3,
+    LinearDisplayP3,
+    AdobeRgb,
+    LinearAdobeRgb,
+    GraySrgb,
+    GrayLinear,
+    Cmyk,
+}
+
+pub fn ColorSpace.is_linear(cs: ColorSpace) -> bool {
+    match cs {
+        .LinearSrgb | .LinearDisplayP3 | .LinearAdobeRgb | .GrayLinear => true,
+        .Srgb | .DisplayP3 | .AdobeRgb | .GraySrgb | .Cmyk => false,
+    }
+}
+
+pub fn ColorSpace.to_linear(cs: ColorSpace) -> ColorSpace {
+    match cs {
+        .Srgb | .LinearSrgb => .LinearSrgb,
+        .DisplayP3 | .LinearDisplayP3 => .LinearDisplayP3,
+        .AdobeRgb | .LinearAdobeRgb => .LinearAdobeRgb,
+        .GraySrgb | .GrayLinear => .GrayLinear,
+        .Cmyk => .LinearSrgb,
+    }
+}
+
+pub fn ColorSpace.to_gamma(cs: ColorSpace) -> ColorSpace {
+    match cs {
+        .Srgb | .LinearSrgb => .Srgb,
+        .DisplayP3 | .LinearDisplayP3 => .DisplayP3,
+        .AdobeRgb | .LinearAdobeRgb => .AdobeRgb,
+        .GraySrgb | .GrayLinear => .GraySrgb,
+        .Cmyk => .Srgb,
+    }
+}
+
+pub fn ColorSpace.default_channels(cs: ColorSpace) -> u8 {
+    match cs {
+        .GraySrgb | .GrayLinear => 1u8,
+        .Cmyk => 4u8,
+        .Srgb | .LinearSrgb | .DisplayP3 | .LinearDisplayP3 | .AdobeRgb | .LinearAdobeRgb => 3u8,
+    }
+}
+
+/// Semantic channel layout.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ChannelLayout {
+    Gray,
+    GrayAlpha,
+    Rgb,
+    Rgba,
+    Cmyk,
+}
+
+pub fn ChannelLayout.channels(l: ChannelLayout) -> u8 {
+    match l {
+        .Gray => 1u8,
+        .GrayAlpha => 2u8,
+        .Rgb => 3u8,
+        .Rgba => 4u8,
+        .Cmyk => 4u8,
+    }
+}
+
+pub fn ChannelLayout.has_alpha(l: ChannelLayout) -> bool {
+    match l {
+        .GrayAlpha | .Rgba => true,
+        .Gray | .Rgb | .Cmyk => false,
+    }
+}
+
+pub fn ChannelLayout.from_channels(ch: u8) -> ChannelLayout fails { HemeError } {
+    match ch {
+        1u8 => .Gray,
+        2u8 => .GrayAlpha,
+        3u8 => .Rgb,
+        4u8 => .Rgba,
+        _ => fail .InvalidChannels { channels: ch },
+    }
+}
+
+/// Alpha premultiplication state.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum AlphaMode {
+    None,
+    Straight,
+    Premultiplied,
+}
+
+/// EXIF orientation tag values (1..=8).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ExifOrientation {
+    Normal,
+    FlipH,
+    Rotate180,
+    FlipV,
+    Transpose,
+    Rotate90,
+    Transverse,
+    Rotate270,
+}
+
+pub fn ExifOrientation.from_tag(tag: u16) -> ExifOrientation {
+    match tag {
+        1u16 => .Normal,
+        2u16 => .FlipH,
+        3u16 => .Rotate180,
+        4u16 => .FlipV,
+        5u16 => .Transpose,
+        6u16 => .Rotate90,
+        7u16 => .Transverse,
+        8u16 => .Rotate270,
+        _ => .Normal,
+    }
+}
+
+pub fn ExifOrientation.to_tag(o: ExifOrientation) -> u16 {
+    match o {
+        .Normal => 1u16,
+        .FlipH => 2u16,
+        .Rotate180 => 3u16,
+        .FlipV => 4u16,
+        .Transpose => 5u16,
+        .Rotate90 => 6u16,
+        .Transverse => 7u16,
+        .Rotate270 => 8u16,
+    }
+}
+
+pub fn ExifOrientation.swaps_axes(o: ExifOrientation) -> bool {
+    match o {
+        .Transpose | .Rotate90 | .Transverse | .Rotate270 => true,
+        .Normal | .FlipH | .Rotate180 | .FlipV => false,
+    }
+}
+
+/// Lightweight ICC profile classification carried on metadata.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum IccProfileKind {
+    None,
+    Srgb,
+    DisplayP3,
+    AdobeRgb,
+    Cmyk,
+    Custom,
+}
+
+/// Image descriptor propagated statically through every lazy DAG node.
+@derive(Copy, Eq, Show)
+pub struct ImageMeta {
+    pub width: u32,
+    pub height: u32,
+    pub format: PixelFormat,
+    pub color_space: ColorSpace,
+    pub layout: ChannelLayout,
+    pub alpha: AlphaMode = .None,
+    pub orientation: ExifOrientation = .Normal,
+    pub icc: IccProfileKind = .None,
+}
+
+pub fn ImageMeta.new(
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+    color_space: ColorSpace,
+    layout: ChannelLayout,
+) -> ImageMeta fails { HemeError } {
+    let alpha: AlphaMode = if layout.has_alpha() { .Straight } else { .None }
+    let meta = ImageMeta {
+        width,
+        height,
+        format,
+        color_space,
+        layout,
+        alpha,
+        orientation: .Normal,
+        icc: .None,
+    }
+    meta.validate()?
+    meta
+}
+
+pub fn ImageMeta.rgba_u8(width: u32, height: u32) -> ImageMeta fails { HemeError } {
+    ImageMeta.new(width, height, .U8, .Srgb, .Rgba)?
+}
+
+pub fn ImageMeta.rgb_u8(width: u32, height: u32) -> ImageMeta fails { HemeError } {
+    ImageMeta.new(width, height, .U8, .Srgb, .Rgb)?
+}
+
+pub fn ImageMeta.rgba_f32(width: u32, height: u32) -> ImageMeta fails { HemeError } {
+    ImageMeta.new(width, height, .F32, .LinearSrgb, .Rgba)?
+}
+
+pub fn ImageMeta.validate(m: ImageMeta) fails { HemeError } {
+    if m.width == 0u32 || m.height == 0u32 || m.width > MAX_DIMENSION || m.height > MAX_DIMENSION {
+        fail .InvalidDimensions { width: m.width, height: m.height }
+    }
+    let ch = m.layout.channels()
+    if ch == 0u8 || ch > 4u8 {
+        fail .InvalidChannels { channels: ch }
+    }
+}
+
+pub fn ImageMeta.channels(m: ImageMeta) -> u8 {
+    m.layout.channels()
+}
+
+pub fn ImageMeta.bytes_per_pixel(m: ImageMeta) -> u64 {
+    m.layout.channels().to_u64() * m.format.bytes_per_sample()
+}
+
+pub fn ImageMeta.row_elems(m: ImageMeta) -> u64 {
+    m.width.to_u64() * m.layout.channels().to_u64()
+}
+
+pub fn ImageMeta.row_bytes(m: ImageMeta) -> u64 {
+    m.width.to_u64() * m.bytes_per_pixel()
+}
+
+pub fn ImageMeta.total_samples(m: ImageMeta) -> u64 {
+    m.width.to_u64() * m.height.to_u64() * m.layout.channels().to_u64()
+}
+
+pub fn ImageMeta.total_bytes(m: ImageMeta) -> u64 {
+    m.total_samples() * m.format.bytes_per_sample()
+}
+
+pub fn ImageMeta.bounds(m: ImageMeta) -> TileRect {
+    TileRect { x: 0i64, y: 0i64, w: m.width, h: m.height }
+}
+
+pub fn ImageMeta.with_size(m: ImageMeta, width: u32, height: u32) -> ImageMeta fails { HemeError } {
+    let out = ImageMeta { width, height, ..m }
+    out.validate()?
+    out
+}
+
+pub fn ImageMeta.with_format(m: ImageMeta, format: PixelFormat) -> ImageMeta {
+    ImageMeta { format, ..m }
+}
+
+pub fn ImageMeta.with_color_space(m: ImageMeta, color_space: ColorSpace) -> ImageMeta {
+    ImageMeta { color_space, ..m }
+}
+
+pub fn ImageMeta.with_layout(m: ImageMeta, layout: ChannelLayout) -> ImageMeta {
+    let alpha: AlphaMode = if layout.has_alpha() {
+        if m.alpha is .None { .Straight } else { m.alpha }
+    } else {
+        .None
+    }
+    ImageMeta { layout, alpha, ..m }
+}
+
+pub fn ImageMeta.with_alpha(m: ImageMeta, alpha: AlphaMode) -> ImageMeta {
+    ImageMeta { alpha, ..m }
+}

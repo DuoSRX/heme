@@ -1,0 +1,292 @@
+namespace heme.core
+
+/// Materialized strip or tile of interleaved pixels tagged with its exact image-space `TileRect`.
+/// Uses flat typed `Vec` fields (unused formats remain zero-allocation empty `Vec`s) so hot
+/// kernels can borrow direct mutable slices (`b.f32_data.view_of_mut()`, `b.u8_data.view_of_mut()`)
+/// for SIMD and LLVM auto-vectorization without enum move/repack overhead.
+@derive(Eq, Show)
+pub struct TileBuffer {
+    pub rect: TileRect,
+    pub format: PixelFormat,
+    pub channels: u8,
+    pub stride_elems: u64,
+    pub u8_data: Vec<u8>,
+    pub u16_data: Vec<u16>,
+    pub f32_data: Vec<f32>,
+}
+
+pub fn TileBuffer.zeros(rect: TileRect, format: PixelFormat, channels: u8) -> TileBuffer fails { HemeError } {
+    if channels == 0u8 || channels > 4u8 {
+        fail .InvalidChannels { channels }
+    }
+    let stride = rect.w.to_u64() * channels.to_u64()
+    let total = stride * rect.h.to_u64()
+    if total > MAX_BUFFER_SAMPLES {
+        fail .LimitExceeded { detail: "tile buffer sample count exceeds MAX_BUFFER_SAMPLES" }
+    }
+    match format {
+        .U8 => TileBuffer {
+            rect,
+            format,
+            channels,
+            stride_elems: stride,
+            u8_data: Vec.filled<u8>(total, 0u8),
+            u16_data: [],
+            f32_data: [],
+        },
+        .U16 => TileBuffer {
+            rect,
+            format,
+            channels,
+            stride_elems: stride,
+            u8_data: [],
+            u16_data: Vec.filled<u16>(total, 0u16),
+            f32_data: [],
+        },
+        .F32 => TileBuffer {
+            rect,
+            format,
+            channels,
+            stride_elems: stride,
+            u8_data: [],
+            u16_data: [],
+            f32_data: Vec.filled<f32>(total, 0.0f32),
+        },
+    }
+}
+
+pub fn TileBuffer.from_u8(rect: TileRect, channels: u8, move data: Vec<u8>) -> TileBuffer fails { HemeError } {
+    if channels == 0u8 || channels > 4u8 {
+        fail .InvalidChannels { channels }
+    }
+    let stride = rect.w.to_u64() * channels.to_u64()
+    let needed = stride * rect.h.to_u64()
+    if data.len() < needed {
+        fail .BufferTooSmall { needed, actual: data.len() }
+    }
+    TileBuffer {
+        rect,
+        format: .U8,
+        channels,
+        stride_elems: stride,
+        u8_data: move data,
+        u16_data: [],
+        f32_data: [],
+    }
+}
+
+pub fn TileBuffer.from_u16(rect: TileRect, channels: u8, move data: Vec<u16>) -> TileBuffer fails { HemeError } {
+    if channels == 0u8 || channels > 4u8 {
+        fail .InvalidChannels { channels }
+    }
+    let stride = rect.w.to_u64() * channels.to_u64()
+    let needed = stride * rect.h.to_u64()
+    if data.len() < needed {
+        fail .BufferTooSmall { needed, actual: data.len() }
+    }
+    TileBuffer {
+        rect,
+        format: .U16,
+        channels,
+        stride_elems: stride,
+        u8_data: [],
+        u16_data: move data,
+        f32_data: [],
+    }
+}
+
+pub fn TileBuffer.from_f32(rect: TileRect, channels: u8, move data: Vec<f32>) -> TileBuffer fails { HemeError } {
+    if channels == 0u8 || channels > 4u8 {
+        fail .InvalidChannels { channels }
+    }
+    let stride = rect.w.to_u64() * channels.to_u64()
+    let needed = stride * rect.h.to_u64()
+    if data.len() < needed {
+        fail .BufferTooSmall { needed, actual: data.len() }
+    }
+    TileBuffer {
+        rect,
+        format: .F32,
+        channels,
+        stride_elems: stride,
+        u8_data: [],
+        u16_data: [],
+        f32_data: move data,
+    }
+}
+
+pub fn TileBuffer.sample_len(b: TileBuffer) -> u64 {
+    match b.format {
+        .U8 => b.u8_data.len(),
+        .U16 => b.u16_data.len(),
+        .F32 => b.f32_data.len(),
+    }
+}
+
+pub fn TileBuffer.byte_len(b: TileBuffer) -> u64 {
+    match b.format {
+        .U8 => b.u8_data.len(),
+        .U16 => b.u16_data.len() * 2u64,
+        .F32 => b.f32_data.len() * 4u64,
+    }
+}
+
+/// Convert a normalized `[0.0, 1.0]` f32 sample into a rounded u8 `[0, 255]`.
+@inline
+pub fn f32_to_u8_round(v: f32) -> u8 {
+    let clamped = std.f32.clamp(v, 0.0f32, 1.0f32)
+    (clamped * 255.0f32 + 0.5f32).to_u8()
+}
+
+/// Convert a normalized `[0.0, 1.0]` f32 sample into a rounded u16 `[0, 65535]`.
+@inline
+pub fn f32_to_u16_round(v: f32) -> u16 {
+    let clamped = std.f32.clamp(v, 0.0f32, 1.0f32)
+    (clamped * 65535.0f32 + 0.5f32).to_u16()
+}
+
+/// Local element offset for image-space coordinate `(img_x, img_y)`.
+@inline
+pub fn TileBuffer.pixel_offset(b: TileBuffer, img_x: i64, img_y: i64) -> u64 {
+    let lx = (img_x - b.rect.x).to_u64()
+    let ly = (img_y - b.rect.y).to_u64()
+    ly * b.stride_elems + lx * b.channels.to_u64()
+}
+
+/// Read a single channel at image-space `(img_x, img_y)` normalized to `f32` (`U8/255`, `U16/65535`, `F32` raw).
+@inline
+pub fn TileBuffer.sample_f32(b: TileBuffer, img_x: i64, img_y: i64, ch: u8) -> f32 {
+    let idx = b.pixel_offset(img_x, img_y) + ch.to_u64()
+    match b.format {
+        .U8 => b.u8_data[idx].to_f32() * (1.0f32 / 255.0f32),
+        .U16 => b.u16_data[idx].to_f32() * (1.0f32 / 65535.0f32),
+        .F32 => b.f32_data[idx],
+    }
+}
+
+/// Read a single channel at arbitrary signed image-space `(img_x, img_y)` applying `BorderMode`
+/// against `img_bounds`, then clamping into `b.rect` if needed.
+@inline
+pub fn TileBuffer.sample_border_f32(
+    b: TileBuffer,
+    img_x: i64,
+    img_y: i64,
+    ch: u8,
+    border: BorderMode,
+    img_bounds: TileRect,
+    constant: [f32; 4],
+) -> f32 {
+    let mx = border.map_coord(img_x - img_bounds.x, img_bounds.w)
+    let my = border.map_coord(img_y - img_bounds.y, img_bounds.h)
+    match (mx, my) {
+        (.Some(ux), .Some(uy)) => {
+            let sx = std.num.clamp(img_bounds.x + ux.to_i64(), b.rect.x, b.rect.right() - 1i64)
+            let sy = std.num.clamp(img_bounds.y + uy.to_i64(), b.rect.y, b.rect.bottom() - 1i64)
+            b.sample_f32(sx, sy, ch)
+        },
+        _ => constant[ch.to_u64()],
+    }
+}
+
+/// Write a normalized `f32` value into `(img_x, img_y, ch)`.
+@inline
+pub fn TileBuffer.set_f32(mut b: TileBuffer, img_x: i64, img_y: i64, ch: u8, val: f32) {
+    let idx = b.pixel_offset(img_x, img_y) + ch.to_u64()
+    match b.format {
+        .U8 => b.u8_data[idx] = f32_to_u8_round(val),
+        .U16 => b.u16_data[idx] = f32_to_u16_round(val),
+        .F32 => b.f32_data[idx] = val,
+    }
+}
+
+/// Copy pixels for `copy_rect` (which must be contained in both `src.rect` and `dst.rect`)
+/// between buffers of matching `PixelFormat` and `channels`.
+pub fn TileBuffer.blit_from(mut dst: TileBuffer, src: TileBuffer, copy_rect: TileRect) fails { HemeError } {
+    if copy_rect.is_empty() {
+        return
+    }
+    if dst.format != src.format {
+        fail .FormatMismatch { expected: dst.format, actual: src.format }
+    }
+    if dst.channels != src.channels {
+        fail .ChannelMismatch { expected: dst.channels, actual: src.channels }
+    }
+    if !dst.rect.contains_rect(copy_rect) || !src.rect.contains_rect(copy_rect) {
+        fail .InvalidRect { x: copy_rect.x, y: copy_rect.y, w: copy_rect.w, h: copy_rect.h }
+    }
+    let row_elems = copy_rect.w.to_u64() * dst.channels.to_u64()
+    let dst_x0 = (copy_rect.x - dst.rect.x).to_u64() * dst.channels.to_u64()
+    let src_x0 = (copy_rect.x - src.rect.x).to_u64() * src.channels.to_u64()
+    let dst_y0 = (copy_rect.y - dst.rect.y).to_u64()
+    let src_y0 = (copy_rect.y - src.rect.y).to_u64()
+    let rows = copy_rect.h.to_u64()
+    match dst.format {
+        .U8 => {
+            for r in 0..rows {
+                let d_off = (dst_y0 + r) * dst.stride_elems + dst_x0
+                let s_off = (src_y0 + r) * src.stride_elems + src_x0
+                for c in 0..row_elems {
+                    dst.u8_data[d_off + c] = src.u8_data[s_off + c]
+                }
+            }
+        },
+        .U16 => {
+            for r in 0..rows {
+                let d_off = (dst_y0 + r) * dst.stride_elems + dst_x0
+                let s_off = (src_y0 + r) * src.stride_elems + src_x0
+                for c in 0..row_elems {
+                    dst.u16_data[d_off + c] = src.u16_data[s_off + c]
+                }
+            }
+        },
+        .F32 => {
+            for r in 0..rows {
+                let d_off = (dst_y0 + r) * dst.stride_elems + dst_x0
+                let s_off = (src_y0 + r) * src.stride_elems + src_x0
+                for c in 0..row_elems {
+                    dst.f32_data[d_off + c] = src.f32_data[s_off + c]
+                }
+            }
+        },
+    }
+}
+
+/// Complete materialized raster image owning its full pixel buffer and metadata.
+@derive(Eq, Show)
+pub struct RasterImage {
+    pub meta: ImageMeta,
+    pub tile: TileBuffer,
+}
+
+pub fn RasterImage.zeros(meta: ImageMeta) -> RasterImage fails { HemeError } {
+    meta.validate()?
+    let tile = TileBuffer.zeros(meta.bounds(), meta.format, meta.channels())?
+    RasterImage { meta, tile }
+}
+
+pub fn RasterImage.from_u8(meta: ImageMeta, move data: Vec<u8>) -> RasterImage fails { HemeError } {
+    meta.validate()?
+    if meta.format != .U8 {
+        fail .FormatMismatch { expected: .U8, actual: meta.format }
+    }
+    let tile = TileBuffer.from_u8(meta.bounds(), meta.channels(), move data)?
+    RasterImage { meta, tile }
+}
+
+pub fn RasterImage.from_u16(meta: ImageMeta, move data: Vec<u16>) -> RasterImage fails { HemeError } {
+    meta.validate()?
+    if meta.format != .U16 {
+        fail .FormatMismatch { expected: .U16, actual: meta.format }
+    }
+    let tile = TileBuffer.from_u16(meta.bounds(), meta.channels(), move data)?
+    RasterImage { meta, tile }
+}
+
+pub fn RasterImage.from_f32(meta: ImageMeta, move data: Vec<f32>) -> RasterImage fails { HemeError } {
+    meta.validate()?
+    if meta.format != .F32 {
+        fail .FormatMismatch { expected: .F32, actual: meta.format }
+    }
+    let tile = TileBuffer.from_f32(meta.bounds(), meta.channels(), move data)?
+    RasterImage { meta, tile }
+}

@@ -1,0 +1,913 @@
+namespace heme.core
+
+/// Index of a node inside a `Pipeline` arena (`child.id < parent.id` guarantees acyclicity).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct NodeId {
+    pub id: u32,
+}
+
+/// Index of a source inside `Pipeline.sources`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct SourceId {
+    pub id: u32,
+}
+
+/// Index of a 1D convolution kernel table inside `Pipeline.kernels`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct KernelId {
+    pub id: u32,
+}
+
+/// Index of a 1D LUT table inside `Pipeline.luts`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct LutId {
+    pub id: u32,
+}
+
+/// Index of an affine transform parameter block inside `Pipeline.affines`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct AffineId {
+    pub id: u32,
+}
+
+/// Inverse 2x3 affine matrix parameters (output -> input) stored in `Pipeline.affines`.
+@derive(Copy, Show)
+pub struct AffineParams {
+    pub m00: f32,
+    pub m01: f32,
+    pub tx: f32,
+    pub m10: f32,
+    pub m11: f32,
+    pub ty: f32,
+    pub out_w: u32,
+    pub out_h: u32,
+    pub kernel: ResizeKernel,
+    pub bg: [f32; 4],
+}
+
+/// Resampling filter kernels.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ResizeKernel {
+    Nearest,
+    Bilinear,
+    Box,
+    Bicubic,
+    Mitchell,
+    Lanczos2,
+    Lanczos3,
+}
+
+pub fn ResizeKernel.support_radius(k: ResizeKernel) -> f32 {
+    match k {
+        .Nearest => 0.5f32,
+        .Box => 0.5f32,
+        .Bilinear => 1.0f32,
+        .Bicubic => 2.0f32,
+        .Mitchell => 2.0f32,
+        .Lanczos2 => 2.0f32,
+        .Lanczos3 => 3.0f32,
+    }
+}
+
+/// 90-degree exact rotation increments.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum RotateAngle {
+    Deg0,
+    Deg90,
+    Deg180,
+    Deg270,
+}
+
+/// Porter-Duff and photographic compositing blend modes (20 modes covering full `sharp` parity).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum BlendMode {
+    Clear,
+    Source,
+    Over,
+    In,
+    Out,
+    Atop,
+    Dest,
+    DestOver,
+    DestIn,
+    DestOut,
+    DestAtop,
+    Xor,
+    Add,
+    Saturate,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    Difference,
+}
+
+/// Upstream demand pair produced by `Pipeline.input_demands`.
+@derive(Copy, Eq, Show)
+pub struct DemandRect {
+    pub node: NodeId,
+    pub rect: TileRect,
+}
+
+/// Owned source backing a `Source` node in the DAG.
+@derive(Eq, Show)
+pub enum ImageSource {
+    Raster(RasterImage),
+    Solid { meta: ImageMeta, rgba: [f32; 4] },
+}
+
+pub fn ImageSource.meta(s: ImageSource) -> ImageMeta {
+    match s {
+        .Raster(img) => img.meta,
+        .Solid { meta, .. } => meta,
+    }
+}
+
+/// Algebraic description of every lazy streaming operation in a Heme DAG.
+/// Kept compact (<= 40 bytes) so `ImageNode` fits cleanly inside a 64-byte cache line.
+@derive(Copy, Show)
+pub enum OpKind {
+    Source { source: SourceId },
+    CastFormat { input: NodeId, target: PixelFormat },
+    ConvertColor { input: NodeId, target: ColorSpace },
+    Premultiply { input: NodeId },
+    Unpremultiply { input: NodeId },
+    Crop { input: NodeId, rect: TileRect },
+    Extend { input: NodeId, pad: Halo, border: BorderMode, bg: [f32; 4] },
+    Flip { input: NodeId },
+    Flop { input: NodeId },
+    Rotate90 { input: NodeId, angle: RotateAngle },
+    AutoOrient { input: NodeId },
+    BoxShrink { input: NodeId, factor_x: u32, factor_y: u32 },
+    ResizeH { input: NodeId, out_w: u32, kernel: ResizeKernel },
+    ResizeV { input: NodeId, out_h: u32, kernel: ResizeKernel },
+    Affine { input: NodeId, params: AffineId },
+    ConvH { input: NodeId, kernel: KernelId, radius: u32, border: BorderMode, bg: [f32; 4] },
+    ConvV { input: NodeId, kernel: KernelId, radius: u32, border: BorderMode, bg: [f32; 4] },
+    UnsharpMask { input: NodeId, blurred: NodeId, amount: f32, threshold: f32 },
+    Blend { base: NodeId, overlay: NodeId, mode: BlendMode, dx: i64, dy: i64, opacity: f32 },
+    GainOffset { input: NodeId, gain: [f32; 4], offset: [f32; 4] },
+    Gamma { input: NodeId, gamma: f32 },
+    Modulate { input: NodeId, brightness: f32, saturation: f32, hue_deg: f32 },
+    Grayscale { input: NodeId },
+    Threshold { input: NodeId, cutoff: f32, invert: bool },
+    Negate { input: NodeId, include_alpha: bool },
+    Normalize { input: NodeId, lo: f32, hi: f32 },
+    ApplyLut1D { input: NodeId, lut: LutId },
+    ColorMatrix3x3 { input: NodeId, m: [f32; 9] },
+    Trim { input: NodeId, computed_rect: TileRect },
+}
+
+/// A single lazy node in the arena-indexed DAG.
+@derive(Show)
+pub struct ImageNode {
+    pub id: NodeId,
+    pub meta: ImageMeta,
+    pub op: OpKind,
+}
+
+/// Arena-indexed lazy image processing DAG.
+/// Zero hidden refcounts, supports diamond graphs (UnsharpMask, Blend, Split-Wipe),
+/// and allows static inspection (e.g. DCT shrink-on-load hints and halo analysis).
+pub struct Pipeline {
+    pub nodes: Vec<ImageNode>,
+    pub sources: Vec<ImageSource>,
+    pub kernels: Vec<Vec<f32>>,
+    pub luts: Vec<Vec<f32>>,
+    pub affines: Vec<AffineParams>,
+}
+
+pub fn Pipeline.new() -> Pipeline {
+    Pipeline {
+        nodes: [],
+        sources: [],
+        kernels: [],
+        luts: [],
+        affines: [],
+    }
+}
+
+pub fn Pipeline.node_count(p: Pipeline) -> u64 {
+    p.nodes.len()
+}
+
+pub fn Pipeline.get_node(p: Pipeline, id: NodeId) -> view ImageNode fails { HemeError } {
+    let idx = id.id.to_u64()
+    if idx >= p.nodes.len() {
+        fail .InvalidNode { id: id.id }
+    }
+    p.nodes[idx]
+}
+
+pub fn Pipeline.meta_of(p: Pipeline, id: NodeId) -> ImageMeta fails { HemeError } {
+    p.get_node(id)?.meta
+}
+
+pub fn Pipeline.get_kernel_view(p: Pipeline, id: KernelId) -> [f32] fails { HemeError } {
+    let idx = id.id.to_u64()
+    if idx >= p.kernels.len() {
+        fail .InvalidKernel { id: id.id }
+    }
+    p.kernels[idx].view_of()
+}
+
+pub fn Pipeline.get_lut_view(p: Pipeline, id: LutId) -> [f32] fails { HemeError } {
+    let idx = id.id.to_u64()
+    if idx >= p.luts.len() {
+        fail .InvalidLut { id: id.id }
+    }
+    p.luts[idx].view_of()
+}
+
+pub fn Pipeline.add_kernel(mut p: Pipeline, move weights: Vec<f32>) -> KernelId fails { HemeError } {
+    if weights.is_empty() || (weights.len() % 2u64) == 0u64 {
+        fail .InvalidParameter { detail: "1D kernel must have odd non-zero length (2*radius + 1)" }
+    }
+    let id = KernelId { id: p.kernels.len().to_u32() }
+    p.kernels.push(move weights)
+    id
+}
+
+pub fn Pipeline.add_lut(mut p: Pipeline, move table: Vec<f32>) -> LutId fails { HemeError } {
+    if table.len() < 2u64 {
+        fail .InvalidParameter { detail: "1D LUT must have at least 2 entries" }
+    }
+    let id = LutId { id: p.luts.len().to_u32() }
+    p.luts.push(move table)
+    id
+}
+
+pub fn Pipeline.add_affine_params(mut p: Pipeline, params: AffineParams) -> AffineId {
+    let id = AffineId { id: p.affines.len().to_u32() }
+    p.affines.push(params)
+    id
+}
+
+pub fn Pipeline.get_affine(p: Pipeline, id: AffineId) -> AffineParams fails { HemeError } {
+    let idx = id.id.to_u64()
+    if idx >= p.affines.len() {
+        fail .InvalidParameter { detail: "invalid affine id" }
+    }
+    p.affines[idx]
+}
+
+priv fn push_node(mut p: Pipeline, meta: ImageMeta, op: OpKind) -> NodeId fails { HemeError } {
+    meta.validate()?
+    let id = NodeId { id: p.nodes.len().to_u32() }
+    p.nodes.push(ImageNode { id, meta, op })
+    id
+}
+
+/// Register an owned `RasterImage` as a lazy source node.
+pub fn Pipeline.add_raster(mut p: Pipeline, move img: RasterImage) -> NodeId fails { HemeError } {
+    let meta = img.meta
+    meta.validate()?
+    let sid = SourceId { id: p.sources.len().to_u32() }
+    p.sources.push(.Raster(move img))
+    push_node(mut p, meta, .Source { source: sid })?
+}
+
+/// Register an O(1)-memory solid-color source node.
+pub fn Pipeline.add_solid(mut p: Pipeline, meta: ImageMeta, rgba: [f32; 4]) -> NodeId fails { HemeError } {
+    meta.validate()?
+    let sid = SourceId { id: p.sources.len().to_u32() }
+    p.sources.push(.Solid { meta, rgba })
+    push_node(mut p, meta, .Source { source: sid })?
+}
+
+pub fn Pipeline.add_cast(mut p: Pipeline, input: NodeId, target: PixelFormat) -> NodeId fails { HemeError } {
+    let in_meta = p.meta_of(input)?
+    if in_meta.format == target {
+        return input
+    }
+    push_node(mut p, in_meta.with_format(target), .CastFormat { input, target })?
+}
+
+pub fn Pipeline.add_convert_color(mut p: Pipeline, input: NodeId, target: ColorSpace) -> NodeId fails { HemeError } {
+    let in_meta = p.meta_of(input)?
+    if in_meta.color_space == target {
+        return input
+    }
+    let out_layout: ChannelLayout = match target {
+        .GraySrgb | .GrayLinear => if in_meta.layout.has_alpha() { .GrayAlpha } else { .Gray },
+        .Cmyk => .Cmyk,
+        _ => if in_meta.layout.has_alpha() { .Rgba } else { .Rgb },
+    }
+    let out_meta = in_meta.with_color_space(target).with_layout(out_layout)
+    push_node(mut p, out_meta, .ConvertColor { input, target })?
+}
+
+pub fn Pipeline.add_premultiply(mut p: Pipeline, input: NodeId) -> NodeId fails { HemeError } {
+    let in_meta = p.meta_of(input)?
+    if !in_meta.layout.has_alpha() || in_meta.alpha is .Premultiplied {
+        return input
+    }
+    push_node(mut p, in_meta.with_alpha(.Premultiplied), .Premultiply { input })?
+}
+
+pub fn Pipeline.add_unpremultiply(mut p: Pipeline, input: NodeId) -> NodeId fails { HemeError } {
+    let in_meta = p.meta_of(input)?
+    if !in_meta.layout.has_alpha() || !(in_meta.alpha is .Premultiplied) {
+        return input
+    }
+    push_node(mut p, in_meta.with_alpha(.Straight), .Unpremultiply { input })?
+}
+
+pub fn Pipeline.add_crop(mut p: Pipeline, input: NodeId, rect: TileRect) -> NodeId fails { HemeError } {
+    let in_meta = p.meta_of(input)?
+    if rect.is_empty() || !in_meta.bounds().contains_rect(rect) {
+        fail .InvalidRect { x: rect.x, y: rect.y, w: rect.w, h: rect.h }
+    }
+    let out_meta = in_meta.with_size(rect.w, rect.h)?
+    push_node(mut p, out_meta, .Crop { input, rect })?
+}
+
+pub fn Pipeline.add_extend(
+    mut p: Pipeline,
+    input: NodeId,
+    pad: Halo,
+    border: BorderMode,
+    bg: [f32; 4],
+) -> NodeId fails { HemeError } {
+    let in_meta = p.meta_of(input)?
+    if pad.is_zero() {
+        return input
+    }
+    let nw = in_meta.width.to_u64() + pad.left.to_u64() + pad.right.to_u64()
+    let nh = in_meta.height.to_u64() + pad.top.to_u64() + pad.bottom.to_u64()
+    if nw > MAX_DIMENSION.to_u64() || nh > MAX_DIMENSION.to_u64() {
+        fail .LimitExceeded { detail: "extended dimensions exceed MAX_DIMENSION" }
+    }
+    let out_meta = in_meta.with_size(nw.to_u32(), nh.to_u32())?
+    push_node(mut p, out_meta, .Extend { input, pad, border, bg })?
+}
+
+pub fn Pipeline.add_flip(mut p: Pipeline, input: NodeId) -> NodeId fails { HemeError } {
+    let in_meta = p.meta_of(input)?
+    push_node(mut p, in_meta, .Flip { input })?
+}
+
+pub fn Pipeline.add_flop(mut p: Pipeline, input: NodeId) -> NodeId fails { HemeError } {
+    let in_meta = p.meta_of(input)?
+    push_node(mut p, in_meta, .Flop { input })?
+}
+
+pub fn Pipeline.add_rotate90(mut p: Pipeline, input: NodeId, angle: RotateAngle) -> NodeId fails { HemeError } {
+    let in_meta = p.meta_of(input)?
+    match angle {
+        .Deg0 => input,
+        .Deg180 => push_node(mut p, in_meta, .Rotate90 { input, angle })?,
+        .Deg90 | .Deg270 => {
+            let out_meta = in_meta.with_size(in_meta.height, in_meta.width)?
+            push_node(mut p, out_meta, .Rotate90 { input, angle })?
+        },
+    }
+}
+
+pub fn Pipeline.add_box_shrink(mut p: Pipeline, input: NodeId, factor_x: u32, factor_y: u32) -> NodeId fails { HemeError } {
+    if factor_x == 0u32 || factor_y == 0u32 {
+        fail .InvalidParameter { detail: "box shrink factors must be >= 1" }
+    }
+    if factor_x == 1u32 && factor_y == 1u32 {
+        return input
+    }
+    let in_meta = p.meta_of(input)?
+    let out_w = std.num.max(in_meta.width / factor_x, 1u32)
+    let out_h = std.num.max(in_meta.height / factor_y, 1u32)
+    let out_meta = in_meta.with_size(out_w, out_h)?
+    push_node(mut p, out_meta, .BoxShrink { input, factor_x, factor_y })?
+}
+
+/// Add a separable resize subgraph (optional integer BoxShrink pre-stage + ResizeH + ResizeV).
+pub fn Pipeline.add_resize(
+    mut p: Pipeline,
+    input: NodeId,
+    out_w: u32,
+    out_h: u32,
+    kernel: ResizeKernel,
+) -> NodeId fails { HemeError } {
+    if out_w == 0u32 || out_h == 0u32 || out_w > MAX_DIMENSION || out_h > MAX_DIMENSION {
+        fail .InvalidDimensions { width: out_w, height: out_h }
+    }
+    let cur = input
+    let cur_meta = p.meta_of(cur)?
+    // For high-ratio downscales (>2x) with non-Nearest kernels, insert integer BoxShrink pre-stage
+    // just like libvips vips_resize to avoid massive convolution tap counts.
+    if !(kernel is .Nearest) {
+        let fx: u32 = if cur_meta.width >= out_w * 2u32 { cur_meta.width / (out_w * 2u32) } else { 1u32 }
+        let fy: u32 = if cur_meta.height >= out_h * 2u32 { cur_meta.height / (out_h * 2u32) } else { 1u32 }
+        if fx > 1u32 || fy > 1u32 {
+            cur = p.add_box_shrink(cur, fx, fy)?
+        }
+    }
+    let m1 = p.meta_of(cur)?
+    if m1.width != out_w {
+        let mh = m1.with_size(out_w, m1.height)?
+        cur = push_node(mut p, mh, .ResizeH { input: cur, out_w, kernel })?
+    }
+    let m2 = p.meta_of(cur)?
+    if m2.height != out_h {
+        let mv = m2.with_size(m2.width, out_h)?
+        cur = push_node(mut p, mv, .ResizeV { input: cur, out_h, kernel })?
+    }
+    cur
+}
+
+pub fn Pipeline.add_conv_h(
+    mut p: Pipeline,
+    input: NodeId,
+    kernel: KernelId,
+    border: BorderMode,
+    bg: [f32; 4],
+) -> NodeId fails { HemeError } {
+    let k = p.get_kernel_view(kernel)?
+    let radius = (k.len() / 2u64).to_u32()
+    let in_meta = p.meta_of(input)?
+    push_node(mut p, in_meta, .ConvH { input, kernel, radius, border, bg })?
+}
+
+pub fn Pipeline.add_conv_v(
+    mut p: Pipeline,
+    input: NodeId,
+    kernel: KernelId,
+    border: BorderMode,
+    bg: [f32; 4],
+) -> NodeId fails { HemeError } {
+    let k = p.get_kernel_view(kernel)?
+    let radius = (k.len() / 2u64).to_u32()
+    let in_meta = p.meta_of(input)?
+    push_node(mut p, in_meta, .ConvV { input, kernel, radius, border, bg })?
+}
+
+/// Build a normalized 1D Gaussian kernel (`radius = ceil(3 * sigma)`, minimum 1).
+pub fn build_gaussian_kernel_1d(sigma: f32) -> Vec<f32> fails { HemeError } {
+    if !std.f32.is_finite(sigma) || sigma <= 0.0f32 {
+        fail .InvalidParameter { detail: "gaussian sigma must be finite and > 0" }
+    }
+    let rad_f = std.f32.floor(sigma * 3.0f32 + 0.9999f32)
+    let radius = std.num.clamp(rad_f.to_u32(), 1u32, 256u32)
+    let len = (radius.to_u64() * 2u64) + 1u64
+    let weights = Vec.filled<f32>(len, 0.0f32)
+    let denom = 2.0f32 * sigma * sigma
+    let sum: f32 = 0.0f32
+    for i in 0..len {
+        let d = i.to_i64() - radius.to_i64()
+        let df = d.to_f32()
+        let w = std.f32.exp(-(df * df) / denom)
+        weights[i] = w
+        sum = sum + w
+    }
+    let inv = 1.0f32 / sum
+    for i in 0..len {
+        weights[i] = weights[i] * inv
+    }
+    weights
+}
+
+/// Add a separable Gaussian blur (`ConvH` followed by `ConvV`).
+pub fn Pipeline.add_gaussian_blur(
+    mut p: Pipeline,
+    input: NodeId,
+    sigma: f32,
+    border: BorderMode,
+) -> NodeId fails { HemeError } {
+    let weights = build_gaussian_kernel_1d(sigma)?
+    let kid = p.add_kernel(move weights)?
+    let bg: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let h_node = p.add_conv_h(input, kid, border, bg)?
+    p.add_conv_v(h_node, kid, border, bg)?
+}
+
+/// Add a diamond-DAG unsharp mask (`input + amount * (input - blur(input))`).
+pub fn Pipeline.add_unsharp_mask(
+    mut p: Pipeline,
+    input: NodeId,
+    sigma: f32,
+    amount: f32,
+    threshold: f32,
+) -> NodeId fails { HemeError } {
+    if !std.f32.is_finite(amount) || !std.f32.is_finite(threshold) || threshold < 0.0f32 {
+        fail .InvalidParameter { detail: "invalid unsharp mask parameters" }
+    }
+    let in_meta = p.meta_of(input)?
+    let blurred = p.add_gaussian_blur(input, sigma, .ClampEdge)?
+    push_node(mut p, in_meta, .UnsharpMask { input, blurred, amount, threshold })?
+}
+
+pub fn Pipeline.add_gain_offset(
+    mut p: Pipeline,
+    input: NodeId,
+    gain: [f32; 4],
+    offset: [f32; 4],
+) -> NodeId fails { HemeError } {
+    let in_meta = p.meta_of(input)?
+    push_node(mut p, in_meta, .GainOffset { input, gain, offset })?
+}
+
+pub fn Pipeline.add_blend(
+    mut p: Pipeline,
+    base: NodeId,
+    overlay: NodeId,
+    mode: BlendMode,
+    dx: i64,
+    dy: i64,
+    opacity: f32,
+) -> NodeId fails { HemeError } {
+    let base_meta = p.meta_of(base)?
+    let _ = p.meta_of(overlay)?
+    push_node(mut p, base_meta, .Blend { base, overlay, mode, dx, dy, opacity })?
+}
+
+pub fn Pipeline.add_custom_op(mut p: Pipeline, meta: ImageMeta, op: OpKind) -> NodeId fails { HemeError } {
+    push_node(mut p, meta, op)?
+}
+
+/// Compute the exact 1D upstream index range `[lo, hi]` needed to compute output range `[out_lo, out_hi)`
+/// for a 1D separable resampling pass of `in_len -> out_len` using `kernel`.
+pub fn resample_input_span(
+    out_lo: i64,
+    out_len_req: u32,
+    in_size: u32,
+    out_size: u32,
+    kernel: ResizeKernel,
+) -> (i64, u32) {
+    if out_len_req == 0u32 || in_size == 0u32 || out_size == 0u32 {
+        return (0i64, 0u32)
+    }
+    let scale = in_size.to_f64() / out_size.to_f64()
+    let filter_scale = if scale > 1.0f64 { scale } else { 1.0f64 }
+    let support = kernel.support_radius().to_f64() * filter_scale + 1.0f64
+    let first_center = (out_lo.to_f64() + 0.5f64) * scale - 0.5f64
+    let last_center = ((out_lo + out_len_req.to_i64() - 1i64).to_f64() + 0.5f64) * scale - 0.5f64
+    let raw_lo = std.f64.floor(first_center - support).to_i64()
+    let raw_hi = std.f64.floor(last_center + support + 1.0f64).to_i64()
+    let lo = std.num.clamp(raw_lo, 0i64, in_size.to_i64() - 1i64)
+    let hi_excl = std.num.clamp(raw_hi + 1i64, lo + 1i64, in_size.to_i64())
+    (lo, (hi_excl - lo).to_u32())
+}
+
+/// Exact upstream demand calculation for any node in the DAG given a target `out_rect`.
+/// This is the heart of Heme's demand-driven streaming architecture: every tile/strip pull
+/// computes ONLY the exact upstream rects (including spatial halos) needed to produce `out_rect`.
+pub fn Pipeline.input_demands(p: Pipeline, node_id: NodeId, out_rect: TileRect) -> Vec<DemandRect> fails { HemeError } {
+    let node = p.get_node(node_id)?
+    let out: Vec<DemandRect> = []
+    if out_rect.is_empty() {
+        return out
+    }
+    match node.op {
+        .Source { .. } => out,
+        .CastFormat { input, .. }
+        | .ConvertColor { input, .. }
+        | .Premultiply { input }
+        | .Unpremultiply { input }
+        | .GainOffset { input, .. }
+        | .Gamma { input, .. }
+        | .Modulate { input, .. }
+        | .Grayscale { input }
+        | .Threshold { input, .. }
+        | .Negate { input, .. }
+        | .Normalize { input, .. }
+        | .ApplyLut1D { input, .. }
+        | .ColorMatrix3x3 { input, .. } => {
+            out.push(DemandRect { node: input, rect: out_rect })
+            out
+        },
+        .Crop { input, rect } => {
+            let in_rect = TileRect {
+                x: out_rect.x + rect.x,
+                y: out_rect.y + rect.y,
+                w: out_rect.w,
+                h: out_rect.h,
+            }
+            out.push(DemandRect { node: input, rect: in_rect })
+            out
+        },
+        .Trim { input, computed_rect } => {
+            let in_rect = TileRect {
+                x: out_rect.x + computed_rect.x,
+                y: out_rect.y + computed_rect.y,
+                w: out_rect.w,
+                h: out_rect.h,
+            }
+            out.push(DemandRect { node: input, rect: in_rect })
+            out
+        },
+        .Extend { input, pad, border, .. } => {
+            let in_bounds = p.meta_of(input)?.bounds()
+            match border {
+                .Wrap | .Mirror => {
+                    // For general wrap/mirror padding where pad can exceed tile size, pull the
+                    // full row/col span needed, or conservatively the full input when out_rect
+                    // crosses out-of-bounds edges.
+                    let shifted = TileRect {
+                        x: out_rect.x - pad.left.to_i64(),
+                        y: out_rect.y - pad.top.to_i64(),
+                        w: out_rect.w,
+                        h: out_rect.h,
+                    }
+                    if in_bounds.contains_rect(shifted) {
+                        out.push(DemandRect { node: input, rect: shifted })
+                    } else {
+                        out.push(DemandRect { node: input, rect: in_bounds })
+                    }
+                },
+                .ClampEdge | .Constant => {
+                    let shifted = TileRect {
+                        x: out_rect.x - pad.left.to_i64(),
+                        y: out_rect.y - pad.top.to_i64(),
+                        w: out_rect.w,
+                        h: out_rect.h,
+                    }
+                    let clamped = shifted.intersect(in_bounds)
+                    if !clamped.is_empty() {
+                        out.push(DemandRect { node: input, rect: clamped })
+                    } else if border is .ClampEdge {
+                        // Need the nearest edge pixel(s) of input
+                        let cx = std.num.clamp(shifted.x, in_bounds.x, in_bounds.right() - 1i64)
+                        let cy = std.num.clamp(shifted.y, in_bounds.y, in_bounds.bottom() - 1i64)
+                        let cx1 = std.num.clamp(shifted.right() - 1i64, in_bounds.x, in_bounds.right() - 1i64)
+                        let cy1 = std.num.clamp(shifted.bottom() - 1i64, in_bounds.y, in_bounds.bottom() - 1i64)
+                        out.push(DemandRect {
+                            node: input,
+                            rect: TileRect {
+                                x: cx,
+                                y: cy,
+                                w: (cx1 - cx + 1i64).to_u32(),
+                                h: (cy1 - cy + 1i64).to_u32(),
+                            },
+                        })
+                    }
+                },
+            }
+            out
+        },
+        .Flip { input } => {
+            let in_h = p.meta_of(input)?.height.to_i64()
+            let in_rect = TileRect {
+                x: out_rect.x,
+                y: in_h - out_rect.bottom(),
+                w: out_rect.w,
+                h: out_rect.h,
+            }
+            out.push(DemandRect { node: input, rect: in_rect })
+            out
+        },
+        .Flop { input } => {
+            let in_w = p.meta_of(input)?.width.to_i64()
+            let in_rect = TileRect {
+                x: in_w - out_rect.right(),
+                y: out_rect.y,
+                w: out_rect.w,
+                h: out_rect.h,
+            }
+            out.push(DemandRect { node: input, rect: in_rect })
+            out
+        },
+        .Rotate90 { input, angle } => {
+            let in_meta = p.meta_of(input)?
+            let iw = in_meta.width.to_i64()
+            let ih = in_meta.height.to_i64()
+            let in_rect: TileRect = match angle {
+                .Deg0 => out_rect,
+                .Deg180 => TileRect {
+                    x: iw - out_rect.right(),
+                    y: ih - out_rect.bottom(),
+                    w: out_rect.w,
+                    h: out_rect.h,
+                },
+                // Clockwise 90 deg: out(ox, oy) = in(oy, ih - 1 - ox)
+                .Deg90 => TileRect {
+                    x: out_rect.y,
+                    y: ih - out_rect.right(),
+                    w: out_rect.h,
+                    h: out_rect.w,
+                },
+                // Clockwise 270 deg (CCW 90): out(ox, oy) = in(iw - 1 - oy, ox)
+                .Deg270 => TileRect {
+                    x: iw - out_rect.bottom(),
+                    y: out_rect.x,
+                    w: out_rect.h,
+                    h: out_rect.w,
+                },
+            }
+            out.push(DemandRect { node: input, rect: in_rect })
+            out
+        },
+        .AutoOrient { input } => {
+            let in_meta = p.meta_of(input)?
+            // Exact bounding mapping mirrors ExifOrientation
+            let iw = in_meta.width.to_i64()
+            let ih = in_meta.height.to_i64()
+            let in_rect: TileRect = match in_meta.orientation {
+                .Normal => out_rect,
+                .FlipH => TileRect { x: iw - out_rect.right(), y: out_rect.y, w: out_rect.w, h: out_rect.h },
+                .Rotate180 => TileRect { x: iw - out_rect.right(), y: ih - out_rect.bottom(), w: out_rect.w, h: out_rect.h },
+                .FlipV => TileRect { x: out_rect.x, y: ih - out_rect.bottom(), w: out_rect.w, h: out_rect.h },
+                .Transpose => TileRect { x: out_rect.y, y: out_rect.x, w: out_rect.h, h: out_rect.w },
+                .Rotate90 => TileRect { x: out_rect.y, y: ih - out_rect.right(), w: out_rect.h, h: out_rect.w },
+                .Transverse => TileRect { x: iw - out_rect.bottom(), y: ih - out_rect.right(), w: out_rect.h, h: out_rect.w },
+                .Rotate270 => TileRect { x: iw - out_rect.bottom(), y: out_rect.x, w: out_rect.h, h: out_rect.w },
+            }
+            out.push(DemandRect { node: input, rect: in_rect })
+            out
+        },
+        .BoxShrink { input, factor_x, factor_y } => {
+            let in_bounds = p.meta_of(input)?.bounds()
+            let ix0 = out_rect.x * factor_x.to_i64()
+            let iy0 = out_rect.y * factor_y.to_i64()
+            let ix1 = std.num.min(out_rect.right() * factor_x.to_i64(), in_bounds.right())
+            let iy1 = std.num.min(out_rect.bottom() * factor_y.to_i64(), in_bounds.bottom())
+            out.push(DemandRect {
+                node: input,
+                rect: TileRect {
+                    x: ix0,
+                    y: iy0,
+                    w: std.num.max(ix1 - ix0, 1i64).to_u32(),
+                    h: std.num.max(iy1 - iy0, 1i64).to_u32(),
+                },
+            })
+            out
+        },
+        .ResizeH { input, out_w, kernel } => {
+            let in_meta = p.meta_of(input)?
+            let span = resample_input_span(out_rect.x, out_rect.w, in_meta.width, out_w, kernel)
+            out.push(DemandRect {
+                node: input,
+                rect: TileRect { x: span.0, y: out_rect.y, w: span.1, h: out_rect.h },
+            })
+            out
+        },
+        .ResizeV { input, out_h, kernel } => {
+            let in_meta = p.meta_of(input)?
+            let span = resample_input_span(out_rect.y, out_rect.h, in_meta.height, out_h, kernel)
+            out.push(DemandRect {
+                node: input,
+                rect: TileRect { x: out_rect.x, y: span.0, w: out_rect.w, h: span.1 },
+            })
+            out
+        },
+        .ConvH { input, radius, border, .. } => {
+            let in_bounds = p.meta_of(input)?.bounds()
+            let req = match border {
+                .Wrap => {
+                    if out_rect.x - radius.to_i64() < in_bounds.x || out_rect.right() + radius.to_i64() > in_bounds.right() {
+                        TileRect { x: in_bounds.x, y: out_rect.y, w: in_bounds.w, h: out_rect.h }
+                    } else {
+                        out_rect.expand_clamped(Halo.separable(radius, 0u32), in_bounds)
+                    }
+                },
+                .Mirror => {
+                    // Mirroring near an edge reflects inward up to `radius` pixels; clamp-expand
+                    // covers all reflected coordinates unless `radius >= in_bounds.w`, in which case pull full row.
+                    if radius >= in_bounds.w {
+                        TileRect { x: in_bounds.x, y: out_rect.y, w: in_bounds.w, h: out_rect.h }
+                    } else {
+                        // Also include mirror reflection on left/right edges when out_rect touches border
+                        let raw_x0 = out_rect.x - radius.to_i64()
+                        let raw_x1 = out_rect.right() + radius.to_i64()
+                        let need_x0 = std.num.max(raw_x0, in_bounds.x)
+                        let need_x1 = std.num.min(raw_x1, in_bounds.right())
+                        let left_reflect_max = if raw_x0 < in_bounds.x {
+                            std.num.min(in_bounds.x + (in_bounds.x - raw_x0) + 1i64, in_bounds.right())
+                        } else {
+                            need_x1
+                        }
+                        let right_reflect_min = if raw_x1 > in_bounds.right() {
+                            std.num.max(in_bounds.right() - (raw_x1 - in_bounds.right()) - 1i64, in_bounds.x)
+                        } else {
+                            need_x0
+                        }
+                        let fx0 = std.num.min(need_x0, right_reflect_min)
+                        let fx1 = std.num.max(need_x1, left_reflect_max)
+                        TileRect { x: fx0, y: out_rect.y, w: (fx1 - fx0).to_u32(), h: out_rect.h }
+                    }
+                },
+                .ClampEdge | .Constant => out_rect.expand_clamped(Halo.separable(radius, 0u32), in_bounds),
+            }
+            out.push(DemandRect { node: input, rect: req })
+            out
+        },
+        .ConvV { input, radius, border, .. } => {
+            let in_bounds = p.meta_of(input)?.bounds()
+            let req = match border {
+                .Wrap => {
+                    if out_rect.y - radius.to_i64() < in_bounds.y || out_rect.bottom() + radius.to_i64() > in_bounds.bottom() {
+                        TileRect { x: out_rect.x, y: in_bounds.y, w: out_rect.w, h: in_bounds.h }
+                    } else {
+                        out_rect.expand_clamped(Halo.separable(0u32, radius), in_bounds)
+                    }
+                },
+                .Mirror => {
+                    if radius >= in_bounds.h {
+                        TileRect { x: out_rect.x, y: in_bounds.y, w: out_rect.w, h: in_bounds.h }
+                    } else {
+                        let raw_y0 = out_rect.y - radius.to_i64()
+                        let raw_y1 = out_rect.bottom() + radius.to_i64()
+                        let need_y0 = std.num.max(raw_y0, in_bounds.y)
+                        let need_y1 = std.num.min(raw_y1, in_bounds.bottom())
+                        let top_reflect_max = if raw_y0 < in_bounds.y {
+                            std.num.min(in_bounds.y + (in_bounds.y - raw_y0) + 1i64, in_bounds.bottom())
+                        } else {
+                            need_y1
+                        }
+                        let bot_reflect_min = if raw_y1 > in_bounds.bottom() {
+                            std.num.max(in_bounds.bottom() - (raw_y1 - in_bounds.bottom()) - 1i64, in_bounds.y)
+                        } else {
+                            need_y0
+                        }
+                        let fy0 = std.num.min(need_y0, bot_reflect_min)
+                        let fy1 = std.num.max(need_y1, top_reflect_max)
+                        TileRect { x: out_rect.x, y: fy0, w: out_rect.w, h: (fy1 - fy0).to_u32() }
+                    }
+                },
+                .ClampEdge | .Constant => out_rect.expand_clamped(Halo.separable(0u32, radius), in_bounds),
+            }
+            out.push(DemandRect { node: input, rect: req })
+            out
+        },
+        .Affine { input, params } => {
+            let ap = p.get_affine(params)?
+            // Map all 4 corners of out_rect through the inverse transform (which maps output -> input).
+            let in_bounds = p.meta_of(input)?.bounds()
+            let ox0 = out_rect.x.to_f32()
+            let oy0 = out_rect.y.to_f32()
+            let ox1 = (out_rect.right() - 1i64).to_f32()
+            let oy1 = (out_rect.bottom() - 1i64).to_f32()
+            let c0x = ap.m00 * ox0 + ap.m01 * oy0 + ap.tx
+            let c0y = ap.m10 * ox0 + ap.m11 * oy0 + ap.ty
+            let c1x = ap.m00 * ox1 + ap.m01 * oy0 + ap.tx
+            let c1y = ap.m10 * ox1 + ap.m11 * oy0 + ap.ty
+            let c2x = ap.m00 * ox0 + ap.m01 * oy1 + ap.tx
+            let c2y = ap.m10 * ox0 + ap.m11 * oy1 + ap.ty
+            let c3x = ap.m00 * ox1 + ap.m01 * oy1 + ap.tx
+            let c3y = ap.m10 * ox1 + ap.m11 * oy1 + ap.ty
+            let min_x = std.f32.min(std.f32.min(c0x, c1x), std.f32.min(c2x, c3x))
+            let max_x = std.f32.max(std.f32.max(c0x, c1x), std.f32.max(c2x, c3x))
+            let min_y = std.f32.min(std.f32.min(c0y, c1y), std.f32.min(c2y, c3y))
+            let max_y = std.f32.max(std.f32.max(c0y, c1y), std.f32.max(c2y, c3y))
+            let pad = std.f32.floor(ap.kernel.support_radius() + 1.9999f32).to_i64()
+            let rx0 = std.f32.floor(min_x).to_i64() - pad
+            let ry0 = std.f32.floor(min_y).to_i64() - pad
+            let rx1 = std.f32.floor(max_x).to_i64() + pad + 1i64
+            let ry1 = std.f32.floor(max_y).to_i64() + pad + 1i64
+            let clamped = TileRect {
+                x: rx0,
+                y: ry0,
+                w: std.num.max(rx1 - rx0, 0i64).to_u32(),
+                h: std.num.max(ry1 - ry0, 0i64).to_u32(),
+            }.intersect(in_bounds)
+            if !clamped.is_empty() {
+                out.push(DemandRect { node: input, rect: clamped })
+            }
+            out
+        },
+        .UnsharpMask { input, blurred, .. } => {
+            out.push(DemandRect { node: input, rect: out_rect })
+            out.push(DemandRect { node: blurred, rect: out_rect })
+            out
+        },
+        .Blend { base, overlay, dx, dy, .. } => {
+            out.push(DemandRect { node: base, rect: out_rect })
+            let ov_bounds = p.meta_of(overlay)?.bounds()
+            let ov_req = TileRect {
+                x: out_rect.x - dx,
+                y: out_rect.y - dy,
+                w: out_rect.w,
+                h: out_rect.h,
+            }.intersect(ov_bounds)
+            if !ov_req.is_empty() {
+                out.push(DemandRect { node: overlay, rect: ov_req })
+            }
+            out
+        },
+    }
+}
+
+/// Inspect the pipeline downstream of a source node to recommend a JPEG DCT shrink-on-load
+/// factor (`1`, `2`, `4`, or `8`) when the pipeline immediately downscales the source.
+pub fn Pipeline.shrink_hint_for(p: Pipeline, root: NodeId, source_node: NodeId) -> u32 {
+    let src_idx = source_node.id.to_u64()
+    let root_idx = root.id.to_u64()
+    if src_idx >= p.nodes.len() || root_idx >= p.nodes.len() {
+        return 1u32
+    }
+    let src_meta = p.nodes[src_idx].meta
+    let root_meta = p.nodes[root_idx].meta
+    if root_meta.width == 0u32 || root_meta.height == 0u32 {
+        return 1u32
+    }
+    let rx = src_meta.width / root_meta.width
+    let ry = src_meta.height / root_meta.height
+    let ratio = std.num.min(rx, ry)
+    if ratio >= 8u32 {
+        8u32
+    } else if ratio >= 4u32 {
+        4u32
+    } else if ratio >= 2u32 {
+        2u32
+    } else {
+        1u32
+    }
+}
