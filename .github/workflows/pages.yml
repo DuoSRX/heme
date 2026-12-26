@@ -1,4 +1,4 @@
-name: Deploy Wasm Playground to GitHub Pages
+name: Deploy Showcase Site & Wasm Playground to GitHub Pages
 
 on:
   push:
@@ -40,14 +40,16 @@ jobs:
             sleep 5
           done
 
-      - name: Build heme.wasm (wasm32-unknown-unknown)
+      - name: Assemble showcase site & build heme.wasm (wasm32-unknown-unknown)
         run: |
-          mkdir -p _site
-          cp -r pkg/workbench/web/* _site/
-          cp pkg/wasm/web/heme-wasm.js _site/heme-wasm.js
+          mkdir -p _site/playground
+          cp -r site/* _site/
+          cp -r pkg/workbench/web/* _site/playground/
+          cp pkg/wasm/web/heme-wasm.js _site/playground/heme-wasm.js
           BLOOD_WASM_LD="$(command -v wasm-ld-23)" \
-            blood build heme.wasm --target wasm32-unknown-unknown --emit cdylib --opt 3 -o _site/heme.wasm
-          ls -lh _site/heme.wasm _site/heme-wasm.js
+            blood build heme.wasm --target wasm32-unknown-unknown --emit cdylib --opt 3 -o _site/playground/heme.wasm
+          touch _site/.nojekyll
+          ls -lh _site/ _site/playground/heme.wasm _site/playground/heme-wasm.js
 
       - name: Setup Pages
         uses: actions/configure-pages@v5
