@@ -19,7 +19,12 @@ jobs:
           "$HOME/.blood/bin/blood" --version
 
       - name: Fetch Blood workspace packages
-        run: blood pkg fetch
+        run: |
+          for attempt in 1 2 3; do
+            blood pkg fetch && break
+            [ "$attempt" -eq 3 ] && exit 1
+            sleep 5
+          done
 
       - name: Typecheck & ownership verification
         run: blood check
