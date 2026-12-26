@@ -1,0 +1,167 @@
+namespace heme.codecs
+
+/// Container-independent result for callers that manage format dispatch.
+pub struct AvifDecoded {
+    pub image: heme.core.RasterImage,
+    pub metadata: ImageMetadata,
+}
+
+priv fn av_image_meta(a: AvItems) -> heme.core.ImageMeta fails { heme.core.HemeError } {
+    if a.depth != 8 && a.depth != 10 { fail .UnsupportedFormat { detail: "AVIF bit depth" } }
+    let swap = a.rotation % 2 != 0
+    let w = if swap { a.height } else { a.width }
+    let h = if swap { a.width } else { a.height }
+    let ch = 1 + 2 * av_flag(!a.mono) + av_flag(a.alpha.len() != 0)
+    heme.core.ImageMeta.new(w, h, if a.depth == 8 { .U8 } else { .U16 }, if a.mono { .GraySrgb } else { .Srgb },
+        heme.core.ChannelLayout.from_channels(ch.to_u8())?)?
+}
+
+/// Inspect the associated image properties without decoding the AV1 tiles.
+pub fn probe_avif(data: [u8], options: DecodeOptions) -> heme.core.ImageMeta fails { heme.core.HemeError } {
+    av_image_meta(av_parse(data, options)?)?
+}
+
+priv fn av_render(t: AvTile, f: AvFrame, a: AvItems, mut image: heme.core.RasterImage, alpha: bool) fails { heme.core.HemeError } {
+    let ch = image.meta.channels().to_u64()
+    let w = image.meta.width.to_u64()
+    let h = image.meta.height.to_u64()
+    let scale = if f.depth == 8 { 1i64 } else { 4i64 }
+    let maxval = 256 * scale - 1
+    // Match the left-aligned 10-bit samples produced by libheif.
+    let output = if a.depth == 8 { 255i64 } else { 65472i64 }
+    if !f.mono && f.matrix != 0 && f.matrix != 1 && f.matrix != 2 && f.matrix != 5 && f.matrix != 6 && f.matrix != 9 {
+        fail .UnsupportedFormat { detail: "AVIF matrix coefficients" }
+    }
+    for i in 0..std.num.min(t.h, f.h - t.y) {
+        for j in 0..std.num.min(t.w, f.w - t.x) {
+            let x = t.x + j
+            let y = t.y + i
+            let xx = match a.rotation { 1 => y, 2 => w - 1 - x, 3 => w - 1 - y, _ => x }
+            let yy = match a.rotation { 1 => h - 1 - x, 2 => h - 1 - y, 3 => x, _ => y }
+            if a.mirror == 1 { xx = w - 1 - xx }
+            if a.mirror == 2 { yy = h - 1 - yy }
+            let pos = (yy * w + xx) * ch
+            let l = t.planes[0].pixels[i * t.planes[0].stride + j].to_i64()
+            let yq = if f.full { l * 65536 } else { (l - 16 * scale) * maxval * 65536 / (219 * scale) }
+            let samples: [i64; 3] = [yq, 0, 0]
+            if !f.mono {
+                let k = (i >> f.sub) * t.planes[1].stride + (j >> f.sub)
+                let u = t.planes[1].pixels[k].to_i64()
+                let v = t.planes[2].pixels[k].to_i64()
+                if f.matrix == 0 { samples = [v * 65536, l * 65536, u * 65536] }
+                else {
+                    let range = if f.full { maxval } else { 224 * scale }
+                    let cb = (u - 128 * scale) * maxval
+                    let cr = (v - 128 * scale) * maxval
+                    let factors: [i64; 4] = if f.matrix == 1 { [103206, 12276, 30679, 121609] }
+                        else if f.matrix == 9 { [96639, 10784, 37444, 123299] } else { [91881, 22554, 46802, 116130] }
+                    samples[0] = yq + factors[0] * cr / range
+                    samples[1] = yq - (factors[1] * cb + factors[2] * cr) / range
+                    samples[2] = yq + factors[3] * cb / range
+                }
+            }
+            for c in 0..1 + av_flag(!f.mono) * 2 {
+                let idx = pos + if alpha { ch - 1 } else { c }
+                let value = (std.num.clamp((samples[c] + 32768) >> 16, 0i64, maxval) * output + maxval / 2) / maxval
+                if a.depth == 8 { image.tile.u8_data[idx] = value.to_u8() }
+                else { image.tile.u16_data[idx] = value.to_u16() }
+            }
+        }
+    }
+}
+
+priv fn av_decode(data: [u8], options: DecodeOptions) -> AvifDecoded needs { AvExecution } fails { heme.core.HemeError } {
+    let a = av_parse(data, options)?
+    let meta = av_image_meta(a)?
+    if meta.total_samples() > heme.core.MAX_BUFFER_SAMPLES {
+        fail .LimitExceeded { detail: "AVIF raster size" }
+    }
+    let image = heme.core.RasterImage.zeros(meta)?
+    av_decode_obus(a.main.view_of(), a, mut image, false)?
+    if a.alpha.len() != 0 { av_decode_obus(a.alpha.view_of(), a, mut image, true)? }
+    AvifDecoded { image: move image, metadata: move a.metadata }
+}
+
+pub fn decode_avif(data: [u8], options: DecodeOptions) -> DecodedImage fails { heme.core.HemeError } {
+    let decoded = decode_avif_raw(data, options)?
+    // Coordinator: change .Webp to .Avif when CodecFormat is registered.
+    DecodedImage { image: move decoded.image, metadata: move decoded.metadata, format: .Webp }
+}
+
+priv fn av_encode(image: heme.core.RasterImage, metadata: ImageMetadata, options: EncodeOptions) -> Vec<u8> needs { AvExecution } fails { heme.core.HemeError } {
+    check_raster(image)?
+    if image.meta.width > 65535 || image.meta.height > 65535 { fail .LimitExceeded { detail: "AVIF dimensions" } }
+    let mono = image.meta.channels() <= 2
+    // Only an explicit lossless request switches to reversible WHT and
+    // identity-matrix GBR. Lossy coding always retains nonzero quantization.
+    let q = if options.lossless { 0u64 } else { 2 + 7 * (100 - std.num.clamp(options.quality.to_u64(), 1u64, 100u64)) / 5 }
+    let main = av_encode_obus(image, q, mono, false)?
+    let alpha: Vec<u8> = []
+    if image.meta.layout.has_alpha() {
+        let transparent = false
+        for y in 0..image.meta.height.to_u64() {
+            for x in 0..image.meta.width.to_u64() {
+                if raster_rgba(image.tile, x, y)[3] != 255 { transparent = true
+                    break
+                }
+            }
+            if transparent { break }
+        }
+        if transparent { alpha = av_encode_obus(image, 0, true, true)? }
+    }
+    let a = AvItems { width: image.meta.width, height: image.meta.height, mono, main: move main, alpha: move alpha,
+        matrix: if q == 0 && !mono { 0u64 } else { 6u64 }, metadata: if options.strip_metadata { ImageMetadata.empty() } else { metadata.clone() } }
+    if a.main.len() + a.alpha.len() + a.metadata.icc.len() + a.metadata.exif.len() > 4294966271 {
+        fail .LimitExceeded { detail: "AVIF exceeds 32-bit file offsets" }
+    }
+    av_file(a)
+}
+
+priv service AvExecution {
+    fn encode_tiles(f: AvFrame, image: heme.core.RasterImage, alpha: bool) -> Vec<Vec<u8>> fails { heme.core.HemeError }
+    fn decode_tiles(f: AvFrame, d: [u8], offsets: [AvBox]) -> Vec<AvTile> fails { heme.core.HemeError }
+}
+
+priv layer AvSerial: AvExecution {
+    fn encode_tiles(f: AvFrame, image: heme.core.RasterImage, alpha: bool) -> Vec<Vec<u8>> fails { heme.core.HemeError } {
+        let result: Vec<Vec<u8>> = []
+        for i in 0..f.cols * f.rows { result.push(av_encode_tile(f, i, image, alpha)?) }
+        result
+    }
+
+    fn decode_tiles(f: AvFrame, d: [u8], offsets: [AvBox]) -> Vec<AvTile> fails { heme.core.HemeError } {
+        let result: Vec<AvTile> = []
+        for i in 0..offsets.len() { result.push(av_decode_tile(f, i, d[offsets[i].p..offsets[i].end])?) }
+        result
+    }
+}
+
+priv layer AvParallel: AvExecution needs { std.tasks.Tasks } {
+    fn encode_tiles(f: AvFrame, image: heme.core.RasterImage, alpha: bool) -> Vec<Vec<u8>> fails { heme.core.HemeError } {
+        std.tasks.all_n(f.cols * f.rows, std.tasks.Tasks.width(), { i => try av_encode_tile(f, i, image, alpha) })?
+    }
+
+    fn decode_tiles(f: AvFrame, d: [u8], offsets: [AvBox]) -> Vec<AvTile> fails { heme.core.HemeError } {
+        std.tasks.all_n(offsets.len(), std.tasks.Tasks.width(), { i => try av_decode_tile(f, i, d[offsets[i].p..offsets[i].end]) })?
+    }
+}
+
+/// Decode the primary image and apply its ordered rotation and mirror properties.
+pub fn decode_avif_raw(data: [u8], options: DecodeOptions) -> AvifDecoded fails { heme.core.HemeError } {
+    provide { AvSerial } { av_decode(data, options)? }
+}
+
+pub fn decode_avif_parallel(data: [u8], options: DecodeOptions) -> DecodedImage needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let decoded = provide { AvParallel } { av_decode(data, options)? }
+    // Coordinator: change .Webp to .Avif when CodecFormat is registered.
+    DecodedImage { image: move decoded.image, metadata: move decoded.metadata, format: .Webp }
+}
+
+/// Encode an 8-bit still, preserving nonopaque alpha in a lossless monochrome item.
+pub fn encode_avif(image: heme.core.RasterImage, metadata: ImageMetadata, options: EncodeOptions) -> Vec<u8> fails { heme.core.HemeError } {
+    provide { AvSerial } { av_encode(image, metadata, options)? }
+}
+
+pub fn encode_avif_parallel(image: heme.core.RasterImage, metadata: ImageMetadata, options: EncodeOptions) -> Vec<u8> needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    provide { AvParallel } { av_encode(image, metadata, options)? }
+}
