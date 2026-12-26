@@ -565,7 +565,7 @@ test "JPEG centered 4:2:0 pairs match the general sampler through odd and padded
         }
         let got = Vec.filled<u8>(w * h * 3, 0)
         let want = Vec.filled<u8>(w * h * 3, 0)
-        jpeg_render_ycc(mut got.view_of_mut(), frame.planes[0], frame.planes[1], frame.planes[2], w, h, 8, false)
+        jpeg_render_ycc(mut got.view_of_mut(), frame.planes[0], frame.planes[1], frame.planes[2], w, 0, 8, false)
         for y in 0..h {
             for x in 0..w {
                 let luma = jpeg_sample(frame.planes[0], x, y, 2, 2, 8).to_u8()
@@ -574,5 +574,101 @@ test "JPEG centered 4:2:0 pairs match the general sampler through odd and padded
             }
         }
         assert got == want
+    }
+}
+
+test "JPEG parallel encoders and decoders agree pixel for pixel at every scale" {
+    provide { std.tasks.PoolTasks } {
+        let metadata = ImageMetadata { orientation: .Rotate90, exif: build_exif_orientation(.Rotate90), icc: [5, 6, 7] }
+        for size in [(101u32, 61u32), (513, 259), (1024, 768)] {
+            for quality in [90u8, 97u8, 80u8] {
+                let gray = quality == 80
+                let meta = heme.core.ImageMeta.new(size.0, size.1, .U8,
+                    if gray { .GraySrgb } else { .Srgb }, if gray { .Gray } else { .Rgb })?
+                let image = heme.core.RasterImage.zeros(meta)?
+                for i in 0..meta.total_samples() {
+                    image.tile.u8_data[i] = (i * 29 + i / 17 + i / meta.row_elems()).to_u8()
+                }
+                let options = EncodeOptions { quality }
+                let serial = encode_jpeg(image, metadata, options)?
+                let parallel = encode_jpeg_parallel(image, metadata, options)?
+                let workers = std.tasks.Tasks.width()
+                if size.0 == 101 || workers == 1 {
+                    assert parallel == serial
+                } else {
+                    let dri = std.bytes.find(parallel, 0, parallel.len(), b"\xff\xdd")
+                    assert dri + 6 < parallel.len()
+                    let mcu = if quality == 90 { 16u64 } else { 8u64 }
+                    let cols = jpeg_ceil(size.0.to_u64(), mcu)
+                    let rows = jpeg_ceil(size.1.to_u64(), mcu)
+                    let interval = std.bytes.load_u16_be(parallel, dri + 4).to_u64()
+                    assert interval == cols * jpeg_ceil(rows, workers)
+                    let p = dri + 6
+                    for i in 0..jpeg_ceil(rows * cols, interval) - 1 {
+                        p = std.bytes.find(parallel, p, parallel.len(), [255, 0xd0 + (i % 8).to_u8()])
+                        assert p < parallel.len()
+                        p += 2
+                    }
+                }
+                for shrink_factor in [1u32, 2u32, 4u32, 8u32] {
+                    let decode = DecodeOptions { shrink_factor }
+                    let reference = decode_jpeg(serial, decode)?
+                    assert reference.metadata == metadata
+                    assert decode_jpeg_parallel(serial, decode)? == reference
+                    assert decode_jpeg(parallel, decode)? == reference
+                    assert decode_jpeg_parallel(parallel, decode)? == reference
+                }
+            }
+        }
+    }
+}
+
+test "JPEG parallel restart decoding handles partial rows, wraparound and invalid entropy" {
+    provide { std.tasks.PoolTasks } {
+        // Reshape a single row of blocks into 43 columns. Seven-MCU
+        // intervals now cross row boundaries and wrap RST7 several times.
+        let diffs = Vec.filled<i32>(43 * 11, 0)
+        for i in 0..diffs.len() { diffs[i] = (i % 31).to_i32() - 15 }
+        let data = audit_dc_jpeg(diffs, 7)
+        let sof = std.bytes.find(data, 0, data.len(), b"\xff\xc0")
+        data.put_u16_be(sof + 5, 11 * 8)
+        data.put_u16_be(sof + 7, 43 * 8)
+        let options = DecodeOptions {}
+        let expected = decode_jpeg(data, options)?
+        assert decode_jpeg_parallel(data, options)? == expected
+        let at = std.bytes.find(data, 0, data.len(), b"\xff\xd0")
+        let padded = data.slice(0, at)
+        padded.push(255)
+        padded.push_bytes(data.view_of()[at..])
+        assert decode_jpeg_parallel(padded, options)? == expected
+        padded[at] = 0
+        assert (try decode_jpeg_parallel(padded, options)).is_err()
+        data[at + 1] = 0xd7
+        assert (try decode_jpeg_parallel(data, options)).is_err()
+        data[at + 1] = 0
+        assert (try decode_jpeg_parallel(data, options)).is_err()
+        for n in 0..=at + 1 { assert (try decode_jpeg_parallel(data.view_of()[..n], options)).is_err() }
+    }
+}
+
+test "JPEG restart row count fits DRI even at maximum width" {
+    assert jpeg_band_rows(8192, 8192, 1) == 8192
+    assert jpeg_band_rows(8192, 8192, 2) == 7
+    assert jpeg_band_rows(4096, 4096, 10) == 15
+    assert jpeg_band_rows(257, 510, 2) == 255
+    assert jpeg_band_rows(257, 511, 2) == 255
+    assert jpeg_band_rows(33, 3, 10) == 1
+}
+
+test "JPEG parallel rendering honors an Adobe RGB marker after the scan" {
+    provide { std.tasks.PoolTasks } {
+        let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(512, 256)?)?
+        let bytes = encode_jpeg(image, ImageMetadata.empty(), EncodeOptions { quality: 97 })?
+        bytes.truncate(bytes.len() - 2)
+        jpeg_segment(mut bytes, 0xee, b"Adobe\x00\x64\x00\x00\x00\x00\x00")
+        bytes.push_u16_be(0xffd9)
+        let expected = decode_jpeg(bytes, DecodeOptions {})?
+        assert expected.image.tile.u8_data[1] == 128
+        assert decode_jpeg_parallel(bytes, DecodeOptions {})? == expected
     }
 }
