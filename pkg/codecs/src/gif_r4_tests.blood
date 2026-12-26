@@ -1,0 +1,256 @@
+namespace heme.codecs
+
+// Reproducible mixture of smooth shading, edges and high-frequency texture.
+priv fn gif_texture() -> heme.core.RasterImage fails { heme.core.HemeError } {
+    let raw = Vec.with_capacity<u8>(512 * 512 * 3)
+    let rng = std.rand.seeded(9815)
+    for y in 0..512u64 {
+        for x in 0..512u64 {
+            let u = x.to_f32()
+            let v = y.to_f32()
+            let grain = (rng.next() & 31).to_f32() - 15.5f32
+            let edge = if (x / 73 + y / 109) % 2 == 0 { 16.0f32 } else { -16.0f32 }
+            let light = 120.0f32 + grain + edge + 39.0f32 * std.f32.sin(0.064f32 * u + 0.031f32 * v)
+            raw.push((light + 73.0f32 * std.f32.cos(v * 0.018f32)).to_u8())
+            raw.push((light + 64.0f32 * std.f32.sin(u * 0.024f32)).to_u8())
+            raw.push((light + 80.0f32 * std.f32.cos((u - v) * 0.019f32)).to_u8())
+        }
+    }
+    heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgb_u8(512, 512)?, move raw)?
+}
+
+priv fn gif_time_encode(mut b: std.perf.Bencher) -> u64 fails { heme.core.HemeError } {
+    let src = gif_texture()?
+    let checksum = 0u64
+    while b.step() {
+        let bytes = encode_gif(src, EncodeOptions.default())?
+        checksum = checksum.wrapping_add(bytes.len() + bytes[bytes.len() / 2].black_box().to_u64())
+    }
+    checksum
+}
+
+pub fn bench_gif_encode_512(mut b: std.perf.Bencher) -> u64 {
+    let result = try gif_time_encode(mut b)
+    assert result.is_ok()
+    match result {
+        .Ok(checksum) => checksum,
+        .Err(_) => 0,
+    }
+}
+
+// PSNR over all RGB channels and Rec. 709 luma, excluding the decoder's
+// synthesized opaque alpha. The source is RGB8, the decoded image RGBA8.
+priv fn gif_psnr(src: [u8], decoded: [u8]) -> (f64, f64) {
+    let rgb = 0.0
+    let luma = 0.0
+    let count = src.len() / 3
+    for i in 0..count {
+        let r = src[i * 3].to_f64() - decoded[i * 4].to_f64()
+        let g = src[i * 3 + 1].to_f64() - decoded[i * 4 + 1].to_f64()
+        let b = src[i * 3 + 2].to_f64() - decoded[i * 4 + 2].to_f64()
+        let y = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        rgb += r * r + g * g + b * b
+        luma += y * y
+    }
+    let peak = 65025.0 * count.to_f64()
+    (10.0 * std.f64.log10(3.0 * peak / rgb), 10.0 * std.f64.log10(peak / luma))
+}
+
+test "GIF R4 one-pixel gray, solid RGB and fully transparent frames" {
+    let gray = heme.core.ImageMeta.new(1, 1, .U8, .GraySrgb, .Gray)?
+    let src = heme.core.RasterImage.from_u8(gray, [113])?
+    let bytes = encode_gif(src, EncodeOptions.default())?
+    assert bytes[30] == 128 && bytes[37] == 2
+    let expected: Vec<u8> = [113, 113, 113, 255]
+    assert decode_gif(bytes.view_of(), DecodeOptions.default())?.image.tile.u8_data == expected
+    let solid = heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgb_u8(7, 13)?, Vec.filled<u8>(273, 39))?
+    let flat = encode_gif(solid, EncodeOptions.default())?
+    let got = decode_gif(flat.view_of(), DecodeOptions.default())?.image
+    for i in 0..91u64 { assert got.tile.u8_data.view_of().load_u32_le(i * 4) == 0xff272727 }
+    let blank = heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgba_u8(7, 13)?, Vec.filled<u8>(364, 127))?
+    let alpha = encode_gif(blank, EncodeOptions.default())?
+    assert decode_gif(alpha.view_of(), DecodeOptions.default())?.image.tile.u8_data == Vec.filled<u8>(364, 0)
+}
+
+test "GIF R4 exact palette retains 256 colors sharing one 5-bit bin" {
+    for alpha in [false, true] {
+        let src = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgba_u8(16, 16)?)?
+        let expected = Vec.with_capacity<u8>(1024)
+        for i in 0..256u64 {
+            let p = ((i & 7) | ((i & 56) << 5) | ((i & 192) << 10)).to_u32()
+            let transparent = alpha && i == 193
+            src.tile.u8_data.put_u32_le(4 * i, p | (if transparent { 0x7f000000u32 } else { 0x80000000u32 }))
+            expected.push_u32_le(if transparent { 0u32 } else { p | 0xff000000 })
+        }
+        for dither in [false, true] {
+            let bytes = encode_gif_with_dither(src, dither)?
+            let got = decode_gif(bytes.view_of(), DecodeOptions.default())?
+            assert got.image.tile.u8_data == expected
+        }
+    }
+}
+
+test "GIF R4 gray alpha keeps fine shades when transparency consumes color 256" {
+    let meta = heme.core.ImageMeta.new(257, 1, .U8, .GraySrgb, .GrayAlpha)?
+    let src = heme.core.RasterImage.zeros(meta)?
+    for i in 0..256u64 {
+        src.tile.u8_data[2 * i] = i.to_u8()
+        src.tile.u8_data[2 * i + 1] = 128
+    }
+    let bytes = encode_gif(src, EncodeOptions.default())?
+    let got = decode_gif(bytes.view_of(), DecodeOptions.default())?.image
+    for i in 0..256u64 {
+        let v = got.tile.u8_data[i * 4]
+        assert std.i32.abs(v.to_i32() - i.to_i32()) <= 1
+        assert got.tile.u8_data[i * 4 + 1] == v && got.tile.u8_data[i * 4 + 2] == v
+        assert got.tile.u8_data[i * 4 + 3] == 255
+    }
+    assert got.tile.u8_data[1027] == 0
+}
+
+test "GIF R4 gradient with alpha excludes transparent samples and diffuses error" {
+    let src = ext_gradient(129, 131, true)?
+    let plain = encode_gif(src, EncodeOptions { lossless: true })?
+    let diffused = encode_gif(src, EncodeOptions.default())?
+    assert plain != diffused
+    let got = decode_gif(diffused.view_of(), DecodeOptions.default())?.image
+    let err = 0i64
+    for i in 0..16899u64 {
+        let at = 4 * i
+        if src.tile.u8_data[at + 3] < 128 {
+            assert got.tile.u8_data.view_of().load_u32_le(at) == 0
+        } else {
+            assert got.tile.u8_data[at + 3] == 255
+            for c in 0..3u64 {
+                let delta = src.tile.u8_data[at + c].to_i64() - got.tile.u8_data[at + c].to_i64()
+                err += delta * delta
+            }
+        }
+    }
+    assert err < 16899 * 3 * 30
+}
+
+test "GIF R4 nearest lookup agrees with exhaustive weighted RGB search" {
+    let rng = std.rand.seeded(9358)
+    let table: Vec<u32> = [0]
+    for _ in 0..255u64 { table.push(rng.next().to_u32() | 0xff000000) }
+    let search = gif_search(table.view_of(), true)
+    for _ in 0..4096u64 {
+        let p = rng.next().to_u32()
+        let r = ((p >> 16) & 255).to_i32()
+        let g = ((p >> 8) & 255).to_i32()
+        let b = (p & 255).to_i32()
+        for fine in [false, true] {
+            let best = gif_nearest(mut search, r, g, b, fine)
+            assert best != 0
+            let min = std.i32.MAX
+            let selected = 0i32
+            for j in 1..table.len() {
+                let dr = r - ((table[j] >> 16) & 255).to_i32()
+                let dg = g - ((table[j] >> 8) & 255).to_i32()
+                let db = b - (table[j] & 255).to_i32()
+                let dy = 7 * dr + 23 * dg + 2 * db
+                let cost = 320 * (dr * dr + dg * dg + db * db) + dy * dy
+                if j == best { selected = cost }
+                if cost < min { min = cost }
+            }
+            assert selected == min
+        }
+    }
+}
+
+// Independently walk the codes through EOI. The production decoder
+// intentionally tolerates missing end codes after a full raster.
+priv fn gif_check_codes(raw: [u8], minimum: u64) -> (u64, u64) {
+    let clear = 1u64 << minimum
+    let width = minimum + 1
+    let next = clear + 2
+    let pos = 0u64
+    let clears = 0u64
+    let deferred = 0u64
+    let first = true
+    loop {
+        let code = 0u64
+        for bit in 0..width {
+            code |= ((raw[pos / 8].to_u64() >> (pos % 8)) & 1) << bit
+            pos += 1
+        }
+        if code == clear {
+            clears += 1
+            first = true
+            width = minimum + 1
+            next = clear + 2
+        } else if code == clear + 1 {
+            assert (pos + 7) / 8 == raw.len()
+            return (clears, deferred)
+        } else {
+            assert clears > 0 && code <= next
+            if first {
+                assert code < clear
+                first = false
+            } else if next < 4096 {
+                next += 1
+                if width < 12 && next == 1u64 << width { width += 1 }
+            } else {
+                deferred += 1
+            }
+        }
+    }
+}
+
+test "GIF R4 LZW variable widths, deferred clears and final width transition" {
+    // Ending immediately as the next code reaches 8 requires a 4-bit EOI.
+    let tiny: Vec<u8> = [0, 1, 2]
+    assert gif_check_codes(gif_compress(tiny.view_of(), 2).view_of(), 2) == (1u64, 0u64)
+    let rng = std.rand.seeded(1927)
+    for minimum in 2..=8u64 {
+        let raw = Vec.with_capacity<u8>(70000)
+        for _ in 0..70000u64 { raw.push((rng.next() & ((1u64 << minimum) - 1)).to_u8()) }
+        let stream = gif_compress(raw.view_of(), minimum)
+        let (clears, frozen) = gif_check_codes(stream.view_of(), minimum)
+        assert clears >= 1 && frozen > 0
+        if minimum == 8 { assert clears > 2 }
+        assert unpack_lzw(stream.view_of(), minimum, false, raw.len())? == raw
+    }
+}
+
+test "GIF R4 textured 512x512 RGB quality and GIF89a sub-blocks" {
+    let src = gif_texture()?
+    let bytes = encode_gif(src, EncodeOptions.default())?
+    assert bytes.to_str_range(0, 6)? == "GIF89a"
+    assert bytes[30] == 135 && bytes[799] == 8
+    let pos = 800u64
+    let stream: Vec<u8> = []
+    while bytes[pos] != 0 {
+        let count = bytes[pos].to_u64()
+        pos += 1
+        stream.push_bytes(bytes.view_of()[pos..pos + count])
+        pos += count
+        assert count == 255 || bytes[pos] == 0
+    }
+    assert pos + 2 == bytes.len() && bytes[pos + 1] == 0x3b
+    let (clears, frozen) = gif_check_codes(stream.view_of(), 8)
+    assert clears > 0 && frozen > 0
+    let got = decode_gif(bytes.view_of(), DecodeOptions.default())?.image
+    assert got.meta.width == 512 && got.meta.height == 512
+    let (rgb, luma) = gif_psnr(src.tile.u8_data.view_of(), got.tile.u8_data.view_of())
+    std.test.assert_msg(rgb > 29.0 && luma > 34.0, "RGB $rgb dB, luma $luma dB, ${bytes.len()} bytes")
+}
+
+test "GIF R4 animated local palettes, delay rounding and restore-background disposal" {
+    let rgb = heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgb_u8(1, 1)?, [18, 26, 34])?
+    let frames: Vec<AnimatedFrame> = [
+        AnimatedFrame { image: ext_gradient(7, 13, false)?, delay_ms: 16, offset_x: 0, offset_y: 0 },
+        AnimatedFrame { image: rgb, delay_ms: 124, offset_x: 6, offset_y: 12 },
+        AnimatedFrame { image: ext_gradient(7, 13, true)?, delay_ms: 50, offset_x: 0, offset_y: 0 },
+    ]
+    let data = encode_gif_animated(frames.view_of(), 5)?
+    let result = decode_gif_animated(data.view_of(), DecodeOptions.default())?
+    assert result.len() == 3
+    assert result[0].delay_ms == 20 && result[1].delay_ms == 120 && result[2].delay_ms == 50
+    assert result[0].image == decode_gif(data.view_of(), DecodeOptions.default())?.image
+    assert gif_read(data.view_of(), DecodeOptions.default(), true)?.loops == .Some(5u16)
+    for i in 0..90u64 { assert result[1].image.tile.u8_data.view_of().load_u32_le(i * 4) == 0 }
+    assert result[1].image.tile.u8_data.view_of().load_u32_le(360) == 0xff221a12
+    assert result[2].image.tile.u8_data[3] == 0
+}
