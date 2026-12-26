@@ -1,0 +1,124 @@
+namespace heme.wasm
+
+priv fn fixture() -> heme.core.RasterImage fails { heme.core.HemeError } {
+    let img = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(32, 16)?)?
+    for y in 0u64..16u64 {
+        for x in 0u64..32u64 {
+            let i = (y * 32 + x) * 3
+            img.tile.u8_data[i] = (x * 8).to_u8()
+            img.tile.u8_data[i + 1] = (y * 16).to_u8()
+            img.tile.u8_data[i + 2] = ((x + y) * 11).to_u8()
+        }
+    }
+    img
+}
+
+test "probe and trace include partial final strips and exact RGB expansion" {
+    let img = fixture()?
+    let input = heme.codecs.encode_qoi(img)?
+    let info = std.json.Cursor.new(probe_image_json(input)?)
+    assert info.field("width")?.as_u64()? == 32
+    assert info.field("height")?.as_u64()? == 16
+    assert info.field("channels")?.as_u64()? == 3
+    assert info.field("byte_len")?.as_u64()? == input.len()
+    let frame = run_pipeline_rgba(input, "", 6)?
+    assert frame.width == 32 && frame.height == 16 && frame.rgba.len() == 2048
+    for i in 0u64..512u64 {
+        for c in 0u64..3u64 { assert frame.rgba[4 * i + c] == img.tile.u8_data[3 * i + c] }
+        assert frame.rgba[4 * i + 3] == 255
+    }
+    let meta = std.json.Cursor.new(frame.meta_json)
+    assert meta.field("chunks_rendered")?.as_u64()? == 3
+    assert meta.field("peak_chunk_bytes")?.as_u64()? == 576
+    assert frame.meta_json.contains("{\"x\":0,\"y\":12,\"w\":32,\"h\":4}")
+    assert meta.field("ssim")?.as_f64()? == 1.0
+    assert meta.field("psnr_db")?.as_f64()? >= 99.0
+}
+
+test "PSNR and windowed SSIM distinguish blur and handle different grid sizes" {
+    let img = fixture()?
+    let same = compute_psnr_ssim(img, img)
+    assert same.mse == 0.0 && same.ssim == 1.0 && same.psnr_db >= 99.0
+    let input = heme.codecs.encode_qoi(img)?
+    let frame = run_pipeline_rgba(input, "blur:1.5", 5)?
+    let meta = std.json.Cursor.new(frame.meta_json)
+    let ssim = meta.field("ssim")?.as_f64()?
+    assert ssim > 0.0 && ssim < 1.0
+    assert std.f64.is_finite(meta.field("psnr_db")?.as_f64()?)
+    let black = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(1, 1)?)?
+    let white = heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgb_u8(2, 1)?, [255,255,255,255,255,255])?
+    let opposite = compute_psnr_ssim(black, white)
+    assert opposite.mse == 65025.0 && opposite.psnr_db == 0.0
+}
+
+test "all seven encoders feed the preview and JPEG shrink preserves requested geometry" {
+    let input = heme.codecs.encode_qoi(fixture()?)?
+    for fmt in ["png", "jpeg", "webp", "gif", "tiff", "bmp", "qoi"] {
+        let bytes = transcode_image(input, "flip,flop", fmt, 88, true)?
+        assert heme.codecs.sniff_format(bytes) == heme.codecs.format_from_name(fmt)
+        let result = run_pipeline_rgba(bytes, "orient,resize:8x4:bilinear", 2)?
+        assert result.width == 8 && result.height == 4
+        let factor = std.json.Cursor.new(result.meta_json).field("shrink_factor")?.as_u64()?
+        assert factor == (if fmt == "jpeg" { 4u64 } else { 1u64 })
+    }
+}
+
+test "operation arguments and separators compose across geometry and point ops" {
+    let data = heme.codecs.encode_qoi(fixture()?)?
+    let ops = "crop:2,1,20,10,rotate:90,extend:1,2,3,4:mirror;sharpen:1:0.5,gamma:2,modulate:1,1,30,grayscale,negate,threshold:0.5,normalize"
+    let frame = run_pipeline_rgba(data, ops, 7)?
+    assert frame.width == 14 && frame.height == 26
+    assert frame.rgba.len() == 14 * 26 * 4
+    for i in 0u64..364u64 {
+        assert frame.rgba[4 * i] == frame.rgba[4 * i + 1]
+        assert frame.rgba[4 * i + 3] == 255
+    }
+}
+
+test "ABI rejects bad input and signals capacity for retry" {
+    let input = heme.codecs.encode_qoi(fixture()?)?
+    let out = Vec.filled<u8>(4, 0)
+    let meta = Vec.filled<u8>(4, 0)
+    assert heme_version() == 1
+    assert heme_probe_json(b"oops", mut out) == -1
+    assert heme_probe_json(input, mut out) == -2
+    assert out.view_of().load_u32_le(0).to_u64() == probe_image_json(input)?.len()
+    assert heme_render_rgba(input, b"crop:1", 4, mut out, mut meta) == -1
+    assert heme_render_rgba(input, b"\xff", 4, mut out, mut meta) == -1
+    assert heme_render_rgba(input, b"", 4, mut out, mut meta) == -2
+    assert out.view_of().load_u32_le(0) == 2048 && meta.view_of().load_u32_le(0) > 4
+    assert heme_transcode(input, b"", b"x", 80, 0, mut out) == -1
+    assert heme_transcode(input, b"", b"png", 80, 0, mut out) == -2
+}
+
+test "ABI writes counted bytes, straight alpha and terminated metadata" {
+    let image = heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgba_u8(1, 1)?, [17, 40, 180, 77])?
+    let input = heme.codecs.encode_qoi(image)?
+    let out = Vec.filled<u8>(512, 255)
+    let meta = Vec.filled<u8>(512, 255)
+    let count = heme_probe_json(input, mut out)
+    assert count > 0
+    assert std.text.from_utf8_slice(out.view_of()[..count.to_u64()])? == probe_image_json(input)?
+    assert heme_render_rgba(input, b"", 1, mut out, mut meta) == 4
+    assert out.slice(0, 4) == image.tile.u8_data
+    let end = meta.view_of().find(0, meta.len(), b"\x00")
+    assert end < meta.len()
+    assert std.json.Cursor.new(meta.view_of()[..end]).field("width")?.as_u64()? == 1
+    let encoded = heme_transcode(input, b"", b"png", 90, 1, mut out)
+    assert encoded > 0
+    assert heme.codecs.decode_image(out.view_of()[..encoded.to_u64()], heme.codecs.DecodeOptions {})?.image == image
+}
+
+test "JPEG orientation swaps shrink axes and a preceding crop disables shrink" {
+    let metadata = heme.codecs.ImageMetadata.empty()
+    metadata.orientation = .Rotate90
+    let jpg = heme.codecs.encode_jpeg(fixture()?, metadata, heme.codecs.EncodeOptions {})?
+    assert std.json.Cursor.new(probe_image_json(jpg)?).field("orientation")?.as_u64()? == 6
+    let thumbnail = run_pipeline_rgba(jpg, "orient,resize:4x8:force", 3)?
+    assert thumbnail.width == 4 && thumbnail.height == 8
+    assert thumbnail.meta_json.contains("\"shrink_factor\":4")
+    let cropped = run_pipeline_rgba(jpg, "crop:20,0,12,16,resize:3x4", 3)?
+    assert cropped.meta_json.contains("\"shrink_factor\":1")
+    let bytes = transcode_image(jpg, "orient", "jpeg", 85, false)?
+    assert std.json.Cursor.new(probe_image_json(bytes)?).field("orientation")?.as_u64()? == 1
+}

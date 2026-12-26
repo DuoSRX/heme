@@ -1,5 +1,182 @@
+namespace heme.wasm.api
+
+/// Row-major straight-alpha sRGB bytes and the matching UTF-8 strip trace.
+pub struct WasmRenderResult {
+    pub rgba: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub meta_json: str,
+}
+
 namespace heme.wasm
 
 pub fn api_version() -> u32 {
     1u32
+}
+
+@export("heme_version")
+pub fn heme_version() -> u32 {
+    api_version()
+}
+
+priv fn format_name(fmt: heme.codecs.CodecFormat) -> str {
+    if fmt == .Jpeg { "jpeg" } else { fmt.extension() }
+}
+
+/// Decode through the codec registry to include validated EXIF and channel metadata.
+pub fn probe_image_json(input: [u8]) -> str fails { heme.core.HemeError } {
+    let decoded = heme.codecs.decode_image(input, heme.codecs.DecodeOptions {})?
+    let m = decoded.image.meta
+    let fmt = format_name(decoded.format)
+    let json = "{\"format\":\"$fmt\",\"width\":${m.width},\"height\":${m.height}"
+    json.push(",\"channels\":${m.channels()},\"color_space\":\"${m.color_space}\"")
+    json.push(",\"orientation\":${m.orientation.to_tag()},\"byte_len\":${input.len()}}")
+    json
+}
+
+priv struct Frame {
+    image: heme.core.RasterImage,
+    metadata: heme.codecs.ImageMetadata,
+    meta_json: str,
+}
+
+priv fn render(
+    input: [u8], ops_spec: str, strip_height: u32, preview: bool,
+) -> Frame fails { heme.core.HemeError } {
+    let steps = parse_ops(ops_spec)?
+    let plan = shrink_plan(input, steps)
+    let options = heme.codecs.DecodeOptions { shrink_factor: plan.0 }
+    let decoded = heme.codecs.decode_image(input, options)?
+    let pipe = heme.core.Pipeline.new()
+    let id = pipe.add_raster(move decoded.image)?
+    let first = plan.1
+    for step in steps {
+        id = apply_step(mut pipe, id, step, first, options.max_pixels)?
+        if step is .Scale { first = .None }
+        if step is .Orient && decoded.metadata.orientation != .Normal {
+            decoded.metadata.orientation = .Normal
+            decoded.metadata.exif.clear()
+        }
+        let m = pipe.meta_of(id)?
+        check_pixels(m.width, m.height, options.max_pixels)?
+    }
+    if preview {
+        id = pipe.add_unpremultiply(id)?
+        id = pipe.add_convert_color(id, .Srgb)?
+        id = pipe.add_cast(id, .U8)?
+    }
+    let meta = pipe.meta_of(id)?
+    let config = heme.core.RenderConfig { partition: .Strips { strip_height }, trace_tiles: preview }
+    let (tile, stats) = heme.core.render_sequential(heme.ops.FullBackend.new(), pipe, id, meta.bounds(), config)?
+    let image = heme.core.RasterImage { meta, tile: move tile }
+    let meta_json = ""
+    if preview {
+        let .Raster(reference) = pipe.sources[0] else { fail .InvalidSource { id: 0 } }
+        let quality = compute_psnr_ssim(reference, image)
+        meta_json = telemetry(meta, stats, quality, decoded.format, plan.0)
+    }
+    Frame { image: move image, metadata: move decoded.metadata, meta_json: move meta_json }
+}
+
+priv fn telemetry(
+    m: heme.core.ImageMeta, stats: heme.core.RenderStats, q: QualityMetrics,
+    fmt: heme.codecs.CodecFormat, shrink: u32,
+) -> str {
+    let json = "{\"width\":${m.width},\"height\":${m.height},\"elapsed_us\":${stats.elapsed_ns / 1000}"
+    json.push(",\"chunks_rendered\":${stats.chunks_rendered},\"peak_chunk_bytes\":${stats.peak_chunk_bytes}")
+    json.push(",\"psnr_db\":${q.psnr_db},\"ssim\":${q.ssim},\"mse\":${q.mse}")
+    json.push(",\"input_format\":\"${format_name(fmt)}\",\"shrink_factor\":$shrink,\"tile_rects\":[")
+    for entry in stats.trace {
+        let r = entry.rect
+        if entry.chunk_index > 0 { json.push(",") }
+        json.push("{\"x\":${r.x},\"y\":${r.y},\"w\":${r.w},\"h\":${r.h}}")
+    }
+    json.push("]}")
+    json
+}
+
+/// Measure the preview against its decoded source, including any JPEG IDCT shrink.
+pub fn run_pipeline_rgba(
+    input: [u8], ops_spec: str, strip_height: u32,
+) -> heme.wasm.api.WasmRenderResult fails { heme.core.HemeError } {
+    let frame = render(input, ops_spec, strip_height, true)?
+    let m = frame.image.meta
+    let rgba = move frame.image.tile.u8_data
+    if m.layout == .Rgb {
+        // Expand backwards so the source data can share the output allocation.
+        let pixels = m.bounds().area()
+        rgba.reserve(pixels)
+        for i in 0..pixels { rgba.push(255) }
+        for i in 0..pixels {
+            let p = pixels - 1 - i
+            rgba[4 * p + 3] = 255
+            rgba[4 * p + 2] = rgba[3 * p + 2]
+            rgba[4 * p + 1] = rgba[3 * p + 1]
+            rgba[4 * p] = rgba[3 * p]
+        }
+    }
+    heme.wasm.api.WasmRenderResult { rgba: move rgba, width: m.width, height: m.height, meta_json: move frame.meta_json }
+}
+
+pub fn transcode_image(
+    input: [u8], ops_spec: str, out_format: str, quality: u8, lossless: bool,
+) -> Vec<u8> fails { heme.core.HemeError } {
+    let .Some(fmt) = heme.codecs.format_from_name(out_format) else {
+        fail .UnsupportedFormat { detail: "unknown output format" }
+    }
+    let frame = render(input, ops_spec, 64, false)?
+    heme.codecs.encode_image(frame.image, fmt, frame.metadata, heme.codecs.EncodeOptions { quality, lossless })?
+}
+
+// ABI v1. Each slice is (pointer, length). Return primary bytes written,
+// -1 on invalid data/parameters, -2 on short output. For -2 each output
+// with >= 4 bytes receives its required size as a little-endian u32.
+priv fn required(mut dst: [u8], n: u64) {
+    if dst.len() >= 4 {
+        for i in 0u64..4u64 { dst[i] = (n >> (8 * i)).to_u8() }
+    }
+}
+
+priv fn write_bytes(src: [u8], mut dst: [u8]) -> i32 {
+    if src.len() > std.i32.MAX.to_u64() { return -1 }
+    if src.len() > dst.len() {
+        required(mut dst, src.len())
+        return -2
+    }
+    for i in 0..src.len() { dst[i] = src[i] }
+    src.len().to_i32()
+}
+
+@export("heme_probe_json")
+pub fn heme_probe_json(input: [u8], mut out_json: [u8]) -> i32 {
+    let json = probe_image_json(input) ?? return -1
+    write_bytes(json, mut out_json)
+}
+
+/// The secondary output is NUL-terminated UTF-8 JSON.
+@export("heme_render_rgba")
+pub fn heme_render_rgba(
+    input: [u8], ops_utf8: [u8], strip_height: u32, mut out_rgba: [u8], mut out_meta_json: [u8],
+) -> i32 {
+    let spec = std.text.from_utf8_slice(ops_utf8) ?? return -1
+    let result = run_pipeline_rgba(input, spec, strip_height) ?? return -1
+    let n = result.meta_json.len()
+    if result.rgba.len() > out_rgba.len() || n >= out_meta_json.len() {
+        required(mut out_rgba, result.rgba.len())
+        required(mut out_meta_json, n + 1)
+        return -2
+    }
+    let _ = write_bytes(result.meta_json, mut out_meta_json)
+    out_meta_json[n] = 0
+    write_bytes(result.rgba, mut out_rgba)
+}
+
+@export("heme_transcode")
+pub fn heme_transcode(
+    input: [u8], ops_utf8: [u8], format_utf8: [u8], quality: u8, lossless: u8, mut out_bytes: [u8],
+) -> i32 {
+    let spec = std.text.from_utf8_slice(ops_utf8) ?? return -1
+    let fmt = std.text.from_utf8_slice(format_utf8) ?? return -1
+    let bytes = transcode_image(input, spec, fmt, quality, lossless != 0) ?? return -1
+    write_bytes(bytes, mut out_bytes)
 }

@@ -1,0 +1,311 @@
+namespace heme.wasm
+
+// Mirror the CLI grammar and JPEG plan without linking its host services.
+
+@derive(Copy, Eq)
+priv enum Fit { Contain, Cover, Force }
+
+@derive(Copy)
+priv struct Resize {
+    width: u32,
+    height: u32,
+    fit: Fit,
+    kernel: heme.core.ResizeKernel,
+}
+
+@derive(Copy)
+priv enum Step {
+    Scale(Resize),
+    Crop(heme.core.TileRect),
+    Rotate(f32),
+    Flip,
+    Flop,
+    Orient,
+    Extend(heme.core.Halo, heme.core.BorderMode),
+    Blur(f32),
+    Sharpen(f32, f32, f32),
+    Gamma(f32),
+    Modulate(f32, f32, f32),
+    Grayscale,
+    Negate,
+    Threshold(f32),
+    Normalize,
+    Trim(f32),
+    Levels(f32, f32),
+}
+
+priv fn number(s: str, low: u64, high: u64) -> u64 fails { heme.core.HemeError } {
+    let n = std.num.parse_u64(s) ?? fail .InvalidParameter { detail: "invalid integer '$s'" }
+    if n < low || n > high { fail .InvalidParameter { detail: "expected $low..$high, got $n" } }
+    n
+}
+
+priv fn dimension(s: str) -> u32 fails { heme.core.HemeError } {
+    number(s, 0, heme.core.MAX_DIMENSION.to_u64())?.to_u32()
+}
+
+priv fn real(s: str) -> f32 fails { heme.core.HemeError } {
+    let v = std.num.parse_f32(s) ?? fail .InvalidParameter { detail: "invalid number '$s'" }
+    if !std.f32.is_finite(v) { fail .InvalidParameter { detail: "number must be finite" } }
+    v
+}
+
+priv fn resize_spec(w: u32, h: u32, mode: str, filter: str) -> Resize fails { heme.core.HemeError } {
+    if w == 0 && h == 0 { fail .InvalidParameter { detail: "missing resize dimensions" } }
+    let fit: Fit = match mode {
+        "fit" | "contain" => .Contain,
+        "fill" | "cover" => .Cover,
+        "force" => .Force,
+        _ => fail .InvalidParameter { detail: "unknown resize mode '$mode'" },
+    }
+    let kernel: heme.core.ResizeKernel = match filter {
+        "lanczos3" => .Lanczos3,
+        "lanczos2" => .Lanczos2,
+        "mitchell" => .Mitchell,
+        "bicubic" => .Bicubic,
+        "bilinear" => .Bilinear,
+        "nearest" => .Nearest,
+        "box" => .Box,
+        _ => fail .InvalidParameter { detail: "unknown kernel '$filter'" },
+    }
+    Resize { width: w, height: h, fit, kernel }
+}
+
+priv fn parse_resize(p: Vec<str>) -> Resize fails { heme.core.HemeError } {
+    let n = p.len()
+    if n >= 4 && n <= 5 && !p[1].contains("x") {
+        let kernel = if n == 5 { p[4].clone() } else { "lanczos3" }
+        return resize_spec(dimension(p[2])?, dimension(p[3])?, p[1], kernel)?
+    }
+    if n >= 2 && n <= 4 {
+        let dims = p[1].split("x")
+        if dims.len() == 2 {
+            let mode = "fit"
+            let filter = "lanczos3"
+            if n == 4 {
+                mode = p[2].clone()
+                filter = p[3].clone()
+            } else if n == 3 {
+                match p[2] {
+                    "fit" | "contain" | "cover" | "fill" | "force" => mode = p[2].clone(),
+                    _ => filter = p[2].clone(),
+                }
+            }
+            return resize_spec(dimension(dims[0])?, dimension(dims[1])?, mode, filter)?
+        }
+    }
+    fail .InvalidParameter { detail: "expected resize:WxH[:mode][:kernel]" }
+}
+
+priv fn parse_step(s: str) -> Step fails { heme.core.HemeError } {
+    let p = s.split(":")
+    let n = p.len()
+    if n == 1 {
+        match s {
+            "flip" => return .Flip,
+            "flop" => return .Flop,
+            "orient" => return .Orient,
+            "grayscale" => return .Grayscale,
+            "negate" => return .Negate,
+            "normalize" => return .Normalize,
+            "trim" => return .Trim(0.04f32),
+            _ => {},
+        }
+    }
+    if n >= 2 {
+        let name = p[0]
+        if name == "resize" || name == "rs" { return .Scale(parse_resize(p)?) }
+        if (name == "sharpen" || name == "sh") && n <= 4 {
+            let amount = if n > 2 { real(p[2])? } else { 1.0f32 }
+            let threshold = if n > 3 { real(p[3])? } else { 0.0f32 }
+            return .Sharpen(real(p[1])?, amount, threshold)
+        }
+        let a = p[1].split(",")
+        if name == "extend" && a.len() == 4 && n <= 3 {
+            let border: heme.core.BorderMode = if n == 2 { .ClampEdge } else {
+                match p[2] {
+                    "clamp" => .ClampEdge,
+                    "mirror" => .Mirror,
+                    "wrap" => .Wrap,
+                    "const" => .Constant,
+                    _ => fail .InvalidParameter { detail: "invalid border" },
+                }
+            }
+            return .Extend(heme.core.Halo {
+                left: dimension(a[0])?, top: dimension(a[1])?, right: dimension(a[2])?, bottom: dimension(a[3])?,
+            }, border)
+        }
+        if n == 2 {
+            match name {
+                "crop" => {
+                    if a.len() == 4 {
+                        return .Crop(heme.core.TileRect {
+                            x: dimension(a[0])?.to_i64(), y: dimension(a[1])?.to_i64(),
+                            w: dimension(a[2])?, h: dimension(a[3])?,
+                        })
+                    }
+                },
+                "modulate" => {
+                    if a.len() == 3 { return .Modulate(real(a[0])?, real(a[1])?, real(a[2])?) }
+                },
+                "levels" => {
+                    if a.len() == 2 { return .Levels(real(a[0])?, real(a[1])?) }
+                },
+                "rotate" => return .Rotate(real(p[1])?),
+                "blur" => return .Blur(real(p[1])?),
+                "gamma" => return .Gamma(real(p[1])?),
+                "threshold" => return .Threshold(real(p[1])?),
+                "trim" => return .Trim(real(p[1])?),
+                _ => {},
+            }
+        }
+    }
+    fail .InvalidParameter { detail: "invalid operation '$s'" }
+}
+
+// Only four operations consume additional comma-delimited fields.
+priv fn parse_ops(s: str) -> Vec<Step> fails { heme.core.HemeError } {
+    if s.trim().is_empty() { return [] }
+    if s.len() > 8192 { fail .LimitExceeded { detail: "ops string too long" } }
+    let parts = s.replace(";", ",").replace("|", ",").split(",")
+    let steps: Vec<Step> = []
+    let i = 0u64
+    while i < parts.len() {
+        let spec = parts[i].trim()
+        let extra = if spec.starts_with("crop:") || spec.starts_with("extend:") { 3u64 }
+            else if spec.starts_with("modulate:") { 2u64 }
+            else if spec.starts_with("levels:") { 1u64 } else { 0u64 }
+        if i + extra >= parts.len() { fail .InvalidParameter { detail: "missing arguments to '$spec'" } }
+        for j in 0..extra {
+            spec.push(",")
+            spec.push(parts[i + j + 1].trim())
+        }
+        if steps.len() >= 64 { fail .LimitExceeded { detail: "too many operations" } }
+        steps.push(parse_step(spec)?)
+        i += extra + 1
+    }
+    steps
+}
+
+@derive(Copy)
+priv struct Size { w: u32, h: u32 }
+
+priv fn scaled(src: Size, spec: Resize) -> Size {
+    let w = spec.width
+    let h = spec.height
+    if w != 0 && h != 0 && spec.fit == .Force { return Size { w, h } }
+    let narrower = w.to_u64() * src.h.to_u64() <= h.to_u64() * src.w.to_u64()
+    if h == 0 || (w != 0 && narrower != (spec.fit == .Cover)) {
+        let height = w.to_f64() * src.h.to_f64() / src.w.to_f64()
+        return Size { w, h: std.num.max(1u32, (height + 0.5f64).to_u32()) }
+    }
+    let width = h.to_f64() * src.w.to_f64() / src.h.to_f64()
+    Size { w: std.num.max(1u32, (width + 0.5f64).to_u32()), h }
+}
+
+// Scan length-delimited JPEG segments through SOS. The decoder remains the
+// authority on malformed input. APP1 may follow SOF.
+priv fn jpeg_header(data: [u8]) -> (Size, bool) {
+    let size = Size { w: 0, h: 0 }
+    let swap = false
+    let i = 2u64
+    while i < data.len() && data[i] == 255 {
+        while i < data.len() && data[i] == 255 { i += 1 }
+        if i + 3 > data.len() { break }
+        let tag = data[i]
+        if tag == 0xda || tag == 0xd9 { break }
+        i += 1
+        let len = data.load_u16_be(i).to_u64()
+        if len < 2 || i + len > data.len() { break }
+        if tag >= 0xc0 && tag <= 0xc2 && len >= 8 {
+            size.h = data.load_u16_be(i + 3).to_u32()
+            size.w = data.load_u16_be(i + 5).to_u32()
+        }
+        if tag == 0xe1 && len >= 8 && data.load_u32_be(i + 2) == 0x45786966 {
+            swap = heme.codecs.parse_exif_orientation(data[(i + 2)..(i + len)]).swaps_axes()
+        }
+        i += len
+    }
+    (size, swap)
+}
+
+// Preserve the target computed before IDCT rounds source dimensions up.
+// Crops, convolution and other pixel-dependent operations must run at full size.
+priv fn shrink_plan(data: [u8], steps: Vec<Step>) -> (u32, Option<Size>) {
+    if steps.len() == 0 || heme.codecs.sniff_format(data) != .Some(.Jpeg) { return (1, .None) }
+    let header = jpeg_header(data)
+    let src = header.0
+    if src.w == 0 || src.h == 0 { return (1, .None) }
+    let swap = header.1
+    for step in steps {
+        match step {
+            .Orient => {
+                if swap { src = Size { w: src.h, h: src.w } }
+                swap = false
+            },
+            .Flip | .Flop => {},
+            .Rotate(deg) => {
+                let angle = std.f64.rem_euclid(deg.to_f64(), 360.0f64)
+                if angle == 90.0f64 || angle == 270.0f64 {
+                    src = Size { w: src.h, h: src.w }
+                } else if angle != 0.0f64 && angle != 180.0f64 { break }
+            },
+            .Scale(spec) => {
+                let target = scaled(src, spec)
+                for factor in [8u32, 4u32, 2u32] {
+                    if (src.w + factor - 1) / factor >= target.w && (src.h + factor - 1) / factor >= target.h {
+                        return (factor, .Some(target))
+                    }
+                }
+                break
+            },
+            _ => break,
+        }
+    }
+    (1, .None)
+}
+
+priv fn check_pixels(w: u32, h: u32, limit: u64) fails { heme.core.HemeError } {
+    if w.to_u64() * h.to_u64() > limit { fail .LimitExceeded { detail: "pixel budget exceeded" } }
+}
+
+priv fn apply_step(
+    mut pipe: heme.core.Pipeline, input: heme.core.NodeId, step: Step, first: Option<Size>, limit: u64,
+) -> heme.core.NodeId fails { heme.core.HemeError } {
+    let bg = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    match step {
+        .Scale(r) => {
+            let m = pipe.meta_of(input)?
+            let out = match first {
+                .Some(size) => size,
+                .None => scaled(Size { w: m.width, h: m.height }, r),
+            }
+            check_pixels(out.w, out.h, limit)?
+            check_pixels(out.w, m.height, limit)?
+            let id = heme.ops.resize_linear(mut pipe, input, out.w, out.h, r.kernel)?
+            if r.fit == .Cover && r.width > 0 && r.height > 0 {
+                return pipe.add_crop(id, heme.core.TileRect {
+                    x: ((out.w - r.width) / 2).to_i64(), y: ((out.h - r.height) / 2).to_i64(),
+                    w: r.width, h: r.height,
+                })?
+            }
+            id
+        },
+        .Crop(rect) => pipe.add_crop(input, rect)?,
+        .Rotate(deg) => heme.ops.add_rotate_deg(mut pipe, input, deg, .Bicubic, bg)?,
+        .Flip => pipe.add_flip(input)?,
+        .Flop => pipe.add_flop(input)?,
+        .Orient => heme.ops.add_auto_orient(mut pipe, input)?,
+        .Extend(pad, border) => pipe.add_extend(input, pad, border, bg)?,
+        .Blur(sigma) => pipe.add_gaussian_blur(input, sigma, .ClampEdge)?,
+        .Sharpen(sigma, amount, threshold) => heme.ops.add_sharpen(mut pipe, input, sigma, amount, threshold)?,
+        .Gamma(g) => heme.ops.add_gamma(mut pipe, input, g)?,
+        .Modulate(b, s, h) => heme.ops.add_modulate(mut pipe, input, b, s, h)?,
+        .Grayscale => heme.ops.add_grayscale(mut pipe, input)?,
+        .Negate => heme.ops.add_negate(mut pipe, input, false)?,
+        .Threshold(t) => heme.ops.add_threshold(mut pipe, input, t, false)?,
+        .Normalize => heme.ops.add_normalize(mut pipe, input)?,
+        .Trim(t) => heme.ops.add_trim(mut pipe, input, t)?,
+        .Levels(lo, hi) => heme.ops.add_levels(mut pipe, input, lo, hi, 1.0f32)?,
+    }
+}

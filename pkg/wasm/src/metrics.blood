@@ -1,0 +1,78 @@
+namespace heme.wasm
+
+@derive(Copy, Show)
+pub struct QualityMetrics {
+    pub mse: f64,
+    pub psnr_db: f64,
+    pub ssim: f64,
+}
+
+// Use the same 0..255 scale for all precisions without rounding high-depth samples.
+priv fn sample(img: heme.core.RasterImage, x: u64, y: u64, channel: u64) -> f64 {
+    let i = y * img.tile.stride_elems + x * img.tile.channels.to_u64()
+    let j = if img.tile.channels < 3 { i } else { i + channel }
+    let v = match img.tile.format {
+        .U8 => img.tile.u8_data[j].to_f64(),
+        .U16 => img.tile.u16_data[j].to_f64() / 257.0,
+        .F32 => img.tile.f32_data[j].to_f64() * 255.0,
+    }
+    if img.meta.layout == .Cmyk {
+        let k = img.tile.sample_f32(x.to_i64(), y.to_i64(), 3).to_f64()
+        return (255.0 - v) * (1.0 - k)
+    }
+    v
+}
+
+/// RGB PSNR and mean channel SSIM over non-overlapping 8x8 windows, weighted
+/// by area at the edges. Gray repeats across RGB, alpha is excluded. Compare
+/// pixel centers on the processed grid using nearest reference samples.
+pub fn compute_psnr_ssim(orig: heme.core.RasterImage, proc: heme.core.RasterImage) -> QualityMetrics {
+    let w = proc.meta.width.to_u64()
+    let h = proc.meta.height.to_u64()
+    let error = 0.0f64
+    let similarity = 0.0f64
+    for by in 0..((h + 7) / 8) {
+        for bx in 0..((w + 7) / 8) {
+            let x0 = bx * 8
+            let y0 = by * 8
+            let x1 = std.num.min(x0 + 8, w)
+            let y1 = std.num.min(y0 + 8, h)
+            let n = ((x1 - x0) * (y1 - y0)).to_f64()
+            for c in 0u64..3u64 {
+                let a = 0.0f64
+                let b = 0.0f64
+                let aa = 0.0f64
+                let ab = 0.0f64
+                let bb = 0.0f64
+                for y in y0..y1 {
+                    let sy = (2 * y + 1) * orig.meta.height.to_u64() / (2 * h)
+                    for x in x0..x1 {
+                        let sx = (2 * x + 1) * orig.meta.width.to_u64() / (2 * w)
+                        let p = sample(orig, sx, sy, c)
+                        let q = sample(proc, x, y, c)
+                        error += (p - q) * (p - q)
+                        a += p
+                        b += q
+                        aa += p * p
+                        ab += p * q
+                        bb += q * q
+                    }
+                }
+                // Population moments scaled by n², K1 = .01 and K2 = .03.
+                let c1 = 6.5025 * n * n
+                let c2 = 58.5225 * n * n
+                let light = (2.0 * a * b + c1) / (a * a + b * b + c1)
+                let structure = (2.0 * (n * ab - a * b) + c2) / (n * aa - a * a + (n * bb - b * b) + c2)
+                similarity += n * light * structure
+            }
+        }
+    }
+    // JSON cannot carry infinity. Reserve 100 dB for a perfect match.
+    if error == 0.0 { return QualityMetrics { mse: 0.0, psnr_db: 100.0, ssim: 1.0 } }
+    let count = (w * h * 3).to_f64()
+    let mse = error / count
+    QualityMetrics {
+        mse, psnr_db: 10.0 * std.f64.ln(65025.0 / mse) / std.f64.ln(10.0),
+        ssim: std.f64.clamp(similarity / count, 0.0, 1.0),
+    }
+}
