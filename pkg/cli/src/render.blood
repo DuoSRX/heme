@@ -221,21 +221,29 @@ priv fn render_image(
     move cur
 }
 
+// Small tiles keep the linear RGBA intermediates of animated resizes
+// bounded across workers. Respect explicit strip sizes and use the usual
+// multi-stage renderer for pipelines and smart crops.
+priv fn render_animated_frame(move frame: heme.core.RasterImage, job: Job)
+    -> heme.core.RasterImage needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    if job.steps.len() == 1 && job.strips is .None && job.steps[0] is .Scale {
+        let pipe = heme.core.Pipeline.new()
+        let src = pipe.add_raster(move frame)?
+        let id = apply_step(mut pipe, src, job.steps[0], .None, job.max_pixels)?
+        let config = heme.core.RenderConfig.tiles(128, 24)
+        let result = heme.core.render_full(heme.ops.FullBackend.new(), pipe, id, config)?
+        return move result.0
+    }
+    let meta = heme.codecs.ImageMetadata.empty()
+    render_image(move frame, mut meta, .None, job)?
+}
+
 priv fn transform_animated(move data: Vec<u8>, format: heme.codecs.CodecFormat, job: Job)
     -> Product needs { std.tasks.Tasks } fails { heme.core.HemeError } {
     let options = heme.codecs.DecodeOptions { max_pixels: job.max_pixels }
-    let anim = heme.codecs.decode_animated(data, options)?
-    let out = if job.steps.is_empty() {
-        move anim
-    } else {
-        heme.codecs.map_animated_frames(anim, { frame =>
-            let meta = heme.codecs.ImageMetadata.empty()
-            render_image(frame.clone(), mut meta, .None, job)?
-        })?
-    }
-    let w = out.width
-    let h = out.height
-    let bytes = heme.codecs.encode_animated(out, format, job.encode)?
+    let (bytes, w, h) = heme.codecs.transcode_animated(data, options, format, job.encode, { move frame =>
+        render_animated_frame(move frame, job)?
+    })?
     Product { bytes, format, width: w, height: h }
 }
 

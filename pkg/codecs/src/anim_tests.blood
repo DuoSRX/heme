@@ -350,3 +350,147 @@ test "animation WebP can use transparent disposal while retaining the ANIM backg
     assert anim_pixel(a, 0, 2, 0) == 0 && anim_pixel(a, 1, 0, 0) == 0
     assert anim_pixel(a, 1, 2, 0) == 0xff000080
 }
+
+test "animation streaming consumes frames with lookahead for GIF disposal and restore-previous" {
+    let gif = audit_screen(5, 2)
+    audit_frame(mut gif, 1, [0, 0, 2, 1], 0, [1, 0])
+    let gce = gif.len()
+    // A full opaque restore-previous frame still depends on its predecessor.
+    audit_frame(mut gif, 12, [0, 0, 5, 2], 0, [1, 1, 1, 1, 1, 1, 1, 1, 1, 1])
+    gif[gce + 4] = 9
+    audit_frame(mut gif, 9, [1, 0, 2, 1], 0, [1, 1])
+    audit_frame(mut gif, 5, [4, 1, 1, 1], 0, [1])
+    gif.push_bytes(b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x06\x00\x00")
+    gif.push(59)
+    let opts = EncodeOptions { lossless: true }
+    let src = decode_animated(gif.view_of(), DecodeOptions.default())?
+    assert src.frames[1].delay_ms == 90 && src.loop_count == 6
+    assert anim_pixel(src, 2, 0, 0) == 0x090807ff && anim_pixel(src, 2, 3, 0) == 0
+    assert anim_pixel(src, 3, 1, 0) == 0 && anim_pixel(src, 3, 4, 1) == 0x090807ff
+    for format in [CodecFormat.Gif, CodecFormat.Webp] {
+        let (bytes, w, h) = transcode_animated(gif.view_of(), DecodeOptions.default(), format, opts, { move frame =>
+            move frame
+        })?
+        assert w == 5 && h == 2 && bytes == encode_animated(src, format, opts)?
+        let result = decode_animated(bytes.view_of(), DecodeOptions.default())?
+        assert result.frames == src.frames && result.loop_count == src.loop_count
+    }
+}
+
+test "animation VP8L skips unchanged colors inside odd bounds but replaces alpha decreases and hidden RGB" {
+    let a = anim_sample(23, 21, 0x183856ff, 5)?
+    for i in 0..5u64 {
+        for y in 0..21u64 {
+            for x in 0..23u64 { anim_edit(mut a, i, x, y, ((y * 23 + x).to_u32() << 8) | 255) }
+        }
+        if i > 0 {
+            anim_edit(mut a, i, 3, 5, 0xabcdefff)
+            anim_edit(mut a, i, 21, 19, 0x804020ff)
+        }
+        if i >= 3 {
+            anim_edit(mut a, i, 3, 5, 0x33221100)
+            anim_edit(mut a, i, 21, 19, 0x47635577)
+        }
+    }
+    anim_edit(mut a, 4, 3, 5, 0x88224400)
+    let bytes = encode_webp_animated(a, EncodeOptions { lossless: true })?
+    let d = bytes.view_of()
+    let second = anim_chunk_end(d, 44)?
+    let third = anim_chunk_end(d, second)?
+    let fourth = anim_chunk_end(d, third)?
+    let fifth = anim_chunk_end(d, fourth)?
+    assert d[second + 23] == 0 && d.load_u24_le(second + 8) == 1 && d.load_u24_le(second + 11) == 2
+    let pixels = anim_webp_pixels(d[second + 24..third], AnimRect { w: 20, h: 16 })?
+    assert pixels[0] == 0 && pixels[21] == 0xffabcdef && pixels[319] == 0xff804020
+    assert d[third + 23] == 0 && d.load_u24_le(third + 14) == 0 && d.load_u24_le(third + 17) == 0
+    assert d[fourth + 23] == 2 && d[fifth + 23] == 2
+    assert decode_webp_animated(d, DecodeOptions.default())?.frames == a.frames
+    let (copy, _, _) = transcode_animated(d, DecodeOptions.default(), .Webp, EncodeOptions { quality: 100 }, { move frame =>
+        move frame
+    })?
+    assert copy == bytes
+}
+
+test "animation streaming WebP reads trailing orientation before mapping and validates the transformed size" {
+    let a = anim_sample(7, 3, 0x884433ff, 3)?
+    a.metadata.exif = build_exif_orientation(.Rotate90)
+    a.metadata.icc = [1, 2, 3]
+    anim_edit(mut a, 1, 3, 1, 0x445566ff)
+    let opts = EncodeOptions { lossless: true }
+    let webp = encode_webp_animated(a, opts)?
+    let (bytes, w, h) = transcode_animated(webp.view_of(), DecodeOptions.default(), .Webp, opts, { move frame =>
+        let width = if frame.meta.orientation == .Rotate90 { 1u32 } else { 2u32 }
+        let meta = heme.core.ImageMeta.rgb_u8(width, 1)?
+        heme.core.RasterImage.from_u8(meta, frame.tile.u8_data.slice(40, 43))?
+    })?
+    let result = decode_animated(bytes.view_of(), DecodeOptions.default())?
+    assert w == 1 && h == 1 && result.metadata.orientation == .Normal && result.metadata.icc == a.metadata.icc
+    assert anim_pixel(result, 0, 0, 0) == 0x884433ff && anim_pixel(result, 1, 0, 0) == 0x445566ff
+    assert result.frames[2].delay_ms == 80 && result.loop_count == a.loop_count
+    let bad = try transcode_animated(webp.view_of(), DecodeOptions.default(), .Gif, opts, { move frame =>
+        let width = if frame.tile.u8_data[40] == 68 { 1u32 } else { 2u32 }
+        heme.core.RasterImage.zeros(heme.core.ImageMeta.rgba_u8(width, 1)?)?
+    })
+    assert bad.is_err()
+    assert (try transcode_animated(webp.view_of(), DecodeOptions { max_pixels: 62 }, .Webp, opts, { move frame =>
+        move frame
+    })).is_err()
+}
+
+test "animation VP8L palette packing, local trees and truecolor fallback preserve all RGBA bytes" {
+    for n in [1u64, 2, 3, 4, 5, 16, 17, 64, 65, 255, 256, 257] {
+        let a = anim_sample(131, 127, 0, 2)?
+        for i in 0..2u64 {
+            for y in 0..127u64 {
+                for x in 0..131u64 {
+                    let c = ((y * 131 + x + i) % n).to_u32()
+                    anim_edit(mut a, i, x, y, (c << 16) | ((c * 59) & 255))
+                }
+            }
+        }
+        let bytes = encode_webp_animated(a, EncodeOptions { lossless: true })?
+        assert decode_webp_animated(bytes.view_of(), DecodeOptions.default())?.frames == a.frames
+    }
+}
+
+test "animation streaming VP8 handles odd full frames, alpha, partial updates and a lossless no-op" {
+    let a = anim_sample(101, 91, 0x305070ff, 4)?
+    for i in 0..4u64 {
+        anim_edit(mut a, i, 5, 7, 0x30507080)
+        if i >= 2 { anim_edit(mut a, i, 99, 89, 0x785634ff) }
+    }
+    anim_edit(mut a, 3, 0, 0, 0)
+    anim_edit(mut a, 3, 100, 90, 0)
+    let src = encode_webp_animated(a, EncodeOptions { lossless: true })?
+    for q in [83u8, 85, 91] {
+        let opts = EncodeOptions { quality: q }
+        let (bytes, _, _) = transcode_animated(src.view_of(), DecodeOptions.default(), .Webp, opts, { move frame =>
+            move frame
+        })?
+        assert bytes == encode_webp_animated(a, opts)?
+        let d = bytes.view_of()
+        let second = anim_chunk_end(d, 44)?
+        let third = anim_chunk_end(d, second)?
+        assert d[68..72] == b"ALPH" && d[second + 24..second + 28] == b"VP8L"
+        assert d[third + 24..third + 28] == b"VP8 " && d.load_u24_le(third + 8) == 49
+        let b = decode_webp_animated(d, DecodeOptions.default())?
+        assert b.frames[0].image == b.frames[1].image && b.frames[1].delay_ms == 40
+        for i in 0..4u64 {
+            for j in 0..9191u64 {
+                assert a.frames[i].image.tile.u8_data[4 * j + 3] == b.frames[i].image.tile.u8_data[4 * j + 3]
+            }
+        }
+    }
+}
+
+test "animation lossless GIF repaint keeps 256 opaque colors plus an unchanged pixel" {
+    let a = anim_sample(257, 1, 0x0000ffff, 2)?
+    for x in 0..257u64 { anim_edit(mut a, 1, x, 0, ((x % 256).to_u32() << 16) | 255) }
+    anim_edit(mut a, 0, 128, 0, 0x008000ff)
+    let opts = EncodeOptions { lossless: true }
+    let webp = encode_webp_animated(a, opts)?
+    let (gif, _, _) = transcode_animated(webp.view_of(), DecodeOptions.default(), .Gif, opts, { move frame =>
+        move frame
+    })?
+    assert decode_gif_animated_full(gif.view_of(), DecodeOptions.default())?.frames == a.frames
+}

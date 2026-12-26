@@ -234,7 +234,7 @@ priv struct GifSequence {
     loops: Option<u16> = .None,
 }
 
-priv fn gif_read(data: [u8], options: DecodeOptions, first_only: bool) -> GifSequence fails { heme.core.HemeError } {
+priv fn gif_index(data: [u8], options: DecodeOptions, first_only: bool, strict: bool) -> AnimIndex fails { heme.core.HemeError } {
     if data.len() < 13 || sniff_format(data) != .Some(.Gif) {
         fail .MalformedInput { detail: "bad GIF header" }
     }
@@ -246,11 +246,11 @@ priv fn gif_read(data: [u8], options: DecodeOptions, first_only: bool) -> GifSeq
     let global = gif_table(data, mut at, data[10])?
     let bg = data[11].to_u64()
     let background = if bg < global.len() { global[bg] } else { 0u32 }
-    let result = GifSequence { frames: [] }
+    let result = AnimIndex { meta, format: .Gif, global: move global, entries: [], metadata: ImageMetadata.empty(),
+        background_rgba: [background.to_u8(), (background >> 8).to_u8(), (background >> 16).to_u8(), (background >> 24).to_u8()] }
     let delay = 0u32
     let disposal = 0u8
     let transparent = 256u64
-    let canvas: Vec<u8> = []
     loop {
         if at >= data.len() { fail .MalformedInput { detail: "missing GIF trailer" } }
         let kind = data[at]
@@ -264,6 +264,7 @@ priv fn gif_read(data: [u8], options: DecodeOptions, first_only: bool) -> GifSeq
                     fail .MalformedInput { detail: "bad GIF control extension" }
                 }
                 disposal = (data[at + 1] >> 2) & 7
+                if strict && disposal > 3 { fail .MalformedInput { detail: "invalid GIF disposal" } }
                 delay = std.bytes.load_u16_le(data, at + 2).to_u32() * 10
                 transparent = if data[at + 1] & 1 != 0 { data[at + 4].to_u64() } else { 256u64 }
                 at += 6
@@ -290,63 +291,104 @@ priv fn gif_read(data: [u8], options: DecodeOptions, first_only: bool) -> GifSeq
         if fw == 0 || fh == 0 || x + fw > w || y + fh > h {
             fail .MalformedInput { detail: "GIF frame outside screen" }
         }
-        if meta.total_samples() * (result.frames.len() + 1) > heme.core.MAX_BUFFER_SAMPLES {
+        if meta.total_samples() * (result.entries.len() + 1) > heme.core.MAX_BUFFER_SAMPLES {
             fail .LimitExceeded { detail: "GIF animation too large" }
         }
-        let local = gif_table(data, mut at, flags)?
-        let palette = if local.len() == 0 { global.view_of() } else { local.view_of() }
-        if at >= data.len() || palette.len() == 0 { fail .MalformedInput { detail: "missing GIF image data" } }
-        let min_code = data[at].to_u64()
-        at += 1
-        let packed = gif_blocks(data, mut at, true)?
-        let indices = unpack_lzw(packed.view_of(), min_code, false, fw * fh)?
-        let clear = if transparent < 256 { 0u32 } else { background }
-        if canvas.len() == 0 {
-            if clear == 0 {
-                canvas.resize_u8(meta.total_samples(), 0)
-            } else {
-                canvas.reserve(meta.total_samples())
-                for _ in 0..w * h { canvas.push_u32_le(clear) }
-            }
-        }
-        // Save the pre-frame canvas only for restore-previous. The
-        // displayed frame is captured before applying disposal.
-        let saved = if !first_only && disposal == 3 { canvas.clone() } else { Vec.new<u8>() }
-        let starts: [u64; 4] = [0, 4, 2, 1]
-        let steps: [u64; 4] = [8, 8, 4, 2]
-        let passes = if flags & 64 != 0 { 4u64 } else { 1u64 }
-        let k = 0u64
-        for pass in 0..passes {
-            let row = starts[pass]
-            while row < fh {
-                for col in 0..fw {
-                    let index = indices[k].to_u64()
-                    k += 1
-                    let dst = ((y + row) * w + x + col) * 4
-                    if index != transparent {
-                        if index >= palette.len() { fail .MalformedInput { detail: "invalid GIF index" } }
-                        canvas.put_u32_le(dst, palette[index])
-                    }
-                }
-                row += if passes == 1 { 1u64 } else { steps[pass] }
-            }
-        }
-        let frame = move canvas
-        canvas = if first_only { Vec.new<u8>() } else if disposal == 3 { move saved } else { frame.clone() }
-        if !first_only && disposal == 2 {
-            for row in y..y + fh {
-                for col in x..x + fw { canvas.put_u32_le((row * w + col) * 4, clear) }
-            }
-        }
-        let image = heme.core.RasterImage.from_u8(meta, move frame)?
-        result.frames.push(AnimatedFrame { image, delay_ms: delay, offset_x: 0, offset_y: 0 })
+        if strict { anim_budget(meta.width, meta.height, result.entries.len() + 1, options.max_pixels)? }
+        // A full, opaque image overwrites the canvas. Restore-previous
+        // still needs its predecessor, even when it covers the screen.
+        let independent = fw == w && fh == h && transparent == 256 && disposal != 3
+        result.entries.push(AnimEntry { at: at - 9, delay, transparent, disposal, independent })
         if first_only { break }
+        if flags & 128 != 0 { at += 6u64 << (flags & 7).to_u64() }
+        at += 1
+        let _ = gif_blocks(data, mut at, false)?
         delay = 0
         transparent = 256
         disposal = 0
     }
-    if result.frames.len() == 0 { fail .MalformedInput { detail: "no GIF frames" } }
+    if result.entries.len() == 0 { fail .MalformedInput { detail: "no GIF frames" } }
     result
+}
+
+priv fn gif_frame(data: [u8], index: AnimIndex, entry: AnimEntry, keep: bool, mut prior: Vec<u8>)
+    -> AnimatedFrame fails { heme.core.HemeError } {
+    let meta = index.meta
+    let w = meta.width.to_u64()
+    let h = meta.height.to_u64()
+    let at = entry.at
+    let transparent = entry.transparent
+    let disposal = entry.disposal
+    let background = std.bytes.load_u32_le(index.background_rgba, 0)
+    let x = std.bytes.load_u16_le(data, at).to_u64()
+    let y = std.bytes.load_u16_le(data, at + 2).to_u64()
+    let fw = std.bytes.load_u16_le(data, at + 4).to_u64()
+    let fh = std.bytes.load_u16_le(data, at + 6).to_u64()
+    let flags = data[at + 8]
+    at += 9
+    let local = gif_table(data, mut at, flags)?
+    let palette = if local.len() == 0 { index.global.view_of() } else { local.view_of() }
+    if at >= data.len() || palette.len() == 0 { fail .MalformedInput { detail: "missing GIF image data" } }
+    let min_code = data[at].to_u64()
+    at += 1
+    let packed = gif_blocks(data, mut at, true)?
+    let indices = unpack_lzw(packed.view_of(), min_code, false, fw * fh)?
+    let clear = if transparent < 256 { 0u32 } else { background }
+    let canvas = std.mem.take(mut prior)
+    if entry.independent && flags & 64 == 0 {
+        // Expand opaque, row-major full frames directly into the owned
+        // raster. No previous canvas, background fill or disposal copy.
+        canvas.reserve(meta.total_samples())
+        for color in indices.view_of() {
+            if color.to_u64() >= palette.len() { fail .MalformedInput { detail: "invalid GIF index" } }
+            canvas.push_u32_le(palette[color.to_u64()])
+        }
+    } else if canvas.len() == 0 {
+        if clear == 0 {
+            canvas.resize_u8(meta.total_samples(), 0)
+        } else {
+            canvas.reserve(meta.total_samples())
+            for _ in 0..w * h { canvas.push_u32_le(clear) }
+        }
+    }
+    // Save the pre-frame canvas only for restore-previous. The
+    // displayed frame is captured before applying disposal.
+    let saved = if keep && disposal == 3 { canvas.clone() } else { Vec.new<u8>() }
+    let starts: [u64; 4] = [0, 4, 2, 1]
+    let steps: [u64; 4] = [8, 8, 4, 2]
+    let passes = if flags & 64 != 0 { 4u64 } else if entry.independent { 0u64 } else { 1u64 }
+    let k = 0u64
+    for pass in 0..passes {
+        let row = starts[pass]
+        while row < fh {
+            for col in 0..fw {
+                let color = indices[k].to_u64()
+                k += 1
+                let dst = ((y + row) * w + x + col) * 4
+                if color != transparent {
+                    if color >= palette.len() { fail .MalformedInput { detail: "invalid GIF index" } }
+                    canvas.put_u32_le(dst, palette[color])
+                }
+            }
+            row += if passes == 1 { 1u64 } else { steps[pass] }
+        }
+    }
+    let frame = move canvas
+    if keep { prior = if disposal == 3 { move saved } else { frame.clone() } }
+    if keep && disposal == 2 {
+        for row in y..y + fh {
+            for col in x..x + fw { prior.put_u32_le((row * w + col) * 4, clear) }
+        }
+    }
+    let image = heme.core.RasterImage.from_u8(meta, move frame)?
+    AnimatedFrame { image: move image, delay_ms: entry.delay, offset_x: 0, offset_y: 0 }
+}
+
+priv fn gif_read(data: [u8], options: DecodeOptions, first_only: bool) -> GifSequence fails { heme.core.HemeError } {
+    let index = gif_index(data, options, first_only, false)?
+    let loops = index.loops
+    let anim = anim_collect(data, move index, .None)?
+    GifSequence { frames: move anim.frames, loops }
 }
 
 /// Decode through the first image descriptor, without materializing later frames.

@@ -28,8 +28,7 @@ priv fn anim_budget(w: u32, h: u32, count: u64, pixels: u64) fails { heme.core.H
 
 // Walk sub-block lengths, never search for image separators inside a
 // palette, comment or compressed stream. Probe mode stops at image two.
-// The full pass enforces limits before gif_read allocates any canvases.
-priv fn anim_gif_count(data: [u8], probe: bool) -> u64 fails { heme.core.HemeError } {
+priv fn anim_gif_probe(data: [u8]) -> bool fails { heme.core.HemeError } {
     if data.len() < 13 { fail .MalformedInput { detail: "truncated GIF screen" } }
     let at = 13u64
     if data[10] & 128 != 0 { at += 6u64 << (data[10] & 7).to_u64() }
@@ -37,20 +36,15 @@ priv fn anim_gif_count(data: [u8], probe: bool) -> u64 fails { heme.core.HemeErr
     while at < data.len() {
         let kind = data[at]
         at += 1
-        if kind == 59 { return count }
+        if kind == 59 { return false }
         if kind == 44 && at + 10 <= data.len() {
             let flags = data[at + 8]
             at += 10
             if flags & 128 != 0 { at += 6u64 << (flags & 7).to_u64() }
             count += 1
-            if count > ANIM_MAX_FRAMES { fail .LimitExceeded { detail: "too many GIF frames" } }
-            if probe && count == 2 && at < data.len() { return count }
+            if count == 2 { return at < data.len() }
         } else if kind == 33 && at < data.len() {
-            let label = data[at]
             at += 1
-            if !probe && label == 249 && (at + 6 > data.len() || data[at] != 4 || data[at + 1] & 28 > 12) {
-                fail .MalformedInput { detail: "invalid GIF graphic control or disposal" }
-            }
         } else { fail .MalformedInput { detail: "bad GIF block" } }
         let _ = gif_blocks(data, mut at, false)?
     }
@@ -60,7 +54,7 @@ priv fn anim_gif_count(data: [u8], probe: bool) -> u64 fails { heme.core.HemeErr
 /// Check container framing without decoding image data or allocating pixels.
 pub fn is_animated(data: [u8]) -> bool {
     match sniff_format(data) {
-        .Some(.Gif) => (anim_gif_count(data, true) ?? 0) > 1,
+        .Some(.Gif) => anim_gif_probe(data) ?? false,
         .Some(.Webp) => {
             let end = 8 + data.load_u32_le(4).to_u64()
             if end > data.len() { return false }
@@ -78,23 +72,56 @@ pub fn is_animated(data: [u8]) -> bool {
     }
 }
 
+// Index the container first so trailing metadata, the frame budget and
+// the next frame's dependence on this canvas are known before decoding.
+@derive(Copy)
+priv struct AnimEntry {
+    at: u64,
+    independent: bool,
+    delay: u32 = 0,
+    transparent: u64 = 256,
+    disposal: u8 = 0,
+}
+
+priv struct AnimIndex {
+    meta: heme.core.ImageMeta,
+    format: CodecFormat,
+    loops: Option<u16> = .None,
+    background_rgba: [u8; 4],
+    metadata: ImageMetadata,
+    global: Vec<u32>,
+    entries: Vec<AnimEntry>,
+}
+
+priv struct AnimCanvas {
+    pixels: Vec<u8>,
+    clear: AnimRect = AnimRect {},
+}
+
+priv fn anim_read(data: [u8], index: AnimIndex, i: u64, mut canvas: AnimCanvas, background: Option<[u8; 4]>)
+    -> AnimatedFrame fails { heme.core.HemeError } {
+    let entry = index.entries[i]
+    let keep = i + 1 < index.entries.len() && !index.entries[i + 1].independent
+    if index.format == .Gif {
+        return gif_frame(data, index, entry, keep, mut canvas.pixels)?
+    }
+    let end = entry.at + 8 + data.load_u32_le(entry.at + 4).to_u64()
+    anim_webp_frame(data[entry.at + 8..end], index.meta, background ?? index.background_rgba, keep, mut canvas)?
+}
+
+priv fn anim_collect(data: [u8], move index: AnimIndex, background: Option<[u8; 4]>)
+    -> AnimatedImage fails { heme.core.HemeError } {
+    let frames = Vec.with_capacity<AnimatedFrame>(index.entries.len())
+    let canvas = AnimCanvas { pixels: [] }
+    for i in 0..index.entries.len() { frames.push(anim_read(data, index, i, mut canvas, background)?) }
+    AnimatedImage { width: index.meta.width, height: index.meta.height, loop_count: index.loops ?? 1,
+        background_rgba: index.background_rgba, frames: move frames, format: index.format, metadata: move index.metadata }
+}
+
 /// Decode GIF89a or GIF87a. Without a looping extension playback runs once.
 pub fn decode_gif_animated_full(data: [u8], options: DecodeOptions) -> AnimatedImage fails { heme.core.HemeError } {
-    if sniff_format(data) != .Some(.Gif) { fail .MalformedInput { detail: "bad GIF signature" } }
-    let count = anim_gif_count(data, false)?
-    let width = data.load_u16_le(6).to_u32()
-    let height = data.load_u16_le(8).to_u32()
-    validate_decode_dims(width, height, options, "GIF")?
-    anim_budget(width, height, count, options.max_pixels)?
-    let seq = gif_read(data, options, false)?
-    let bg = [0u8; 4]
-    let index = data[11].to_u64()
-    if data[10] & 128 != 0 && index < (2u64 << (data[10] & 7).to_u64()) {
-        let at = 13 + 3 * index
-        bg = [data[at], data[at + 1], data[at + 2], 255]
-    }
-    AnimatedImage { width, height, loop_count: seq.loops ?? 1, background_rgba: bg,
-        frames: move seq.frames, format: .Gif, metadata: ImageMetadata.empty() }
+    let index = gif_index(data, options, false, true)?
+    anim_collect(data, move index, .None)?
 }
 
 pub fn decode_animated(data: [u8], options: DecodeOptions) -> AnimatedImage fails { heme.core.HemeError } {
@@ -122,6 +149,24 @@ priv fn anim_is_rgba(image: heme.core.RasterImage) -> bool {
         && image.tile.stride_elems == image.meta.row_elems()
 }
 
+priv fn anim_mapped(mut out: AnimatedImage, move image: heme.core.RasterImage, count: u64,
+    orientation: heme.core.ExifOrientation, delay_ms: u32) -> AnimatedFrame fails { heme.core.HemeError } {
+    check_raster(image)?
+    if out.width == 0 {
+        out.width = image.meta.width
+        out.height = image.meta.height
+        anim_budget(out.width, out.height, count, std.u64.MAX)?
+        update_exif_dimensions(mut out.metadata.exif, out.width, out.height)
+        if image.meta.orientation != orientation {
+            anim_update_orientation(mut out.metadata, image.meta.orientation)
+        }
+    } else if image.meta.width != out.width || image.meta.height != out.height {
+        fail .InvalidDimensions { width: image.meta.width, height: image.meta.height }
+    }
+    if !anim_is_rgba(image) { image = anim_rgba(image)? }
+    AnimatedFrame { image: move image, delay_ms, offset_x: 0, offset_y: 0 }
+}
+
 /// Apply the same fallible raster operation to all displayed frames. The
 /// first result defines the output size. Delays and loop settings survive.
 pub fn map_animated_frames(anim: AnimatedImage,
@@ -132,20 +177,8 @@ pub fn map_animated_frames(anim: AnimatedImage,
         frames: [], format: anim.format, metadata: anim.metadata.clone() }
     for frame in anim.frames.view_of() {
         let image = transform(frame.image)?
-        check_raster(image)?
-        if out.frames.len() == 0 {
-            out.width = image.meta.width
-            out.height = image.meta.height
-            anim_budget(out.width, out.height, anim.frames.len(), std.u64.MAX)?
-            update_exif_dimensions(mut out.metadata.exif, out.width, out.height)
-            if image.meta.orientation != frame.image.meta.orientation {
-                anim_update_orientation(mut out.metadata, image.meta.orientation)
-            }
-        } else if image.meta.width != out.width || image.meta.height != out.height {
-            fail .InvalidDimensions { width: image.meta.width, height: image.meta.height }
-        }
-        if !anim_is_rgba(image) { image = anim_rgba(image)? }
-        out.frames.push(AnimatedFrame { image: move image, delay_ms: frame.delay_ms, offset_x: 0, offset_y: 0 })
+        let mapped = anim_mapped(mut out, move image, anim.frames.len(), frame.image.meta.orientation, frame.delay_ms)?
+        out.frames.push(move mapped)
     }
     out
 }
@@ -245,31 +278,28 @@ priv fn anim_over(mut dst: [u8], at: u64, argb: u32) {
     dst[at + 3] = ((weight + 127) / 255).to_u8()
 }
 
-priv fn anim_webp_frame(mut anim: AnimatedImage, data: [u8], clear: AnimRect, options: DecodeOptions)
-    -> AnimRect fails { heme.core.HemeError } {
-    if data.len() < 16 || data[15] > 3 { fail .MalformedInput { detail: "invalid ANMF header" } }
+priv fn anim_webp_frame(data: [u8], meta: heme.core.ImageMeta, background: [u8; 4], keep: bool, mut canvas: AnimCanvas)
+    -> AnimatedFrame fails { heme.core.HemeError } {
     let rect = AnimRect { x: 2 * data.load_u24_le(0).to_u64(), y: 2 * data.load_u24_le(3).to_u64(),
         w: 1 + data.load_u24_le(6).to_u64(), h: 1 + data.load_u24_le(9).to_u64() }
-    let w = anim.width.to_u64()
-    let h = anim.height.to_u64()
+    let w = meta.width.to_u64()
+    let h = meta.height.to_u64()
     if rect.x + rect.w > w || rect.y + rect.h > h {
         fail .MalformedInput { detail: "ANMF outside canvas" }
     }
-    anim_budget(anim.width, anim.height, anim.frames.len() + 1, options.max_pixels)?
     let pixels = anim_webp_pixels(data[16..], rect)?
     let blend = data[15] & 2 == 0
-    let meta = heme.core.ImageMeta.rgba_u8(anim.width, anim.height)?
-    let raw: Vec<u8> = []
+    let raw = std.mem.take(mut canvas.pixels)
     if !blend && rect.w == w && rect.h == h {
         raw.reserve(meta.total_samples())
         for p in pixels.view_of() { raw.push_u32_be((p << 8) | (p >> 24)) }
     } else {
-        let reset = clear
-        if anim.frames.len() == 0 {
+        let reset = canvas.clear
+        if raw.len() == 0 {
             raw.resize_u8(meta.total_samples(), 0)
-            if anim.background_rgba != [0u8; 4] { reset = AnimRect { w, h } }
-        } else { raw = anim.frames[anim.frames.len() - 1].image.tile.u8_data.clone() }
-        let bg = std.bytes.load_u32_le(anim.background_rgba, 0)
+            if background != [0u8; 4] { reset = AnimRect { w, h } }
+        }
+        let bg = std.bytes.load_u32_le(background, 0)
         for y in reset.y..reset.y + reset.h {
             for x in reset.x..reset.x + reset.w { raw.put_u32_le(4 * (y * w + x), bg) }
         }
@@ -283,9 +313,10 @@ priv fn anim_webp_frame(mut anim: AnimatedImage, data: [u8], clear: AnimRect, op
             }
         }
     }
+    if keep { canvas.pixels = raw.clone() }
+    canvas.clear = if data[15] & 1 != 0 { rect } else { AnimRect {} }
     let image = heme.core.RasterImage.from_u8(meta, move raw)?
-    anim.frames.push(AnimatedFrame { image, delay_ms: data.load_u24_le(12), offset_x: 0, offset_y: 0 })
-    if data[15] & 1 != 0 { rect } else { AnimRect {} }
+    AnimatedFrame { image: move image, delay_ms: data.load_u24_le(12), offset_x: 0, offset_y: 0 }
 }
 
 /// Decode VP8X/ANIM/ANMF, including mixed lossy and lossless frames. Still
@@ -312,12 +343,20 @@ pub fn decode_webp_animated_on(data: [u8], options: DecodeOptions, background: O
         return AnimatedImage { width, height, loop_count: 1, background_rgba: [0; 4],
             frames: [move frame], format: .Webp, metadata: move still.metadata }
     }
-    let anim = AnimatedImage { width: 0, height: 0, loop_count: 0, background_rgba: [0; 4],
-        frames: [], format: .Webp, metadata: ImageMetadata.empty() }
+    let index = anim_webp_index(data[0..end], options)?
+    anim_collect(data, move index, background)?
+}
+
+priv fn anim_webp_index(data: [u8], options: DecodeOptions) -> AnimIndex fails { heme.core.HemeError } {
+    let end = data.len()
+    let entries: Vec<AnimEntry> = []
+    let metadata = ImageMetadata.empty()
+    let width = 0u32
+    let height = 0u32
+    let loops = 0u16
     let pos = 12u64
     let started = false
     let declared = [0u8; 4]
-    let clear = AnimRect {}
     while pos < end {
         let stop = anim_chunk_end(data[0..end], pos)?
         let chunk = data[pos + 8..stop]
@@ -326,28 +365,30 @@ pub fn decode_webp_animated_on(data: [u8], options: DecodeOptions, background: O
                 if pos != 12 || chunk.len() != 10 || chunk[0] & 2 == 0 {
                     fail .MalformedInput { detail: "invalid animation VP8X" }
                 }
-                anim.width = 1 + chunk.load_u24_le(4)
-                anim.height = 1 + chunk.load_u24_le(7)
-                validate_decode_dims(anim.width, anim.height, options, "WebP")?
-                anim_budget(anim.width, anim.height, 1, options.max_pixels)?
+                width = 1 + chunk.load_u24_le(4)
+                height = 1 + chunk.load_u24_le(7)
+                validate_decode_dims(width, height, options, "WebP")?
+                anim_budget(width, height, 1, options.max_pixels)?
             },
             0x414e494d => {
-                if anim.width == 0 || started || chunk.len() != 6 { fail .MalformedInput { detail: "invalid ANIM" } }
+                if width == 0 || started || chunk.len() != 6 { fail .MalformedInput { detail: "invalid ANIM" } }
                 started = true
                 declared = [chunk[2], chunk[1], chunk[0], chunk[3]]
-                anim.background_rgba = background ?? declared
-                anim.loop_count = chunk.load_u16_le(4)
+                loops = chunk.load_u16_le(4)
             },
             0x414e4d46 => {
                 if !started { fail .MalformedInput { detail: "ANMF before ANIM" } }
-                clear = anim_webp_frame(mut anim, chunk, clear, options)?
+                if chunk.len() < 16 || chunk[15] > 3 { fail .MalformedInput { detail: "invalid ANMF header" } }
+                anim_budget(width, height, entries.len() + 1, options.max_pixels)?
+                let independent = chunk[15] & 2 != 0 && chunk.load_u24_le(6) + 1 == width && chunk.load_u24_le(9) + 1 == height
+                entries.push(AnimEntry { at: pos, independent })
             },
             0x49434350 | 0x45584946 => {
                 if options.preserve_metadata {
                     if chunk.len() > PROFILE_LIMIT { fail .LimitExceeded { detail: "oversized WebP metadata" } }
                     if data.load_u32_be(pos) == 0x49434350 {
-                        if anim.metadata.icc.len() == 0 { anim.metadata.icc.push_bytes(chunk) }
-                    } else if anim.metadata.exif.len() == 0 { anim.metadata.exif.push_bytes(chunk) }
+                        if metadata.icc.len() == 0 { metadata.icc.push_bytes(chunk) }
+                    } else if metadata.exif.len() == 0 { metadata.exif.push_bytes(chunk) }
                 }
             },
             0x56503820 | 0x5650384c | 0x414c5048 => fail .MalformedInput { detail: "unframed image in animated WebP" },
@@ -355,12 +396,11 @@ pub fn decode_webp_animated_on(data: [u8], options: DecodeOptions, background: O
         }
         pos = stop + stop % 2
     }
-    if anim.frames.len() == 0 { fail .MalformedInput { detail: "no WebP animation frames" } }
-    anim.background_rgba = declared
-    let meta = anim.frames[0].image.meta
-    attach_profile(mut meta, mut anim.metadata)
-    for frame in mut anim.frames { frame.image.meta = meta }
-    anim
+    if entries.len() == 0 { fail .MalformedInput { detail: "no WebP animation frames" } }
+    let meta = heme.core.ImageMeta.rgba_u8(width, height)?
+    attach_profile(mut meta, mut metadata)
+    AnimIndex { meta, format: .Webp, loops: .Some(loops), background_rgba: declared,
+        metadata: move metadata, global: [], entries: move entries }
 }
 
 priv fn anim_validate(anim: AnimatedImage) fails { heme.core.HemeError } {
@@ -391,11 +431,13 @@ priv fn anim_gif_bounds(prev: [u8], curr: [u8], next: [u8], w: u64, h: u64, clea
     let right = 0u64
     let bottom = 0u64
     let dispose = false
+    // At the loop boundary the streaming writer keeps only the first alpha plane.
+    let alpha_only = next.len() == w * h
     for y in 0..h {
         for x in 0..w {
             let pos = (y * w + x) * 4
             if curr[pos + 3] < 128 { continue }
-            if next[pos + 3] < 128 { dispose = true }
+            if next[if alpha_only { pos / 4 } else { pos + 3 }] < 128 { dispose = true }
             else if prev.len() != 0 && !anim_contains(cleared, x, y)
                 && prev.load_u32_le(pos) == curr.load_u32_le(pos) { continue }
             left = std.num.min(left, x)
@@ -410,14 +452,24 @@ priv fn anim_gif_bounds(prev: [u8], curr: [u8], next: [u8], w: u64, h: u64, clea
     (AnimRect { x: left, y: top, w: right - left, h: bottom - top }, dispose)
 }
 
-priv fn anim_gif_delta(prev: [u8], curr: [u8], w: u64, rect: AnimRect, cleared: AnimRect)
+// A skipped pixel consumes a palette entry. When the source already
+// needs all 256 opaque colors, repaint unchanged pixels to stay exact.
+priv fn anim_gif_full_palette(curr: [u8], w: u64, rect: AnimRect) -> bool {
+    if rect.w * rect.h <= 256 { return false }
+    let src = GifSource { data: curr[(rect.y * w + rect.x) * 4..], packed: [], channels: 4,
+        stride: 4 * w, w: rect.w, h: rect.h }
+    let frame = GifIndexed { table: [], indices: [] }
+    gif_exact(src, mut frame) && frame.transparent == 256 && frame.table.len() == 256
+}
+
+priv fn anim_gif_delta(prev: [u8], curr: [u8], w: u64, rect: AnimRect, cleared: AnimRect, repaint: bool)
     -> heme.core.RasterImage fails { heme.core.HemeError } {
     let raw = Vec.with_capacity<u8>(rect.w * rect.h * 4)
     for y in rect.y..rect.y + rect.h {
         for x in rect.x..rect.x + rect.w {
             let pos = (y * w + x) * 4
             let p = curr.load_u32_le(pos)
-            let skip = !anim_contains(cleared, x, y) && prev.load_u32_le(pos) == p
+            let skip = !repaint && !anim_contains(cleared, x, y) && prev.load_u32_le(pos) == p
             raw.push_u32_le(if skip { 0u32 } else { p })
         }
     }
@@ -425,30 +477,44 @@ priv fn anim_gif_delta(prev: [u8], curr: [u8], w: u64, rect: AnimRect, cleared: 
     heme.core.RasterImage.from_u8(meta, move raw)?
 }
 
-/// Encode full canvases as GIF deltas. The original encode_gif_animated
-/// entry point accepts independently positioned partial rasters.
-pub fn encode_gif_animated_full(anim: AnimatedImage, options: EncodeOptions) -> Vec<u8> fails { heme.core.HemeError } {
-    anim_validate(anim)?
+priv fn anim_gif_header(anim: AnimatedImage) -> Vec<u8> fails { heme.core.HemeError } {
     let w = anim.width.to_u64()
     let h = anim.height.to_u64()
     let out = gif_header(w, h)?
     out.push_bytes(b"\x21\xff\x0bNETSCAPE2.0\x03\x01")
     out.push_u16_le(anim.loop_count)
     out.push(0)
+    out
+}
+
+priv fn anim_gif_write(mut out: Vec<u8>, prev: [u8], frame: AnimatedFrame, next: [u8], cleared: AnimRect,
+    options: EncodeOptions) -> AnimRect fails { heme.core.HemeError } {
+    let w = frame.image.meta.width.to_u64()
+    let h = frame.image.meta.height.to_u64()
+    let curr = frame.image.tile.u8_data.view_of()
+    let (rect, dispose) = anim_gif_bounds(prev, curr, next, w, h, cleared)
+    if prev.len() == 0 {
+        gif_write_delta(mut out, frame.image, rect, frame.delay_ms, dispose, !options.lossless)
+    } else {
+        let repaint = !dispose && options.lossless && anim_gif_full_palette(curr, w, rect)
+        let delta = anim_gif_delta(prev, curr, w, rect, cleared, repaint)?
+        gif_write_delta(mut out, delta, rect, frame.delay_ms, dispose, !options.lossless)
+    }
+    if dispose { rect } else { AnimRect {} }
+}
+
+/// Encode full canvases as GIF deltas. The original encode_gif_animated
+/// entry point accepts independently positioned partial rasters.
+pub fn encode_gif_animated_full(anim: AnimatedImage, options: EncodeOptions) -> Vec<u8> fails { heme.core.HemeError } {
+    anim_validate(anim)?
+    let out = anim_gif_header(anim)?
     let cleared = AnimRect {}
     let frames = anim.frames.view_of()
     for i in 0..frames.len() {
         let curr = frames[i].image.tile.u8_data.view_of()
         let prev = if i == 0 { curr[0..0] } else { frames[i - 1].image.tile.u8_data.view_of() }
         let next = frames[(i + 1) % frames.len()].image.tile.u8_data.view_of()
-        let (rect, dispose) = anim_gif_bounds(prev, curr, next, w, h, cleared)
-        if i == 0 {
-            gif_write_delta(mut out, frames[i].image, rect, frames[i].delay_ms, dispose, !options.lossless)
-        } else {
-            let delta = anim_gif_delta(prev, curr, w, rect, cleared)?
-            gif_write_delta(mut out, delta, rect, frames[i].delay_ms, dispose, !options.lossless)
-        }
-        cleared = if dispose { rect } else { AnimRect {} }
+        cleared = anim_gif_write(mut out, prev, frames[i], next, cleared, options)?
     }
     out.push(59)
     out
@@ -481,12 +547,7 @@ priv fn anim_webp_bounds(prev: [u8], curr: [u8], w: u64, h: u64) -> AnimRect {
     AnimRect { x: left, y: top, w: right - left, h: bottom - top }
 }
 
-/// Write a WebP animation with independent keyframe bitstreams and
-/// no-blend replacement rectangles. ICC precedes ANIM, EXIF follows ANMF.
-pub fn encode_webp_animated(anim: AnimatedImage, options: EncodeOptions) -> Vec<u8> fails { heme.core.HemeError } {
-    anim_validate(anim)?
-    let w = anim.width.to_u64()
-    let h = anim.height.to_u64()
+priv fn anim_webp_header(anim: AnimatedImage, options: EncodeOptions) -> Vec<u8> fails { heme.core.HemeError } {
     let out: Vec<u8> = []
     out.push_str("RIFF")
     out.push_u32_le(0)
@@ -505,35 +566,337 @@ pub fn encode_webp_animated(anim: AnimatedImage, options: EncodeOptions) -> Vec<
     let bg = anim.background_rgba
     out.push_bytes([bg[2], bg[1], bg[0], bg[3]])
     out.push_u16_le(anim.loop_count)
-    let frames = anim.frames.view_of()
-    for i in 0..frames.len() {
-        let curr = frames[i].image.tile.u8_data.view_of()
-        let rect = if i == 0 { AnimRect { w, h } } else {
-            anim_webp_bounds(frames[i - 1].image.tile.u8_data.view_of(), curr, w, h)
+    out
+}
+
+// Photographic GIFs have local clusters of similar palette entries.
+// Share a Huffman tree between tiles with the same most frequent color.
+// This bounds the number of trees by the palette size, even on large frames.
+// The hot loops below run on validated rectangles of at most 16384²
+// pixels, with at most 64 samples per tile and 256 groups of 280 codes.
+@overflow(wrap)
+priv fn anim_palette_tiles(mut b: LowBits, ids: [u8], w: u64, h: u64) {
+    let cols = (w + 7) / 8
+    let rows = (h + 7) / 8
+    let map = Vec.with_capacity<u32>(cols * rows)
+    let groups = [0u16; 256]
+    let freq: Vec<u32> = []
+    for ty in 0..rows {
+        for tx in 0..cols {
+            let hist = [0u8; 256]
+            let best = 0u64
+            for y in ty * 8..std.num.min(ty * 8 + 8, h) {
+                for id in ids[y * w + tx * 8..y * w + std.num.min(tx * 8 + 8, w)] {
+                    let i = id.to_u64()
+                    hist[i] += 1
+                    if hist[i] > hist[best] { best = i }
+                }
+            }
+            if groups[best] == 0 {
+                freq.append_move(Vec.filled<u32>(280, 0))
+                groups[best] = (freq.len() / 280).to_u16()
+            }
+            let group = groups[best].to_u64() - 1
+            map.push((group << 8).to_u32())
+            for y in ty * 8..std.num.min(ty * 8 + 8, h) {
+                for id in ids[y * w + tx * 8..y * w + std.num.min(tx * 8 + 8, w)] {
+                    freq[group * 280 + id.to_u64()] += 1
+                }
+            }
         }
-        // A repeated lossy frame must leave the previously decoded pixel
-        // untouched. Encoding its source again as a 1x1 VP8 replacement
-        // can change chroma, so blend a transparent no-op at the origin.
-        let repeated = rect.w == 0
-        if repeated { rect = AnimRect { w: 1, h: 1 } }
-        if frames[i].delay_ms > 0xffffff { fail .LimitExceeded { detail: "WebP duration exceeds 24 bits" } }
-        out.push_str("ANMF")
-        let size_at = out.len()
-        out.push_u32_le(0)
-        out.push_u24_le((rect.x / 2).to_u32())
-        out.push_u24_le((rect.y / 2).to_u32())
-        out.push_u24_le((rect.w - 1).to_u32())
-        out.push_u24_le((rect.h - 1).to_u32())
-        out.push_u24_le(frames[i].delay_ms)
-        out.push(if repeated { 0u8 } else { 2u8 })
-        let alpha = if repeated {
-            anim_write_webp_pixels(mut out, [0u8; 4], 4, rect, options)?
-        } else { anim_write_webp_pixels(mut out, curr, 4 * w, rect, options)? }
-        if alpha { out[20] |= 16 }
-        // Each nested chunk has already been padded to an even size.
-        if out.len() - 8 > 0xfffffffe { fail .LimitExceeded { detail: "WebP RIFF size" } }
-        out.put_u32_le(size_at, (out.len() - size_at - 4).to_u32())
     }
+    anim_refine_palette(ids, w, h, mut map, mut freq)
+    anim_write_palette_tiles(mut b, ids, w, h, map.view_of(), freq.view_of())
+}
+
+// Refine each tile against its neighbors' models. Costs are in sixteenths
+// of a bit. Charge six extra bits for changing the tile's group and eleven
+// bits for a color absent from a prospective group.
+@overflow(wrap)
+priv fn anim_refine_palette(ids: [u8], w: u64, h: u64, mut map: Vec<u32>, mut freq: Vec<u32>) {
+    let cols = (w + 7) / 8
+    let rows = (h + 7) / 8
+    let costs = Vec.filled<u8>(freq.len(), 0)
+    for g in 0..freq.len() / 280 {
+        let base = g * 280
+        let total = 0u32
+        let symbols = 0u32
+        for i in 0..256u64 {
+            total += freq[base + i]
+            if freq[base + i] != 0 { symbols += 1 }
+        }
+        // Amortize the cost of transmitting a tree over its pixels.
+        let bits = 16.0 * (std.f64.log2(total.to_f64()) + (80 + 5 * symbols).to_f64() / total.to_f64())
+        for i in 0..256u64 {
+            let f = freq[base + i]
+            costs[base + i] = if f == 0 { 176u8 } else { (bits - 16.0 * std.f64.log2(f.to_f64()) + 0.5).to_u8() }
+            freq[base + i] = 0
+        }
+    }
+    let compact = [0u16; 256]
+    let used = 0u64
+    for ty in 0..rows {
+        for tx in 0..cols {
+            let pos = ty * cols + tx
+            let choice = map[pos]
+            let score = std.u32.MAX
+            for at in [pos, if tx > 0 { pos - 1 } else { pos }, if ty > 0 { pos - cols } else { pos },
+                if tx + 1 < cols { pos + 1 } else { pos }, if ty + 1 < rows { pos + cols } else { pos }] {
+                if at != pos && map[at] == choice { continue }
+                let base = (map[at] >> 8).to_u64() * 280
+                let cost = if at < pos { 0u32 } else { 96u32 }
+                for y in ty * 8..std.num.min(ty * 8 + 8, h) {
+                    for id in ids[y * w + tx * 8..y * w + std.num.min(tx * 8 + 8, w)] {
+                        cost += costs[base + id.to_u64()].to_u32()
+                    }
+                }
+                if cost < score {
+                    choice = map[at]
+                    score = cost
+                }
+            }
+            map[pos] = choice
+            let group = (choice >> 8).to_u64()
+            if compact[group] == 0 {
+                used += 1
+                compact[group] = used.to_u16()
+            }
+            let base = (compact[group].to_u64() - 1) * 280
+            for y in ty * 8..std.num.min(ty * 8 + 8, h) {
+                for id in ids[y * w + tx * 8..y * w + std.num.min(tx * 8 + 8, w)] {
+                    freq[base + id.to_u64()] += 1
+                }
+            }
+        }
+    }
+    for id in mut map { id = (compact[(id >> 8).to_u64()].to_u32() - 1) << 8 }
+    freq.truncate(280 * used)
+}
+
+@overflow(wrap)
+priv fn anim_write_palette_tiles(mut b: LowBits, ids: [u8], w: u64, h: u64, map: [u32], freq: [u32]) {
+    let cols = (w + 7) / 8
+    low_put(mut b, 2, 2) // No color cache, spatial Huffman codes.
+    low_put(mut b, 1, 3) // 8x8 tiles.
+    vl_write_image(mut b, map, cols, false)
+    let codes = Vec.filled<u32>(freq.len(), 0)
+    for group in 0..freq.len() / 280 {
+        let start = group * 280
+        vl_write_codes(mut b, freq[start..start + 280], mut codes.view_of_mut(), start)
+        // Red, blue, alpha and distance each have a single zero symbol.
+        low_put(mut b, 0x1111, 16)
+    }
+    for y in 0..h {
+        for tx in 0..cols {
+            let base = (map[(y / 8) * cols + tx] >> 8).to_u64() * 280
+            for id in ids[y * w + tx * 8..y * w + std.num.min(tx * 8 + 8, w)] {
+                vl_put_code(mut b, codes[base + id.to_u64()])
+            }
+        }
+    }
+}
+
+// VP8L color indexing preserves the full ARGB value, including hidden
+// RGB. GIF's quantizer would instead collapse transparent colors.
+@overflow(wrap)
+priv fn anim_palette(pixels: [u32], w: u64, h: u64, alpha: bool) -> Vec<u8> {
+    // Store the one-based index above its ARGB value so a hit takes
+    // one lookup and transparent black is distinct from an empty slot.
+    let slots = [0u64; 1024]
+    let table: Vec<u32> = []
+    let ids = Vec.with_capacity<u8>(std.num.min(262144u64, pixels.len()))
+    for p in pixels {
+        let slot = vl_hash(p, 10)
+        while slots[slot] != 0 && slots[slot].to_u32() != p { slot = (slot + 1) & 1023 }
+        if slots[slot] == 0 {
+            if table.len() == 256 { return [] }
+            table.push(p)
+            slots[slot] = (table.len() << 32) | p.to_u64()
+        }
+        ids.push(((slots[slot] >> 32) - 1).to_u8())
+    }
+    let n = table.len()
+    let b = LowBits { bytes: [47] }
+    low_put(mut b, w - 1, 14)
+    low_put(mut b, h - 1, 14)
+    low_put(mut b, if alpha { 1u64 } else { 0u64 }, 4)
+    low_put(mut b, 7, 3)
+    low_put(mut b, n - 1, 8)
+    for i in 1..n { table[n - i] = vl_sub(table[n - i], table[n - i - 1]) }
+    vl_write_image(mut b, table.view_of(), n, false)
+    low_put(mut b, 0, 1)
+    if n > 64 && w * h >= 16384 {
+        anim_palette_tiles(mut b, ids.view_of(), w, h)
+    } else {
+        let pack = if n <= 2 { 8u64 } else if n <= 4 { 4u64 } else if n <= 16 { 2u64 } else { 1u64 }
+        let cols = (w + pack - 1) / pack
+        let packed = Vec.filled<u32>(cols * h, 0)
+        for y in 0..h {
+            for x in 0..w {
+                let shift = 8 + (8 / pack) * (x % pack)
+                packed[y * cols + x / pack] |= ids[y * w + x].to_u32() << shift.to_u32()
+            }
+        }
+        vl_write_image(mut b, packed.view_of(), cols, true)
+    }
+    low_finish(mut b)
+    b.bytes
+}
+
+// A transparent source is a no-op, but a changed translucent source
+// cannot generally reproduce its target over the preceding canvas.
+@overflow(wrap)
+priv fn anim_can_blend(prev: [u8], curr: [u8], w: u64, rect: AnimRect) -> bool {
+    if prev.len() == 0 { return false }
+    let limit = rect.w * rect.h / 2
+    // Reject dense motion before scanning the full rectangle.
+    if limit >= 1024 {
+        let hits = 0u64
+        for i in 0..64u64 {
+            let at = 4 * ((rect.y + rect.h * (i / 8) / 8) * w + rect.x + rect.w * (i % 8) / 8)
+            if prev.load_u32_le(at) == curr.load_u32_le(at) { hits += 1 }
+        }
+        if hits < 8 { return false }
+    }
+    let changed = 0u64
+    for y in rect.y..rect.y + rect.h {
+        for x in rect.x..rect.x + rect.w {
+            let at = (y * w + x) * 4
+            if prev.load_u32_le(at) == curr.load_u32_le(at) { continue }
+            changed += 1
+            if curr[at + 3] != 255 || changed > limit { return false }
+        }
+    }
+    true
+}
+
+// Trial a second predictor stream only on highly regular graphics.
+// Single flat areas in photographs compress well with local palettes.
+priv fn anim_regular(pixels: [u32], w: u64) -> bool {
+    let step = 1 + pixels.len() / 1024
+    let start = std.num.max(2u64, w)
+    if pixels.len() <= start { return true }
+    let hits = 0u64
+    let i = start
+    while i < pixels.len() {
+        if pixels[i] == pixels[i - w] || vl_sub(pixels[i], pixels[i - 1]) == vl_sub(pixels[i - 1], pixels[i - 2]) {
+            hits += 1
+        }
+        i += step
+    }
+    hits * step * 8 >= 7 * (pixels.len() - start)
+}
+
+@overflow(wrap)
+priv fn anim_lossless(mut out: Vec<u8>, prev: [u8], curr: [u8], w: u64, rect: AnimRect, blend: bool)
+    -> bool fails { heme.core.HemeError } {
+    if rect.w > 16384 || rect.h > 16384 { fail .LimitExceeded { detail: "WebP frame dimensions" } }
+    let pixels = Vec.with_capacity<u32>(rect.w * rect.h)
+    let alpha = false
+    for y in rect.y..rect.y + rect.h {
+        for x in rect.x..rect.x + rect.w {
+            let at = (y * w + x) * 4
+            let rgba = curr.load_u32_be(at)
+            if blend && prev.load_u32_be(at) == rgba { rgba = 0 }
+            if rgba & 255 != 255 { alpha = true }
+            pixels.push((rgba >> 8) | (rgba << 24))
+        }
+    }
+    let payload = if pixels.len() >= 64 { anim_palette(pixels.view_of(), rect.w, rect.h, alpha) } else { Vec.new<u8>() }
+    if payload.len() == 0 || anim_regular(pixels.view_of(), rect.w) {
+        let predicted = vl_encode(move pixels, rect.w, rect.h, alpha, false)
+        if payload.len() == 0 || predicted.len() < payload.len() { payload = move predicted }
+    }
+    webp_chunk(mut out, "VP8L", payload.view_of())
+    alpha
+}
+
+// At fine VP8 steps, pricing intra modes more heavily reduces the cost
+// of sending a new mode partition for every animated frame. Reserve finer
+// quantization for subsampled chroma and use a lighter loop filter.
+priv fn anim_vp8(mut out: Vec<u8>, curr: [u8], stride: u64, rect: AnimRect, quality: u8)
+    -> bool fails { heme.core.HemeError } {
+    if rect.w > 16383 || rect.h > 16383 { fail .LimitExceeded { detail: "WebP frame dimensions" } }
+    let src = VpInput { w: rect.w, h: rect.h, data: curr[rect.y * stride + 4 * rect.x..],
+        stride, channels: 4, packed: [] }
+    let alpha = false
+    for y in 0..rect.h {
+        for x in 0..rect.w {
+            if src.data[y * stride + 4 * x + 3] != 255 {
+                alpha = true
+                break
+            }
+        }
+        if alpha { break }
+    }
+    if alpha { anim_write_alpha(mut out, src) }
+    let blocks = ((rect.w + 15) / 16) * ((rect.h + 15) / 16)
+    // Same quantizer curve as vp_encode for quality 83..91.
+    let q = if quality >= 85 { 3 + ((95 - quality.to_i32()) * 9 + 5) / 10 }
+        else { 12 + ((85 - quality.to_i32()) * 11 + 5) / 10 }
+    let control = VpCoder { bytes: Vec.with_capacity<u8>(blocks + 256), writing: true }
+    let prices = vp_mode_costs()
+    for price in mut prices { price += price / 2 }
+    let parts: Vec<VpCoder> = [VpCoder { bytes: Vec.with_capacity<u8>(blocks * 32), writing: true,
+        counts: Vec.filled<u32>(2 * VP_PROBS.len(), 0), adaptive: true, mode_cost: move prices, bias: [12, 11, 8, 11] }]
+    let frame = vp_frame(rect.w, std.num.min(rect.h, 32u64), true)
+    let hdr = VpHeader { probs: [], q: [q, 0, 0, 0], level: [q / 3, 0, 0, 0], changes: [1, 0, 0, -std.num.min(4i32, q - 6), 0] }
+    vp_run(mut frame, mut control, mut hdr, mut parts, .Some(src))?
+    vp_finish(mut control)
+    vp_finish(mut parts[0])
+    if control.bytes.len() >= 524288 { fail .LimitExceeded { detail: "VP8 mode partition exceeds 19 bits" } }
+    let size = 10 + control.bytes.len() + parts[0].bytes.len()
+    out.push_str("VP8 ")
+    out.push_u32_le(size.to_u32())
+    out.push_u24_le((control.bytes.len().to_u32() << 5) | 16)
+    out.push_u24_be(0x9d012a)
+    out.push_u16_le(rect.w.to_u16())
+    out.push_u16_le(rect.h.to_u16())
+    out.append_copy(control.bytes)
+    out.append_copy(parts[0].bytes)
+    if size % 2 != 0 { out.push(0) }
+    alpha
+}
+
+priv fn anim_webp_write(mut out: Vec<u8>, prev: [u8], frame: AnimatedFrame, options: EncodeOptions)
+    fails { heme.core.HemeError } {
+    let w = frame.image.meta.width.to_u64()
+    let h = frame.image.meta.height.to_u64()
+    let curr = frame.image.tile.u8_data.view_of()
+    let rect = if prev.len() == 0 { AnimRect { w, h } } else {
+        anim_webp_bounds(prev, curr, w, h)
+    }
+    // A repeated lossy frame must leave the previously decoded pixel
+    // untouched. Encoding its source again as a 1x1 VP8 replacement
+    // can change chroma, so blend a transparent no-op at the origin.
+    let repeated = rect.w == 0
+    if repeated { rect = AnimRect { w: 1, h: 1 } }
+    if frame.delay_ms > 0xffffff { fail .LimitExceeded { detail: "WebP duration exceeds 24 bits" } }
+    out.push_str("ANMF")
+    let size_at = out.len()
+    out.push_u32_le(0)
+    out.push_u24_le((rect.x / 2).to_u32())
+    out.push_u24_le((rect.y / 2).to_u32())
+    out.push_u24_le((rect.w - 1).to_u32())
+    out.push_u24_le((rect.h - 1).to_u32())
+    out.push_u24_le(frame.delay_ms)
+    let lossless = options.lossless || options.quality >= 100
+    let blend = lossless && !repeated && anim_can_blend(prev, curr, w, rect)
+    out.push(if repeated || blend { 0u8 } else { 2u8 })
+    let alpha = if repeated {
+        anim_write_webp_pixels(mut out, [0u8; 4], 4, rect, EncodeOptions { lossless: true })?
+    } else if lossless {
+        anim_lossless(mut out, prev, curr, w, rect, blend)?
+    } else if options.quality >= 83 && options.quality <= 91 && rect.w * rect.h >= 8192 {
+        anim_vp8(mut out, curr, 4 * w, rect, options.quality)?
+    } else { anim_write_webp_pixels(mut out, curr, 4 * w, rect, options)? }
+    if alpha { out[20] |= 16 }
+    // Each nested chunk has already been padded to an even size.
+    if out.len() - 8 > 0xfffffffe { fail .LimitExceeded { detail: "WebP RIFF size" } }
+    out.put_u32_le(size_at, (out.len() - size_at - 4).to_u32())
+}
+
+priv fn anim_webp_finish(mut out: Vec<u8>, anim: AnimatedImage, options: EncodeOptions) fails { heme.core.HemeError } {
     if !options.strip_metadata {
         let orientation = if anim.metadata.exif.len() == 0 && anim.metadata.orientation != .Normal {
             build_exif_orientation(anim.metadata.orientation)
@@ -548,6 +911,19 @@ pub fn encode_webp_animated(anim: AnimatedImage, options: EncodeOptions) -> Vec<
     }
     if out.len() - 8 > 0xfffffffe { fail .LimitExceeded { detail: "WebP RIFF size" } }
     out.put_u32_le(4, (out.len() - 8).to_u32())
+}
+
+/// Write a WebP animation with even-aligned change rectangles.
+/// ICC precedes ANIM, EXIF follows ANMF.
+pub fn encode_webp_animated(anim: AnimatedImage, options: EncodeOptions) -> Vec<u8> fails { heme.core.HemeError } {
+    anim_validate(anim)?
+    let out = anim_webp_header(anim, options)?
+    let frames = anim.frames.view_of()
+    for i in 0..frames.len() {
+        let prev = if i == 0 { b"" } else { frames[i - 1].image.tile.u8_data.view_of() }
+        anim_webp_write(mut out, prev, frames[i], options)?
+    }
+    anim_webp_finish(mut out, anim, options)?
     out
 }
 
@@ -558,4 +934,58 @@ pub fn encode_animated(anim: AnimatedImage, format: CodecFormat, options: Encode
         .Webp => encode_webp_animated(anim, options)?,
         _ => fail .UnsupportedFormat { detail: "animation output requires GIF or WebP" },
     }
+}
+
+/// Decode, transform and emit one displayed canvas at a time. WebP deltas
+/// need only the preceding output. GIF disposal requires one-frame lookahead
+/// and the first alpha plane for the last-to-first transition.
+pub fn transcode_animated(data: [u8], decode: DecodeOptions, format: CodecFormat, options: EncodeOptions,
+    transform: |move heme.core.RasterImage| -> heme.core.RasterImage from { transform } fails E)
+    -> (Vec<u8>, u32, u32) fails { heme.core.HemeError, E } {
+    if format != .Webp && format != .Gif { fail .UnsupportedFormat { detail: "animation output requires GIF or WebP" } }
+    let index = match sniff_format(data) {
+        .Some(.Gif) => gif_index(data, decode, false, true)?,
+        .Some(.Webp) => {
+            let end = 8 + data.load_u32_le(4).to_u64()
+            if end < 12 || end > data.len() { fail .MalformedInput { detail: "invalid WebP RIFF size" } }
+            anim_webp_index(data[0..end], decode)?
+        },
+        _ => fail .UnsupportedFormat { detail: "expected GIF or WebP animation" },
+    }
+    let out = AnimatedImage { width: 0, height: 0, loop_count: index.loops ?? 1, background_rgba: index.background_rgba,
+        frames: [], format, metadata: std.mem.replace(mut index.metadata, ImageMetadata.empty()) }
+    let canvas = AnimCanvas { pixels: [] }
+    let bytes: Vec<u8> = []
+    let prev: Vec<u8> = []
+    let pending: Option<AnimatedFrame> = .None
+    let first_alpha: Vec<u8> = []
+    let cleared = AnimRect {}
+    let count = index.entries.len()
+    for i in 0..count {
+        let frame = anim_read(data, index, i, mut canvas, .None)?
+        let image = transform(move frame.image)?
+        let mapped = anim_mapped(mut out, move image, count, index.meta.orientation, frame.delay_ms)?
+        if format == .Webp {
+            if i == 0 { bytes = anim_webp_header(out, options)? }
+            anim_webp_write(mut bytes, prev.view_of(), mapped, options)?
+            prev = move mapped.image.tile.u8_data
+        } else {
+            if i == 0 {
+                bytes = anim_gif_header(out)?
+                let pixels = mapped.image.tile.u8_data.view_of()
+                first_alpha.reserve(pixels.len() / 4)
+                for j in 0..pixels.len() / 4 { first_alpha.push(pixels[4 * j + 3]) }
+            }
+            if move pending is .Some(last) {
+                cleared = anim_gif_write(mut bytes, prev.view_of(), last, mapped.image.tile.u8_data.view_of(), cleared, options)?
+                prev = move last.image.tile.u8_data
+            }
+            pending = .Some(move mapped)
+        }
+    }
+    if move pending is .Some(last) {
+        let _ = anim_gif_write(mut bytes, prev.view_of(), last, first_alpha.view_of(), cleared, options)?
+        bytes.push(59)
+    } else { anim_webp_finish(mut bytes, out, options)? }
+    (move bytes, out.width, out.height)
 }
