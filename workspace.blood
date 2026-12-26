@@ -6,6 +6,8 @@ Workspace {
         "pkg/codecs"
         "pkg/cli"
         "pkg/wasm"
+        "pkg/workbench"
+        "pkg/bench"
     ]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
