@@ -393,6 +393,28 @@ priv fn write_jpeg_file(
     std.sys.Fs.rename_os(temp, std.path.OsPath.from_str(output))?
 }
 
+priv fn write_png_file(
+    mut g: FileGraph, input: std.os.Fd, output: str, job: Job,
+) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, heme.core.HemeError } {
+    let meta = g.pipe.meta_of(g.root)?
+    let config = stream_config(g, job)?
+    let stream = heme.core.StripStream.new(g.pipe, g.root, config)?
+    let staged = std.sys.AtomicFile.create(output, 0o644)?
+    let (temp, fd) = std.sys.AtomicFile.into_parts(move staged)
+    errdefer { let _ = try std.sys.Fs.remove_os(temp) }
+    {
+        defer std.sys.Fs.close(move fd)?
+        let writer = heme.codecs.PngStreamWriter.start(fd, meta, g.metadata, job.encode)?
+        while stream.window() is .Some(window) {
+            let strips = g.pull(input, mut stream, window)?
+            for strip in strips { writer.write_strip(fd, strip)? }
+        }
+        finish_sources(mut g, input)?
+        heme.codecs.PngStreamWriter.finish(move writer, fd)?
+    }
+    std.sys.Fs.rename_os(temp, std.path.OsPath.from_str(output))?
+}
+
 // Other encoders require a raster, but never need the full TIFF input.
 priv fn render_to_raster(mut g: FileGraph, fd: std.os.Fd, job: Job) -> heme.core.RasterImage
     needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, heme.core.HemeError } {

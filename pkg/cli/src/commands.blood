@@ -170,7 +170,9 @@ priv fn write_image(input: str, output: str, job: Job) needs { std.sys.Fs, std.t
                                 }
                             },
                             .Err(fallback_data) => {
-                                if destination != .Some(.Tiff) && destination != .Some(.Jpeg) {
+                                let stream_out = destination == .Some(.Tiff) || destination == .Some(.Jpeg)
+                                    || (destination == .Some(.Png) && !job.encode.progressive)
+                                if !stream_out {
                                     let product = transform(move fallback_data, job)?
                                     return std.sys.Fs.write_atomic(output, product.bytes)?
                                 }
@@ -185,7 +187,9 @@ priv fn write_image(input: str, output: str, job: Job) needs { std.sys.Fs, std.t
                             },
                         }
                     } else {
-                        if destination != .Some(.Tiff) && destination != .Some(.Jpeg) {
+                        let stream_out = destination == .Some(.Tiff) || destination == .Some(.Jpeg)
+                            || (destination == .Some(.Png) && !job.encode.progressive)
+                        if !stream_out {
                             let product = transform(move data, job)?
                             return std.sys.Fs.write_atomic(output, product.bytes)?
                         }
@@ -210,6 +214,9 @@ priv fn write_image(input: str, output: str, job: Job) needs { std.sys.Fs, std.t
         }
     }
     if format == .Tiff { return write_tiff_file(mut graph, fd, output, job)? }
+    if format == .Png && !job.encode.progressive {
+        return write_png_file(mut graph, fd, output, job)?
+    }
     if format == .Jpeg && graph.pipe.meta_of(graph.root)?.total_bytes() >= 4194304u64 {
         return write_jpeg_file(mut graph, fd, output, job)?
     }

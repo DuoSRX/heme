@@ -176,7 +176,13 @@ test "TIFF stream preserves padded rows, metadata and mixed-codec pipeline resul
         for format in [heme.codecs.CodecFormat.Jpeg, .Png, .Qoi] {
             let job = Job { steps: parse_ops(steps)?, format: .Some(format), strips: .Some(5) }
             write_image(input, output, job)?
-            assert std.sys.Fs.read(output)? == transform(data.clone(), job)?.bytes
+            let got_bytes = std.sys.Fs.read(output)?
+            let exp_bytes = transform(data.clone(), job)?.bytes
+            if format == .Png {
+                assert heme.codecs.decode_png(got_bytes, options)? == heme.codecs.decode_png(exp_bytes, options)?
+            } else {
+                assert got_bytes == exp_bytes
+            }
         }
         // The default Deflate writer and its non-streamable input fallback.
         write_image(input, output, Job { steps: [], format: .Some(.Tiff) })?
@@ -292,7 +298,8 @@ test "PNG streaming CLI matches in-memory decode across resize, WebP, TIFF and i
         }
         write_image(in_png, out_png, resize_job)?
         let expected_png = transform(png_bytes.clone(), resize_job)?
-        assert std.sys.Fs.read(out_png)? == expected_png.bytes
+        assert heme.codecs.decode_png(std.sys.Fs.read(out_png)?, heme.codecs.DecodeOptions {})?.image
+            == heme.codecs.decode_png(expected_png.bytes, heme.codecs.DecodeOptions {})?.image
 
         let webp_job = Job {
             steps: [.Scale(Resize { width: 64u32, height: 64u32, fit: .Contain, kernel: .Lanczos3 })],
@@ -312,12 +319,13 @@ test "PNG streaming CLI matches in-memory decode across resize, WebP, TIFF and i
         assert heme.codecs.decode_tiff(std.sys.Fs.read(out_tif)?, heme.codecs.DecodeOptions {})?.image
             == heme.codecs.decode_tiff(expected_tif.bytes, heme.codecs.DecodeOptions {})?.image
 
-        // Interlaced Adam7 PNG falls back transparently and produces identical output.
+        // Interlaced Adam7 PNG falls back transparently and produces identical output pixels.
         let adam_bytes = heme.codecs.encode_png(src_img, md, heme.codecs.EncodeOptions { progressive: true })?
         let in_adam = temp.join("adam7.png")?
         let out_adam = temp.join("adam7_out.png")?
         std.sys.Fs.write(in_adam, adam_bytes)?
         write_image(in_adam, out_adam, resize_job)?
-        assert std.sys.Fs.read(out_adam)? == expected_png.bytes
+        assert heme.codecs.decode_png(std.sys.Fs.read(out_adam)?, heme.codecs.DecodeOptions {})?.image
+            == heme.codecs.decode_png(expected_png.bytes, heme.codecs.DecodeOptions {})?.image
     }
 }

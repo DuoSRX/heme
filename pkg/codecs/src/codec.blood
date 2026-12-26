@@ -10,6 +10,7 @@ pub enum CodecFormat {
     Tiff,
     Qoi,
     Bmp,
+    Svg,
 }
 
 /// Shared decode options across all codecs.
@@ -123,6 +124,9 @@ pub fn sniff_format(data: [u8]) -> Option<CodecFormat> {
     if n >= 2u64 && data[0u64] == 0x42u8 && data[1u64] == 0x4Du8 {
         return .Some(.Bmp)
     }
+    if sniff_svg(data) {
+        return .Some(.Svg)
+    }
     .None
 }
 
@@ -159,6 +163,7 @@ pub fn decode_image(data: [u8], options: DecodeOptions) -> DecodedImage fails { 
         .Tiff => decode_tiff(data, options)?,
         .Qoi => decode_qoi(data, options)?,
         .Bmp => decode_bmp(data, options)?,
+        .Svg => decode_svg(data, options)?,
     }
 }
 
@@ -177,6 +182,7 @@ pub fn encode_image(
         .Tiff => encode_tiff(image, metadata, options)?,
         .Qoi => encode_qoi(image)?,
         .Bmp => encode_bmp(image)?,
+        .Svg => fail .UnsupportedFormat { detail: "encoding to SVG is not supported" },
     }
 }
 
@@ -188,6 +194,8 @@ pub fn decode_image_parallel(data: [u8], options: DecodeOptions) -> DecodedImage
     }
     match fmt {
         .Jpeg => decode_jpeg_parallel(data, options)?,
+        .Webp => decode_webp_parallel(data, options)?,
+        .Svg => decode_svg_parallel(data, options)?,
         _ => decode_image(data, options)?,
     }
 }
@@ -228,6 +236,7 @@ pub fn format_from_name(raw: str) -> Option<CodecFormat> {
         "tif" | "tiff" => .Some(.Tiff),
         "qoi" => .Some(.Qoi),
         "bmp" => .Some(.Bmp),
+        "svg" => .Some(.Svg),
         _ => .None,
     }
 }
@@ -262,6 +271,7 @@ pub fn CodecFormat.mime_type(fmt: CodecFormat) -> str {
         .Tiff => "image/tiff",
         .Qoi => "image/qoi",
         .Bmp => "image/bmp",
+        .Svg => "image/svg+xml",
     }
 }
 
@@ -275,5 +285,6 @@ pub fn CodecFormat.extension(fmt: CodecFormat) -> str {
         .Tiff => "tiff",
         .Qoi => "qoi",
         .Bmp => "bmp",
+        .Svg => "svg",
     }
 }

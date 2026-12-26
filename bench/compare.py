@@ -105,9 +105,37 @@ def svg_scene():
             + "\n".join(layers) + '\n</svg>\n')
 
 
-def generate_fixtures(directory, sources):
+def ensure_public_source(directory):
+    """Download a real public-domain 6000x3916 DSLR photograph (Yosemite Tunnel View)
+    and Kodak kodim23.png once into `directory`."""
+    photo = directory / "yosemite_source.jpg"
+    if not photo.exists():
+        subprocess.run([
+            "curl", "-sSL", "-A", "heme-bench/1.0",
+            "https://upload.wikimedia.org/wikipedia/commons/1/13/Tunnel_View%2C_Yosemite_Valley%2C_Yosemite_NP_-_Diliff.jpg",
+            "-o", str(photo),
+        ], check=True)
+    kodak = directory / "kodim23.png"
+    if not kodak.exists():
+        subprocess.run([
+            "curl", "-sSL", "-A", "heme-bench/1.0",
+            "https://r0k.us/graphics/kodak/kodak/kodim23.png",
+            "-o", str(kodak),
+        ], check=True)
+    return photo
+
+
+def generate_fixtures(directory, sources, corpus="synthetic"):
     """Build only selected fixtures and their dependencies."""
     directory.mkdir(parents=True, exist_ok=True)
+    corpus_photo = None
+    if corpus == "public":
+        corpus_photo = ensure_public_source(directory)
+    elif corpus != "synthetic":
+        corpus_photo = Path(corpus)
+        if not corpus_photo.exists():
+            raise RuntimeError(f"corpus source not found: {corpus_photo}")
+
     for source in sorted(sources):
         dest = directory / source
         if source == "scene_2048.svg":
@@ -122,9 +150,19 @@ def generate_fixtures(directory, sources):
         tif = directory / f"photo_{base}.tif"
         if not tif.exists():
             dims = base if "x" in base else f"{base}x{base}"
-            subprocess.run(["magick", "-size", dims, "-seed", "42", "plasma:fractal",
-                            "-modulate", "100,130,100", "-colorspace", "sRGB", "-depth", "8",
-                            "-type", "TrueColor", "-compress", "None", str(tif)], check=True)
+            if corpus_photo is not None:
+                # Derive exact dimensions from real photography (cover-crop via Lanczos).
+                subprocess.run([
+                    "magick", str(corpus_photo),
+                    "-colorspace", "sRGB", "-depth", "8", "-type", "TrueColor",
+                    "-filter", "Lanczos", "-resize", f"{dims}^",
+                    "-gravity", "center", "-extent", dims,
+                    "-compress", "None", str(tif),
+                ], check=True)
+            else:
+                subprocess.run(["magick", "-size", dims, "-seed", "42", "plasma:fractal",
+                                "-modulate", "100,130,100", "-colorspace", "sRGB", "-depth", "8",
+                                "-type", "TrueColor", "-compress", "None", str(tif)], check=True)
         if dest != tif:
             save = {".jpg": ["jpegsave", str(tif), str(dest), "--Q", "90"],
                     ".png": ["pngsave", str(tif), str(dest), "--compression", "6"],
@@ -324,6 +362,8 @@ def main():
     parser.add_argument("--vips-driver", required=True, help="Path to compiled vips_driver binary")
     parser.add_argument("--runs", type=int, default=5, help="Timed runs per tool per workload")
     parser.add_argument("--fixtures", default="/tmp/heme-bench-fixtures", help="Fixture cache dir")
+    parser.add_argument("--corpus", default="synthetic",
+                        help="'synthetic' (default), 'public' (real Yosemite DSLR + Kodak), or path to a real photo")
     parser.add_argument("--json-out", default="", help="Optional JSON output file")
     parser.add_argument("--only", default="", help="Comma-separated workload IDs to run")
     parser.add_argument("--no-quality", action="store_true", help="Skip untimed NumPy PSNR and SSIM")
@@ -338,7 +378,7 @@ def main():
         if unknown:
             parser.error(f"unknown workloads: {', '.join(sorted(unknown))}")
         cases = [wl for wl in cases if not selected or wl["id"] in selected]
-        generate_fixtures(directory, {wl["source"] for wl in cases})
+        generate_fixtures(directory, {wl["source"] for wl in cases}, corpus=args.corpus)
         np = None
         if not args.no_quality and any(wl["quality"] for wl in cases):
             try:
