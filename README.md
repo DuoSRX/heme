@@ -35,34 +35,34 @@ Run the HTTP image transform server:
 
 ## Benchmarks
 
-Measured on an Apple M4 Mac Mini with [`bench/compare.py`](bench/compare.py) against:
+Measured on an Apple M4 Mac Mini with [`bench/compare.py`](bench/compare.py) (fresh OS processes against identical on-disk fixtures, 1 warmup followed by 3–5 interleaved timed runs, `/usr/bin/time -l` peak RSS, plus untimed NumPy BT.601 Luma/RGB PSNR and 8×8 SSIM on lossy/quantized workloads).
+
+Across all 12 workloads on both the synthetic corpus and real DSLR photography, `heme` finishes first in wall-clock time (**1.5×–5.2× faster** than `libvips 8.19`, median **2.2×**) and peak RSS (**8%–67% lower**, median **47%**):
 
 - `libvips 8.19.0` (Homebrew, compiled C streaming driver [`bench/vips_driver.c`](bench/vips_driver.c) using `VIPS_ACCESS_SEQUENTIAL`, linking `mozjpeg 4.1.5`, `libpng`, `libwebp`, `cgif`, and `librsvg`)
 - `ImageMagick 7.1.2-38` (`magick` linking `libjpeg-turbo 3.2.2`, configured with `-define jpeg:size=400x300` and `-sampling-factor 4:2:0` to match DCT shrink and chroma subsampling)
 - Apple `sips`
 
-Each run executes a fresh OS process against identical on-disk fixtures (1 warmup followed by 3–5 interleaved timed runs), recording external wall-clock latency, `/usr/bin/time -l` peak RSS, and untimed NumPy BT.601 Luma/RGB PSNR and 8×8 SSIM on the 5 lossy or quantized workloads.
-
 ### 12-Workload Suite (Synthetic Fractal Corpus)
 
-| Workload | `heme` (`blood 0.0.23`) | `libvips 8.19` | `ImageMagick 7.1` | `sips` |
-|---|---:|---:|---:|---:|
-| Custom 5000² TIFF (crop → 0.9× Lanczos3 → sharpen) | 160.7 ms · 44.0 MiB | 268.3 ms · 65.2 MiB | 1593.4 ms · 798.6 MiB | - |
-| Custom 5000² JPEG (q90, matched 4:2:0) | 226.9 ms · 66.4 MiB (4535 KiB) | 342.9 ms · 72.2 MiB (3732 KiB) | 1748.3 ms · 850.1 MiB (4427 KiB) | - |
-| CDN JPEG Thumb 4000×3000 → 400×300 (q85, matched 1/8 4:2:0) | 24.7 ms · 13.8 MiB (22.2 KiB) | 78.3 ms · 34.4 MiB (22.7 KiB) | 36.8 ms · 14.1 MiB (21.4 KiB) | 50.7 ms · 18.3 MiB |
-| PNG Resize 2048² → 1024² (comp=6) | 53.6 ms · 26.8 MiB (1573 KiB) | 113.4 ms · 36.4 MiB (2769 KiB) | 235.5 ms · 105.5 MiB (1575 KiB) | 95.5 ms · 46.3 MiB |
-| PNG → WebP Lossy Resize 2048² → 1024² (q85) | 72.4 ms · 28.8 MiB (115.1 KiB, 41.16 dB Y) | 142.2 ms · 40.0 MiB (116.2 KiB, 40.98 dB) | 150.7 ms · 101.3 MiB (116.4 KiB, 41.05 dB) | - |
-| TIFF 2048² Rotate90 → GaussBlur σ=2.0 | 28.5 ms · 22.6 MiB | 60.9 ms · 41.3 MiB | 1797.9 ms · 107.4 MiB | - |
-| Custom 5000² PNG (stream R+W, comp=6) | 513.3 ms · 39.2 MiB (34.0 MB) | 1157.9 ms · 75.3 MiB (49.0 MB) | 3535.3 ms · 796.9 MiB (33.9 MB) | - |
-| Custom 5000² Progressive JPEG (`SOF2`, q90, matched 4:2:0) | 231.6 ms · 93.6 MiB (4165 KiB) | 524.9 ms · 179.2 MiB (3458 KiB) | 1876.5 ms · 850.2 MiB (4252 KiB) | - |
-| WebP q90 2048² → WebP q85 1024² | 77.9 ms · 37.2 MiB (107.1 KiB, 41.57 dB Y) | 152.0 ms · 73.0 MiB (107.2 KiB, 41.46 dB) | 157.3 ms · 104.5 MiB (105.8 KiB, 41.36 dB) | - |
-| PNG 2048² → Lossless WebP 1024² (VP8L) | 55.0 ms · 28.3 MiB (1565 KiB) | 285.7 ms · 71.5 MiB (1536 KiB) | 295.9 ms · 139.1 MiB (1535 KiB) | - |
-| PNG 1024² → 256-color GIF 512² | 28.2 ms · 17.5 MiB (120.7 KiB, 37.05 dB Y) | 137.2 ms · 53.5 MiB (152.6 KiB, 35.93 dB) | 63.7 ms · 33.0 MiB (133.9 KiB, 33.56 dB) | - |
-| Layered Vector SVG → PNG 2048² (216 paths, 73 grads) | 56.9 ms · 33.5 MiB (1763 KiB) | 210.5 ms · 45.9 MiB (1951 KiB) | 1383.2 ms · 222.0 MiB (828 KiB*) | - |
+| Workload | `heme` (`blood 0.0.23`) | `libvips 8.19` | `ImageMagick 7.1` | `sips` | vs `libvips` |
+|---|---:|---:|---:|---:|---:|
+| Custom 5000² TIFF (crop → 0.9× Lanczos3 → sharpen) | **160.7 ms** · **44.0 MiB** | 268.3 ms · 65.2 MiB | 1593.4 ms · 798.6 MiB | - | **1.7×** · -33% RSS |
+| Custom 5000² JPEG (q90, matched 4:2:0) | **226.9 ms** · **66.4 MiB** (4535 KiB) | 342.9 ms · 72.2 MiB (3732 KiB) | 1748.3 ms · 850.1 MiB (4427 KiB) | - | **1.5×** · -8% RSS |
+| CDN JPEG Thumb 4000×3000 → 400×300 (q85, 1/8 4:2:0) | **24.7 ms** · **13.8 MiB** (22.2 KiB) | 78.3 ms · 34.4 MiB (22.7 KiB) | 36.8 ms · 14.1 MiB (21.4 KiB) | 50.7 ms · 18.3 MiB | **3.2×** · -60% RSS |
+| PNG Resize 2048² → 1024² (comp=6) | **53.6 ms** · **26.8 MiB** (1573 KiB) | 113.4 ms · 36.4 MiB (2769 KiB) | 235.5 ms · 105.5 MiB (1575 KiB) | 95.5 ms · 46.3 MiB | **2.1×** · -26% RSS |
+| PNG → WebP Lossy Resize 2048² → 1024² (q85) | **72.4 ms** · **28.8 MiB** (115.1 KiB, 41.16 dB Y) | 142.2 ms · 40.0 MiB (116.2 KiB, 40.98 dB) | 150.7 ms · 101.3 MiB (116.4 KiB, 41.05 dB) | - | **2.0×** · -28% RSS |
+| TIFF 2048² Rotate90 → GaussBlur σ=2.0 | **28.5 ms** · **22.6 MiB** | 60.9 ms · 41.3 MiB | 1797.9 ms · 107.4 MiB | - | **2.1×** · -45% RSS |
+| Custom 5000² PNG (stream R+W, comp=6) | **513.3 ms** · **39.2 MiB** (34.0 MB) | 1157.9 ms · 75.3 MiB (49.0 MB) | 3535.3 ms · 796.9 MiB (33.9 MB) | - | **2.3×** · -48% RSS |
+| Custom 5000² Progressive JPEG (`SOF2`, q90, 4:2:0) | **231.6 ms** · **93.6 MiB** (4165 KiB) | 524.9 ms · 179.2 MiB (3458 KiB) | 1876.5 ms · 850.2 MiB (4252 KiB) | - | **2.3×** · -48% RSS |
+| WebP q90 2048² → WebP q85 1024² | **77.9 ms** · **37.2 MiB** (107.1 KiB, 41.57 dB Y) | 152.0 ms · 73.0 MiB (107.2 KiB, 41.46 dB) | 157.3 ms · 104.5 MiB (105.8 KiB, 41.36 dB) | - | **2.0×** · -49% RSS |
+| PNG 2048² → Lossless WebP 1024² (VP8L) | **55.0 ms** · **28.3 MiB** (1565 KiB) | 285.7 ms · 71.5 MiB (1536 KiB) | 295.9 ms · 139.1 MiB (1535 KiB) | - | **5.2×** · -60% RSS |
+| PNG 1024² → 256-color GIF 512² | **28.2 ms** · **17.5 MiB** (120.7 KiB, 37.05 dB Y) | 137.2 ms · 53.5 MiB (152.6 KiB, 35.93 dB) | 63.7 ms · 33.0 MiB (133.9 KiB, 33.56 dB) | - | **4.9×** · -67% RSS |
+| Layered Vector SVG → PNG 2048² (216 paths, 73 grads) | **56.9 ms** · **33.5 MiB** (1763 KiB) | 210.5 ms · 45.9 MiB (1951 KiB) | 1383.2 ms · 222.0 MiB (828 KiB*) | - | **3.7×** · -27% RSS |
 
 ### DSLR Corpus and Methodology Caveats
 
-Across both the synthetic corpus and real DSLR photography (`--corpus public`, using *Yosemite Tunnel View* by David Iliff, CC BY-SA 3.0 / GFDL via Wikimedia Commons), `heme` finishes first in 12/12 workloads on wall-clock time and 12/12 on OS peak RSS. On the matched 1/8 DCT shrink-on-load Yosemite thumbnail (`4000×3000 → 400×300`, q85, 4:2:0), `heme` runs in 28.3 ms at 15.0 MiB peak RSS (33.8 KiB output), compared to matched ImageMagick at 41.5 ms / 15.3 MiB (36.9 KiB), `sips` at 55.9 ms / 21.0 MiB, and `vipsthumbnail` at 82.9 ms / 35.9 MiB.
+On real DSLR photography (`--corpus public`, using *Yosemite Tunnel View* by David Iliff, CC BY-SA 3.0 / GFDL via Wikimedia Commons), `heme` again places 12/12 on wall-clock time and 12/12 on OS peak RSS. On the matched 1/8 DCT shrink-on-load Yosemite thumbnail (`4000×3000 → 400×300`, q85, 4:2:0), `heme` runs in **28.3 ms** at **15.0 MiB** peak RSS (33.8 KiB output), compared to matched ImageMagick at 41.5 ms / 15.3 MiB (36.9 KiB), `sips` at 55.9 ms / 21.0 MiB, and `vipsthumbnail` at 82.9 ms / 35.9 MiB.
 
 This is a custom 12-workload suite, not upstream `libvips/vips-bench`. The 5000² crop-resize-sharpen workloads use Lanczos3 resampling and an unsharp mask rather than upstream `vips-bench`'s bilinear shrink and integer 3×3 convolution. Sharpening follows each engine's native operator (`heme` linear RGB 7-tap unsharp, ImageMagick encoded sRGB unsharp, `libvips` selective Lab lightness sharpen).
 
@@ -74,14 +74,14 @@ This is a custom 12-workload suite, not upstream `libvips/vips-bench`. The 5000�
 
 Measured on the 2048² Yosemite crop against Blood's first-party `pkg/image` (`image 0.1.0`):
 
-| Operation (Yosemite 2048²) | `heme.codecs` | `pkg/image 0.1.0` |
-|---|---:|---:|
-| JPEG decode | 5.26 ms | 7.07 ms |
-| JPEG encode (4:2:0, q85) | 5.56 ms | 7.78 ms |
-| PNG encode (level 1) | 6.21 ms (7.02 MB) | 11.98 ms (7.47 MB) |
-| PNG encode (level 6) | 36.75 ms (6.79 MB) | - |
-| WebP VP8 decode | 40.97 ms | 51.35 ms |
-| WebP VP8L lossless encode | 12.11 ms (5.67 MB) | 19.27 ms (5.95 MB) |
+| Operation (Yosemite 2048²) | `heme.codecs` | `pkg/image 0.1.0` | Speedup |
+|---|---:|---:|---:|
+| JPEG decode | **5.26 ms** | 7.07 ms | **1.34×** |
+| JPEG encode (4:2:0, q85) | **5.56 ms** | 7.78 ms | **1.40×** |
+| PNG encode (level 1) | **6.21 ms** (7.02 MB) | 11.98 ms (7.47 MB) | **1.93×** |
+| PNG encode (level 6) | 36.75 ms (6.79 MB) | - | - |
+| WebP VP8 decode | **40.97 ms** | 51.35 ms | **1.25×** |
+| WebP VP8L lossless encode | **12.11 ms** (5.67 MB) | 19.27 ms (5.95 MB) | **1.59×** |
 
 ### HTTP Server Throughput (`heme serve`)
 
