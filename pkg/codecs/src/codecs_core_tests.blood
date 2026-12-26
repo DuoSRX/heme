@@ -258,13 +258,12 @@ priv fn adobe_fixture(transform: u8) -> Vec<u8> {
     jpeg_segment(mut data, 0xc4, dht)
     let scan: Vec<u8> = [4, 1,0, 2,0, 3,0, 4,0, 0,63,0]
     jpeg_segment(mut data, 0xda, scan)
-    let bits = JpegCode { word: 0, len: 0 }
+    let bits = JpegPending {}
     for v in [16i32, -12i32, 8i32, -8i32] {
         jpeg_number(mut data, mut bits, dc, 0, v)
         jpeg_emit(mut data, mut bits, ac[0])
     }
-    let n = (8u32 - bits.len) % 8
-    jpeg_emit(mut data, mut bits, JpegCode { word: (1u32 << n) - 1, len: n })
+    jpeg_pad(mut data, mut bits)
     data.push_u16_be(0xffd9)
     data
 }
@@ -545,12 +544,12 @@ test "JPEG emits a 33-bit prefix and magnitude across stuffed bytes" {
     let dht: Vec<u8> = []
     let ac = jpeg_codes(mut dht, 16, JPEG_AC_Y, JPEG_VALUES_Y)
     let data: Vec<u8> = []
-    let pending = JpegCode { word: 0, len: 0 }
+    let pending = JpegPending {}
     jpeg_emit(mut data, mut pending, JpegCode { word: 0x55, len: 7 })
     // F/A has prefix FFFE. Add ten magnitude bits and seven pad bits.
     jpeg_number(mut data, mut pending, ac, 15, 1023)
     assert pending.len == 1
-    jpeg_emit(mut data, mut pending, JpegCode { word: 127, len: 7 })
+    jpeg_pad(mut data, mut pending)
     assert data == [0xabu8, 255, 0, 0xfd, 255, 0, 255, 0]
 }
 

@@ -329,21 +329,21 @@ priv fn sharpen_sample(o: f32, b: f32, amount: f32, threshold: f32) -> f32 {
 priv fn unsharp<T: FilterSample + std.Copy>(
     orig: [T], blur: [T], mut dst: [T], ch: u64, alpha: bool, amount: f32, threshold: f32,
 ) {
-    let gain = std.simd.f32x4.splat(amount)
-    let cutoff = std.simd.f32x4.splat(threshold)
-    // GrayAlpha and RGBA repeat on a four-lane boundary. Keep alpha
+    let gain = std.simd.f32x8.splat(amount)
+    let cutoff = std.simd.f32x8.splat(threshold)
+    // GrayAlpha and RGBA repeat on an eight-lane boundary. Keep alpha
     // unchanged even for a zero threshold or nonfinite color samples.
-    let color = std.simd.boolx4.from_array([true, ch != 2, true, false])
+    let color = std.simd.boolx8.from_array([true, ch != 2, true, false, true, ch != 2, true, false])
     let i = 0u64
-    while i + 4u64 <= dst.len() {
-        let o = FilterSample.load4(orig, i)
-        let diff = std.simd.f32x4.sub(o, FilterSample.load4(blur, i))
+    while i + 8u64 <= dst.len() {
+        let o = FilterSample.load8(orig, i)
+        let diff = std.simd.f32x8.sub(o, FilterSample.load8(blur, i))
         // Match the two roundings of sharpen_sample and its NaN comparison.
-        let sharp = std.simd.f32x4.add(o, std.simd.f32x4.mul(gain, diff))
-        let v = std.simd.f32x4.select(std.simd.f32x4.abs(diff) >= cutoff, sharp, o)
-        if alpha { v = std.simd.f32x4.select(color, v, o) }
-        FilterSample.store4(mut dst, i, v)
-        i += 4u64
+        let sharp = std.simd.f32x8.add(o, std.simd.f32x8.mul(gain, diff))
+        let v = std.simd.f32x8.select(std.simd.f32x8.abs(diff) >= cutoff, sharp, o)
+        if alpha { v = std.simd.f32x8.select(color, v, o) }
+        FilterSample.store8(mut dst, i, v)
+        i += 8u64
     }
     while i < dst.len() {
         if alpha && i % ch == ch - 1 { dst[i] = orig[i] }
@@ -367,24 +367,24 @@ priv fn convolve_rows<T: FilterSample>(
         let x = 0u64
         // Four independent accumulators reuse the broadcast coefficient
         // and span pixel boundaries, including interleaved three-channel RGB.
-        while x + 16u64 <= count {
-            let a = std.simd.f32x4.splat(0.0f32)
+        while x + 32u64 <= count {
+            let a = std.simd.f32x8.splat(0.0f32)
             let b = a
             let c = a
             let d = a
             for i in 0..k.len() {
                 let at = start + x + i * step
-                let w = std.simd.f32x4.splat(k[i])
-                a = std.simd.f32x4.fma(FilterSample.load4(src, at), w, a)
-                b = std.simd.f32x4.fma(FilterSample.load4(src, at + 4), w, b)
-                c = std.simd.f32x4.fma(FilterSample.load4(src, at + 8), w, c)
-                d = std.simd.f32x4.fma(FilterSample.load4(src, at + 12), w, d)
+                let w = std.simd.f32x8.splat(k[i])
+                a = std.simd.f32x8.fma(FilterSample.load8(src, at), w, a)
+                b = std.simd.f32x8.fma(FilterSample.load8(src, at + 8), w, b)
+                c = std.simd.f32x8.fma(FilterSample.load8(src, at + 16), w, c)
+                d = std.simd.f32x8.fma(FilterSample.load8(src, at + 24), w, d)
             }
-            FilterSample.store4(mut dst, out + x, a)
-            FilterSample.store4(mut dst, out + x + 4, b)
-            FilterSample.store4(mut dst, out + x + 8, c)
-            FilterSample.store4(mut dst, out + x + 12, d)
-            x += 16u64
+            FilterSample.store8(mut dst, out + x, a)
+            FilterSample.store8(mut dst, out + x + 8, b)
+            FilterSample.store8(mut dst, out + x + 16, c)
+            FilterSample.store8(mut dst, out + x + 24, d)
+            x += 32u64
         }
         while x + 4u64 <= count {
             let sum = std.simd.f32x4.splat(0.0f32)

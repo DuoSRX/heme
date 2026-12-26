@@ -137,3 +137,23 @@ priv const SRGB_BASE: [u8; 513] = [
     241, 241, 242, 242, 243, 243, 244, 244, 244, 245, 245, 246, 246, 247, 247, 248, 248, 248, 249, 249, 250, 250, 251, 251,
     251, 252, 252, 253, 253, 254, 254, 255, 255,
 ]
+
+// Positive binary32 values from 2^-15 through 1 have high words in
+// 0x3800..=0x3f80. Each such bin spans at most one byte transition (see
+// the cutoff test). Store the base in bits 16..23 and the complement of
+// the transition offset below it. Adding the low word then carries into
+// the byte exactly at the cutoff. Bins without a transition never carry.
+@overflow(wrap)
+priv fn srgb_bins() -> [u32; 2048] {
+    let bins = [0u32; 2048]
+    let start = 0u64
+    for code in 0..255u64 {
+        let bits = std.f32.to_bits(SRGB_CUTOFF[code])
+        let bin = ((bits >> 16) & 2047).to_u64()
+        for i in start..bin { bins[i] = code.to_u32() << 16 }
+        bins[bin] = ((code.to_u32() + 1) << 16) - (bits & 65535)
+        start = bin + 1
+    }
+    for i in start..2048u64 { bins[i] = 255u32 << 16 }
+    bins
+}

@@ -492,7 +492,7 @@ priv fn audit_flat_jpeg(luma: u8, mcus_x: u16, mcus_y: u16) -> Vec<u8> {
     let ac = jpeg_codes(mut dht, 16, JPEG_AC_Y, JPEG_VALUES_Y)
     jpeg_segment(mut data, 0xc4, dht)
     jpeg_segment(mut data, 0xda, [3, 1,0, 2,0, 3,0, 0,63,0])
-    let bits = JpegCode { word: 0, len: 0 }
+    let bits = JpegPending {}
     let last = 0i32
     for m in 0..mcus_x * mcus_y {
         for _ in 0..h * v {
@@ -506,8 +506,7 @@ priv fn audit_flat_jpeg(luma: u8, mcus_x: u16, mcus_y: u16) -> Vec<u8> {
         }
         last = value
     }
-    let n = (8u32 - bits.len) % 8
-    jpeg_emit(mut data, mut bits, JpegCode { word: (1u32 << n) - 1, len: n })
+    jpeg_pad(mut data, mut bits)
     data.push_u16_be(0xffd9)
     data
 }
@@ -643,15 +642,14 @@ priv fn audit_dc_jpeg(diffs: [i32], restart: u16) -> Vec<u8> {
     jpeg_segment(mut data, 0xc4, dht)
     jpeg_segment(mut data, 0xdd, [(restart >> 8).to_u8(), restart.to_u8()])
     jpeg_segment(mut data, 0xda, b"\x01\x01\x00\x00\x3f\x00")
-    let bits = JpegCode { word: 0, len: 0 }
+    let bits = JpegPending {}
     for i in 0..diffs.len() {
         jpeg_number(mut data, mut bits, dc, 0, diffs[i])
         jpeg_emit(mut data, mut bits, ac[0])
         let done = i + 1 == diffs.len()
         if done || (restart != 0 && (i + 1) % restart.to_u64() == 0) {
-            let n = (8u32 - bits.len) % 8
-            jpeg_emit(mut data, mut bits, JpegCode { word: (1u32 << n) - 1, len: n })
-            bits = JpegCode { word: 0, len: 0 }
+            jpeg_pad(mut data, mut bits)
+            bits = JpegPending {}
             data.push(255)
             data.push(if done { 0xd9u8 } else { 0xd0u8 + (((i + 1) / restart.to_u64() - 1) % 8).to_u8() })
         }
