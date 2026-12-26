@@ -1,0 +1,51 @@
+namespace heme.core
+
+/// Static sample operations for interleaved filters. Each format normalizes
+/// before accumulation and rounds only when writing the finished sample.
+pub trait FilterSample {
+    fn normalized(v: Self) -> f32;
+    fn quantized(v: f32) -> Self;
+    fn load4(src: [Self], i: u64) -> simd<f32, 4> {
+        std.simd.f32x4.from_array([
+            src[i].normalized(), src[i + 1].normalized(), src[i + 2].normalized(), src[i + 3].normalized(),
+        ])
+    }
+    fn store4(mut dst: [Self], i: u64, v: simd<f32, 4>);
+}
+
+impl FilterSample for f32 {
+    @inline
+    fn normalized(v: f32) -> f32 { v }
+    @inline
+    fn quantized(v: f32) -> f32 { v }
+    @inline
+    fn load4(src: [f32], i: u64) -> simd<f32, 4> { std.simd.f32x4.load_slice(src, i) }
+    @inline
+    fn store4(mut dst: [f32], i: u64, v: simd<f32, 4>) { std.simd.f32x4.store_slice(v, mut dst, i) }
+}
+
+impl FilterSample for u8 {
+    @inline
+    fn normalized(v: u8) -> f32 { v.to_f32() * (1.0f32 / 255.0f32) }
+    @inline
+    fn quantized(v: f32) -> u8 { f32_to_u8_round(v) }
+    @inline
+    @overflow(wrap)
+    fn store4(mut dst: [u8], i: u64, v: simd<f32, 4>) {
+        let values = std.simd.f32x4.to_array(v)
+        for c in 0u64..4u64 { dst[i + c] = f32_to_u8_round(values[c]) }
+    }
+}
+
+impl FilterSample for u16 {
+    @inline
+    fn normalized(v: u16) -> f32 { v.to_f32() * (1.0f32 / 65535.0f32) }
+    @inline
+    fn quantized(v: f32) -> u16 { f32_to_u16_round(v) }
+    @inline
+    @overflow(wrap)
+    fn store4(mut dst: [u16], i: u64, v: simd<f32, 4>) {
+        let values = std.simd.f32x4.to_array(v)
+        for c in 0u64..4u64 { dst[i + c] = f32_to_u16_round(values[c]) }
+    }
+}

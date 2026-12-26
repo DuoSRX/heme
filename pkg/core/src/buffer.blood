@@ -131,6 +131,42 @@ pub fn TileBuffer.byte_len(b: TileBuffer) -> u64 {
     }
 }
 
+/// Borrowed destination for an evaluator. Only the active format has storage.
+/// The same kernels can fill an owned intermediate or a disjoint output strip.
+pub struct TileWriter {
+    pub rect: TileRect,
+    pub format: PixelFormat,
+    pub channels: u8,
+    pub stride_elems: u64,
+    pub u8_data: [u8],
+    pub u16_data: [u16],
+    pub f32_data: [f32],
+}
+
+@inline
+pub fn TileBuffer.writer(mut b: TileBuffer) -> TileWriter {
+    TileWriter {
+        rect: b.rect, format: b.format, channels: b.channels, stride_elems: b.stride_elems,
+        u8_data: b.u8_data.view_of_mut(),
+        u16_data: b.u16_data.view_of_mut(),
+        f32_data: b.f32_data.view_of_mut(),
+    }
+}
+
+// r is a full-width row range selected by the partition plan.
+priv fn strip_writer(mut b: TileBuffer, r: TileRect) -> TileWriter {
+    let lo = (r.y - b.rect.y).to_u64() * b.stride_elems
+    let hi = lo + r.h.to_u64() * b.stride_elems
+    let channels = b.channels
+    let stride_elems = b.stride_elems
+    TileWriter {
+        rect: r, format: b.format, channels, stride_elems,
+        u8_data: if b.format is .U8 { b.u8_data.slice_mut(lo, hi) } else { b.u8_data.view_of_mut() },
+        u16_data: if b.format is .U16 { b.u16_data.slice_mut(lo, hi) } else { b.u16_data.view_of_mut() },
+        f32_data: if b.format is .F32 { b.f32_data.slice_mut(lo, hi) } else { b.f32_data.view_of_mut() },
+    }
+}
+
 /// Convert a normalized `[0.0, 1.0]` f32 sample into a rounded u8 `[0, 255]`.
 @inline
 pub fn f32_to_u8_round(v: f32) -> u8 {
@@ -199,9 +235,32 @@ pub fn TileBuffer.set_f32(mut b: TileBuffer, img_x: i64, img_y: i64, ch: u8, val
     }
 }
 
+@inline
+pub fn TileWriter.set_f32(mut b: TileWriter, img_x: i64, img_y: i64, ch: u8, val: f32) {
+    let idx = (img_y - b.rect.y).to_u64() * b.stride_elems
+        + (img_x - b.rect.x).to_u64() * b.channels.to_u64() + ch.to_u64()
+    match b.format {
+        .U8 => b.u8_data[idx] = f32_to_u8_round(val),
+        .U16 => b.u16_data[idx] = f32_to_u16_round(val),
+        .F32 => b.f32_data[idx] = val,
+    }
+}
+
 /// Copy pixels for `copy_rect` (which must be contained in both `src.rect` and `dst.rect`)
 /// between buffers of matching `PixelFormat` and `channels`.
 pub fn TileBuffer.blit_from(mut dst: TileBuffer, src: TileBuffer, copy_rect: TileRect) fails { HemeError } {
+    let writer = dst.writer()
+    writer.blit_from(src, copy_rect)?
+}
+
+pub fn TileWriter.blit_from(mut dst: TileWriter, src: TileBuffer, copy_rect: TileRect) fails { HemeError } {
+    copy_rect_from(mut dst, src, copy_rect, copy_rect.x, copy_rect.y)?
+}
+
+// Cropping changes the image-space origin, never the stored samples.
+priv fn copy_rect_from(
+    mut dst: TileWriter, src: TileBuffer, copy_rect: TileRect, sx: i64, sy: i64,
+) fails { HemeError } {
     if copy_rect.is_empty() {
         return
     }
@@ -211,43 +270,34 @@ pub fn TileBuffer.blit_from(mut dst: TileBuffer, src: TileBuffer, copy_rect: Til
     if dst.channels != src.channels {
         fail .ChannelMismatch { expected: dst.channels, actual: src.channels }
     }
-    if !dst.rect.contains_rect(copy_rect) || !src.rect.contains_rect(copy_rect) {
+    if !dst.rect.contains_rect(copy_rect) || !src.rect.contains_rect(TileRect { x: sx, y: sy, ..copy_rect }) {
         fail .InvalidRect { x: copy_rect.x, y: copy_rect.y, w: copy_rect.w, h: copy_rect.h }
     }
     let row_elems = copy_rect.w.to_u64() * dst.channels.to_u64()
     let dst_x0 = (copy_rect.x - dst.rect.x).to_u64() * dst.channels.to_u64()
-    let src_x0 = (copy_rect.x - src.rect.x).to_u64() * src.channels.to_u64()
+    let src_x0 = (sx - src.rect.x).to_u64() * src.channels.to_u64()
     let dst_y0 = (copy_rect.y - dst.rect.y).to_u64()
-    let src_y0 = (copy_rect.y - src.rect.y).to_u64()
+    let src_y0 = (sy - src.rect.y).to_u64()
     let rows = copy_rect.h.to_u64()
+    let d = dst_y0 * dst.stride_elems + dst_x0
+    let s = src_y0 * src.stride_elems + src_x0
+    let stride = dst.stride_elems
     match dst.format {
-        .U8 => {
-            for r in 0..rows {
-                let d_off = (dst_y0 + r) * dst.stride_elems + dst_x0
-                let s_off = (src_y0 + r) * src.stride_elems + src_x0
-                for c in 0..row_elems {
-                    dst.u8_data[d_off + c] = src.u8_data[s_off + c]
-                }
-            }
-        },
-        .U16 => {
-            for r in 0..rows {
-                let d_off = (dst_y0 + r) * dst.stride_elems + dst_x0
-                let s_off = (src_y0 + r) * src.stride_elems + src_x0
-                for c in 0..row_elems {
-                    dst.u16_data[d_off + c] = src.u16_data[s_off + c]
-                }
-            }
-        },
-        .F32 => {
-            for r in 0..rows {
-                let d_off = (dst_y0 + r) * dst.stride_elems + dst_x0
-                let s_off = (src_y0 + r) * src.stride_elems + src_x0
-                for c in 0..row_elems {
-                    dst.f32_data[d_off + c] = src.f32_data[s_off + c]
-                }
-            }
-        },
+        .U8 => copy_rows(mut dst.u8_data[d..], src.u8_data.view_of()[s..], stride, src.stride_elems, row_elems, rows),
+        .U16 => copy_rows(mut dst.u16_data[d..], src.u16_data.view_of()[s..], stride, src.stride_elems, row_elems, rows),
+        .F32 => copy_rows(mut dst.f32_data[d..], src.f32_data.view_of()[s..], stride, src.stride_elems, row_elems, rows),
+    }
+}
+
+priv fn copy_rows<T: std.Copy>(mut dst: [T], src: [T], stride: u64, src_stride: u64, width: u64, rows: u64) {
+    if width == stride && width == src_stride {
+        let _ = std.slice.copy_from(mut dst[..width * rows], src[..width * rows])
+        return
+    }
+    for r in 0..rows {
+        let d = r * stride
+        let s = r * src_stride
+        let _ = std.slice.copy_from(mut dst[d..d + width], src[s..s + width])
     }
 }
 

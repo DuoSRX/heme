@@ -78,7 +78,13 @@ priv fn convert(pixel: [f32; 4], source: heme.core.ColorSpace, target: heme.core
         if target is .Srgb { return p }
     }
     for i in 0u64..3u64 { p[i] = transfer(p[i], source, true) }
-    let src = source.to_linear()
+    convert_linear(p, source.to_linear(), target)
+}
+
+priv fn convert_linear(
+    pixel: [f32; 4], src: heme.core.ColorSpace, target: heme.core.ColorSpace,
+) -> [f32; 4] {
+    let p = pixel
     let dest = target.to_linear()
     if src != dest && !(src is .GrayLinear) && !(src is .LinearSrgb && dest is .GrayLinear) {
         p = matrix_rgb(from_xyz(dest), matrix_rgb(to_xyz(src), p))
@@ -129,7 +135,7 @@ priv fn pack(pixel: [f32; 4], meta: heme.core.ImageMeta) -> [f32; 4] {
     p
 }
 
-priv fn write_pixel(mut dst: heme.core.TileBuffer, meta: heme.core.ImageMeta, x: i64, y: i64, pixel: [f32; 4]) {
+priv fn write_pixel(mut dst: heme.core.TileWriter, meta: heme.core.ImageMeta, x: i64, y: i64, pixel: [f32; 4]) {
     let p = pack(pixel, meta)
     for i in 0u8..dst.channels { dst.set_f32(x, y, i, p[i.to_u64()]) }
 }
@@ -151,10 +157,99 @@ priv fn modulate(p: [f32; 4], brightness: f32, saturation: f32, trig: (f32, f32)
     [r * brightness, g * brightness, b * brightness, p[3]]
 }
 
+// The byte decoder also handles a cast folded by Pipeline.add_convert_color.
+// Index with the original bytes, without rounding an F32 input to a LUT bin.
+@overflow(wrap)
+priv fn decode_rgb8<T: heme.core.FilterSample>(
+    src: [u8], mut dst: [T], table: [f32],
+    meta: heme.core.ImageMeta, out: heme.core.ImageMeta,
+) {
+    let ch = meta.channels().to_u64()
+    let src_space = meta.color_space.to_linear()
+    if src_space == out.color_space && out.layout == meta.layout {
+        if ch == 3u64 {
+            for i in 0..dst.len() { dst[i] = heme.core.FilterSample.quantized(table[src[i].to_u64()]) }
+        } else {
+            for i in 0..dst.len() / 4u64 {
+                let j = i * 4u64
+                for c in 0u64..3u64 { dst[j + c] = heme.core.FilterSample.quantized(table[src[j + c].to_u64()]) }
+                dst[j + 3] = heme.core.FilterSample.quantized(src[j + 3].to_f32() * (1.0f32 / 255.0f32))
+            }
+        }
+        return
+    }
+    let out_ch = out.channels().to_u64()
+    for i in 0..dst.len() / out_ch {
+        let j = i * ch
+        let a = if ch == 4u64 { src[j + 3].to_f32() * (1.0f32 / 255.0f32) } else { 1.0f32 }
+        let rgb = [table[src[j].to_u64()], table[src[j + 1].to_u64()], table[src[j + 2].to_u64()], a]
+        let p = pack(convert_linear(rgb, src_space, out.color_space), out)
+        for c in 0..out_ch { dst[i * out_ch + c] = heme.core.FilterSample.quantized(p[c]) }
+    }
+}
+
+@overflow(wrap)
+priv fn convert_f32(
+    src: [f32], mut dst: [f32], meta: heme.core.ImageMeta, out: heme.core.ImageMeta,
+) {
+    let ch = meta.channels().to_u64()
+    let out_ch = out.channels().to_u64()
+    for i in 0..dst.len() / out_ch {
+        let raw = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        for c in 0..ch { raw[c] = src[i * ch + c] }
+        let p = pack(convert(unpack(raw, meta), meta.color_space, out.color_space), out)
+        for c in 0..out_ch { dst[i * out_ch + c] = p[c] }
+    }
+}
+
+// Straight RGB with unchanged primaries needs only the transfer curve.
+// Arbitrary F32 samples (including signed HDR) always use the full curve.
+@overflow(wrap)
+priv fn transfer_rgb(
+    src: [f32], mut dst: [f32], space: heme.core.ColorSpace, decode: bool, alpha: bool,
+) {
+    if alpha {
+        for i in 0..dst.len() / 4u64 {
+            let j = i * 4u64
+            dst[j] = transfer(src[j], space, decode)
+            dst[j + 1] = transfer(src[j + 1], space, decode)
+            dst[j + 2] = transfer(src[j + 2], space, decode)
+            dst[j + 3] = src[j + 3]
+        }
+    } else {
+        for i in 0..dst.len() { dst[i] = transfer(src[i], space, decode) }
+    }
+}
+
 priv fn point_op(
     pipe: heme.core.Pipeline, op: heme.core.OpKind, meta: heme.core.ImageMeta,
-    out: heme.core.ImageMeta, src: heme.core.TileBuffer, mut dst: heme.core.TileBuffer,
+    out: heme.core.ImageMeta, src: heme.core.TileBuffer, mut dst: heme.core.TileWriter,
 ) fails { heme.core.HemeError } {
+    if op is .ConvertColor { target, .. } {
+        let straight_rgb = !(meta.alpha is .Premultiplied) && (meta.layout is .Rgb | .Rgba)
+        if straight_rgb && (meta.color_space is .Srgb | .DisplayP3 | .AdobeRgb)
+            && src.format is .U8 && target != meta.color_space {
+            let lut = if meta.color_space is .AdobeRgb { ADOBE_RGB_DECODE[..] } else { SRGB_DECODE[..] }
+            let bytes = src.u8_data.view_of()
+            match dst.format {
+                .F32 => decode_rgb8(bytes, mut dst.f32_data[..], lut, meta, out),
+                .U8 => decode_rgb8(bytes, mut dst.u8_data[..], lut, meta, out),
+                .U16 => decode_rgb8(bytes, mut dst.u16_data[..], lut, meta, out),
+            }
+            return
+        }
+        if src.format is .F32 && dst.format is .F32 {
+            if straight_rgb && meta.layout == out.layout && meta.color_space.to_linear() == target.to_linear()
+                && meta.color_space.is_linear() != target.is_linear() {
+                let decode = target.is_linear()
+                transfer_rgb(src.f32_data.view_of(), mut dst.f32_data[..],
+                    if decode { meta.color_space } else { target }, decode, meta.layout.has_alpha())
+            } else {
+                convert_f32(src.f32_data.view_of(), mut dst.f32_data[..], meta, out)
+            }
+            return
+        }
+    }
     let r = dst.rect
     let channels = if meta.layout is .Cmyk { 4u64 } else { 3u64 }
     let trig = match op {

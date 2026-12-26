@@ -78,29 +78,84 @@ priv fn make_span(
     Span { start: (lo - origin).to_u64(), offset, count: weights.len() - offset }
 }
 
-priv fn resize_rgba(
-    src: [f32], mut dst: [f32], weights: [f32], spans: [Span],
-    stride: u64, w: u64, h: u64, horizontal: bool,
+// Preserve the residual-weight formulation and FMA order on every lane.
+@inline
+@overflow(wrap)
+priv fn resize4<T: heme.core.FilterSample>(
+    src: [T], pos: u64, step: u64, span: Span, weights: [f32],
+) -> simd<f32, 4> {
+    let first = heme.core.FilterSample.load4(src, pos)
+    let sum = first
+    for i in 1u64..span.count {
+        let v = heme.core.FilterSample.load4(src, pos + i * step)
+        let coeff = std.simd.f32x4.splat(weights[span.offset + i])
+        sum = std.simd.f32x4.fma(std.simd.f32x4.sub(v, first), coeff, sum)
+    }
+    sum
+}
+
+@inline
+@overflow(wrap)
+priv fn resize1<T: heme.core.FilterSample>(
+    src: [T], pos: u64, step: u64, span: Span, weights: [f32],
+) -> T {
+    let first = heme.core.FilterSample.normalized(src[pos])
+    let sum = first
+    for i in 1u64..span.count {
+        let v = heme.core.FilterSample.normalized(src[pos + i * step])
+        sum = std.f32.fma(v - first, weights[span.offset + i], sum)
+    }
+    heme.core.FilterSample.quantized(sum)
+}
+
+@overflow(wrap)
+priv fn resize_horizontal<T: heme.core.FilterSample>(
+    src: [T], mut dst: [T], weights: [f32], spans: [Span], stride: u64, ch: u64, rows: u64,
 ) {
-    let step = if horizontal { 4u64 } else { stride }
-    for y in 0..h {
-        for x in 0..w {
-            let span = spans[if horizontal { x } else { y }]
-            let pos = if horizontal { y * stride + span.start * step } else { span.start * step + x * 4u64 }
-            let first = std.simd.f32x4.load_slice(src, pos)
-            let sum = first
-            for i in 1u64..span.count {
-                let v = std.simd.f32x4.load_slice(src, pos + i * step)
-                let coeff = std.simd.f32x4.splat(weights[span.offset + i])
-                sum = std.simd.f32x4.fma(std.simd.f32x4.sub(v, first), coeff, sum)
+    for y in 0..rows {
+        let row = y * stride
+        let out = y * spans.len() * ch
+        for x in 0..spans.len() {
+            let span = spans[x]
+            let pos = row + span.start * ch
+            let d = out + x * ch
+            if ch == 4u64 {
+                heme.core.FilterSample.store4(mut dst, d, resize4(src, pos, ch, span, weights))
+            } else if ch == 3u64 && (span.start + span.count) * ch < stride {
+                // The fourth lane belongs to the next pixel. Never read
+                // across a row boundary and only store the three RGB lanes.
+                let rgb = std.simd.f32x4.to_array(resize4(src, pos, ch, span, weights))
+                for c in 0u64..3u64 { dst[d + c] = heme.core.FilterSample.quantized(rgb[c]) }
+            } else {
+                for c in 0..ch { dst[d + c] = resize1(src, pos + c, ch, span, weights) }
             }
-            std.simd.f32x4.store_slice(sum, mut dst, (y * w + x) * 4u64)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn resize_vertical<T: heme.core.FilterSample>(
+    src: [T], mut dst: [T], weights: [f32], spans: [Span], stride: u64,
+) {
+    for y in 0..spans.len() {
+        let span = spans[y]
+        let pos = span.start * stride
+        let out = y * stride
+        let x = 0u64
+        while x + 4u64 <= stride {
+            let sum = resize4(src, pos + x, stride, span, weights)
+            heme.core.FilterSample.store4(mut dst, out + x, sum)
+            x += 4u64
+        }
+        while x < stride {
+            dst[out + x] = resize1(src, pos + x, stride, span, weights)
+            x += 1u64
         }
     }
 }
 
 priv fn resize_axis(
-    src: heme.core.TileBuffer, mut dst: heme.core.TileBuffer, size: u32, target: u32,
+    src: heme.core.TileBuffer, mut dst: heme.core.TileWriter, size: u32, target: u32,
     k: heme.core.ResizeKernel, horizontal: bool,
 ) {
     let r = dst.rect
@@ -112,28 +167,49 @@ priv fn resize_axis(
     for j in 0..n {
         spans.push(make_span(begin + j.to_i64(), size, target, origin, k, mut weights))
     }
-    if src.format is .F32 && dst.format is .F32 && src.channels == 4u8 {
-        resize_rgba(src.f32_data.view_of(), mut dst.f32_data.view_of_mut(), weights.view_of(),
-            spans.view_of(), src.stride_elems, r.w.to_u64(), r.h.to_u64(), horizontal)
+    // add_resize preserves storage. A custom axis node may also convert
+    // formats, so keep its original single-rounding scalar semantics.
+    if src.format != dst.format {
+        for y in r.y..r.bottom() {
+            for x in r.x..r.right() {
+                let at = if horizontal { x } else { y }
+                let span = spans[(at - begin).to_u64()]
+                let start = origin + span.start.to_i64()
+                let sx = if horizontal { start } else { x }
+                let sy = if horizontal { y } else { start }
+                for c in 0u8..src.channels {
+                    let first = src.sample_f32(sx, sy, c)
+                    let sum = first
+                    for i in 1u64..span.count {
+                        let v = if horizontal { src.sample_f32(sx + i.to_i64(), sy, c) }
+                            else { src.sample_f32(sx, sy + i.to_i64(), c) }
+                        sum = std.f32.fma(v - first, weights[span.offset + i], sum)
+                    }
+                    dst.set_f32(x, y, c, sum)
+                }
+            }
+        }
         return
     }
-    for y in r.y..r.bottom() {
-        for x in r.x..r.right() {
-            let at = if horizontal { x } else { y }
-            let span = spans[(at - begin).to_u64()]
-            let start = origin + span.start.to_i64()
-            let sx = if horizontal { start } else { x }
-            let sy = if horizontal { y } else { start }
-            for c in 0u8..src.channels {
-                let first = src.sample_f32(sx, sy, c)
-                let sum = first
-                for i in 1u64..span.count {
-                    let v = if horizontal { src.sample_f32(sx + i.to_i64(), sy, c) }
-                        else { src.sample_f32(sx, sy + i.to_i64(), c) }
-                    sum = std.f32.fma(v - first, weights[span.offset + i], sum)
-                }
-                dst.set_f32(x, y, c, sum)
-            }
+    let stride = src.stride_elems
+    let ch = src.channels.to_u64()
+    if horizontal {
+        match src.format {
+            .F32 => resize_horizontal(src.f32_data.view_of(), mut dst.f32_data[..],
+                weights.view_of(), spans.view_of(), stride, ch, r.h.to_u64()),
+            .U8 => resize_horizontal(src.u8_data.view_of(), mut dst.u8_data[..],
+                weights.view_of(), spans.view_of(), stride, ch, r.h.to_u64()),
+            .U16 => resize_horizontal(src.u16_data.view_of(), mut dst.u16_data[..],
+                weights.view_of(), spans.view_of(), stride, ch, r.h.to_u64()),
+        }
+    } else {
+        match src.format {
+            .F32 => resize_vertical(src.f32_data.view_of(), mut dst.f32_data[..],
+                weights.view_of(), spans.view_of(), stride),
+            .U8 => resize_vertical(src.u8_data.view_of(), mut dst.u8_data[..],
+                weights.view_of(), spans.view_of(), stride),
+            .U16 => resize_vertical(src.u16_data.view_of(), mut dst.u16_data[..],
+                weights.view_of(), spans.view_of(), stride),
         }
     }
 }
@@ -152,6 +228,9 @@ priv fn end_linear(
 ) -> heme.core.NodeId fails { heme.core.HemeError } {
     let straight = if meta.alpha is .Premultiplied { input } else { pipe.add_unpremultiply(input)? }
     let encoded = pipe.add_convert_color(straight, meta.color_space)?
+    // This is an internal round trip. Preserve the caller's profile tag
+    // (including untagged/custom images) on the newly created exit node.
+    if encoded != straight { pipe.nodes[encoded.id.to_u64()].meta.icc = meta.icc }
     pipe.add_cast(encoded, meta.format)?
 }
 

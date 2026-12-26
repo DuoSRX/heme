@@ -58,7 +58,7 @@ priv fn affects_uncovered(mode: heme.core.BlendMode) -> bool {
 }
 
 priv fn blend(
-    inputs: [heme.core.TileBuffer], mut dst: heme.core.TileBuffer,
+    inputs: [heme.core.TileBuffer], mut dst: heme.core.TileWriter,
     base: heme.core.ImageMeta, overlay: heme.core.ImageMeta,
     mode: heme.core.BlendMode, dx: i64, dy: i64, opacity: f32,
 ) fails { heme.core.HemeError } {

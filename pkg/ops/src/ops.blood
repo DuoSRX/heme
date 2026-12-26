@@ -17,6 +17,14 @@ impl heme.core.OpBackend for FullBackend {
         inputs: [heme.core.TileBuffer],
         mut dst: heme.core.TileBuffer,
     ) fails { heme.core.HemeError } {
+        let writer = dst.writer()
+        b.eval_into(pipe, node_id, out_rect, inputs, mut writer)?
+    }
+
+    fn eval_into(
+        b: FullBackend, pipe: heme.core.Pipeline, node_id: heme.core.NodeId, out_rect: heme.core.TileRect,
+        inputs: [heme.core.TileBuffer], mut dst: heme.core.TileWriter,
+    ) fails { heme.core.HemeError } {
         let _ = b
         if out_rect.is_empty() { return }
         let node = pipe.get_node(node_id)?
@@ -24,7 +32,7 @@ impl heme.core.OpBackend for FullBackend {
             .Source { .. } | .Crop { .. } | .Extend { .. } | .Flip { .. } | .Flop { .. }
             | .Rotate90 { .. } | .CastFormat { .. } | .GainOffset { .. } | .BoxShrink { .. }
             | .ConvH { .. } | .ConvV { .. } | .UnsharpMask { .. } => {
-                heme.core.eval_default_node(pipe, node_id, out_rect, inputs, mut dst)?
+                heme.core.eval_default_into(pipe, node_id, out_rect, inputs, mut dst)?
             },
             .ResizeH { input, out_w, kernel } => {
                 resize_axis(inputs[0], mut dst, pipe.meta_of(input)?.width, out_w, kernel, true)

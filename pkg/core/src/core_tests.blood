@@ -305,3 +305,75 @@ test "shrink hint ignores pipelines that need full-resolution pixels" {
     let wide = pipe.add_resize(src, 400u32, 3000u32, .Lanczos3)?
     assert pipe.shrink_hint_for(wide, src) == 1u32
 }
+
+test "color conversion replaces the source ICC classification" {
+    let pipe = Pipeline.new()
+    let meta = ImageMeta.rgb_u8(1, 1)?
+    meta.icc = .Custom
+    let src = pipe.add_solid(meta, [0.5f32, 0.2f32, 0.3f32, 1.0f32])?
+    let p3 = pipe.add_convert_color(src, .DisplayP3)?
+    let spaces: [ColorSpace; 9] = [.Srgb, .LinearSrgb, .DisplayP3, .LinearDisplayP3, .AdobeRgb, .LinearAdobeRgb, .Cmyk, .GrayLinear, .GraySrgb]
+    let profiles: [IccProfileKind; 9] = [.Srgb, .Srgb, .DisplayP3, .DisplayP3, .AdobeRgb, .AdobeRgb, .Cmyk, .None, .None]
+    for i in 0u64..9u64 {
+        let id = pipe.add_convert_color(if i == 0u64 { p3 } else { src }, spaces[i])?
+        assert pipe.meta_of(id)?.icc == profiles[i]
+    }
+}
+
+test "parallel partial-width strips preserve offsets, ordered traces, short tails and failures" {
+    let pipe = Pipeline.new()
+    let src = pipe.add_raster(make_gradient_rgba_u8(17, 23)?)?
+    let formats: [PixelFormat; 3] = [.U8, .U16, .F32]
+    let rect = TileRect { x: 3, y: 2, w: 11, h: 19 }
+    let config = RenderConfig { partition: .Strips { strip_height: 4 }, max_concurrency: 2, trace_tiles: true }
+    let plan = StripPlan.new(rect, config.partition)?
+    let backend = DefaultBackend.new()
+    provide { std.tasks.PoolTasks } {
+        for format in formats {
+            let id = pipe.add_cast(src, format)?
+            let result = render_rect(backend, pipe, id, rect, config)?
+            assert result.0 == pull_tile(backend, pipe, id, rect)?
+            assert result.1.peak_chunk_bytes == 11u64 * 4u64 * 4u64 * format.bytes_per_sample()
+            assert result.1.trace.len() == 5u64
+            for i in 0u64..5u64 {
+                assert result.1.trace[i].chunk_index == i.to_u32()
+                assert result.1.trace[i].rect == plan.rect_at(i.to_u32())
+            }
+        }
+        let unsupported = pipe.add_convert_color(src, .LinearSrgb)?
+        assert (try render_rect(backend, pipe, unsupported, rect, config)) is .Err(.UnsupportedOp { .. })
+    }
+}
+
+// Implement only the original owned-buffer API to exercise its strip fallback.
+priv struct CountingBackend {
+    sources: std.sync.Atomic<u64>,
+}
+
+impl OpBackend for CountingBackend {
+    fn eval_node(
+        b: CountingBackend, pipe: Pipeline, node_id: NodeId, out_rect: TileRect,
+        inputs: [TileBuffer], mut dst: TileBuffer,
+    ) fails { HemeError } {
+        if pipe.get_node(node_id)?.op is .Source { .. } {
+            let _ = b.sources.fetch_add(1u64, .Relaxed)
+        }
+        eval_default_node(pipe, node_id, out_rect, inputs, mut dst)?
+    }
+}
+
+test "unsharp reuses each strip halo and counts only consumers reachable from the root" {
+    let pipe = Pipeline.new()
+    let src = pipe.add_raster(make_gradient_rgba_u8(23, 17)?)?
+    let fp = pipe.add_cast(src, .F32)?
+    let _ = pipe.add_flip(src)?
+    let sharp = pipe.add_unsharp_mask(fp, 1.0f32, 0.8f32, 0.0f32)?
+    let uses = consumer_counts(pipe, sharp)
+    assert uses[src.id.to_u64()] == 1u64 && uses[fp.id.to_u64()] == 2u64
+    let backend = CountingBackend { sources: std.sync.Atomic.new(0u64) }
+    provide { std.tasks.PoolTasks } {
+        let result = render_full(backend, pipe, sharp, RenderConfig.strips(4))?
+        assert backend.sources.load(.Relaxed) == result.1.chunks_rendered
+        assert result.0.tile == pull_tile(DefaultBackend.new(), pipe, sharp, result.0.meta.bounds())?
+    }
+}
