@@ -4,7 +4,7 @@ All notable changes to Heme are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Heme adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.1.0] - Unreleased
+## [0.1.0] - 2026-12-26
 
 ### Added
 - **Streaming Tile DAG Engine (`pkg/core`):** Zero-`unsafe`, zero-GC, arena-indexed lazy `Pipeline` DAG with `PixelFormat` (`U8`/`U16`/`F32`), `ColorSpace`, `TileRect`/`Halo` demand propagation, `BorderMode`, and parallel `par_for_chunks_mut` strip/tile execution.
@@ -16,9 +16,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Pure-Blood Codecs (`pkg/codecs`):**
   - **PNG:** Streaming `Fd` reader (incremental RFC 1950/1951 zlib inflater), parallel SIMD streaming writer (`PngStreamWriter`), Adam7, 1/2/4/8/16-bit, palette/`tRNS`, `iCCP`/`eXIf`, and **PNG-8 perceptual palette quantization** (`quantize_rgba_palette`, `encode_png_palette`).
   - **JPEG:** Streaming MCU-row reader, parallel `DRI` strip writer, ITU-T T.81 progressive `SOF2` with 2-pass optimal Huffman, 1/2, 1/4, and 1/8 DCT shrink-on-load, selectable chroma subsampling (`4:2:0`, `4:2:2`, `4:4:4`, `Gray`), Viterbi **trellis quantization**, **overshoot deringing**, and EXIF/ICC preservation.
-  - **AVIF:** Clean-room ISOBMFF/MIAF box parser & writer (`ftyp`/`meta`/`pitm`/`iloc`/`iinf`/`iref`/`iprp`/`auxC`/`Exif`/`rICC`) and pure-Blood **AV1 Intra-frame** 8-bit/10-bit decoder & parallel tile encoder with auxiliary alpha support.
-  - **WebP:** VP8 lossy (4×4 RDO + SIMD deblocking), VP8L lossless (adaptive predictors, LZ77, canonical Huffman), `ALPH`, and full **animated WebP** (`VP8X`/`ANIM`/`ANMF`) decode & encode.
-  - **GIF:** Variance-weighted quantization with Lloyd refinement, O(1)-reset hash LZW, and full **animated GIF** compositing, disposal methods, and frame-diff encoding.
+  - **AVIF:** Built-in ISOBMFF/MIAF box parser & writer (`ftyp`/`meta`/`pitm`/`iloc`/`iinf`/`iref`/`iprp`/`auxC`/`Exif`/`rICC`) and pure-Blood **AV1 Intra-frame** 8-bit/10-bit decoder & parallel tile encoder with auxiliary alpha support (1,342/1,342 external interop cases verified against `heif-enc`/`libvips`/`aomenc`).
+  - **WebP:** VP8 lossy (4×4 RDO + SIMD deblocking), VP8L lossless (adaptive predictors, LZ77, canonical Huffman), `ALPH`, and streaming **animated WebP** (`VP8X`/`ANIM`/`ANMF`) decode & encode with transparent-delta compression.
+  - **GIF:** Variance-weighted quantization with Lloyd refinement, O(1)-reset hash LZW, and streaming **animated GIF** compositing, disposal methods, and frame-diff encoding.
   - **TIFF:** Streaming `pread` scanline reader & windowed strip writer (`II`/`MM`, strips/tiles, LZW/Deflate/PackBits, `Predictor=2`, 8/16-bit).
   - **SVG:** Parallel antialiased SVG 1.1 rasterizer (paths, cubic/quadratic Beziers, arcs, linear/radial gradients, transforms).
   - **QOI & BMP:** Pure-Blood readers and writers.

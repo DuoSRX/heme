@@ -8,7 +8,7 @@
 <title>Heme: streaming image processing in pure Blood</title>
 <meta name="description" content="Heme is a demand-driven streaming image processor in pure Blood: CLI, imgproxy-style HTTP server, library and WebAssembly module. No C, no FFI, no garbage collector.">
 <meta property="og:title" content="Heme: streaming image processing in pure Blood">
-<meta property="og:description" content="A streaming image engine and nine built-in codecs in pure Blood. First on 17 of 17 benchmark workloads for wall-clock time against libvips 8.19.">
+<meta property="og:description" content="A streaming image engine and nine built-in codecs in pure Blood. First on 17 of 17 benchmark workloads on DSLR photography for both wall-clock time and peak memory against libvips 8.19.">
 <meta property="og:image" content="assets/logo.png">
 <link rel="icon" type="image/png" href="assets/favicon.png">
 <link rel="preload" href="assets/fonts/openmono-regular.woff2" as="font" type="font/woff2" crossorigin>
@@ -127,7 +127,7 @@ members: ["heme/pkg/core", "heme/pkg/ops", "heme/pkg/codecs", "app"]</code></pre
   <div class="rail">
     <h2 id="bench-h">First on <span class="nowrap">17 of 17</span> in time</h2>
     <p>Seventeen workloads on an Apple M4, against <code>libvips 8.19</code>, <code>ImageMagick 7.1</code> and <code>sips</code>.</p>
-    <p>Heme runs <b>1.7× to 10.5× faster</b> than libvips on the synthetic corpus (median <b>3.5×</b>) and <b>1.5× to 13.5×</b> on DSLR photos (median <b>3.4×</b>), with <b>42–43% lower</b> median peak RSS (15/17 synthetic, 16/17 DSLR).</p>
+    <p>Heme runs <b>1.7× to 10.5× faster</b> than libvips on the synthetic corpus (median <b>3.5×</b>) and <b>1.6× to 13.5×</b> on DSLR photos (median <b>3.4×</b>), with <b>44–45% lower</b> median peak RSS (16/17 synthetic, 17/17 DSLR).</p>
     <p><a class="link" href="https://github.com/DuoSRX/heme/blob/main/bench/compare.py">bench/compare.py</a></p>
   </div>
   <div class="body">
@@ -164,14 +164,14 @@ members: ["heme/pkg/core", "heme/pkg/ops", "heme/pkg/codecs", "app"]</code></pre
         <li>JPEG settings are matched: 4:2:0 for every engine, and 1/8 shrink-on-load for thumbnails. Each timing is a fresh OS process, one warm-up and 3 interleaved runs.</li>
         <li>On the non-trellis synthetic JPEGs, libvips with <code>mozjpeg 4.1.5</code> writes smaller files: 3.73 against 4.53&nbsp;MB baseline, 3.46 against 4.16&nbsp;MB progressive. On Yosemite progressive JPEG and trellis JPEG, Heme writes smaller files (6.01 against 6.25&nbsp;MB progressive; 874 against 959&nbsp;KiB trellis).</li>
         <li>PSNR rankings depend on the reference. Heme resizes in linear light, libvips and ImageMagick in encoded sRGB. For Yosemite PNG to WebP q85, Heme scores 40.40 against 37.15&nbsp;dB on a linear-light reference, and 37.67 against 39.30&nbsp;dB on an sRGB one.</li>
-        <li>On 16-frame animated GIF to WebP, <code>libvips</code> uses less peak RSS (31.3 vs 42.3&nbsp;MiB synthetic; 33.5 vs 42.0&nbsp;MiB Yosemite) and writes slightly smaller files. On synthetic SmartCrop, libvips is 2&nbsp;MiB lower (40.2 vs 42.2&nbsp;MiB); on Yosemite SmartCrop, Heme is lower (38.6 vs 40.6&nbsp;MiB).</li>
+        <li>On synthetic SmartCrop, <code>libvips</code> uses 2&nbsp;MiB less peak RSS (40.2 vs 42.2&nbsp;MiB); on Yosemite SmartCrop, Heme is lower (38.6 vs 40.6&nbsp;MiB). On lossy Q85 animated GIF to WebP, libvips writes slightly smaller files (111.2 vs 114.0&nbsp;KiB synthetic; 253.8 vs 265.7&nbsp;KiB Yosemite), while Heme uses roughly half the memory and writes smaller lossless animated WebP files.</li>
         <li>Sharpening uses each engine’s native operator, so those outputs are not pixel-comparable.</li>
         <li>In the SVG workload, ImageMagick’s built-in renderer diverged from the scene (9.15&nbsp;dB), which is why its file is so small. Heme matches <code>librsvg</code> at 43.66&nbsp;dB.</li>
       </ul>
     </div>
 
     <h3>On a real photograph</h3>
-    <p class="chart-note">The same 17-workload suite on DSLR photos: Heme is first on 17 of 17 for time (median 3.4× faster than libvips) and 16 of 17 for peak RSS (median 42% lower). Yosemite JPEG thumbnail, 4000×3000 to 400×300, q85, 4:2:0, 1/8 shrink-on-load:</p>
+    <p class="chart-note">The same 17-workload suite on DSLR photos: Heme is first on 17 of 17 for both wall-clock time (median 3.4× faster than libvips) and peak RSS (median 44% lower). Yosemite JPEG thumbnail, 4000×3000 to 400×300, q85, 4:2:0, 1/8 shrink-on-load:</p>
     <ol class="chart bare" id="chart-dslr"></ol>
   </div>
 </section>
@@ -415,7 +415,7 @@ const url = URL.createObjectURL(new Blob([bytes], { type: mime }));</code></pre>
   </div>
   <div class="body">
     <dl class="ledger">
-      <div><dt>380/380</dt><dd>tests pass in <code>--release</code> mode</dd></div>
+      <div><dt>389/389</dt><dd>tests pass in <code>--release</code> mode</dd></div>
       <div><dt>540M+</dt><dd>malformed PNG, JPEG, QOI, BMP and EXIF inputs fuzzed, with 0 traps</dd></div>
       <div><dt>0</dt><dd>uses of <code>std.Unsafe</code>, 0 C sources and 0 <code>blood lint</code> findings</dd></div>
       <div><dt>22</dt><dd><code>pkg/verify</code> properties check tile seams and borders, 100,480 trials a run</dd></div>
@@ -456,6 +456,7 @@ const url = URL.createObjectURL(new Blob([bytes], { type: mime }));</code></pre>
     <p class="foot-links">
       <a href="https://github.com/DuoSRX/heme">GitHub</a>
       <a href="https://github.com/DuoSRX/heme/blob/main/CHANGELOG.md">Changelog</a>
+      <a href="https://github.com/DuoSRX/heme/blob/main/ROADMAP.md">Roadmap</a>
       <a href="https://github.com/DuoSRX/heme#readme">README</a>
       <a href="https://blood-lang.org">Blood</a>
     </p>

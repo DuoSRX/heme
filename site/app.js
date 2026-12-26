@@ -21,7 +21,7 @@ export const WORKLOADS = [
   { name: "PNG-8 palette", detail: "1024², 256 colours, level 6", heme: [60.9, 13.9, "458.1 KiB, 37.04 dB"], vips: [342.4, 103.9, "504.5 KiB, 35.71 dB"], im: [201.8, 56.7, "439.5 KiB, 33.33 dB"], x: 5.6, rss: -87 },
   { name: "JPEG trellis", detail: "2048², progressive q85 4:2:0", heme: [43.8, 32.6, "536.7 KiB, 40.80 dB"], vips: [256.6, 52.4, "513.9 KiB, 40.70 dB"], im: [88.5, 69.3, "582.1 KiB, 40.78 dB"], x: 5.9, rss: -38 },
   { name: "SmartCrop", detail: "2048×1365 to 512², attention", heme: [25.6, 42.2, "411.7 KiB"], vips: [90.3, 40.2, "707.8 KiB"], x: 3.5, rss: 5 },
-  { name: "Animated GIF to WebP", detail: "512² to 256² q85, 16 frames", heme: [80.5, 42.3, "120.6 KiB"], vips: [135.3, 31.3, "111.2 KiB"], im: [188.5, 142.6, "125.0 KiB"], x: 1.7, rss: 35 },
+  { name: "Animated GIF to WebP", detail: "512² to 256² q85, 16 frames", heme: [78.1, 16.8, "114.0 KiB"], vips: [136.2, 31.1, "111.2 KiB"], im: [189.7, 142.6, "125.0 KiB"], x: 1.7, rss: -46 },
 ];
 
 const ENGINES = { heme: "heme", vips: "libvips", im: "ImageMagick", sips: "sips" };
@@ -61,7 +61,7 @@ const WAVE = [
       ["File size", "", "KB", [["heme", "heme", 235.4], ["vips", "libvips", 271.9]], "−13%"],
     ],
     numbers: [["Heme RGB PSNR", "37.37", "dB"], ["libvips RGB PSNR", "37.00", "dB"], ["Bytes at equal PSNR (BD-rate)", "−12.4", "%"], ["Heme files read by libheif, libvips and dav1d", "220/220", ""]],
-    note: "BD-rate covers q65 to q85 on this one crop. Reading other encoders’ files has a known gap: a 129×97 heif-enc file with padded edges fails to decode. There is no animated AVIF.",
+    note: "BD-rate covers q65 to q85 on this one crop. Inbound decoding passes 1,342/1,342 external heif-enc, libvips and aomenc cases within ±1 sample value. There is no animated AVIF yet.",
   },
   {
     id: "png8", tab: "PNG-8 palette",
@@ -94,10 +94,14 @@ const WAVE = [
   },
   {
     id: "animation", tab: "Animation",
-    text: "Animated GIF to animated WebP, with full compositing and disposal, against libvips.",
-    speed: [["Q85", 7.7], ["Lossless", 8.8]],
-    numbers: [["Heme RGB PSNR at Q85", "42.83", "dB"], ["libvips RGB PSNR at Q85", "42.08", "dB"]],
-    note: "Speed costs bytes here. Heme’s Q85 file is 5–8% larger than libvips’, and its lossless file is about twice the size. As a whole process it also needs more memory: 42.0 against 33.5 MiB on Yosemite, 42.3 against 31.3 MiB on the synthetic corpus.",
+    text: "Streaming animated GIF to animated WebP, with full compositing, disposal and transparent-delta compression, against libvips (16 frames, standalone lossless on Yosemite).",
+    bars: [
+      ["Lossless time", "", "ms", [["heme", "heme", 80.2], ["vips", "libvips", 788.8]], "9.8×"],
+      ["Peak RSS", "", "MiB", [["heme", "heme", 15.9], ["vips", "libvips", 48.7]], "−67%"],
+      ["File size", "", "KiB", [["heme", "heme", 2325], ["vips", "libvips", 2342]], "−1%"],
+    ],
+    numbers: [["Synthetic lossless speedup", "18.1", "×"], ["Synthetic lossless size", "2,034 vs 2,628", "KiB"], ["Q85 Yosemite RSS", "17.1 vs 33.7", "MiB"], ["Lossless round-trip", "pixel-exact", ""]],
+    note: "On lossy Q85 animated GIF to WebP (512² to 256²), Heme runs 1.6×–1.7× faster at ~48% lower RSS, while libvips writes slightly smaller files (253.8 vs 265.7 KiB on Yosemite; 111.2 vs 114.0 KiB on synthetic).",
   },
 ];
 
