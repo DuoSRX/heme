@@ -189,3 +189,152 @@ test "VP8L paired ten-bit literals fall back to longer codes and the checked tai
     assert vl_decode(bits.bytes, 241, 17)? == pixels
     assert (try vl_decode(bits.bytes.view_of()[0..bits.bytes.len() - 1], 241, 17)).is_err()
 }
+
+// Scalar oracle for the vector edge filter.
+@overflow(wrap)
+priv fn vp_filter_line(mut plane: Vec<u8>, index: u64, step: u64, simple: bool,
+    outer: bool, limit: i32, inner: i32, threshold: i32) {
+    let p = plane[index - step].to_i32()
+    let q = plane[index].to_i32()
+    let p1 = plane[index - 2 * step].to_i32()
+    let q1 = plane[index + step].to_i32()
+    if p == q && p1 == q1 { return }
+    if 2 * vp_abs(p - q) + vp_abs(p1 - q1) / 2 > limit { return }
+    if !simple {
+        for i in 1..4u64 {
+            let a = index - i * step
+            let b = index + i * step
+            if vp_abs(plane[a].to_i32() - plane[a - step].to_i32()) > inner
+                || vp_abs(plane[b].to_i32() - plane[b - step].to_i32()) > inner { return }
+        }
+    }
+    let high = simple || vp_abs(p1 - p) > threshold || vp_abs(q1 - q) > threshold
+    let f = 3 * (q - p)
+    if high || outer { f += std.num.clamp(p1 - q1, -128, 127) }
+    if outer && !high {
+        f = std.num.clamp(f, -128, 127)
+        for i in 0..3u64 {
+            let change = (63 + (27 - 9 * i.to_i32()) * f) >> 7
+            let a = index - (i + 1) * step
+            let b = index + i * step
+            plane[a] = vp_clip(plane[a].to_i32() + change)
+            plane[b] = vp_clip(plane[b].to_i32() - change)
+        }
+    } else {
+        let change = std.num.clamp(f + 4, -128, 127) >> 3
+        plane[index] = vp_clip(q - change)
+        plane[index - step] = vp_clip(p + (std.num.clamp(f + 3, -128, 127) >> 3))
+        if !high {
+            let half = (change + 1) >> 1
+            plane[index + step] = vp_clip(q1 - half)
+            plane[index - 2 * step] = vp_clip(p1 + half)
+        }
+    }
+}
+
+priv fn vl_test_channel(mut bits: LowBits, value: u64, pair: bool) {
+    low_put(mut bits, if pair { 7u64 } else { 5u64 }, 3)
+    low_put(mut bits, value, 8)
+    if pair { low_put(mut bits, value + 1, 8) }
+}
+
+test "VP8L group 256 switches between fused and separate literal codes" {
+    // Four 512-square tiles, with only three visible rows in the bottom pair.
+    // The two groups straddle the pair-table hit threshold. Both use a
+    // constant green, and the intervening unused groups consume no data.
+    let b = LowBits { bytes: [] }
+    low_put(mut b, 0, 2)
+    low_put(mut b, 1, 1)
+    low_put(mut b, 7, 3)
+    vl_write_image(mut b, [0u32, 65536, 65536, 0], 2, false)
+    for k in 0..257u64 {
+        vl_test_channel(mut b, 0, false)
+        if k == 256 {
+            vl_write_tree(mut b, 256, 8)
+            vl_write_tree(mut b, 256, 8)
+        } else {
+            vl_test_channel(mut b, 6, k == 0)
+            vl_test_channel(mut b, 8, k == 0)
+        }
+        vl_test_channel(mut b, 255, false)
+        vl_test_channel(mut b, 0, false)
+    }
+    for y in 0..515u64 {
+        for x in 0..2u64 {
+            if x == y / 512 {
+                for _ in 0..32u64 { low_put(mut b, 0x55555555, 32) }
+            } else {
+                // Two eight-bit canonical codes, reversed for the bit writer.
+                for _ in 0..256u64 { low_put(mut b, 0x01800180, 32) }
+            }
+        }
+    }
+    low_finish(mut b)
+    let out = vl_decode(b.bytes, 1024, 515)?
+    for i in 0..out.len() {
+        let fused = (i % 1024) / 512 == (i / 1024) / 512
+        let want = if fused { 0xff070008u32 } else { 0xff010080u32 }
+        assert out[i] == want
+    }
+    assert (try vl_decode(b.bytes.view_of()[..b.bytes.len() - 1], 1024, 515)).is_err()
+}
+
+test "VP8L constant channels consume zero bits through the fast span and tail" {
+    for channel in 0..3u64 {
+        let b = LowBits { bytes: [] }
+        low_put(mut b, 0, 3)
+        for c in 0..3u64 { vl_test_channel(mut b, 0, channel == c) }
+        vl_test_channel(mut b, 91, false)
+        vl_test_channel(mut b, 0, false)
+        for _ in 0..128u64 { low_put(mut b, 0xaaaaaaaa, 32) }
+        low_finish(mut b)
+        let out = vl_decode(b.bytes, 64, 64)?
+        let delta = [256u32, 65536, 1]
+        for i in 0..out.len() {
+            assert out[i] == 0x5b000000 | ((i & 1).to_u32() * delta[channel])
+        }
+        assert (try vl_decode(b.bytes.view_of()[..b.bytes.len() - 1], 64, 64)).is_err()
+    }
+    // Subtract-green leaves two constant zero channels on greyscale images.
+    let grey = LowBits { bytes: [] }
+    low_put(mut grey, 5, 3)
+    low_put(mut grey, 0, 3)
+    vl_test_channel(mut grey, 87, true)
+    for _ in 0..2u64 { vl_test_channel(mut grey, 0, false) }
+    vl_test_channel(mut grey, 255, false)
+    vl_test_channel(mut grey, 0, false)
+    for _ in 0..128u64 { low_put(mut grey, 0xaaaaaaaa, 32) }
+    low_finish(mut grey)
+    let out = vl_decode(grey.bytes, 64, 64)?
+    for i in 0..out.len() { assert out[i] == 0xff575757 + (i & 1).to_u32() * 0x010101 }
+}
+
+test "VP8L zero-bit streams grow through two output allocation boundaries" {
+    let b = LowBits { bytes: [] }
+    low_put(mut b, 0, 3)
+    for c in [0u64, 19, 0, 173, 0] { vl_test_channel(mut b, c, false) }
+    low_finish(mut b)
+    assert b.bytes.len() < 16
+    assert vl_decode(b.bytes, 513, 257)? == Vec.filled<u32>(513 * 257, 0xad130000)
+    // A compact sequence of long copies crosses the same boundaries.
+    let flat = Vec.filled<u32>(513 * 257, 0xff121314)
+    let copies = LowBits { bytes: [] }
+    low_put(mut copies, 0, 1)
+    vl_write_image(mut copies, flat, 513, true)
+    low_finish(mut copies)
+    assert copies.bytes.len() < 256
+    assert vl_decode(copies.bytes, 513, 257)? == flat
+}
+
+test "VP8L canonical fallback distinguishes long prefixes from a zero symbol" {
+    let tree = vl_tree([1u8,2,3,4,5,6,7,8,9,10,11,11], 10)?
+    assert tree.lookup[1023] == 0xffff
+    let bit = 0u64
+    assert vl_symbol(tree, [255u8, 3, 0], mut bit)? == 10 && bit == 11
+    bit = 0
+    assert vl_symbol(tree, [255u8, 7, 0], mut bit)? == 11 && bit == 11
+    let cl = vl_tree([1u8,2,3,4,5,6,7,7], 7)?
+    assert cl.lookup.len() == 128
+    bit = 0
+    assert vl_symbol(cl, [255u8, 255, 255], mut bit)? == 7 && bit == 7
+}

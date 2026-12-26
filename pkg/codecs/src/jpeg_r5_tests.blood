@@ -217,3 +217,40 @@ test "JPEG simultaneous coefficient and EOB lookup respects the last position" {
     jpeg_sequential_ac(data, mut bits, table, 10, mut block, false)?
     assert block[1] == 1 && bits.left == 4
 }
+
+test "JPEG sequential byte stuffing matches scalar emission across dense and sparse blocks" {
+    let dht: Vec<u8> = []
+    let dc = jpeg_codes(mut dht, 0, JPEG_DC_Y, JPEG_DC)
+    let ac = jpeg_baseline_ac(mut dht, 16, JPEG_AC_Y, JPEG_VALUES_Y)
+    let fast: Vec<u8> = []
+    let slow: Vec<u8> = []
+    let a = JpegPending {}
+    let b = JpegPending {}
+    let prev = 0i32
+    for i in 0..64u64 {
+        let block = [0i32; 64]
+        block[0] = if i % 2 == 0 { 1023i32 } else { -1024i32 }
+        jpeg_number(mut slow, mut b, dc, 0, block[0] - prev)
+        let run = 0u64
+        for k in 1..64u64 {
+            if k <= i && i % 3 == 0 {
+                run += 1
+                continue
+            }
+            while run >= 16 {
+                jpeg_emit(mut slow, mut b, ac[240])
+                run -= 16
+            }
+            let v = if (i + k) % 2 == 0 { 1023i32 } else { -1023i32 }
+            block[JPEG_ZIG[k].to_u64()] = v
+            jpeg_number(mut slow, mut b, ac, run, v)
+            run = 0
+        }
+        if run != 0 { jpeg_emit(mut slow, mut b, ac[0]) }
+        jpeg_write_block(mut fast, mut a, block, dc, ac, mut prev)
+        assert a.len < (if std.os.target() == .Wasm { 32u32 } else { 8u32 })
+    }
+    jpeg_pad(mut fast, mut a)
+    jpeg_pad(mut slow, mut b)
+    assert fast == slow
+}

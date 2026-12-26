@@ -228,14 +228,11 @@ priv fn jpeg_halves(a: simd<f32, 8>, b: simd<f32, 8>) -> [simd<f32, 8>; 2] {
     ]
 }
 
-// Truncate only after clamping. In [2^23, 2^24) the spacing is one,
-// so adding 2^23 to an integer copies it exactly into the mantissa.
-// This avoids eight separate saturating float-to-byte conversions.
 @inline(always)
 priv fn jpeg_bytes(v: simd<f32, 8>) -> [u8; 8] {
-    let x = std.simd.f32x8.to_array(std.simd.f32x8.clamp(v, 0.0f32, 255.0f32))
+    let lanes = std.simd.i32x8.to_array(jpeg_channel8(v))
     let bytes = [0u8; 8]
-    for i in 0..8u64 { bytes[i] = std.f32.to_bits(std.f32.trunc(x[i]) + 8388608.0f32).to_u8() }
+    for i in 0..8u64 { bytes[i] = lanes[i].to_u8() }
     bytes
 }
 
@@ -367,7 +364,7 @@ priv fn jpeg_huffman(counts: [u8], symbols: [u8]) -> JpegHuffman fails { heme.co
 priv const JPEG_PAIR_BITS: u64 = 13
 
 // Sequential AC lookup, indexed by the next 13 bits. Each entry holds
-// value1:12, value2:8, second advance:4, first run:4, total bits:4.
+// value1:11, EOB:1, value2:8, second advance:4, first run:4, total bits:4.
 // A zero advance duplicates the first position, so storing in reverse
 // order works for both singletons and pairs. Only combine when both
 // magnitudes fit and both symbols are legal in an 8-bit scan.
@@ -382,13 +379,13 @@ priv fn jpeg_pairs(table: JpegHuffman) -> Vec<u32> {
             let size = (symbol & 15).to_u64()
             let total = i + 1 + size
             if symbol == 0 {
-                for k in start..start + span { pairs[k] = total.to_u32() }
+                for k in start..start + span { pairs[k] = (1 << 20) | total.to_u32() }
             } else if size != 0 && size <= 10 && total <= JPEG_PAIR_BITS {
                 let limit = 1u64 << size
                 for k in start..start + span {
                     let raw = ((k >> (JPEG_PAIR_BITS - total)) & (limit - 1)).to_i32()
                     let value = if raw < limit.to_i32() / 2 { raw + 1 - limit.to_i32() } else { raw }
-                    let entry = (value.to_u32() << 20) | (symbol.to_u32() & 240) | total.to_u32()
+                    let entry = (value.to_u32() << 21) | (symbol.to_u32() & 240) | total.to_u32()
                     // Align the remaining prefix to the 10-bit lookup.
                     // Only accept a complete second symbol and magnitude.
                     let next = table.fast[((k << total) >> (JPEG_PAIR_BITS - 10)) & 1023]
@@ -399,6 +396,7 @@ priv fn jpeg_pairs(table: JpegHuffman) -> Vec<u32> {
                     // slot, preventing lookahead past coefficient 63.
                     if len != 0 && total + len <= JPEG_PAIR_BITS && (next & 15) <= 7 && advance < 16 {
                         entry |= ((next >> 16) & 255) << 12 | (advance << 8)
+                        if next.to_u8() == 0 { entry |= 1 << 20 }
                         entry += len.to_u32()
                     }
                     pairs[k] = entry
@@ -678,13 +676,12 @@ priv fn jpeg_sequential_ac(d: [u8], mut bits: JpegBits, table: JpegHuffman, max_
         }
         word <<= total.to_u64()
         left -= total
-        if (entry >> 20) == 0 { break }
         if !skip {
             block[JPEG_ZIG[b].to_u64()] = (entry >> 12).to_i8().to_i16()
-            block[JPEG_ZIG[a].to_u64()] = (entry.to_i32() >> 20).to_i16()
+            block[JPEG_ZIG[a].to_u64()] = (entry.to_i32() >> 21).to_i16()
         }
-        // A real second coefficient always has a nonzero magnitude.
-        if (entry & 0xfff00) == 0x100 { break }
+        // Both standalone and paired EOB entries terminate here.
+        if entry & (1 << 20) != 0 { break }
         k = b
     }
     bits = JpegBits { pos, word, left }
@@ -996,14 +993,48 @@ priv fn jpeg_rgb8(mut dst: [u8], at: u64, y: simd<f32, 8>, blue: simd<f32, 8>, r
     let cb = blue - std.simd.f32x8.splat(128.0f32)
     let cr = red - std.simd.f32x8.splat(128.0f32)
     let bias = std.simd.f32x8.splat(0.5f32)
-    let r = jpeg_bytes(y + std.simd.f32x8.splat(1.402f32) * cr + bias)
-    let g = jpeg_bytes(y - std.simd.f32x8.splat(0.344136f32) * cb - std.simd.f32x8.splat(0.714136f32) * cr + bias)
-    let b = jpeg_bytes(y + std.simd.f32x8.splat(1.772f32) * cb + bias)
-    let rgb = [
-        r[0], g[0], b[0], r[1], g[1], b[1], r[2], g[2], b[2], r[3], g[3], b[3],
-        r[4], g[4], b[4], r[5], g[5], b[5], r[6], g[6], b[6], r[7], g[7], b[7],
-    ]
-    let _ = std.slice.copy_from(mut dst[at..at + 24], rgb)
+    let rv = y + std.simd.f32x8.splat(1.402f32) * cr + bias
+    let gv = y - std.simd.f32x8.splat(0.344136f32) * cb - std.simd.f32x8.splat(0.714136f32) * cr + bias
+    let bv = y + std.simd.f32x8.splat(1.772f32) * cb + bias
+    // Wasm lowers the packed i32 shuffles to costly scalar operations.
+    if std.os.target() == .Wasm {
+        let r = jpeg_bytes(rv)
+        let g = jpeg_bytes(gv)
+        let b = jpeg_bytes(bv)
+        let rgb = [
+            r[0], g[0], b[0], r[1], g[1], b[1], r[2], g[2], b[2], r[3], g[3], b[3],
+            r[4], g[4], b[4], r[5], g[5], b[5], r[6], g[6], b[6], r[7], g[7], b[7],
+        ]
+        let _ = std.slice.copy_from(mut dst[at..at + 24], rgb)
+        return
+    }
+    let r = jpeg_channel8(rv)
+    let g = jpeg_channel8(gv)
+    let b = jpeg_channel8(bv)
+    jpeg_pack8(mut dst, at, r | (g << std.simd.i32x8.splat(8)) | (b << std.simd.i32x8.splat(16)))
+}
+
+// Truncate only after clamping. In [2^23, 2^24) the spacing is one,
+// so adding 2^23 copies the integer exactly into the mantissa.
+// Keep one byte in each lane until all three channels are packed.
+@inline(always)
+priv fn jpeg_channel8(v: simd<f32, 8>) -> simd<i32, 8> {
+    let x = std.simd.f32x8.to_array(std.simd.f32x8.clamp(v, 0.0f32, 255.0f32))
+    let lanes = [0i32; 8]
+    for i in 0..8u64 { lanes[i] = (std.f32.to_bits(std.f32.trunc(x[i]) + 8388608.0f32) & 255).to_i32() }
+    std.simd.i32x8.from_array(lanes)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn jpeg_pack8(mut dst: [u8], at: u64, rgb: simd<i32, 8>) {
+    let bytes = [0u8; 32]
+    std.simd.i32x8.store(rgb, mut bytes, 0)
+    let order = std.simd.u8x16.from_array([0,1,2,4,5,6,8,9,10,12,13,14,255,255,255,255])
+    let a = std.simd.u8x16.to_array(std.simd.u8x16.swizzle(std.simd.u8x16.load(bytes, 0), order))
+    let b1 = std.simd.u8x16.to_array(std.simd.u8x16.swizzle(std.simd.u8x16.load(bytes, 16), order))
+    let _ = std.slice.copy_from(mut dst[at..at + 12], a[0..12])
+    let _ = std.slice.copy_from(mut dst[at + 12..at + 24], b1[0..12])
 }
 
 @overflow(wrap)
@@ -2092,10 +2123,33 @@ priv fn jpeg_ac_mask(block: [i32; 64]) -> u64 {
         | jpeg_mask8(block, 32) | jpeg_mask8(block, 40) | jpeg_mask8(block, 48) | jpeg_mask8(block, 56)
 }
 
+// A sequential code has at most 16 prefix and 11 magnitude bits.
+// On native targets, defer byte stuffing until the block is complete.
+// Wasm uses the compact word emitter shared with progressive scans.
+@inline(always)
+@overflow(wrap)
+priv fn jpeg_append(mut out: Vec<u8>, mut buf: [u8], mut bits: JpegPending, code: JpegCode) {
+    if std.os.target() == .Wasm {
+        jpeg_emit(mut out, mut bits, code)
+        return
+    }
+    let shift = (bits.len & 7) + code.len
+    bits.word = (bits.word << code.len.to_u64()) | code.word.to_u64()
+    std.bytes.store_u64_be_slice(mut buf, (bits.len / 8).to_u64(), bits.word << (64 - shift.to_u64()))
+    bits.len += code.len
+}
+
 @overflow(wrap)
 priv fn jpeg_write_block(mut out: Vec<u8>, mut pending: JpegPending, block: [i32; 64],
     dc: Vec<JpegCode>, ac: Vec<JpegCode>, mut prev: i32) {
-    jpeg_number(mut out, mut pending, dc, 0, block[0] - prev)
+    // Precondition on native targets: pending.len < 8 (callers must not mix
+    // jpeg_emit into pending before entering the 224-byte native block buffer).
+    // Each ZRL replaces 16 zeros and EOB replaces at least one.
+    // At most 64 codes of 27 bits plus seven pending bits fit in
+    // 217 bytes. Round up for the final store and 16-byte scan.
+    let buf = [0u8; 224]
+    let bits = pending
+    jpeg_append(mut out, mut buf, mut bits, jpeg_amplitude_code(dc, 0, block[0] - prev))
     prev = block[0]
     let mask = jpeg_ac_mask(block)
     let next = 1u64
@@ -2103,17 +2157,39 @@ priv fn jpeg_write_block(mut out: Vec<u8>, mut pending: JpegPending, block: [i32
         let k = mask.trailing_zeros()
         let run = k - next
         while run >= 16 {
-            jpeg_emit(mut out, mut pending, ac[240])
+            jpeg_append(mut out, mut buf, mut bits, ac[240])
             run -= 16
         }
         let v = block[JPEG_ZIG[k].to_u64()]
         let index = (v + 32).to_u64()
         let code = if index < 64 { ac[256 + run * 64 + index] } else { jpeg_amplitude_code(ac, run, v) }
-        jpeg_emit(mut out, mut pending, code)
+        jpeg_append(mut out, mut buf, mut bits, code)
         next = k + 1
         mask &= mask - 1
     }
-    if next < 64 { jpeg_emit(mut out, mut pending, ac[0]) }
+    if next < 64 { jpeg_append(mut out, mut buf, mut bits, ac[0]) }
+    if std.os.target() == .Wasm {
+        pending = bits
+        return
+    }
+    let end = (bits.len / 8).to_u64()
+    let start = 0u64
+    let i = 0u64
+    while i < end {
+        let ff = std.simd.boolx16.bitmask(std.simd.u8x16.load(buf, i) == std.simd.u8x16.splat(255))
+        while ff != 0 {
+            let at = i + ff.trailing_zeros().to_u64()
+            if at >= end { break }
+            out.push_bytes(buf[start..at + 1])
+            out.push(0)
+            start = at + 1
+            ff &= ff - 1
+        }
+        i += 16
+    }
+    out.push_bytes(buf[start..end])
+    pending.word = bits.word
+    pending.len = bits.len & 7
 }
 
 @inline(always)

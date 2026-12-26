@@ -1615,7 +1615,10 @@ priv fn png_zero_runs(mut b: DeflateBlock, src: [u8], mut counts: [u32]) -> u64 
         i += 9
         while i + 8 <= limit {
             let word = src.load_u64_le(i)
-            if word != 0 { break }
+            if word != 0 {
+                i += word.trailing_zeros() / 8
+                break
+            }
             i += 8
         }
         while i < limit && src[i] == 0 { i += 1 }

@@ -33,7 +33,7 @@ priv fn vl_reverse(value: u64, n: u64) -> u64 {
     result
 }
 
-priv fn vl_tree(lengths: [u8], fast: bool) -> VlTree fails { heme.core.HemeError } {
+priv fn vl_tree(lengths: [u8], bits: u64) -> VlTree fails { heme.core.HemeError } {
     let counts: [u16; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     for len in lengths { counts[len.to_u64()] += 1 }
     let used = lengths.len() - counts[0].to_u64()
@@ -52,16 +52,18 @@ priv fn vl_tree(lengths: [u8], fast: bool) -> VlTree fails { heme.core.HemeError
         starts[n] += 1
     }
     // Each entry holds a 12-bit symbol and its consumed bit count.
-    // Leave long prefixes empty for the bounded canonical fallback.
+    // Reserve 0xffff for the canonical fallback. Zero is a valid
+    // zero-bit literal. Code-length alphabets need only seven bits.
     let lookup: Vec<u16> = []
-    if fast && used > 1 {
-        lookup = Vec.filled<u16>(1024, 0)
+    if bits != 0 && used > 1 {
+        let size = 1u64 << bits
+        lookup = Vec.filled<u16>(size, 0xffff)
         let code = 0u64
         let offset = 0u64
-        for n in 1..11u64 {
+        for n in 1..=bits {
             for _ in 0..counts[n].to_u64() {
                 let i = vl_reverse(code, n)
-                while i < 1024 {
+                while i < size {
                     lookup[i] = (symbols[offset] << 4) | n.to_u16()
                     i += 1u64 << n
                 }
@@ -78,9 +80,9 @@ priv fn vl_tree(lengths: [u8], fast: bool) -> VlTree fails { heme.core.HemeError
 priv fn vl_symbol(t: VlTree, d: [u8], mut bit: u64) -> u64 fails { heme.core.HemeError } {
     if t.symbols.len() == 1 { return t.symbols[0].to_u64() }
     if t.lookup.len() != 0 && bit / 8 + 2 < d.len() {
-        let key = (d.load_u24_le(bit / 8).to_u64() >> (bit & 7)) & 1023
+        let key = (d.load_u24_le(bit / 8).to_u64() >> (bit & 7)) & (t.lookup.len() - 1)
         let entry = t.lookup[key]
-        if entry != 0 {
+        if entry != 0xffff {
             bit += (entry & 15).to_u64()
             return (entry >> 4).to_u64()
         }
@@ -114,7 +116,7 @@ priv fn vl_read_tree(d: [u8], mut bit: u64, size: u64, fast: bool) -> VlTree fai
         let n = 4 + vl_bits(d, mut bit, 4)?
         let cl = Vec.filled<u8>(19, 0)
         for i in 0..n { cl[VL_ORDER[i].to_u64()] = vl_bits(d, mut bit, 3)?.to_u8() }
-        let tree = vl_tree(cl.view_of(), true)?
+        let tree = vl_tree(cl.view_of(), 7)?
         let limit = size
         if vl_bits(d, mut bit, 1)? != 0 {
             let width = 2 + 2 * vl_bits(d, mut bit, 3)?
@@ -142,7 +144,7 @@ priv fn vl_read_tree(d: [u8], mut bit: u64, size: u64, fast: bool) -> VlTree fai
             }
         }
     }
-    vl_tree(lens.view_of(), fast)?
+    vl_tree(lens.view_of(), if fast { 10u64 } else { 0u64 })?
 }
 
 @inline
@@ -176,11 +178,11 @@ priv fn vl_copy(mut pixels: Vec<u32>, pos: u64, dist: u64, len: u64) {
 }
 
 // Cache the three tables for a tile. A sliding 64-bit window covers
-// three 10-bit codes at any alignment. Leave long codes, matches and
-// the final bytes to the checked reader without consuming their prefix.
+// three 10-bit codes at any alignment. Return an already decoded match
+// prefix to the caller. Long codes and tails use the checked reader.
 @overflow(wrap)
 priv fn vl_rgb_span(d: [u8], mut bit: u64, mut dst: [u32], gtab: [u16], rtab: [u16],
-    btab: [u16], pairs: [u32], alpha: u32, mut cache: [u32], cache_bits: u64) -> u64 {
+    btab: [u16], pairs: [u32], alpha: u32, mut cache: [u32], cache_bits: u64) -> (u64, u64) {
     let cursor = bit
     let n = 0u64
     let word = 0u64
@@ -192,7 +194,23 @@ priv fn vl_rgb_span(d: [u8], mut bit: u64, mut dst: [u32], gtab: [u16], rtab: [u
             available = 64 - (cursor & 7)
         }
         let g = gtab[word & 1023].to_u64()
-        if g == 0 || g >= 4096 { break }
+        if g >= 4096 {
+            if g == 0xffff { break }
+            if g < 280 * 16 {
+                bit = cursor + (g & 15)
+                return (n, g >> 4)
+            }
+            // A cache hit already occupies its hash slot. An unfilled
+            // slot returns transparent black, which hashes to slot zero.
+            let pixel = cache[(g >> 4) - 280]
+            dst[n] = pixel
+            if pixel == 0 { cache[0] = 0 }
+            cursor += g & 15
+            word >>= g & 15
+            available -= g & 15
+            n += 1
+            continue
+        }
         let redbits = word >> (g & 15)
         let rb = if pairs.len() > 0 { pairs[redbits & 1023] } else { 0u32 }
         let used = (g & 15) + (rb & 15).to_u64()
@@ -200,7 +218,7 @@ priv fn vl_rgb_span(d: [u8], mut bit: u64, mut dst: [u32], gtab: [u16], rtab: [u
         if rb == 0 {
             let r = rtab[redbits & 1023].to_u64()
             let b = btab[(redbits >> (r & 15)) & 1023].to_u64()
-            if r == 0 || b == 0 { break }
+            if r == 0xffff || b == 0xffff { break }
             used += (r & 15) + (b & 15)
             p |= (((r >> 4) << 16) | (b >> 4)).to_u32()
         } else {
@@ -214,7 +232,15 @@ priv fn vl_rgb_span(d: [u8], mut bit: u64, mut dst: [u32], gtab: [u16], rtab: [u
         n += 1
     }
     bit = cursor
-    n
+    (n, 0)
+}
+
+// A singleton green tree can also name a copy or a cache slot.
+@inline
+priv fn vl_constant(trees: [VlTree], id: u64) -> bool {
+    trees[id].symbols.len() == 1 && trees[id].symbols[0] < 256 &&
+        trees[id + 1].symbols.len() == 1 && trees[id + 2].symbols.len() == 1 &&
+        trees[id + 3].symbols.len() == 1
 }
 
 priv fn vl_entropy(d: [u8], mut bit: u64, w: u64, h: u64, main: bool) -> Vec<u32> fails { heme.core.HemeError } {
@@ -244,6 +270,21 @@ priv fn vl_entropy(d: [u8], mut bit: u64, w: u64, h: u64, main: bool) -> Vec<u32
         for _ in 0..3u64 { trees.push(vl_read_tree(d, mut bit, 256, fast)?) }
         trees.push(vl_read_tree(d, mut bit, 40, fast)?)
     }
+    // Only RGB tables participate in the literal loop. A constant
+    // channel consumes no bits, even when its symbol is zero. For
+    // sparse groups and tiny images the scalar reader is cheaper.
+    if fast && w * h >= 128 * groups {
+        for k in 0..groups {
+            let base = 5 * k
+            if trees[base + 3].symbols.len() != 1 || vl_constant(trees.view_of(), base) { continue }
+            for j in base..base + 3 {
+                if trees[j].symbols.len() == 1 {
+                    let value = trees[j].symbols[0] << 4
+                    trees[j].lookup = Vec.filled<u16>(1024, value)
+                }
+            }
+        }
+    }
     // Red and blue are consecutive after a literal green. Fuse short
     // pairs when the image is large enough to amortize a table per
     // group and at least half the entries hit.
@@ -263,8 +304,9 @@ priv fn vl_entropy(d: [u8], mut bit: u64, w: u64, h: u64, main: bool) -> Vec<u32
                 let r = trees[base + 1].lookup[i].to_u32()
                 let b = trees[base + 2].lookup[i >> (r & 15).to_u64()].to_u32()
                 let len = (r & 15) + (b & 15)
-                if r != 0 && b != 0 && len <= 10 {
-                    pairs[k * 1024 + i] = ((r >> 4) << 24) | ((b >> 4) << 8) | len
+                if r != 0xffff && b != 0xffff && len <= 10 {
+                    // Bit four marks a hit even for two zero-bit zeros.
+                    pairs[k * 1024 + i] = ((r >> 4) << 24) | ((b >> 4) << 8) | 16 | len
                     hits += 1
                 }
             }
@@ -285,24 +327,39 @@ priv fn vl_entropy(d: [u8], mut bit: u64, w: u64, h: u64, main: bool) -> Vec<u32
             // A back-reference can jump across any number of tiles.
             end = pos + std.num.min(w - x, tile - x % tile)
         }
+        if vl_constant(trees.view_of(), id) {
+            let pixel = (trees[id + 3].symbols[0].to_u32() << 24) | (trees[id + 1].symbols[0].to_u32() << 16)
+                | (trees[id].symbols[0].to_u32() << 8) | trees[id + 2].symbols[0].to_u32()
+            let stop = std.num.min(end, pixels.len())
+            for i in pos..stop { pixels[i] = pixel }
+            while pixels.len() < end {
+                pixels.append_move(Vec.filled<u32>(std.num.min(end - pixels.len(), 65536u64), pixel))
+            }
+            if cache_bits != 0 { cache[vl_hash(pixel, cache_bits)] = pixel }
+            pos = end
+            continue
+        }
         let literal = trees[id].lookup.len() != 0 && trees[id + 1].lookup.len() != 0 &&
             trees[id + 2].lookup.len() != 0 && trees[id + 3].symbols.len() == 1
         let offset = (id / 5) * 1024
         let rb = if pairs.len() == 0 || !useful[id / 5] { pairs.view_of()[0..0] } else { pairs.view_of()[offset..offset + 1024] }
         while pos < end {
+            let green = 0u64
+            if literal {
+                let stop = std.num.min(end, pixels.len())
+                let span = vl_rgb_span(d, mut bit, mut pixels[pos..stop], trees[id].lookup.view_of(),
+                    trees[id + 1].lookup.view_of(), trees[id + 2].lookup.view_of(), rb,
+                    trees[id + 3].symbols[0].to_u32() << 24, mut cache.view_of_mut(), cache_bits)
+                pos += span.0
+                green = span.1
+                if pos == end { continue }
+            }
             // A single match produces at most 4096 pixels.
             if pixels.len() < total && pos + 4096 > pixels.len() {
                 pixels.append_move(Vec.filled<u32>(std.num.min(total - pixels.len(), 65536u64), 0))
             }
-            if literal {
-                let stop = std.num.min(end, pixels.len())
-                pos += vl_rgb_span(d, mut bit, mut pixels[pos..stop], trees[id].lookup.view_of(),
-                    trees[id + 1].lookup.view_of(), trees[id + 2].lookup.view_of(), rb,
-                    trees[id + 3].symbols[0].to_u32() << 24, mut cache.view_of_mut(), cache_bits)
-                if pos == stop || (pixels.len() < total && pos + 4096 > pixels.len()) { continue }
-            }
             let from = pos
-            let green = vl_symbol(trees[id], d, mut bit)?
+            if green == 0 { green = vl_symbol(trees[id], d, mut bit)? }
             if green < 256 {
                 let red = vl_symbol(trees[id + 1], d, mut bit)?
                 let blue = vl_symbol(trees[id + 2], d, mut bit)?
@@ -440,12 +497,21 @@ priv fn vl_restore(mut p: [u32], start: u64, end: u64, w: u64, mode: u32) {
     if start == end { return }
     let left = p[start - 1]
     if mode == 11 {
+        // Compare both four-channel Manhattan distances together.
+        // Keep ties on the top pixel, including fully transparent ones.
+        let bytes = [0u8; 16]
+        let corner = p[start - w - 1]
         for i in start..end {
             let top = p[i - w]
-            let corner = p[i - w - 1]
-            let pred = if vl_distance(top, corner) < vl_distance(left, corner) { left } else { top }
+            std.simd.u32x4.store(std.simd.u32x4.from_array([left, top, 0, 0]), mut bytes, 0)
+            let candidates = std.simd.u8x16.load(bytes, 0)
+            std.simd.u32x4.store(std.simd.u32x4.splat(corner), mut bytes, 0)
+            let diff = vp_diff(candidates, std.simd.u8x16.load(bytes, 0))
+            let scores = std.simd.u8x16.udot(std.simd.u32x4.splat(0), diff, std.simd.u8x16.splat(1))
+            let pred = if std.simd.u32x4.lane(scores, 1) < std.simd.u32x4.lane(scores, 0) { left } else { top }
             left = vl_add(p[i], pred)
             p[i] = left
+            corner = top
         }
     } else if mode == 7 {
         for i in start..end {
@@ -1997,8 +2063,8 @@ priv fn vp_level_table(p: [u8]) -> Vec<VpLevels> {
 
 @inline(always)
 @overflow(wrap)
-priv fn vp_read_level(mut s: VpWindow, data: [u8], hdr: VpHeader, group: u64) -> i32 {
-    let levels = hdr.levels[group * 128 + s.range - 128]
+priv fn vp_read_level(mut s: VpWindow, data: [u8], hdr: VpHeader, index: u64) -> i32 {
+    let levels = hdr.levels[index]
     // At most three seven-bit normalizations and a one-bit sign.
     // Larger categories refill again after taking the category branch.
     vp_ensure(mut s, data, 22)
@@ -2010,8 +2076,13 @@ priv fn vp_read_level(mut s: VpWindow, data: [u8], hdr: VpHeader, group: u64) ->
         return if first { 2i32 } else if second { 3i32 } else { 4i32 }
     }
     vp_select(mut s, levels.cat)
+    vp_category(mut s, data, hdr.probs.view_of(), index >> 7)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn vp_category(mut s: VpWindow, data: [u8], p: [u8], group: u64) -> i32 {
     vp_ensure(mut s, data, 21)
-    let p = hdr.probs.view_of()
     let idx = group * 11
     let cat = if !vp_take(mut s, p[idx + 6]) {
         if vp_take(mut s, p[idx + 7]) { 1u64 } else { 0u64 }
@@ -2049,7 +2120,7 @@ priv struct VpToken {
 @overflow(wrap)
 priv fn vp_interval(low: u64, range: u64, before: u64) -> u64 {
     let shift = std.u64.leading_zeros(range) - 56
-    low | (range << shift) | ((before + shift) << 8) | (before << 16)
+    low | (range << shift) | ((before + shift) << 16) | (before << 24)
 }
 
 @overflow(wrap)
@@ -2057,18 +2128,23 @@ priv fn vp_token_table(probs: [u8]) -> Vec<VpToken> {
     let table = Vec.with_capacity<VpToken>(128 * 128)
     for group in 0..128u64 {
         let skip = group % 4 == 3
-        let idx = (group / 4 * 3 + (if skip { 0u64 } else { group % 4 })) * 11
+        let level = group / 4 * 3 + (if skip { 0u64 } else { group % 4 })
+        let idx = level * 11
         for width in 128..256u64 {
             let end = if skip { 0u64 } else { 1 + (((width - 1) * probs[idx].to_u64()) >> 8) }
             let a = std.u64.leading_zeros(width - end) - 56
             let r = (width - end) << a
             let z = 1 + (((r - 1) * probs[idx + 1].to_u64()) >> 8)
-            let zero = vp_interval(end << 56, z, a)
+            // The extra bit distinguishes the zero context (3) from a
+            // unit (1). The low nine bits are the next within-band index.
+            let zero = vp_interval(end << 56, z, a) | 256
             let b = std.u64.leading_zeros(r - z) - 56
             r = (r - z) << b
             let unit = 1 + (((r - 1) * probs[idx + 2].to_u64()) >> 8)
             let low = (end << 56) + (z << (56 - a))
-            let more = vp_interval(low + (unit << (56 - a - b)), r - unit, a + b)
+            let large = vp_interval(low + (unit << (56 - a - b)), r - unit, a + b)
+            // A large token goes directly to the appropriate level table.
+            let more = (large & 0xffffffffffff0000) | (level * 128 + (large & 127))
             let c = std.u64.leading_zeros(unit) - 56
             let n = a + b + c
             r = unit << c
@@ -2084,8 +2160,8 @@ priv fn vp_token_table(probs: [u8]) -> Vec<VpToken> {
 @inline(always)
 @overflow(wrap)
 priv fn vp_select(mut s: VpWindow, entry: u64) {
-    let shift = (entry >> 8) & 255
-    s.last = s.pos + ((entry >> 16) & 255)
+    let shift = (entry >> 16) & 31
+    s.last = s.pos + ((entry >> 24) & 255)
     s.pos += shift
     s.range = entry & 255
     s.value = (s.value - (entry & 0xffffffff00000000)) << shift
@@ -2102,51 +2178,59 @@ priv fn vp_lookup_block(mut r: VpCoder, hdr: VpHeader, mut block: [i32; 16], kin
     let data = r.bytes.view_of()
     let lookup = hdr.lookup.view_of()
     let start = if kind == 0 { 1u64 } else { 0u64 }
-    let ctx = context
+    // The low seven bits index a normalized width in [128,255].
+    // The next two bits carry the previous coefficient context.
+    let state = context * 128 + s.range - 128
     let i = start
     while i < 16 {
         let band = kind * 8 + VP_BAND[i]
-        let item = lookup[(band * 4 + ctx) * 128 + s.range - 128]
         vp_ensure(mut s, data, 22)
+        let item = lookup[band * 512 + state]
         // Compare only interval boundaries. Setting the low bits lets an
         // exact tie choose the upper interval despite its packed metadata.
         let key = s.value | 0xffffffff
         if key < item.zero {
             // The high byte of zero is also the width of EOB. Deriving
             // that interval keeps each hot lookup within 32 bytes.
-            vp_select(mut s, vp_interval(0, item.zero >> 56, 0))
+            let width = item.zero >> 56
+            let shift = std.u64.leading_zeros(width) - 56
+            s.range = width << shift
+            s.value <<= shift
+            s.last = s.pos
+            s.pos += shift
             break
         }
-        if key < item.plus {
-            vp_select(mut s, item.zero)
-            ctx = 3
+        let q = if i == 0 { dc } else { ac }
+        let v = 0i32
+        if key < item.more {
+            // A zero and either sign of a unit share one state update.
+            // The zero token suppresses EOB on the next coefficient.
+            let zero = key < item.plus
+            let neg = key >= item.minus
+            let unit = if neg { item.minus } else { item.plus }
+            let entry = if zero { item.zero } else { unit }
+            vp_select(mut s, entry)
+            state = entry & 511
+            let signed = if neg { -q } else { q }
+            v = if zero { 0i32 } else { signed }
         } else {
-            let q = if i == 0 { dc } else { ac }
-            let v = q
-            if key < item.more {
-                let neg = key >= item.minus
-                vp_select(mut s, if neg { item.minus } else { item.plus })
-                if neg { v = -q }
-                ctx = 1
-            } else {
-                vp_select(mut s, item.more)
-                let idx = band * 3 + (if ctx == 3 { 0u64 } else { ctx })
-                let mag = vp_read_level(mut s, data, hdr, idx) * q
-                // Probability 128 halves the range. Only the lower half
-                // of width 255 can already be normalized.
-                let split = (s.range + 1) >> 1
-                let neg = s.value >= (split << 56)
-                let width = if neg { s.range - split } else { split }
-                let shift = 1 - (width >> 7)
-                s.range = width << shift
-                s.value = (s.value - (if neg { split << 56 } else { 0u64 })) << shift
-                s.last = s.pos
-                s.pos += shift
-                v = if neg { -mag } else { mag }
-                ctx = 2
-            }
-            block[VP_SCAN[i]] = v
+            // Restore the normalization bit over the packed level index.
+            vp_select(mut s, item.more | 128)
+            let mag = vp_read_level(mut s, data, hdr, item.more & 16383) * q
+            // Probability 128 halves the range. Only the lower half
+            // of width 255 can already be normalized.
+            let split = (s.range + 1) >> 1
+            let neg = s.value >= (split << 56)
+            let width = if neg { s.range - split } else { split }
+            let shift = 1 - (width >> 7)
+            s.range = width << shift
+            s.value = (s.value - (if neg { split << 56 } else { 0u64 })) << shift
+            s.last = s.pos
+            s.pos += shift
+            v = if neg { -mag } else { mag }
+            state = 128 + s.range
         }
+        block[VP_SCAN[i]] = v
         i += 1
     }
     if s.last > data.len() * 8 { r.bad = true }
@@ -2666,47 +2750,6 @@ priv struct VpFilter {
     inside: bool,
 }
 
-@overflow(wrap)
-priv fn vp_filter_line(mut plane: Vec<u8>, index: u64, step: u64, simple: bool,
-    outer: bool, limit: i32, inner: i32, threshold: i32) {
-    let p = plane[index - step].to_i32()
-    let q = plane[index].to_i32()
-    let p1 = plane[index - 2 * step].to_i32()
-    let q1 = plane[index + step].to_i32()
-    if p == q && p1 == q1 { return }
-    if 2 * vp_abs(p - q) + vp_abs(p1 - q1) / 2 > limit { return }
-    if !simple {
-        for i in 1..4u64 {
-            let a = index - i * step
-            let b = index + i * step
-            if vp_abs(plane[a].to_i32() - plane[a - step].to_i32()) > inner
-                || vp_abs(plane[b].to_i32() - plane[b - step].to_i32()) > inner { return }
-        }
-    }
-    let high = simple || vp_abs(p1 - p) > threshold || vp_abs(q1 - q) > threshold
-    let f = 3 * (q - p)
-    if high || outer { f += std.num.clamp(p1 - q1, -128, 127) }
-    if outer && !high {
-        f = std.num.clamp(f, -128, 127)
-        for i in 0..3u64 {
-            let change = (63 + (27 - 9 * i.to_i32()) * f) >> 7
-            let a = index - (i + 1) * step
-            let b = index + i * step
-            plane[a] = vp_clip(plane[a].to_i32() + change)
-            plane[b] = vp_clip(plane[b].to_i32() - change)
-        }
-    } else {
-        let change = std.num.clamp(f + 4, -128, 127) >> 3
-        plane[index] = vp_clip(q - change)
-        plane[index - step] = vp_clip(p + (std.num.clamp(f + 3, -128, 127) >> 3))
-        if !high {
-            let half = (change + 1) >> 1
-            plane[index + step] = vp_clip(q1 - half)
-            plane[index - 2 * step] = vp_clip(p1 + half)
-        }
-    }
-}
-
 @inline(always)
 @overflow(wrap)
 priv fn vp_diff(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
@@ -3118,13 +3161,7 @@ priv fn vp_rgb8(mut dst: [u8], at: u64, y: [u8], u: simd<i32, 8>, v: simd<i32, 8
     let rgb = std.simd.i32x8.clamp(r >> six, 0, 255)
         | (std.simd.i32x8.clamp(g >> six, 0, 255) << eight)
         | (std.simd.i32x8.clamp(b >> six, 0, 255) << std.simd.i32x8.splat(16))
-    let bytes = [0u8; 32]
-    std.simd.i32x8.store(rgb, mut bytes, 0)
-    let order = std.simd.u8x16.from_array([0,1,2,4,5,6,8,9,10,12,13,14,255,255,255,255])
-    let a = std.simd.u8x16.to_array(std.simd.u8x16.swizzle(std.simd.u8x16.load(bytes, 0), order))
-    let b1 = std.simd.u8x16.to_array(std.simd.u8x16.swizzle(std.simd.u8x16.load(bytes, 16), order))
-    let _ = std.slice.copy_from(mut dst[at..at + 12], a[0..12])
-    let _ = std.slice.copy_from(mut dst[at + 12..at + 24], b1[0..12])
+    jpeg_pack8(mut dst, at, rgb)
 }
 
 @inline

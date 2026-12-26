@@ -171,6 +171,7 @@ priv fn png_test_stream(image: heme.core.RasterImage, md: ImageMetadata, opts: E
         tile.blit_from(image.tile, rect)?
         writer.write_strip(fd, tile)?
         assert writer.zlib.input.len() < ZLIB_WIN_SIZE + DEFLATE_BATCH * DEFLATE_CHUNK
+        if y + h == m.height { assert writer.zlib.input.len() - writer.zlib.history <= DEFLATE_CHUNK }
         assert writer.compressed.len() < PNG_IDAT_SIZE
         y += h
     }

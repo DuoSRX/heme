@@ -211,6 +211,7 @@ priv fn deflate_parse(data: [u8], start: u64, level: u8, mut block: DeflateBlock
 // Two sorted queues, leaves then internal nodes. If a depth exceeds
 // the RFC bound, round the weights up after halving and rebuild. This
 // converges to equal weights and always produces a complete prefix tree.
+@overflow(wrap)
 priv fn deflate_tree(freq: [u32], limit: u8, mut lengths: [u8]) -> u64 {
     let leaves = [0u32; 288]
     let n = 0u64
@@ -266,7 +267,9 @@ priv fn deflate_tree(freq: [u32], limit: u8, mut lengths: [u8]) -> u64 {
     used
 }
 
-// Pack the reversed canonical code above its four-bit length.
+// Pack the reversed canonical code above a length byte. This leaves room
+// to sum four lengths without first unpacking the individual codes.
+@overflow(wrap)
 priv fn deflate_codes(lengths: [u8], mut codes: [u32]) {
     let count = [0u32; 16]
     for n in lengths { if n != 0 { count[n.to_u64()] += 1 } }
@@ -275,7 +278,7 @@ priv fn deflate_codes(lengths: [u8], mut codes: [u32]) {
     for i in 0..lengths.len() {
         let n = lengths[i].to_u64()
         if n == 0 { continue }
-        codes[i] = ((std.u32.reverse_bits(next[n]) >> (32 - n.to_u32())) << 4) | n.to_u32()
+        codes[i] = ((std.u32.reverse_bits(next[n]) >> (32 - n.to_u32())) << 8) | n.to_u32()
         next[n] += 1
     }
 }
@@ -294,11 +297,12 @@ priv fn deflate_put(mut b: DeflateBlock, value: u64, count: u64) {
 
 @inline(always)
 priv fn deflate_symbol(mut b: DeflateBlock, code: u32) {
-    deflate_put(mut b, (code >> 4).to_u64(), (code & 15).to_u64())
+    deflate_put(mut b, (code >> 8).to_u64(), (code & 15).to_u64())
 }
 
 // Encode the concatenated literal and distance code lengths. Each entry
 // stores a code-length symbol and the value of its optional extra bits.
+@overflow(wrap)
 priv fn deflate_header(mut b: DeflateBlock, lengths: [u8], nl: u64, nd: u64) {
     let runs = [0u16; 316]
     let freq = [0u32; 19]
@@ -365,21 +369,20 @@ priv fn deflate_literals(mut dst: [u8], mut bit: u64, mut carry: u64, src: [u8],
         let b = codes[src[i + 1].to_u64()]
         let c = codes[src[i + 2].to_u64()]
         let d = codes[src[i + 3].to_u64()]
-        let ab = ((a >> 4) | ((b >> 4) << (a & 15))).to_u64()
-        let cd = ((c >> 4) | ((d >> 4) << (c & 15))).to_u64()
-        let n = ((a & 15) + (b & 15)).to_u64()
-        let packed = ab | (cd << n)
+        let ab = ((a >> 8) | ((b >> 8) << (a & 31))).to_u64()
+        let cd = ((c >> 8) | ((d >> 8) << (c & 31))).to_u64()
+        let packed = ab | (cd << ((a + b) & 63).to_u64())
         let shift = pos & 7
         let word = pending | (packed << shift)
-        let bits = shift + n + ((c & 15) + (d & 15)).to_u64()
+        let len = ((a + b + c + d) & 63).to_u64()
         std.bytes.store_u64_le_slice(mut dst, pos / 8, word)
-        pending = if bits >= 64 { packed >> (64 - shift) } else { word >> (bits & 56) }
-        pos += bits - shift
+        pos += len
+        pending = if len + shift >= 64 { packed >> (64 - shift) } else { word >> ((len + shift) & 56) }
         i += 4
     }
     while i < src.len() {
         let code = codes[src[i].to_u64()].to_u64()
-        let word = pending | ((code >> 4) << (pos & 7))
+        let word = pending | ((code >> 8) << (pos & 7))
         std.bytes.store_u32_le_slice(mut dst, pos / 8, word.to_u32())
         pending = word >> (((pos & 7) + (code & 15)) & 24)
         pos += code & 15
@@ -414,8 +417,8 @@ priv fn deflate_payload(mut b: DeflateBlock, src: [u8], lengths: [u8], nl: u64) 
         let dc = m.dc.to_u64()
         let l = lit[257 + lc].to_u64()
         let d = dist[dc].to_u64()
-        let len = (l >> 4) | ((m.len.to_u64() - ZLIB_LEN_BASE[lc].to_u64()) << (l & 15))
-        let distance = (d >> 4) | ((m.distance.to_u64() - ZLIB_DIST_BASE[dc].to_u64()) << (d & 15))
+        let len = (l >> 8) | ((m.len.to_u64() - ZLIB_LEN_BASE[lc].to_u64()) << (l & 15))
+        let distance = (d >> 8) | ((m.distance.to_u64() - ZLIB_DIST_BASE[dc].to_u64()) << (d & 15))
         let n = (l & 15) + ZLIB_LEN_EXTRA[lc].to_u64()
         let size = n + (d & 15) + ZLIB_DIST_EXTRA[dc].to_u64()
         let word = carry | ((len | (distance << n)) << (bit & 7))

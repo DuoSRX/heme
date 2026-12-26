@@ -1,0 +1,587 @@
+[
+  {
+    "id": "vips_bench_tiff_5000",
+    "title": "Custom 5000\u00b2 TIFF pipeline (crop\u21920.9\u00d7 Lanczos3\u2192sharpen\u2192TIFF)",
+    "results": {
+      "heme": {
+        "median_ms": 119.55,
+        "min_ms": 118.27,
+        "max_ms": 123.42,
+        "peak_rss_mib": 29.9,
+        "output_bytes": 55991660,
+        "output_kib": 54679.36,
+        "samples_ms": [
+          119.55,
+          123.42,
+          118.27
+        ]
+      },
+      "libvips": {
+        "median_ms": 297.18,
+        "min_ms": 283.8,
+        "max_ms": 300.54,
+        "peak_rss_mib": 141.04,
+        "output_bytes": 56002078,
+        "output_kib": 54689.53,
+        "samples_ms": [
+          297.18,
+          300.54,
+          283.8
+        ]
+      },
+      "ImageMagick": {
+        "median_ms": 1515.8,
+        "min_ms": 1461.82,
+        "max_ms": 1526.89,
+        "peak_rss_mib": 734.87,
+        "output_bytes": 56002379,
+        "output_kib": 54689.82,
+        "samples_ms": [
+          1515.8,
+          1526.89,
+          1461.82
+        ]
+      }
+    }
+  },
+  {
+    "id": "vips_bench_jpeg_5000",
+    "title": "Custom 5000\u00b2 JPEG pipeline (crop\u21920.9\u00d7 Lanczos3\u2192sharpen\u2192JPEG q90 4:2:0)",
+    "results": {
+      "heme": {
+        "median_ms": 193.31,
+        "min_ms": 193.12,
+        "max_ms": 195.6,
+        "peak_rss_mib": 80.63,
+        "output_bytes": 6699541,
+        "output_kib": 6542.52,
+        "samples_ms": [
+          193.31,
+          195.6,
+          193.12
+        ],
+        "luma_psnr_db": 32.887,
+        "rgb_psnr_db": 32.044,
+        "ssim": 0.986394
+      },
+      "libvips": {
+        "median_ms": 353.53,
+        "min_ms": 344.52,
+        "max_ms": 361.89,
+        "peak_rss_mib": 152.23,
+        "output_bytes": 7044119,
+        "output_kib": 6879.02,
+        "samples_ms": [
+          361.89,
+          344.52,
+          353.53
+        ],
+        "luma_psnr_db": 30.96,
+        "rgb_psnr_db": 30.069,
+        "ssim": 0.973386
+      },
+      "ImageMagick": {
+        "median_ms": 1672.97,
+        "min_ms": 1659.73,
+        "max_ms": 1679.98,
+        "peak_rss_mib": 734.82,
+        "output_bytes": 6248122,
+        "output_kib": 6101.68,
+        "samples_ms": [
+          1672.97,
+          1679.98,
+          1659.73
+        ],
+        "luma_psnr_db": 39.806,
+        "rgb_psnr_db": 36.166,
+        "ssim": 0.993202
+      }
+    }
+  },
+  {
+    "id": "cdn_thumb_4000x3000",
+    "title": "CDN JPEG Thumbnail 4000\u00d73000 \u2192 400\u00d7300 q85 4:2:0 (shrink-on-load)",
+    "results": {
+      "heme": {
+        "median_ms": 33.51,
+        "min_ms": 33.29,
+        "max_ms": 33.58,
+        "peak_rss_mib": 14.89,
+        "output_bytes": 34582,
+        "output_kib": 33.77,
+        "samples_ms": [
+          33.51,
+          33.58,
+          33.29
+        ]
+      },
+      "libvips": {
+        "median_ms": 68.47,
+        "min_ms": 68.42,
+        "max_ms": 69.09,
+        "peak_rss_mib": 40.62,
+        "output_bytes": 39274,
+        "output_kib": 38.35,
+        "samples_ms": [
+          68.42,
+          69.09,
+          68.47
+        ]
+      },
+      "ImageMagick": {
+        "median_ms": 53.41,
+        "min_ms": 53.26,
+        "max_ms": 54.08,
+        "peak_rss_mib": 21.33,
+        "output_bytes": 37769,
+        "output_kib": 36.88,
+        "samples_ms": [
+          53.26,
+          54.08,
+          53.41
+        ]
+      }
+    }
+  },
+  {
+    "id": "png_resize_2048",
+    "title": "PNG Resize 2048\u00b2 \u2192 1024\u00b2 (Lanczos3, compression=6)",
+    "results": {
+      "heme": {
+        "median_ms": 63.52,
+        "min_ms": 62.69,
+        "max_ms": 64.93,
+        "peak_rss_mib": 29.84,
+        "output_bytes": 1795239,
+        "output_kib": 1753.16,
+        "samples_ms": [
+          64.93,
+          63.52,
+          62.69
+        ]
+      },
+      "libvips": {
+        "median_ms": 127.77,
+        "min_ms": 126.38,
+        "max_ms": 129.71,
+        "peak_rss_mib": 51.5,
+        "output_bytes": 2108614,
+        "output_kib": 2059.19,
+        "samples_ms": [
+          129.71,
+          126.38,
+          127.77
+        ]
+      },
+      "ImageMagick": {
+        "median_ms": 294.44,
+        "min_ms": 291.02,
+        "max_ms": 298.62,
+        "peak_rss_mib": 99.92,
+        "output_bytes": 1800619,
+        "output_kib": 1758.42,
+        "samples_ms": [
+          294.44,
+          298.62,
+          291.02
+        ]
+      }
+    }
+  },
+  {
+    "id": "webp_resize_2048",
+    "title": "PNG \u2192 WebP Lossy Resize 2048\u00b2 \u2192 1024\u00b2 q85",
+    "results": {
+      "heme": {
+        "median_ms": 114.13,
+        "min_ms": 113.39,
+        "max_ms": 114.36,
+        "peak_rss_mib": 27.69,
+        "output_bytes": 276468,
+        "output_kib": 269.99,
+        "samples_ms": [
+          113.39,
+          114.36,
+          114.13
+        ],
+        "luma_psnr_db": 37.669,
+        "rgb_psnr_db": 34.753,
+        "ssim": 0.981011
+      },
+      "libvips": {
+        "median_ms": 164.25,
+        "min_ms": 163.45,
+        "max_ms": 164.55,
+        "peak_rss_mib": 60.09,
+        "output_bytes": 253084,
+        "output_kib": 247.15,
+        "samples_ms": [
+          164.55,
+          163.45,
+          164.25
+        ],
+        "luma_psnr_db": 39.297,
+        "rgb_psnr_db": 35.437,
+        "ssim": 0.983994
+      },
+      "ImageMagick": {
+        "median_ms": 203.91,
+        "min_ms": 200.74,
+        "max_ms": 204.3,
+        "peak_rss_mib": 99.78,
+        "output_bytes": 250736,
+        "output_kib": 244.86,
+        "samples_ms": [
+          203.91,
+          200.74,
+          204.3
+        ],
+        "luma_psnr_db": 39.362,
+        "rgb_psnr_db": 35.459,
+        "ssim": 0.984159
+      }
+    }
+  },
+  {
+    "id": "compute_tif_2048",
+    "title": "TIFF 2048\u00b2 Rotate90 \u2192 GaussBlur \u03c3=2.0 \u2192 TIFF",
+    "results": {
+      "heme": {
+        "median_ms": 33.58,
+        "min_ms": 33.32,
+        "max_ms": 34.08,
+        "peak_rss_mib": 33.47,
+        "output_bytes": 12586476,
+        "output_kib": 12291.48,
+        "samples_ms": [
+          34.08,
+          33.32,
+          33.58
+        ]
+      },
+      "libvips": {
+        "median_ms": 42.63,
+        "min_ms": 41.1,
+        "max_ms": 43.01,
+        "peak_rss_mib": 59.43,
+        "output_bytes": 12597646,
+        "output_kib": 12302.39,
+        "samples_ms": [
+          43.01,
+          41.1,
+          42.63
+        ]
+      },
+      "ImageMagick": {
+        "median_ms": 342.15,
+        "min_ms": 335.85,
+        "max_ms": 351.2,
+        "peak_rss_mib": 117.36,
+        "output_bytes": 12597763,
+        "output_kib": 12302.5,
+        "samples_ms": [
+          342.15,
+          351.2,
+          335.85
+        ]
+      }
+    }
+  },
+  {
+    "id": "vips_bench_png_5000",
+    "title": "Custom 5000\u00b2 PNG pipeline (crop\u21920.9\u00d7 Lanczos3\u2192sharpen\u2192PNG level 6)",
+    "results": {
+      "heme": {
+        "median_ms": 458.49,
+        "min_ms": 448.64,
+        "max_ms": 461.1,
+        "peak_rss_mib": 42.99,
+        "output_bytes": 31969599,
+        "output_kib": 31220.31,
+        "samples_ms": [
+          461.1,
+          458.49,
+          448.64
+        ]
+      },
+      "libvips": {
+        "median_ms": 1358.65,
+        "min_ms": 1356.2,
+        "max_ms": 1363.5,
+        "peak_rss_mib": 156.48,
+        "output_bytes": 35769985,
+        "output_kib": 34931.63,
+        "samples_ms": [
+          1363.5,
+          1358.65,
+          1356.2
+        ]
+      },
+      "ImageMagick": {
+        "median_ms": 4016.69,
+        "min_ms": 3976.39,
+        "max_ms": 4026.32,
+        "peak_rss_mib": 734.34,
+        "output_bytes": 31945212,
+        "output_kib": 31196.5,
+        "samples_ms": [
+          4026.32,
+          4016.69,
+          3976.39
+        ]
+      }
+    }
+  },
+  {
+    "id": "progressive_jpeg_5000",
+    "title": "Custom 5000\u00b2 Progressive JPEG (crop\u21920.9\u00d7 Lanczos3\u2192sharpen\u2192SOF2 q90 4:2:0)",
+    "results": {
+      "heme": {
+        "median_ms": 206.37,
+        "min_ms": 203.26,
+        "max_ms": 209.41,
+        "peak_rss_mib": 108.74,
+        "output_bytes": 6156298,
+        "output_kib": 6012.01,
+        "samples_ms": [
+          206.37,
+          209.41,
+          203.26
+        ],
+        "luma_psnr_db": 32.887,
+        "rgb_psnr_db": 32.044,
+        "ssim": 0.986394
+      },
+      "libvips": {
+        "median_ms": 657.52,
+        "min_ms": 646.55,
+        "max_ms": 676.12,
+        "peak_rss_mib": 204.93,
+        "output_bytes": 6402313,
+        "output_kib": 6252.26,
+        "samples_ms": [
+          646.55,
+          676.12,
+          657.52
+        ],
+        "luma_psnr_db": 30.96,
+        "rgb_psnr_db": 30.069,
+        "ssim": 0.973386
+      },
+      "ImageMagick": {
+        "median_ms": 1868.04,
+        "min_ms": 1855.72,
+        "max_ms": 1876.59,
+        "peak_rss_mib": 734.85,
+        "output_bytes": 5889436,
+        "output_kib": 5751.4,
+        "samples_ms": [
+          1876.59,
+          1855.72,
+          1868.04
+        ],
+        "luma_psnr_db": 39.806,
+        "rgb_psnr_db": 36.166,
+        "ssim": 0.993202
+      }
+    }
+  },
+  {
+    "id": "webp_to_webp_2048",
+    "title": "WebP q90 2048\u00b2 \u2192 WebP q85 1024\u00b2",
+    "results": {
+      "heme": {
+        "median_ms": 124.09,
+        "min_ms": 123.31,
+        "max_ms": 124.65,
+        "peak_rss_mib": 45.64,
+        "output_bytes": 271082,
+        "output_kib": 264.73,
+        "samples_ms": [
+          124.65,
+          123.31,
+          124.09
+        ],
+        "luma_psnr_db": 37.808,
+        "rgb_psnr_db": 35.848,
+        "ssim": 0.981608
+      },
+      "libvips": {
+        "median_ms": 196.8,
+        "min_ms": 196.01,
+        "max_ms": 199.94,
+        "peak_rss_mib": 81.08,
+        "output_bytes": 249604,
+        "output_kib": 243.75,
+        "samples_ms": [
+          196.8,
+          199.94,
+          196.01
+        ],
+        "luma_psnr_db": 39.409,
+        "rgb_psnr_db": 36.817,
+        "ssim": 0.984448
+      },
+      "ImageMagick": {
+        "median_ms": 207.16,
+        "min_ms": 207.13,
+        "max_ms": 207.88,
+        "peak_rss_mib": 99.52,
+        "output_bytes": 247612,
+        "output_kib": 241.81,
+        "samples_ms": [
+          207.88,
+          207.13,
+          207.16
+        ],
+        "luma_psnr_db": 39.339,
+        "rgb_psnr_db": 36.76,
+        "ssim": 0.984321
+      }
+    }
+  },
+  {
+    "id": "png_to_webp_lossless_2048",
+    "title": "PNG 2048\u00b2 \u2192 lossless WebP 1024\u00b2",
+    "results": {
+      "heme": {
+        "median_ms": 55.07,
+        "min_ms": 54.43,
+        "max_ms": 55.22,
+        "peak_rss_mib": 27.79,
+        "output_bytes": 1498500,
+        "output_kib": 1463.38,
+        "samples_ms": [
+          55.07,
+          55.22,
+          54.43
+        ]
+      },
+      "libvips": {
+        "median_ms": 437.06,
+        "min_ms": 436.79,
+        "max_ms": 440.63,
+        "peak_rss_mib": 89.0,
+        "output_bytes": 1416944,
+        "output_kib": 1383.73,
+        "samples_ms": [
+          436.79,
+          437.06,
+          440.63
+        ]
+      },
+      "ImageMagick": {
+        "median_ms": 462.04,
+        "min_ms": 461.68,
+        "max_ms": 463.66,
+        "peak_rss_mib": 99.79,
+        "output_bytes": 1413026,
+        "output_kib": 1379.91,
+        "samples_ms": [
+          463.66,
+          461.68,
+          462.04
+        ]
+      }
+    }
+  },
+  {
+    "id": "gif_quantize_1024",
+    "title": "PNG 1024\u00b2 \u2192 256-color GIF 512\u00b2",
+    "results": {
+      "heme": {
+        "median_ms": 33.3,
+        "min_ms": 33.25,
+        "max_ms": 33.62,
+        "peak_rss_mib": 20.88,
+        "output_bytes": 171506,
+        "output_kib": 167.49,
+        "samples_ms": [
+          33.25,
+          33.3,
+          33.62
+        ],
+        "luma_psnr_db": 41.784,
+        "rgb_psnr_db": 39.088,
+        "ssim": 0.990981
+      },
+      "libvips": {
+        "median_ms": 98.53,
+        "min_ms": 97.11,
+        "max_ms": 102.44,
+        "peak_rss_mib": 43.71,
+        "output_bytes": 183304,
+        "output_kib": 179.01,
+        "samples_ms": [
+          97.11,
+          98.53,
+          102.44
+        ],
+        "luma_psnr_db": 45.951,
+        "rgb_psnr_db": 40.12,
+        "ssim": 0.994508
+      },
+      "ImageMagick": {
+        "median_ms": 92.8,
+        "min_ms": 92.02,
+        "max_ms": 98.87,
+        "peak_rss_mib": 35.45,
+        "output_bytes": 167251,
+        "output_kib": 163.33,
+        "samples_ms": [
+          98.87,
+          92.8,
+          92.02
+        ],
+        "luma_psnr_db": 41.799,
+        "rgb_psnr_db": 39.043,
+        "ssim": 0.986146
+      }
+    }
+  },
+  {
+    "id": "svg_render_2048",
+    "title": "Layered vector scene \u2192 PNG 2048\u00b2 level 6",
+    "results": {
+      "heme": {
+        "median_ms": 57.61,
+        "min_ms": 56.78,
+        "max_ms": 58.63,
+        "peak_rss_mib": 35.58,
+        "output_bytes": 1805173,
+        "output_kib": 1762.86,
+        "samples_ms": [
+          58.63,
+          56.78,
+          57.61
+        ]
+      },
+      "libvips": {
+        "median_ms": 265.33,
+        "min_ms": 264.35,
+        "max_ms": 266.48,
+        "peak_rss_mib": 56.86,
+        "output_bytes": 1863584,
+        "output_kib": 1819.91,
+        "samples_ms": [
+          265.33,
+          266.48,
+          264.35
+        ]
+      },
+      "ImageMagick": {
+        "median_ms": 1225.39,
+        "min_ms": 1214.6,
+        "max_ms": 1235.95,
+        "peak_rss_mib": 153.99,
+        "output_bytes": 848324,
+        "output_kib": 828.44,
+        "samples_ms": [
+          1214.6,
+          1225.39,
+          1235.95
+        ]
+      }
+    }
+  }
+]
