@@ -2,9 +2,11 @@
 
 # Heme
 
-Heme is a demand-driven streaming image processor written in pure Blood (`blood 0.0.23`) with zero `std.Unsafe`, zero C or FFI dependencies, and no garbage collector.
+**A streaming image engine and nine built-in codecs in pure, safe Blood — zero C dependencies, zero `std.Unsafe`, no GC.**
 
-It builds as a single-binary CLI (`heme`), an `imgproxy`-style HTTP image server (`heme serve`), a standalone 674 KiB WebAssembly module (`heme.wasm`), and a desktop/browser split-wipe visual workbench.
+Heme builds a demand-driven tile pipeline from decoder to encoder: AVIF/AV1 intra, progressive trellis JPEG, PNG/PNG-8, animated WebP and GIF, TIFF, SVG, QOI, and BMP, paired with ~40 linear-light operators including attention/entropy SmartCrop.
+
+One codebase ships as a single-binary CLI (`heme`), an `imgproxy`-style HTTP image server (`heme serve`), a browser WebAssembly module (`heme.wasm`), and a desktop/web split-wipe visual workbench.
 
 ![Heme Workbench](assets/workbench-hero.png)
 
