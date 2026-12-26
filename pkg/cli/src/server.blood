@@ -82,11 +82,11 @@ priv fn image_response(config: Server, req: http.Request) -> http.Response needs
     }
 }
 
-priv fn accepts_webp(req: http.Request) -> bool {
+priv fn accepts_mime(req: http.Request, mime: str) -> bool {
     let .Some(accept) = req.header("Accept") else { return false }
     for item in accept.ascii_lower_str().split(",") {
         let params = item.split(";")
-        if params[0].trim() != "image/webp" { continue }
+        if params[0].trim() != mime { continue }
         for i in 1..params.len() {
             let param = params[i].trim()
             if param.starts_with("q=") {
@@ -105,6 +105,13 @@ priv fn url_options(mut job: Job, prefix: str, query: str, req: http.Request) fa
         for token in prefix.split("/") {
             if token.starts_with("f:") { format = token[2..].clone() }
             else if token.starts_with("q:") { job.encode.quality = quality(token[2..])? }
+            else if token == "pal:1" { job.encode.palette = true }
+            else if token.starts_with("pal:") {
+                job.encode.palette = true
+                job.encode.palette_colors = number(token[4..], 2, 256)?.to_u16()
+            } else if token == "trellis:1" { job.encode.trellis = true }
+            else if token == "dering:1" { job.encode.overshoot_deringing = true }
+            else if token.starts_with("sub:") { job.encode.subsampling = .Some(subsampling_name(token[4..])?) }
             else { job.steps.push(parse_step(token)?) }
         }
     }
@@ -125,7 +132,8 @@ priv fn url_options(mut job: Job, prefix: str, query: str, req: http.Request) fa
     }
     if w > 0 || h > 0 { job.steps.push(.Scale(resize_spec(w, h, "fit", "lanczos3")?)) }
     if format == "auto" {
-        if accepts_webp(req) { job.format = .Some(.Webp) }
+        if accepts_mime(req, "image/avif") { job.format = .Some(.Avif) }
+        else if accepts_mime(req, "image/webp") { job.format = .Some(.Webp) }
     } else if format != "source" { job.format = .Some(format_name(format)?) }
     if job.steps.len() > 32 { fail .LimitExceeded { detail: "too many operations" } }
 }

@@ -30,6 +30,7 @@ priv enum Step {
     Normalize,
     Trim(f32),
     Levels(f32, f32),
+    SmartCrop(u32, u32, heme.ops.SmartCropMode, heme.core.ResizeKernel),
 }
 
 priv fn number(s: str, low: u64, high: u64) -> u64 fails { heme.core.HemeError } {
@@ -95,6 +96,38 @@ priv fn parse_resize(p: Vec<str>) -> Resize fails { heme.core.HemeError } {
     fail .InvalidParameter { detail: "expected resize:WxH[:mode][:kernel]" }
 }
 
+priv fn smartcrop_mode(s: str) -> heme.ops.SmartCropMode fails { heme.core.HemeError } {
+    match s {
+        "attention" | "smart" => .Attention,
+        "entropy" => .Entropy,
+        "centre" | "center" => .Centre,
+        _ => fail .InvalidParameter { detail: "unknown smartcrop mode '$s'" },
+    }
+}
+
+priv fn parse_smartcrop(p: Vec<str>) -> Step fails { heme.core.HemeError } {
+    let n = p.len()
+    if n >= 2 && n <= 4 {
+        let dims = p[1].split("x")
+        if dims.len() == 2 {
+            let w = dimension(dims[0])?
+            let h = dimension(dims[1])?
+            if w == 0 || h == 0 { fail .InvalidParameter { detail: "smartcrop requires positive WxH" } }
+            let mode = heme.ops.SmartCropMode.Attention
+            let kernel = heme.core.ResizeKernel.Lanczos3
+            if n >= 3 {
+                match p[2] {
+                    "attention" | "smart" | "entropy" | "centre" | "center" => mode = smartcrop_mode(p[2])?,
+                    _ => kernel = resize_spec(w, h, "cover", p[2])?.kernel,
+                }
+            }
+            if n == 4 { kernel = resize_spec(w, h, "cover", p[3])?.kernel }
+            return .SmartCrop(w, h, mode, kernel)
+        }
+    }
+    fail .InvalidParameter { detail: "expected smartcrop:WxH[:attention|entropy|centre][:kernel]" }
+}
+
 priv fn parse_step(s: str) -> Step fails { heme.core.HemeError } {
     let p = s.split(":")
     let n = p.len()
@@ -113,6 +146,7 @@ priv fn parse_step(s: str) -> Step fails { heme.core.HemeError } {
     if n >= 2 {
         let name = p[0]
         if name == "resize" || name == "rs" { return .Scale(parse_resize(p)?) }
+        if name == "smartcrop" || name == "sc" { return parse_smartcrop(p)? }
         if (name == "sharpen" || name == "sh") && n <= 4 {
             let amount = if n > 2 { real(p[2])? } else { 1.0f32 }
             let threshold = if n > 3 { real(p[3])? } else { 0.0f32 }

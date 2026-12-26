@@ -1835,10 +1835,16 @@ priv fn jpeg_sampling(mode: JpegSubsampling) -> (u64, u64) {
 }
 
 priv fn jpeg_config(meta: heme.core.ImageMeta, options: EncodeOptions) -> JpegEncodeConfig {
-    let subsampling: JpegSubsampling = if meta.channels() < 3 { .Gray }
-        else if options.quality < 95 { .Yuv420 } else { .Yuv444 }
-    JpegEncodeConfig { quality: options.quality, subsampling, progressive: options.progressive,
-        strip_metadata: options.strip_metadata }
+    let subsampling: JpegSubsampling = match options.subsampling {
+        .Some(s) => s,
+        .None => if meta.channels() < 3 { .Gray }
+            else if options.quality < 95 { .Yuv420 } else { .Yuv444 },
+    }
+    JpegEncodeConfig {
+        quality: options.quality, subsampling, progressive: options.progressive,
+        trellis: options.trellis, overshoot_deringing: options.overshoot_deringing,
+        strip_metadata: options.strip_metadata,
+    }
 }
 
 // Annex K default quantization and Huffman tables.
@@ -3191,12 +3197,30 @@ priv fn jpeg_optimize_baseline(mut out: Vec<u8>, rows: [JpegSpectralRow], move e
 
 pub fn encode_jpeg(image: heme.core.RasterImage, metadata: ImageMetadata, options: EncodeOptions) -> Vec<u8> fails { heme.core.HemeError } {
     check_raster(image)?
+    let cfg = jpeg_config(image.meta, options)
     let out: Vec<u8> = []
-    let enc = jpeg_header(mut out, image.meta, metadata, jpeg_config(image.meta, options), .None)?
-    if enc.progressive {
+    let enc = jpeg_header(mut out, image.meta, metadata, cfg, .None, jpeg_trials(image, cfg))?
+    if enc.progressive || cfg.trellis {
         let rows = Vec.filled<JpegSpectralRow>(enc.rows, JpegSpectralRow {})
         for i in 0..enc.rows { jpeg_spectral_row(mut rows[i], image, enc, i) }
-        jpeg_join_scans(mut out, jpeg_progressive_serial(rows, enc))
+        if enc.progressive {
+            jpeg_join_scans(mut out, jpeg_progressive_serial(rows, enc))
+        } else {
+            enc.band_rows = enc.rows
+            let freq = JpegHistogram {}
+            let sink: Vec<u8> = []
+            jpeg_baseline_band(mut sink, mut freq, rows, enc, 0)
+            let dht: Vec<u8> = []
+            enc.dy = jpeg_optimal(mut dht, 0, freq.dc[0])
+            enc.ay = jpeg_optimal(mut dht, 16, freq.ac[0])
+            if enc.color {
+                enc.dc = jpeg_optimal(mut dht, 1, freq.dc[1])
+                enc.ac = jpeg_optimal(mut dht, 17, freq.ac[1])
+            }
+            jpeg_baseline_header(mut out, dht, enc.color, 0u64)
+            let unused = JpegHistogram {}
+            jpeg_baseline_band(mut out, mut unused, rows, enc, 0)
+        }
     } else {
         jpeg_encode_rows(mut out, image, enc, 0, enc.rows)
     }

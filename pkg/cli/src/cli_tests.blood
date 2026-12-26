@@ -329,3 +329,95 @@ test "PNG streaming CLI matches in-memory decode across resize, WebP, TIFF and i
             == heme.codecs.decode_png(expected_png.bytes, heme.codecs.DecodeOptions {})?.image
     }
 }
+
+test "CLI and server Wave 1 features (AVIF, SmartCrop, PNG-8 palette, JPEG trellis, animated GIF/WebP)" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let root = temp.join("pub")?
+        std.sys.Fs.create_dir(root)?
+
+        // 96x64 image with a bright off-center focal subject on the right.
+        let src = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(96, 64)?)?
+        for y in 0u64..64u64 {
+            for x in 0u64..96u64 {
+                let p = (y * 96u64 + x) * 3u64
+                if x >= 60u64 && x < 88u64 && y >= 16u64 && y < 48u64 {
+                    src.tile.u8_data[p] = if ((x + y) & 3u64) == 0u64 { 235u8 } else { 205u8 }
+                    src.tile.u8_data[p + 1u64] = 150u8
+                    src.tile.u8_data[p + 2u64] = 115u8
+                } else {
+                    src.tile.u8_data[p] = 28u8
+                    src.tile.u8_data[p + 1u64] = 32u8
+                    src.tile.u8_data[p + 2u64] = 36u8
+                }
+            }
+        }
+        let src_png = "$root/scene.png"
+        std.sys.Fs.write(src_png, heme.codecs.encode_png(src, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?)?
+
+        // 1. AVIF CLI convert + decode round-trip.
+        let out_avif = "$root/scene.avif"
+        let _ = run(["convert", src_png.clone(), out_avif.clone(), "--quality", "80"])?
+        let avif_bytes = std.sys.Fs.read(out_avif)?
+        assert heme.codecs.sniff_format(avif_bytes) == .Some(.Avif)
+        let avif_dec = heme.codecs.decode_image(avif_bytes, heme.codecs.DecodeOptions {})?
+        assert avif_dec.format == .Avif && avif_dec.image.meta.width == 96 && avif_dec.image.meta.height == 64
+
+        // 2. SmartCrop via resize --smartcrop attention and pipeline DSL.
+        let out_sc = "$root/sc.png"
+        let _ = run(["resize", src_png.clone(), out_sc.clone(), "--width", "48", "--height", "48", "--smartcrop", "attention"])?
+        let sc_dec = heme.codecs.decode_png(std.sys.Fs.read(out_sc)?, heme.codecs.DecodeOptions {})?
+        assert sc_dec.image.meta.width == 48 && sc_dec.image.meta.height == 48
+
+        // 3. PNG-8 palette (--palette --colors 32) emits color type 3 indexed PNG.
+        let out_pal = "$root/pal.png"
+        let _ = run(["convert", src_png.clone(), out_pal.clone(), "--palette", "--colors", "32"])?
+        let pal_bytes = std.sys.Fs.read(out_pal)?
+        assert pal_bytes.len() > 30u64 && pal_bytes[25u64] == 3u8
+        assert heme.codecs.decode_png(pal_bytes, heme.codecs.DecodeOptions {})?.image.meta.width == 96
+
+        // 4. JPEG trellis + deringing + 4:4:4 subsampling.
+        let out_jpg = "$root/trellis.jpg"
+        let _ = run(["convert", src_png.clone(), out_jpg.clone(), "--quality", "85", "--trellis", "--deringing", "--subsampling", "444", "--progressive"])?
+        let jpg_dec = heme.codecs.decode_jpeg(std.sys.Fs.read(out_jpg)?, heme.codecs.DecodeOptions {})?
+        assert jpg_dec.image.meta.width == 96 && jpg_dec.image.meta.height == 64
+
+        // 5. End-to-end animated GIF -> animated WebP resize preserves all frames.
+        let f1 = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgba_u8(32, 32)?)?
+        let f2 = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgba_u8(32, 32)?)?
+        for i in 0u64..1024u64 {
+            f1.tile.u8_data[i * 4u64] = 220u8
+            f1.tile.u8_data[i * 4u64 + 3u64] = 255u8
+            f2.tile.u8_data[i * 4u64 + 2u64] = 220u8
+            f2.tile.u8_data[i * 4u64 + 3u64] = 255u8
+        }
+        let anim = heme.codecs.AnimatedImage {
+            width: 32u32, height: 32u32, loop_count: 0u16, background_rgba: [0u8, 0u8, 0u8, 0u8],
+            frames: [
+                heme.codecs.AnimatedFrame { image: move f1, delay_ms: 80u32, offset_x: 0u32, offset_y: 0u32 },
+                heme.codecs.AnimatedFrame { image: move f2, delay_ms: 120u32, offset_x: 0u32, offset_y: 0u32 },
+            ],
+            format: .Gif, metadata: heme.codecs.ImageMetadata.empty(),
+        }
+        let in_gif = "$root/anim.gif"
+        let out_anim_webp = "$root/anim.webp"
+        std.sys.Fs.write(in_gif, heme.codecs.encode_animated(anim, .Gif, heme.codecs.EncodeOptions {})?)?
+        let _ = run(["resize", in_gif.clone(), out_anim_webp.clone(), "--width", "16", "--height", "16"])?
+        let webp_anim_bytes = std.sys.Fs.read(out_anim_webp)?
+        assert heme.codecs.is_animated(webp_anim_bytes)
+        let webp_anim = heme.codecs.decode_animated(webp_anim_bytes, heme.codecs.DecodeOptions {})?
+        assert webp_anim.format == .Webp && webp_anim.width == 16 && webp_anim.height == 16 && webp_anim.frames.len() == 2
+
+        // 6. HTTP server Accept: image/avif negotiation and sc: smartcrop route.
+        let config = Server { root, pixels: 100000, age: 600 }
+        provide { Images(move config) } {
+            let avif_resp = http.call(.Get, "/sc:48x48:attention/f:auto/plain/scene.png", "Accept: image/avif,image/webp")
+            assert avif_resp.status == 200 && avif_resp.content_type == "image/avif"
+            assert avif_resp.header("X-Heme-Dims") == .Some("48x48")
+            let pal_resp = http.call(.Get, "/pal:32/f:png/plain/scene.png")
+            assert pal_resp.status == 200 && pal_resp.content_type == "image/png"
+            if pal_resp.body is .Bytes(b) { assert b[25u64] == 3u8 } else { assert false }
+        }
+    }
+}

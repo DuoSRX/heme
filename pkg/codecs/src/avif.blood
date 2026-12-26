@@ -84,8 +84,7 @@ priv fn av_decode(data: [u8], options: DecodeOptions) -> AvifDecoded needs { AvE
 
 pub fn decode_avif(data: [u8], options: DecodeOptions) -> DecodedImage fails { heme.core.HemeError } {
     let decoded = decode_avif_raw(data, options)?
-    // Coordinator: change .Webp to .Avif when CodecFormat is registered.
-    DecodedImage { image: move decoded.image, metadata: move decoded.metadata, format: .Webp }
+    DecodedImage { image: move decoded.image, metadata: move decoded.metadata, format: .Avif }
 }
 
 priv fn av_encode(image: heme.core.RasterImage, metadata: ImageMetadata, options: EncodeOptions) -> Vec<u8> needs { AvExecution } fails { heme.core.HemeError } {
@@ -153,8 +152,7 @@ pub fn decode_avif_raw(data: [u8], options: DecodeOptions) -> AvifDecoded fails 
 
 pub fn decode_avif_parallel(data: [u8], options: DecodeOptions) -> DecodedImage needs { std.tasks.Tasks } fails { heme.core.HemeError } {
     let decoded = provide { AvParallel } { av_decode(data, options)? }
-    // Coordinator: change .Webp to .Avif when CodecFormat is registered.
-    DecodedImage { image: move decoded.image, metadata: move decoded.metadata, format: .Webp }
+    DecodedImage { image: move decoded.image, metadata: move decoded.metadata, format: .Avif }
 }
 
 /// Encode an 8-bit still, preserving nonopaque alpha in a lossless monochrome item.

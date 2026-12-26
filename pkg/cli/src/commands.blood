@@ -7,6 +7,16 @@ priv fn format_name(s: str) -> heme.codecs.CodecFormat fails { heme.core.HemeErr
     f
 }
 
+priv fn subsampling_name(s: str) -> heme.codecs.JpegSubsampling fails { heme.core.HemeError } {
+    match s {
+        "420" | "4:2:0" => .Yuv420,
+        "422" | "4:2:2" => .Yuv422,
+        "444" | "4:4:4" => .Yuv444,
+        "gray" | "400" | "4:0:0" => .Gray,
+        _ => fail .InvalidParameter { detail: "unknown subsampling '$s' (expected 420|422|444|gray)" },
+    }
+}
+
 priv fn quality(s: str) -> u8 fails { heme.core.HemeError } {
     number(s, 1, 100)?.to_u8()
 }
@@ -53,6 +63,7 @@ priv fn run(args: Vec<str>) -> str needs {
     let h = 0u32
     let fit = "contain"
     let kernel = "lanczos3"
+    let sc_mode: Option<heme.ops.SmartCropMode> = .None
     while i < args.len() {
         let flag = args[i]
         i += 1
@@ -63,6 +74,14 @@ priv fn run(args: Vec<str>) -> str needs {
             "--strip" => job.encode.strip_metadata = true,
             "--lossless" => job.encode.lossless = true,
             "--progressive" => job.encode.progressive = true,
+            "--palette" => job.encode.palette = true,
+            "--colors" => {
+                job.encode.palette = true
+                job.encode.palette_colors = number(argument(args, mut i)?, 2, 256)?.to_u16()
+            },
+            "--trellis" => job.encode.trellis = true,
+            "--deringing" => job.encode.overshoot_deringing = true,
+            "--subsampling" => job.encode.subsampling = .Some(subsampling_name(argument(args, mut i)?)?),
             _ => {
                 if cmd == "pipeline" && flag == "--batch" {
                     batch = true
@@ -81,6 +100,8 @@ priv fn run(args: Vec<str>) -> str needs {
                     if fit == "fill" { fit = "force" }
                 } else if cmd == "resize" && flag == "--kernel" {
                     kernel = argument(args, mut i)?
+                } else if cmd == "resize" && flag == "--smartcrop" {
+                    sc_mode = .Some(smartcrop_mode(argument(args, mut i)?)?)
                 } else { fail .InvalidParameter { detail: "invalid $cmd option '$flag'" } }
             },
         }
@@ -88,7 +109,13 @@ priv fn run(args: Vec<str>) -> str needs {
     if input == "" || output == "" { fail .InvalidParameter { detail: "expected input and output paths" } }
     if cmd == "resize" {
         if w == 0 { fail .InvalidParameter { detail: "expected --width W" } }
-        job.steps.push(.Scale(resize_spec(w, h, fit, kernel)?))
+        if sc_mode is .Some(mode) {
+            if h == 0 { fail .InvalidParameter { detail: "smartcrop requires both --width W and --height H" } }
+            let rk = resize_spec(w, h, "cover", kernel)?.kernel
+            job.steps.push(.SmartCrop(w, h, mode, rk))
+        } else {
+            job.steps.push(.Scale(resize_spec(w, h, fit, kernel)?))
+        }
     }
     if cmd == "pipeline" && job.steps.len() == 0 { fail .InvalidParameter { detail: "expected --ops STEPS" } }
     if batch { return process_batch(input, output, job)? }
@@ -104,7 +131,11 @@ priv fn write_image(input: str, output: str, job: Job) needs { std.sys.Fs, std.t
     fails { std.sys.IoError, heme.core.HemeError } {
     let fd = std.sys.Fs.open(input, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
-    let probe = heme.codecs.probe_uncompressed_tiff_fd(fd, heme.codecs.DecodeOptions { max_pixels: job.max_pixels })?
+    let probe: Option<heme.codecs.TiffFileProbe> = if !has_smartcrop(job.steps) {
+        heme.codecs.probe_uncompressed_tiff_fd(fd, heme.codecs.DecodeOptions { max_pixels: job.max_pixels })?
+    } else {
+        .None
+    }
     let pipe = heme.core.Pipeline.new()
     let target: Option<Size> = .None
     let format = job.format ?? heme.codecs.CodecFormat.Tiff
@@ -137,8 +168,19 @@ priv fn write_image(input: str, output: str, job: Job) needs { std.sys.Fs, std.t
                     let data = read_input(fd)?
                     let detected = heme.codecs.sniff_format(data)
                     let destination = if job.format is .Some { job.format } else { detected }
-                    let stream_dest = destination == .Some(.Jpeg) || destination == .Some(.Tiff)
-                        || (destination == .Some(.Png) && !job.encode.progressive)
+                    if (detected == .Some(.Gif) || detected == .Some(.Webp))
+                        && (destination == .Some(.Gif) || destination == .Some(.Webp))
+                        && heme.codecs.is_animated(data)
+                    {
+                        let product = transform(move data, job)?
+                        return std.sys.Fs.write_atomic(output, product.bytes)?
+                    }
+                    let custom_jpeg = job.encode.trellis || job.encode.overshoot_deringing || job.encode.subsampling is .Some
+                    let stream_dest = !has_smartcrop(job.steps) && (
+                        (destination == .Some(.Jpeg) && !custom_jpeg)
+                        || destination == .Some(.Tiff)
+                        || (destination == .Some(.Png) && !job.encode.progressive && !job.encode.palette)
+                    )
                     let plan = if detected == .Some(.Jpeg) { shrink_plan(data, job.steps) } else { (1u32, Option<Size>.None) }
                     let est_bytes = if detected == .Some(.Jpeg) {
                         let s = jpeg_header(data).0
@@ -218,10 +260,12 @@ priv fn write_image(input: str, output: str, job: Job) needs { std.sys.Fs, std.t
         }
     }
     if format == .Tiff { return write_tiff_file(mut graph, fd, output, job)? }
-    if format == .Png && !job.encode.progressive {
+    if format == .Png && !job.encode.progressive && !job.encode.palette {
         return write_png_file(mut graph, fd, output, job)?
     }
-    if format == .Jpeg && graph.pipe.meta_of(graph.root)?.total_bytes() >= 4194304u64 {
+    if format == .Jpeg && !job.encode.trellis && !job.encode.overshoot_deringing && job.encode.subsampling is .None
+        && graph.pipe.meta_of(graph.root)?.total_bytes() >= 4194304u64
+    {
         return write_jpeg_file(mut graph, fd, output, job)?
     }
     let image = render_to_raster(mut graph, fd, job)?

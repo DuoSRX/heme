@@ -135,6 +135,7 @@ priv fn apply_step(
         .Normalize => heme.ops.add_normalize(mut pipe, input)?,
         .Trim(t) => heme.ops.add_trim(mut pipe, input, t)?,
         .Levels(lo, hi) => heme.ops.add_levels(mut pipe, input, lo, hi, 1.0f32)?,
+        .SmartCrop(_, _, _, _) => fail .InvalidParameter { detail: "smartcrop requires materialized frame stage" },
     }
 }
 
@@ -155,15 +156,16 @@ priv fn decode_owned(
     (move decoded, plan.1)
 }
 
-priv fn render_image(
-    move image: heme.core.RasterImage, mut metadata: heme.codecs.ImageMetadata, target: Option<Size>, job: Job,
+priv fn render_stage(
+    move image: heme.core.RasterImage, mut metadata: heme.codecs.ImageMetadata, target: Option<Size>,
+    steps: Vec<Step>, job: Job,
 ) -> heme.core.RasterImage needs { std.tasks.Tasks } fails { heme.core.HemeError } {
-    if job.steps.is_empty() { return move image }
+    if steps.is_empty() { return move image }
     let pipe = heme.core.Pipeline.new()
     let source = pipe.add_raster(move image)?
     let id = source
     let first = target
-    for step in job.steps {
+    for step in steps {
         id = append_step(mut pipe, id, step, mut first, mut metadata, job.max_pixels)?
     }
     let config = render_config(job)
@@ -177,7 +179,77 @@ priv fn render_image(
     move result.0
 }
 
+priv fn has_smartcrop(steps: Vec<Step>) -> bool {
+    for step in steps {
+        if step is .SmartCrop { return true }
+    }
+    false
+}
+
+priv fn render_image(
+    move image: heme.core.RasterImage, mut metadata: heme.codecs.ImageMetadata, target: Option<Size>, job: Job,
+) -> heme.core.RasterImage needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    if job.steps.is_empty() { return move image }
+    if !has_smartcrop(job.steps) {
+        return render_stage(move image, mut metadata, target, job.steps, job)?
+    }
+    let cur = move image
+    let pending: Vec<Step> = []
+    let first = target
+    for step in job.steps {
+        if step is .SmartCrop(w, h, mode, kernel) {
+            if !pending.is_empty() {
+                cur = render_stage(move cur, mut metadata, first, pending, job)?
+                pending = []
+                first = .None
+            }
+            check_pixels(w, h, job.max_pixels)?
+            let sc = heme.ops.compute_smartcrop_aspect(cur, w, h, mode)?
+            let sc_steps: Vec<Step> = [.Crop(sc.rect)]
+            if sc.rect.w != w || sc.rect.h != h {
+                sc_steps.push(.Scale(Resize { width: w, height: h, fit: .Force, kernel }))
+            }
+            cur = render_stage(move cur, mut metadata, .None, sc_steps, job)?
+            first = .None
+        } else {
+            pending.push(step)
+        }
+    }
+    if !pending.is_empty() {
+        cur = render_stage(move cur, mut metadata, first, pending, job)?
+    }
+    move cur
+}
+
+priv fn transform_animated(move data: Vec<u8>, format: heme.codecs.CodecFormat, job: Job)
+    -> Product needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let options = heme.codecs.DecodeOptions { max_pixels: job.max_pixels }
+    let anim = heme.codecs.decode_animated(data, options)?
+    let out = if job.steps.is_empty() {
+        move anim
+    } else {
+        heme.codecs.map_animated_frames(anim, { frame =>
+            let meta = heme.codecs.ImageMetadata.empty()
+            render_image(frame.clone(), mut meta, .None, job)?
+        })?
+    }
+    let w = out.width
+    let h = out.height
+    let bytes = heme.codecs.encode_animated(out, format, job.encode)?
+    Product { bytes, format, width: w, height: h }
+}
+
 priv fn transform(move data: Vec<u8>, job: Job) -> Product needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let detected = heme.codecs.sniff_format(data)
+    let target_fmt: Option<heme.codecs.CodecFormat> = match job.format { .Some(f) => .Some(f), .None => detected }
+    if (detected == .Some(.Gif) || detected == .Some(.Webp))
+        && (target_fmt == .Some(.Gif) || target_fmt == .Some(.Webp))
+        && heme.codecs.is_animated(data)
+    {
+        if target_fmt is .Some(fmt) {
+            return transform_animated(move data, fmt, job)?
+        }
+    }
     let decoded = decode_owned(move data, job)?
     let format = match job.format { .Some(f) => f, .None => decoded.0.format }
     let metadata = move decoded.0.metadata
@@ -216,7 +288,7 @@ priv fn render_config(job: Job) -> heme.core.RenderConfig {
 priv fn can_stream_jpeg_steps(steps: Vec<Step>) -> bool {
     for step in steps {
         match step {
-            .Flip | .Rotate(_) | .Orient | .Trim(_) | .Normalize => return false,
+            .Flip | .Rotate(_) | .Orient | .Trim(_) | .Normalize | .SmartCrop(_, _, _, _) => return false,
             _ => {},
         }
     }
