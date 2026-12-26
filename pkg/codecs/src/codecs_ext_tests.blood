@@ -432,6 +432,82 @@ test "extended GIF transparent threshold and palette accuracy" {
     }
 }
 
+test "extended PNG compaction matches independent filters for borrowed and owned IDATs" {
+    let rng = std.rand.seeded(815)
+    let dims: [(u64, u64); 4] = [(1, 1), (3, 5), (17, 19), (257, 193)]
+    let colors: [u8; 4] = [0, 4, 2, 6]
+    for dim in dims {
+        let (w, h) = dim
+        for bpp in 1..=4u64 {
+            let stride = w * bpp
+            let pixels = Vec.filled<u8>(stride * h, 0)
+            for v in mut pixels { v = rng.next().to_u8() }
+            let header: Vec<u8> = []
+            header.push_u32_be(w.to_u32())
+            header.push_u32_be(h.to_u32())
+            header.push(8)
+            header.push(colors[bpp - 1])
+            header.push_u24_be(0)
+            // Exercise every filter both at the top edge and after a
+            // different filter. The scalar writer implements Paeth by distance.
+            for first in 0..5u64 {
+                let rows = Vec.with_capacity<u8>((stride + 1) * h)
+                let prev: Vec<u8> = []
+                for y in 0..h {
+                    let row = pixels.slice(y * stride, (y + 1) * stride)
+                    audit_filter(mut rows, row, prev, bpp, ((first + y) % 5).to_u8())
+                    prev = move row
+                }
+                let z = std.compress.deflate.deflate_zlib_level(rows, 1)
+                for split in [false, true] {
+                    let file: Vec<u8> = b"\x89PNG\r\n\x1a\n"
+                    png_chunk(mut file, b"IHDR", header)
+                    if split {
+                        // Split the zlib header and checksum, including empty chunks.
+                        png_chunk(mut file, b"IDAT", b"")
+                        png_chunk(mut file, b"IDAT", z.view_of()[..1])
+                        png_chunk(mut file, b"IDAT", z.view_of()[1..z.len() - 1])
+                        png_chunk(mut file, b"IDAT", z.view_of()[z.len() - 1..])
+                        png_chunk(mut file, b"IDAT", b"")
+                    } else { png_chunk(mut file, b"IDAT", z) }
+                    png_chunk(mut file, b"IEND", b"")
+                    let borrowed = decode_png(file, DecodeOptions {})?
+                    assert borrowed.image.meta.layout == heme.core.ChannelLayout.from_channels(bpp.to_u8())?
+                    assert borrowed.image.tile.stride_elems == stride
+                    assert borrowed.image.tile.u8_data == pixels
+                    assert decode_png_owned(move file, DecodeOptions {})? == borrowed
+                }
+            }
+        }
+    }
+}
+
+test "extended PNG owned decode validates chunks and filters before returning pixels" {
+    let file = png_fixture(1, 2, 8, 0, b"", b"\x02\x7f\x05\x00")
+    assert (try decode_png_owned(move file, DecodeOptions {})).is_err()
+    let corrupt = png_fixture(1, 1, 8, 0, b"", b"\x01\x14")
+    corrupt[44] ^= 1 // CRC of the first IDAT
+    assert (try decode_png_owned(move corrupt, DecodeOptions {})).is_err()
+}
+
+test "extended PNG direct zlib chunks match separately compressed IDAT and iCCP" {
+    let scratch = std.compress.deflate.CompressScratch.new()
+    let rng = std.rand.seeded(47)
+    let data = Vec.filled<u8>(270003, 0)
+    for v in mut data { v = rng.next().to_u8() }
+    for level in [0u8, 1u8, 6u8, 9u8] {
+        let expected: Vec<u8> = b"header"
+        let actual: Vec<u8> = b"header"
+        let profile: Vec<u8> = b"ICC\x00\x00"
+        profile.append_copy(std.compress.deflate.deflate_zlib_level(data.view_of()[..301], level))
+        png_chunk(mut expected, b"iCCP", profile)
+        png_chunk(mut expected, b"IDAT", std.compress.deflate.deflate_zlib_level(data, level))
+        png_deflated_chunk(mut actual, b"iCCP", b"ICC\x00\x00", data.view_of()[..301], level, mut scratch)
+        png_deflated_chunk(mut actual, b"IDAT", b"", data, level, mut scratch)
+        assert actual == expected
+    }
+}
+
 test "extended PNG RGB and RGBA filters match scalar SAD and Paeth ties" {
     let rng = std.rand.seeded(2026)
     for bpp in [3u64, 4u64] {
@@ -456,8 +532,11 @@ test "extended PNG RGB and RGBA filters match scalar SAD and Paeth ties" {
                 }
                 assert png_candidate(row, prev, bpp, filter, std.u64.MAX, mut scratch.view_of_mut()) == sad
                 assert scratch == reference.slice(1, n + 1)
-                png_unfilter(mut scratch.view_of_mut(), prev, bpp, filter)
-                assert scratch == row
+                let pair = prev.clone()
+                pair.push(0)
+                pair.append_copy(reference)
+                png_unfilter_row(mut pair, 0, 1, n, bpp)?
+                assert pair.slice(n, 2 * n) == row
                 if sad < minimum {
                     minimum = sad
                     best = move reference
@@ -471,6 +550,47 @@ test "extended PNG RGB and RGBA filters match scalar SAD and Paeth ties" {
     // Equal distances to the corner and an endpoint favour the endpoint.
     assert png_predict(4, 30, 90, 50) == 90
     assert png_predict(4, 30, 90, 70) == 30
+}
+
+test "extended VP8 rolling rows agree with libwebp on odd padded RGB" {
+    let image = ext_gradient(65, 53, false)?
+    let options = EncodeOptions { quality: 85 }
+    let file = encode_webp(image, ImageMetadata.empty(), options)?
+    let decoded = decode_webp(file, DecodeOptions {})?
+    // CRC of the interleaved RGB from libwebp 1.6.0 dwebp -ppm on this
+    // bitstream, excluding the PPM header. This spans four macroblock rows.
+    assert std.hash.crc32(decoded.image.tile.u8_data.view_of()) == 4274505712u32
+    let padded: Vec<u8> = []
+    for y in 0..53u64 {
+        padded.push_bytes(image.tile.u8_data.view_of()[y * 195..(y + 1) * 195])
+        padded.push_u32_be(0xdeadbeef)
+    }
+    image.tile.stride_elems = 199
+    image.tile.u8_data = move padded
+    assert encode_webp(image, ImageMetadata.empty(), options)? == file
+}
+
+test "extended VP8 straight gray and alpha match expanded RGB and RGBA" {
+    for alpha in [false, true] {
+        let layout: heme.core.ChannelLayout = if alpha { .GrayAlpha } else { .Gray }
+        let meta = heme.core.ImageMeta.new(17, 37, .U8, .GraySrgb, layout)?
+        let gray = heme.core.RasterImage.zeros(meta)?
+        let color = ext_gradient(17, 37, alpha)?
+        for i in 0..629u64 {
+            let g = (i * 17).to_u8()
+            let a = (i * 5).to_u8()
+            let src = i * meta.channels().to_u64()
+            let dst = i * color.meta.channels().to_u64()
+            gray.tile.u8_data[src] = g
+            for c in 0..3u64 { color.tile.u8_data[dst + c] = g }
+            if alpha {
+                gray.tile.u8_data[src + 1] = a
+                color.tile.u8_data[dst + 3] = a
+            }
+        }
+        let md = ImageMetadata.empty()
+        assert encode_webp(gray, md, EncodeOptions {})? == encode_webp(color, md, EncodeOptions {})?
+    }
 }
 
 test "extended VP8 joint chroma SAD and available neighbours" {
