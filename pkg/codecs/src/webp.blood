@@ -352,7 +352,7 @@ priv fn vl_write_run(mut b: LowBits, value: u64, distance: bool) {
     low_put(mut b, x & ((1u64 << n) - 1), n)
 }
 
-priv fn vl_encode(mut pixels: Vec<u32>, w: u64, h: u64, alpha: bool) -> Vec<u8> {
+priv fn vl_encode(move pixels: Vec<u32>, w: u64, h: u64, alpha: bool) -> Vec<u8> {
     let b = LowBits { bytes: [47] }
     low_put(mut b, w - 1, 14)
     low_put(mut b, h - 1, 14)
@@ -431,6 +431,10 @@ priv fn vp_alpha(d: [u8], w: u64, h: u64, mut pixels: Vec<u32>) fails { heme.cor
     }
 }
 
+priv fn webp_chunk_size(n: u64) -> u64 {
+    8 + n + n % 2
+}
+
 priv fn webp_chunk(mut out: Vec<u8>, name: str, bytes: [u8]) {
     out.push_str(name)
     out.push_u32_le(bytes.len().to_u32())
@@ -451,58 +455,90 @@ pub fn encode_webp(image: heme.core.RasterImage, metadata: ImageMetadata, option
     let lossless = options.lossless || options.quality >= 100
     let limit = if lossless { 16384u64 } else { 16383u64 }
     if w > limit || h > limit { fail .LimitExceeded { detail: "WebP dimensions" } }
-    // RGB8 needs neither alpha conversion nor a float round trip.
+    // Feed straight U8 rows directly to the lossy 4:2:0 converter.
+    // VP8L mutates packed ARGB. Other formats need ext_pixels conversion.
     let pixels: Vec<u32> = []
-    if image.meta.layout == .Rgb && image.meta.format == .U8 {
+    if image.meta.format == .U8 && (image.meta.layout == .Rgb || (!lossless && image.meta.alpha != .Premultiplied)) {
         check_raster(image)?
-        pixels.reserve(w * h)
-        let data = image.tile.u8_data.view_of()
-        for y in 0..h {
-            let start = y * image.tile.stride_elems
-            for x in 0..w { pixels.push(0xff000000 | data.load_u24_be(start + 3 * x)) }
+        if lossless {
+            pixels.reserve(w * h)
+            let data = image.tile.u8_data.view_of()
+            for y in 0..h {
+                let start = y * image.tile.stride_elems
+                for x in 0..w { pixels.push(0xff000000 | data.load_u24_be(start + 3 * x)) }
+            }
         }
     } else { pixels = ext_pixels(image)? }
-    let alpha = image.meta.layout.has_alpha() && (lossless || vp_has_alpha(pixels.view_of()))
+    let alpha = image.meta.layout.has_alpha()
+    let control: Vec<u8> = []
+    let payload: Vec<u8> = []
+    if lossless { payload = vl_encode(std.mem.take(mut pixels), w, h, alpha) }
+    let input = VpInput {
+        w, h, data: image.tile.u8_data.view_of(), stride: image.tile.stride_elems,
+        channels: image.meta.channels().to_u64(), packed: pixels.view_of(),
+    }
+    if !lossless {
+        alpha = alpha && input.has_alpha()
+        let parts = vp_encode(input, options.quality)?
+        control = move parts.0
+        payload = move parts.1
+    }
     let icc = !options.strip_metadata && metadata.icc.len() != 0
     // The chunk holds a bare TIFF block, without the JPEG APP1 signature.
-    let info: Vec<u8> = []
-    if !options.strip_metadata {
-        if metadata.exif.len() != 0 { info.push_bytes(metadata.exif.view_of()[exif_prefix(metadata.exif.view_of())..]) }
-        else if metadata.orientation != .Normal { info.push_bytes(build_exif_orientation(metadata.orientation).view_of()[6..]) }
+    let orientation: Vec<u8> = []
+    if !options.strip_metadata && metadata.exif.len() == 0 && metadata.orientation != .Normal {
+        orientation = build_exif_orientation(metadata.orientation)
     }
-    let exif = info.len() != 0
-    let out: Vec<u8> = []
+    let info = if orientation.len() != 0 { orientation.view_of()[6..] }
+        else { metadata.exif.view_of()[exif_prefix(metadata.exif)..] }
+    let exif = !options.strip_metadata && info.len() != 0
+    let extended = icc || exif || (alpha && !lossless)
+    let body = if lossless { payload.len() } else { 10 + control.len() + payload.len() }
+    let capacity = 12 + webp_chunk_size(body)
+    if extended { capacity += 18 }
+    if icc { capacity += webp_chunk_size(metadata.icc.len()) }
+    if exif { capacity += webp_chunk_size(info.len()) }
+    if !lossless && alpha { capacity += webp_chunk_size(w * h + 1) }
+    if capacity - 8 > 0xfffffffeu64 { fail .LimitExceeded { detail: "WebP RIFF size" } }
+    let out = Vec.with_capacity<u8>(capacity)
     out.push_str("RIFF")
-    out.push_u32_le(0)
+    out.push_u32_le((capacity - 8).to_u32())
     out.push_str("WEBP")
-    if icc || exif || (alpha && !lossless) {
-        let ext: Vec<u8> = []
+    if extended {
         let flags = 0u32
         if icc { flags |= 32 }
         if alpha { flags |= 16 }
         if exif { flags |= 8 }
-        ext.push_u32_le(flags)
-        ext.push_u24_le((w - 1).to_u32())
-        ext.push_u24_le((h - 1).to_u32())
-        webp_chunk(mut out,"VP8X", ext.view_of())
-        if icc { webp_chunk(mut out,"ICCP", metadata.icc.view_of()) }
+        out.push_str("VP8X")
+        out.push_u32_le(10)
+        out.push_u32_le(flags)
+        out.push_u24_le((w - 1).to_u32())
+        out.push_u24_le((h - 1).to_u32())
+        if icc { webp_chunk(mut out, "ICCP", metadata.icc.view_of()) }
     }
     if lossless {
-        let bytes = vl_encode(mut pixels, w, h, alpha)
-        webp_chunk(mut out,"VP8L", bytes.view_of())
+        webp_chunk(mut out, "VP8L", payload.view_of())
     } else {
         if alpha {
-            let plane: Vec<u8> = [0]
-            for p in pixels.view_of() { plane.push((p >> 24).to_u8()) }
-            webp_chunk(mut out,"ALPH", plane.view_of())
+            out.push_str("ALPH")
+            out.push_u32_le((w * h + 1).to_u32())
+            out.push(0)
+            for y in 0..h {
+                for x in 0..w { out.push(input.alpha_at(x, y)) }
+            }
+            if out.len() % 2 != 0 { out.push(0) }
         }
-        let bytes = vp_encode(pixels.view_of(), w, h, options.quality)?
-        webp_chunk(mut out,"VP8 ", bytes.view_of())
+        out.push_str("VP8 ")
+        out.push_u32_le(body.to_u32())
+        out.push_u24_le((control.len().to_u32() << 5) | 16)
+        out.push_u24_be(0x9d012a)
+        out.push_u16_le(w.to_u16())
+        out.push_u16_le(h.to_u16())
+        out.append_copy(control)
+        out.append_copy(payload)
+        if body % 2 != 0 { out.push(0) }
     }
-    if exif { webp_chunk(mut out,"EXIF", info.view_of()) }
-    let size = out.len() - 8
-    if size > 0xfffffffeu64 { fail .LimitExceeded { detail: "WebP RIFF size" } }
-    out.put_u32_le(4, size.to_u32())
+    if exif { webp_chunk(mut out, "EXIF", info) }
     out
 }
 
@@ -967,7 +1003,7 @@ priv fn vp_submode(mut r: VpCoder, above: u8, left: u8) -> u8 {
     }
 }
 
-priv fn vp_modes(mut r: VpCoder, hdr: VpHeader, mut mb: VpMacro, mut above: Vec<u8>, mut left: Vec<u8>, x: u64) {
+priv fn vp_modes(mut r: VpCoder, hdr: VpHeader, mut mb: VpMacro, mut above: Vec<u8>, mut left: [u8; 4], x: u64) {
     if hdr.segments {
         let hi = if r.bit(hdr.segment_probs[0], false) { 1u64 } else { 0u64 }
         mb.segment = hi * 2
@@ -1056,10 +1092,12 @@ priv fn vp_coefficients(mut r: VpCoder, probs: [u8], mut block: [i32; 16], kind:
         for i in start..16u64 {
             let j = VP_SCAN[i]
             let q = if i == 0 { dc } else { ac }
-            // Keep DC and the centres of nonzero bins. Widen the zero bin
-            // more above the first two AC diagonals to suppress noisy tails.
+            // Keep DC and nonzero bin centres. Suppress weak luma tails
+            // more aggressively than subsampled chroma, where a single
+            // coefficient affects four times as many output pixels.
             let v = vp_abs(block[j])
-            let threshold = if i < 6 { 9i32 } else { 11i32 }
+            let threshold = if kind == 2 { if i < 6 { 9i32 } else { 10i32 } }
+                else if i < 6 { 12i32 } else { 14i32 }
             let mag = if i != 0 && v * 16 < q * threshold { 0i32 }
                 else { std.num.min(2047i32, (v + q / 2) / q) }
             block[j] = if block[j] < 0 { -mag } else { mag }
@@ -1291,7 +1329,7 @@ priv fn vp_residual(plane: VpPlane, pos: u64) -> [i32; 16] {
 // Each macroblock stores nine nonzero contexts per side. Y2 is retained
 // across intervening B_PRED blocks, which do not carry a Walsh block.
 priv fn vp_channel(mut plane: VpPlane, mut tokens: VpCoder, hdr: VpHeader, mb: VpMacro,
-    mut above: Vec<u8>, mut left: Vec<u8>, mx: u64, my: u64, channel: u64) -> bool {
+    mut above: Vec<u8>, mut left: [u8; 9], mx: u64, my: u64, channel: u64) -> bool {
     let n = if channel == 0 { 16u64 } else { 8u64 }
     let mode = if channel == 0 { mb.y } else { mb.uv }
     let x = mx * n
@@ -1440,33 +1478,112 @@ priv fn vp_frame(w: u64, h: u64, writing: bool) -> VpFrame {
     VpFrame { y: vp_plane(width, height, writing), u: vp_plane(width / 2, height / 2, writing), v: vp_plane(width / 2, height / 2, writing) }
 }
 
-priv fn vp_run(mut f: VpFrame, mut control: VpCoder, hdr: VpHeader, mut parts: Vec<VpCoder>) fails { heme.core.HemeError } {
+@derive(Copy)
+priv struct VpInput {
+    w: u64,
+    h: u64,
+    data: [u8],
+    stride: u64,
+    channels: u64,
+    packed: [u32],
+}
+
+@inline
+priv fn VpInput.alpha_at(src: VpInput, x: u64, y: u64) -> u8 {
+    if src.packed.len() != 0 { return (src.packed[y * src.w + x] >> 24).to_u8() }
+    src.data[y * src.stride + (x + 1) * src.channels - 1]
+}
+
+priv fn VpInput.has_alpha(src: VpInput) -> bool {
+    for y in 0..src.h {
+        for x in 0..src.w {
+            if src.alpha_at(x, y) != 255 { return true }
+        }
+    }
+    false
+}
+
+@inline
+priv fn VpInput.rgb_at(src: VpInput, x: u64, y: u64) -> u32 {
+    if src.packed.len() != 0 { return src.packed[y * src.w + x] }
+    let at = y * src.stride + x * src.channels
+    if src.channels < 3 { return src.data[at].to_u32() * 0x010101 }
+    src.data.load_u24_be(at)
+}
+
+// The encoder needs only the current macroblock row and the reconstructed
+// edge above it. Use row zero for the first row, then reuse row one.
+priv fn vp_load_row(mut frame: VpFrame, input: VpInput, row: u64, slot: u64) {
+    let stride = frame.y.stride
+    let uv_stride = frame.u.stride
+    if row > 1 {
+        frame.y.samples.copy_within(15 * stride, 31 * stride, stride)
+        frame.u.samples.copy_within(7 * uv_stride, 15 * uv_stride, uv_stride)
+        frame.v.samples.copy_within(7 * uv_stride, 15 * uv_stride, uv_stride)
+    }
+    // Limited-range BT.601 in Q16. Round chroma once per 2x2 footprint.
+    for y in 0..8u64 {
+        for x in 0..uv_stride {
+            let red = 0i32
+            let green = 0i32
+            let blue = 0i32
+            for j in 0..4u64 {
+                let px = 2 * x + j % 2
+                let py = 2 * y + j / 2
+                let sx = std.num.min(px, input.w - 1)
+                let sy = std.num.min(row * 16 + py, input.h - 1)
+                let p = input.rgb_at(sx, sy)
+                let r = ((p >> 16) & 255).to_i32()
+                let g = ((p >> 8) & 255).to_i32()
+                let b = (p & 255).to_i32()
+                frame.y.source[(slot * 16 + py) * stride + px] = vp_clip(16 + ((16839 * r + 33059 * g + 6420 * b + 32768) >> 16))
+                red += r
+                green += g
+                blue += b
+            }
+            let at = (slot * 8 + y) * uv_stride + x
+            frame.u.source[at] = vp_clip(128 + ((-9719 * red - 19081 * green + 28800 * blue + 131072) >> 18))
+            frame.v.source[at] = vp_clip(128 + ((28800 * red - 24116 * green - 4684 * blue + 131072) >> 18))
+        }
+    }
+}
+
+priv fn vp_run(mut f: VpFrame, mut control: VpCoder, hdr: VpHeader, mut parts: Vec<VpCoder>,
+    input: Option<VpInput>) fails { heme.core.HemeError } {
     let cols = f.y.stride / 16
-    let rows = f.y.samples.len() / f.y.stride / 16
+    let rows = match input {
+        .Some(src) => (src.h + 15) / 16,
+        .None => f.y.samples.len() / f.y.stride / 16,
+    }
     let above = Vec.filled<u8>(cols * 9, 0)
     let modes = Vec.filled<u8>(cols * 4, 0)
     let filters: Vec<VpFilter> = []
     for row in 0..rows {
-        let left = Vec.filled<u8>(9, 0)
-        let left_modes = Vec.filled<u8>(4, 0)
+        let slot = row
+        if input is .Some(src) {
+            slot = std.num.min(row, 1u64)
+            vp_load_row(mut f, src, row, slot)
+        }
+        let left: [u8; 9] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+        let left_modes: [u8; 4] = [0, 0, 0, 0]
         let p = row % hdr.parts
         for col in 0..cols {
             let mb = VpMacro {}
             if control.writing {
                 let luma: [i32; 4] = [0, 0, 0, 0]
                 let chroma: [i32; 4] = [0, 0, 0, 0]
-                vp_sad(f.y, col * 16, row * 16, 16, mut luma)
-                vp_sad(f.u, col * 8, row * 8, 8, mut chroma)
-                vp_sad(f.v, col * 8, row * 8, 8, mut chroma)
+                vp_sad(f.y, col * 16, slot * 16, 16, mut luma)
+                vp_sad(f.u, col * 8, slot * 8, 8, mut chroma)
+                vp_sad(f.v, col * 8, slot * 8, 8, mut chroma)
                 mb.y = vp_choose(luma, col, row)
                 mb.uv = vp_choose(chroma, col, row)
             }
             if parts[p].counts.len() == 0 {
                 vp_modes(mut control, hdr, mut mb, mut modes, mut left_modes, col)
             }
-            let y = vp_channel(mut f.y, mut parts[p], hdr, mb, mut above, mut left, col, row, 0)
-            let u = vp_channel(mut f.u, mut parts[p], hdr, mb, mut above, mut left, col, row, 1)
-            let v = vp_channel(mut f.v, mut parts[p], hdr, mb, mut above, mut left, col, row, 2)
+            let y = vp_channel(mut f.y, mut parts[p], hdr, mb, mut above, mut left, col, slot, 0)
+            let u = vp_channel(mut f.u, mut parts[p], hdr, mb, mut above, mut left, col, slot, 1)
+            let v = vp_channel(mut f.v, mut parts[p], hdr, mb, mut above, mut left, col, slot, 2)
             if control.bad || parts[p].bad { fail .MalformedInput { detail: "short VP8 partition" } }
             if !control.writing {
                 let level = hdr.level[mb.segment] + hdr.intra_delta
@@ -1511,7 +1628,7 @@ priv fn vp_decode(data: [u8], w: u64, h: u64) -> Vec<u32> fails { heme.core.Heme
         pos += size
     }
     let frame = vp_frame(w, h, false)
-    vp_run(mut frame, mut control, hdr, mut parts)?
+    vp_run(mut frame, mut control, hdr, mut parts, .None)?
     let pixels = Vec.with_capacity<u32>(w * h)
     for y in 0..h {
         for x in 0..w {
@@ -1527,53 +1644,26 @@ priv fn vp_decode(data: [u8], w: u64, h: u64) -> Vec<u32> fails { heme.core.Heme
     pixels
 }
 
-priv fn vp_encode(pixels: [u32], w: u64, h: u64, quality: u8) -> Vec<u8> fails { heme.core.HemeError } {
-    let control = VpCoder { bytes: [], writing: true }
-    let parts: Vec<VpCoder> = [VpCoder { bytes: [], writing: true, counts: Vec.filled<u32>(2 * VP_PROBS.len(), 0) }]
+// Return only the two finished partitions. The frame, contexts, counts
+// and probability tables are released before allocating the RIFF output.
+priv fn vp_encode(input: VpInput, quality: u8) -> (Vec<u8>, Vec<u8>) fails { heme.core.HemeError } {
+    let blocks = ((input.w + 15) / 16) * ((input.h + 15) / 16)
+    let control = VpCoder { bytes: Vec.with_capacity<u8>(blocks + 256), writing: true }
+    let parts: Vec<VpCoder> = [VpCoder { bytes: Vec.with_capacity<u8>(blocks * 32), writing: true,
+        counts: Vec.filled<u32>(2 * VP_PROBS.len(), 0) }]
     // Keep finer steps near the high-quality end (85 maps to index 12)
     // and use the rest of the VP8 range progressively at lower qualities.
     let loss = 100 - quality.to_u64()
     let q = (loss * (75 + loss / 2) + 50) / 100
-    let frame = vp_frame(w, h, true)
-    let stride = frame.y.stride
-    // Limited-range BT.601 in Q16. Round chroma once per 2x2 footprint.
-    for y in 0..frame.u.source.len() / frame.u.stride {
-        for x in 0..frame.u.stride {
-            let usum = 0i32
-            let vsum = 0i32
-            for j in 0..4u64 {
-                let px = 2 * x + j % 2
-                let py = 2 * y + j / 2
-                let p = pixels[std.num.min(py, h - 1) * w + std.num.min(px, w - 1)]
-                let r = ((p >> 16) & 255).to_i32()
-                let g = ((p >> 8) & 255).to_i32()
-                let b = (p & 255).to_i32()
-                frame.y.source[py * stride + px] = vp_clip(16 + ((16839 * r + 33059 * g + 6420 * b + 32768) >> 16))
-                usum += -9719 * r - 19081 * g + 28800 * b
-                vsum += 28800 * r - 24116 * g - 4684 * b
-            }
-            let at = y * frame.u.stride + x
-            frame.u.source[at] = vp_clip(128 + ((usum + 131072) >> 18))
-            frame.v.source[at] = vp_clip(128 + ((vsum + 131072) >> 18))
-        }
-    }
+    let frame = vp_frame(input.w, std.num.min(input.h, 32u64), true)
     // Count on reconstructed neighbours just as the final pass will.
-    // Replaying in raster order reuses the planes and avoids a full-frame
-    // token buffer. Each predictor reads only previously written edges.
     let analysis = VpHeader { probs: [], q: [q.to_i32(), 0, 0, 0] }
-    vp_run(mut frame, mut control, analysis, mut parts)?
+    vp_run(mut frame, mut control, analysis, mut parts, .Some(input))?
     let hdr = vp_header(mut control, q, parts[0].counts.view_of())?
     parts[0].counts.clear()
-    vp_run(mut frame, mut control, hdr, mut parts)?
+    vp_run(mut frame, mut control, hdr, mut parts, .Some(input))?
     vp_finish(mut control)
     vp_finish(mut parts[0])
     if control.bytes.len() >= 524288 { fail .LimitExceeded { detail: "VP8 mode partition exceeds 19 bits" } }
-    let out: Vec<u8> = []
-    out.push_u24_le((control.bytes.len().to_u32() << 5) | 16)
-    out.push_u24_be(0x9d012a)
-    out.push_u16_le(w.to_u16())
-    out.push_u16_le(h.to_u16())
-    out.append_copy(control.bytes)
-    out.append_copy(parts[0].bytes)
-    out
+    (move control.bytes, std.mem.take(mut parts[0].bytes))
 }

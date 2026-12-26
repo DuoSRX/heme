@@ -94,31 +94,58 @@ priv fn png_predict(filter: u8, a: u8, b: u8, c: u8) -> u8 {
     }
 }
 
-// Separate the initial pixel so the inner loops have no edge checks.
-// Inlining at constant pixel widths exposes independent channel recurrences.
+// The decoded prefix ends at dst. Read ahead by y + 1 bytes while
+// removing the filter bytes, so no write can reach an unread residual.
 @inline(always)
 @overflow(wrap)
-priv fn png_unfilter(mut row: [u8], prev: [u8], bpp: u64, filter: u8) {
-    if filter == 0 { return }
-    if filter == 2 {
-        for i in 0..row.len() { row[i] += prev[i] }
+priv fn png_unfilter(mut raw: [u8], dst: u64, src: u64, width: u64, bpp: u64, filter: u8) {
+    if filter == 1 || dst == 0 {
+        for i in 0..bpp { raw[dst + i] = raw[src + i] }
+        // With an all-zero previous row, Paeth reduces to Sub.
+        if filter == 3 {
+            for i in bpp..width { raw[dst + i] = raw[src + i] + raw[dst + i - bpp] / 2 }
+        } else {
+            for i in bpp..width { raw[dst + i] = raw[src + i] + raw[dst + i - bpp] }
+        }
         return
     }
-    for i in 0..bpp { row[i] += png_predict(filter, 0, prev[i], 0) }
-    if filter == 1 {
-        for i in bpp..row.len() { row[i] += row[i - bpp] }
-    } else if filter == 3 {
-        for i in bpp..row.len() { row[i] += png_predict(3, row[i - bpp], prev[i], 0) }
-    } else {
-        for i in bpp..row.len() { row[i] += png_predict(4, row[i - bpp], prev[i], prev[i - bpp]) }
+    let prev = dst - width
+    if filter == 2 {
+        for i in 0..width { raw[dst + i] = raw[src + i] + raw[prev + i] }
+        return
     }
+    for i in 0..bpp { raw[dst + i] = raw[src + i] + png_predict(filter, 0, raw[prev + i], 0) }
+    if filter == 3 {
+        for i in bpp..width {
+            raw[dst + i] = raw[src + i] + png_predict(3, raw[dst + i - bpp], raw[prev + i], 0)
+        }
+    } else {
+        for i in bpp..width {
+            raw[dst + i] = raw[src + i] + png_predict(4, raw[dst + i - bpp], raw[prev + i], raw[prev + i - bpp])
+        }
+    }
+}
+
+priv fn png_unfilter_row(mut raw: Vec<u8>, base: u64, y: u64, width: u64, bpp: u64) fails { heme.core.HemeError } {
+    let dst = y * width
+    let src = dst + y + 1
+    let filter = raw[base + src - 1]
+    if filter > 4 { fail .MalformedInput { detail: "invalid PNG filter" } }
+    if filter == 0 || (filter == 2 && y == 0) {
+        raw.copy_within(base + dst, base + src, width)
+        return
+    }
+    let rows = raw.slice_mut(base, base + src + width)
+    if bpp == 3 { png_unfilter(mut rows, dst, src, width, 3, filter) }
+    else if bpp == 4 { png_unfilter(mut rows, dst, src, width, 4, filter) }
+    else { png_unfilter(mut rows, dst, src, width, bpp, filter) }
 }
 
 priv fn png_inflate(d: [u8], limit: u64, capacity: u64) -> Vec<u8> fails { heme.core.HemeError } {
     let scratch = std.compress.deflate.InflateScratch.new()
     let bytes = Vec.with_capacity<u8>(capacity)
     let result = try std.compress.deflate.inflate_zlib_with_scratch_into(d,
-        std.compress.deflate.Options { max_out: limit }, mut scratch, mut bytes)
+        std.compress.deflate.Options { max_out: limit, size_hint: capacity }, mut scratch, mut bytes)
     if result is .Err(_) { fail .MalformedInput { detail: "invalid or overlong PNG zlib stream" } }
     bytes
 }
@@ -169,8 +196,21 @@ priv fn png_decode_row(mut tile: heme.core.TileBuffer, hdr: PngHeader, pass: Png
     }
 }
 
-priv fn png_pixels(hdr: PngHeader, compressed: [u8], palette: [u8], trns: [u8],
-    move metadata: ImageMetadata) -> DecodedImage fails { heme.core.HemeError } {
+priv struct PngChunks {
+    hdr: PngHeader,
+    idat_start: u64,
+    idat_end: u64,
+    idat_size: u64,
+    palette: Vec<u8>,
+    trns: Vec<u8>,
+    metadata: ImageMetadata,
+}
+
+priv fn png_pixels(move chunks: PngChunks, compressed: [u8]) -> DecodedImage fails { heme.core.HemeError } {
+    let hdr = chunks.hdr
+    let metadata = move chunks.metadata
+    let palette = move chunks.palette
+    let trns = move chunks.trns
     let gray = hdr.color == 0 || hdr.color == 4
     let alpha = hdr.color >= 4 || trns.len() != 0
     let layout: heme.core.ChannelLayout = if gray {
@@ -186,58 +226,42 @@ priv fn png_pixels(hdr: PngHeader, compressed: [u8], palette: [u8], trns: [u8],
     let passes = png_passes(hdr)
     let expected = 0u64
     for pass in passes { expected += (pass.bytes + 1) * pass.height }
-    // Avoid reserving an enormous raster for a tiny, truncated IDAT.
-    let capacity = if expected <= compressed.len() * 1024 { expected } else { 0u64 }
+    // A 258-byte match costs at least two bits. Avoid eagerly reserving
+    // an enormous raster for an impossibly small, truncated IDAT.
+    let capacity = if (expected + 1031) / 1032 <= compressed.len() { expected } else { 0u64 }
     let raw = png_inflate(compressed, expected, capacity)?
     if raw.len() != expected { fail .MalformedInput { detail: "short PNG scanlines" } }
     let bpp = (hdr.depth * png_channels(hdr.color) + 7) / 8
     if !hdr.interlace && hdr.depth == 8 && hdr.color != 3 && trns.len() == 0 {
-        let width = hdr.w * bpp
-        let pixels = Vec.with_capacity<u8>(meta.total_samples())
-        let zero = Vec.filled<u8>(width, 0)
-        for y in 0..hdr.h {
-            let at = y * (width + 1)
-            let filter = raw[at]
-            if filter > 4 { fail .MalformedInput { detail: "invalid PNG filter" } }
-            let row = raw.slice_mut(at + 1, at + 1 + width)
-            if filter != 0 {
-                let prev = if y == 0 { zero.view_of() } else { pixels.view_of()[(y - 1) * width..] }
-                if bpp == 3 { png_unfilter(mut row, prev, 3, filter) }
-                else if bpp == 4 { png_unfilter(mut row, prev, 4, filter) }
-                else { png_unfilter(mut row, prev, bpp, filter) }
-            }
-            pixels.push_bytes(row)
-        }
-        let image = heme.core.RasterImage.from_u8(meta, move pixels)?
+        for y in 0..hdr.h { png_unfilter_row(mut raw, 0, y, hdr.w * bpp, bpp)? }
+        raw.truncate(meta.total_samples())
+        let image = heme.core.RasterImage.from_u8(meta, move raw)?
         return DecodedImage { image, metadata, format: .Png }
     }
     let image = heme.core.RasterImage.zeros(meta)?
-    let at = 0u64
+    let base = 0u64
     for pass in passes {
-        let prev = Vec.filled<u8>(pass.bytes, 0)
         for j in 0..pass.height {
-            let filter = raw[at]
-            if filter > 4 { fail .MalformedInput { detail: "invalid PNG filter" } }
-            at += 1
-            let row = raw.slice_mut(at, at + pass.bytes)
-            png_unfilter(mut row, prev, bpp, filter)
+            png_unfilter_row(mut raw, base, j, pass.bytes, bpp)?
+            let at = base + j * pass.bytes
+            let row = raw.view_of()[at..at + pass.bytes]
             png_decode_row(mut image.tile, hdr, pass, pass.y + j * pass.dy, row, palette, trns)?
-            prev.copy_from_slice(0, row, 0, pass.bytes)
-            at += pass.bytes
         }
+        base += (pass.bytes + 1) * pass.height
     }
     DecodedImage { image, metadata, format: .Png }
 }
 
-pub fn decode_png(data: [u8], options: DecodeOptions) -> DecodedImage fails { heme.core.HemeError } {
+priv fn png_parse(data: [u8], options: DecodeOptions) -> PngChunks fails { heme.core.HemeError } {
     if sniff_format(data) != .Some(.Png) { fail .MalformedInput { detail: "PNG signature" } }
     let p = 8u64
     let hdr = PngHeader { w: 0, h: 0, depth: 0, color: 0, interlace: false }
-    let compressed: Vec<u8> = []
+    let idat_start = 0u64
+    let idat_end = 0u64
+    let idat_size = 0u64
     let palette: Vec<u8> = []
     let trns: Vec<u8> = []
     let metadata = ImageMetadata.empty()
-    let idat = false
     let closed = false
     let iccp = false
     let exif = false
@@ -251,6 +275,7 @@ pub fn decode_png(data: [u8], options: DecodeOptions) -> DecodedImage fails { he
         let kind = data.load_u32_be(p + 4)
         let d = data[p + 8..end]
         if p == 8 && kind != 0x49484452 { fail .MalformedInput { detail: "missing PNG IHDR" } }
+        let idat = idat_start != 0
         if idat && kind != 0x49444154 { closed = true }
         match kind {
             0x49484452 => { // IHDR
@@ -289,13 +314,13 @@ pub fn decode_png(data: [u8], options: DecodeOptions) -> DecodedImage fails { he
             },
             0x49444154 => { // IDAT
                 if closed || (hdr.color == 3 && palette.len() == 0) { fail .MalformedInput { detail: "misplaced PNG IDAT" } }
-                if !idat { compressed.reserve(data.len() - p) }
-                idat = true
-                compressed.push_bytes(d)
+                if !idat { idat_start = p }
+                idat_end = end + 4
+                idat_size += n
             },
             0x49454e44 => { // IEND
                 if !idat || n != 0 || end + 4 != data.len() { fail .MalformedInput { detail: "invalid PNG IEND" } }
-                return png_pixels(hdr, compressed, palette, trns, move metadata)?
+                return PngChunks { hdr, idat_start, idat_end, idat_size, palette, trns, metadata }
             },
             _ => {
                 if (kind & 0x20000000) == 0 { fail .UnsupportedFormat { detail: "unknown critical PNG chunk" } }
@@ -304,6 +329,40 @@ pub fn decode_png(data: [u8], options: DecodeOptions) -> DecodedImage fails { he
         p = end + 4
     }
     fail .MalformedInput { detail: "missing PNG IEND" }
+}
+
+pub fn decode_png(data: [u8], options: DecodeOptions) -> DecodedImage fails { heme.core.HemeError } {
+    let chunks = png_parse(data, options)?
+    let pos = chunks.idat_start
+    let end = chunks.idat_end
+    if end - pos == chunks.idat_size + 12 {
+        return png_pixels(move chunks, data[pos + 8..end - 4])?
+    }
+    // Parsing checked lengths, CRCs and adjacency. Only split streams
+    // need storage, sized to the sum of payload lengths alone.
+    let compressed = Vec.with_capacity<u8>(chunks.idat_size)
+    while pos < end {
+        let n = data.load_u32_be(pos).to_u64()
+        compressed.push_bytes(data[pos + 8..pos + 8 + n])
+        pos += 12 + n
+    }
+    png_pixels(move chunks, compressed)?
+}
+
+/// Decode a consumed file, compacting consecutive IDAT payloads inside
+/// its allocation. The first payload is already in its final position.
+pub fn decode_png_owned(move data: Vec<u8>, options: DecodeOptions) -> DecodedImage fails { heme.core.HemeError } {
+    let chunks = png_parse(data, options)?
+    let start = chunks.idat_start + 8
+    let dst = start + data.view_of().load_u32_be(chunks.idat_start).to_u64()
+    let pos = dst + 4
+    while pos < chunks.idat_end {
+        let n = data.view_of().load_u32_be(pos).to_u64()
+        data.copy_within(dst, pos + 8, n)
+        dst += n
+        pos += 12 + n
+    }
+    png_pixels(move chunks, data.view_of()[start..dst])?
 }
 
 priv fn png_chunk(mut out: Vec<u8>, tag: [u8], bytes: [u8]) {
@@ -516,6 +575,24 @@ priv fn png_scanlines(image: heme.core.RasterImage, hdr: PngHeader, pal: PngPale
     out
 }
 
+// Append directly to the final PNG and backfill the chunk length once
+// zlib finishes. Keep room for deflate's last block and the PNG trailer.
+priv fn png_deflated_chunk(mut out: Vec<u8>, tag: [u8], prefix: [u8], data: [u8], level: u8,
+    mut scratch: std.compress.deflate.CompressScratch) {
+    let n = data.len()
+    let hint = if level == 0 { n + std.compress.deflate.stored_block_count(n) * 5 + 6 }
+        else { n / 2 + n / 16 + std.num.min(n / 2, 65536u64) + 128 }
+    out.reserve(prefix.len() + hint + 24)
+    let at = out.len()
+    out.push_u32_be(0)
+    out.push_bytes(tag)
+    out.push_bytes(prefix)
+    let size = std.compress.deflate.deflate_zlib_level_with_scratch_into(data, level, mut scratch, mut out)
+    out.put_u32_be(at, (prefix.len() + size).to_u32())
+    let crc = std.hash.crc32(out.view_of()[at + 4..])
+    out.push_u32_be(crc)
+}
+
 pub fn encode_png(image: heme.core.RasterImage, metadata: ImageMetadata, options: EncodeOptions) -> Vec<u8> fails { heme.core.HemeError } {
     check_raster(image)?
     let color: u8 = match image.meta.layout {
@@ -542,16 +619,12 @@ pub fn encode_png(image: heme.core.RasterImage, metadata: ImageMetadata, options
     info.push(if hdr.interlace { 1u8 } else { 0u8 })
     png_chunk(mut out, b"IHDR", info)
     let scratch = std.compress.deflate.CompressScratch.new()
-    let compressed: Vec<u8> = []
     if !options.strip_metadata {
         if metadata.icc.len() > PROFILE_LIMIT || metadata.exif.len() > PROFILE_LIMIT {
             fail .LimitExceeded { detail: "PNG metadata exceeds limit" }
         }
         if metadata.icc.len() != 0 {
-            compressed.push_bytes(b"ICC\x00\x00")
-            let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(metadata.icc, options.compression_level, mut scratch, mut compressed)
-            png_chunk(mut out, b"iCCP", compressed)
-            compressed.clear()
+            png_deflated_chunk(mut out, b"iCCP", b"ICC\x00\x00", metadata.icc, options.compression_level, mut scratch)
         }
         if metadata.exif.len() != 0 {
             png_chunk(mut out, b"eXIf", metadata.exif.view_of()[exif_prefix(metadata.exif)..])
@@ -564,10 +637,7 @@ pub fn encode_png(image: heme.core.RasterImage, metadata: ImageMetadata, options
         png_chunk(mut out, b"PLTE", pal.colors)
         if pal.alpha.len() > 0 { png_chunk(mut out, b"tRNS", pal.alpha) }
     }
-    let scanlines = png_scanlines(image, hdr, pal)?
-    compressed.reserve(scanlines.len())
-    let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(scanlines, options.compression_level, mut scratch, mut compressed)
-    png_chunk(mut out, b"IDAT", compressed)
+    png_deflated_chunk(mut out, b"IDAT", b"", png_scanlines(image, hdr, pal)?, options.compression_level, mut scratch)
     png_chunk(mut out, b"IEND", b"")
     out
 }
