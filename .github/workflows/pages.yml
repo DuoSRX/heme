@@ -28,7 +28,7 @@ jobs:
             | sudo tee /etc/apt/sources.list.d/llvm-23.list
           sudo apt-get update && sudo apt-get install -y lld-23
           wasm-ld-23 --version
-          curl -fsSL https://blood-lang.org/install.sh | sh
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.23
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
 
