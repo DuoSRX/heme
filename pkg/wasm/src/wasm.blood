@@ -118,14 +118,36 @@ pub fn run_pipeline_rgba(
     heme.wasm.api.WasmRenderResult { rgba: move rgba, width: m.width, height: m.height, meta_json: move frame.meta_json }
 }
 
+// Shared export presets for the bridge and desktop inspector.
+pub fn png8_options() -> heme.codecs.EncodeOptions {
+    heme.codecs.EncodeOptions { palette: true, palette_colors: 256, compression_level: 6 }
+}
+
+pub fn jpeg_trellis_options(quality: u8) -> heme.codecs.EncodeOptions {
+    heme.codecs.EncodeOptions { quality, progressive: true, trellis: true, overshoot_deringing: true }
+}
+
+pub fn jpeg_444_options(quality: u8) -> heme.codecs.EncodeOptions {
+    heme.codecs.EncodeOptions { quality, subsampling: .Some(.Yuv444) }
+}
+
 pub fn transcode_image(
     input: [u8], ops_spec: str, out_format: str, quality: u8, lossless: bool,
 ) -> Vec<u8> fails { heme.core.HemeError } {
-    let .Some(fmt) = heme.codecs.format_from_name(out_format) else {
-        fail .UnsupportedFormat { detail: "unknown output format" }
+    let name = std.text.ascii_lower_str(out_format.trim())
+    let (fmt, options) = match name.strip_prefix(".") ?? name {
+        "png8" | "png-palette" => (heme.codecs.CodecFormat.Png, png8_options()),
+        "jpg-trellis" | "jpeg-trellis" => (heme.codecs.CodecFormat.Jpeg, jpeg_trellis_options(quality)),
+        "jpg-444" | "jpeg-444" => (heme.codecs.CodecFormat.Jpeg, jpeg_444_options(quality)),
+        _ => {
+            let .Some(format) = heme.codecs.format_from_name(out_format) else {
+                fail .UnsupportedFormat { detail: "unknown output format" }
+            }
+            (format, heme.codecs.EncodeOptions { quality, lossless })
+        },
     }
     let frame = render(input, ops_spec, 64, false)?
-    heme.codecs.encode_image(frame.image, fmt, frame.metadata, heme.codecs.EncodeOptions { quality, lossless })?
+    heme.codecs.encode_image(frame.image, fmt, frame.metadata, options)?
 }
 
 // ABI v1. Each slice is (pointer, length). Return primary bytes written,

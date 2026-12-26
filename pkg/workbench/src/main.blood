@@ -37,7 +37,7 @@ priv fn serve_request(mut s: State) needs { std.sys.Fs } {
             }
         },
         .Save => {
-            if s.encoded.is_empty() { return }
+            if !s.export_ready() { return }
             let name = "heme-export.${s.codec.format().extension()}"
             match try std.sys.Fs.write_atomic(name, s.encoded) {
                 .Ok(_) => {

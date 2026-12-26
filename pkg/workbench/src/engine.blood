@@ -36,13 +36,18 @@ priv fn add_geometry(
     id
 }
 
-/// Append the engaged stages of `r` in rack order. The result stays 8-bit, in sRGB or gray.
-pub fn add_recipe(
+// Keep both roots in one graph so the wipe and the output share one crop decision.
+priv fn recipe_nodes(
     mut pipe: heme.core.Pipeline, input: heme.core.NodeId, r: Recipe,
-) -> heme.core.NodeId fails { heme.core.HemeError } {
+) -> (heme.core.NodeId, heme.core.NodeId) fails { heme.core.HemeError } {
     let id = input
     if r.is_engaged(.Geometry) { id = add_geometry(mut pipe, id, r)? }
-    if r.is_engaged(.Resize) {
+    if r.is_engaged(.Resize) && r.smartcrop.mode() is .Some(mode) {
+        let rect = heme.wasm.smartcrop_rect(pipe, id, 1, 1, mode)?
+        id = pipe.add_crop(id, rect)?
+    }
+    let reference = id
+    if r.is_engaged(.Resize) && r.scale_pct != 100 {
         let m = pipe.meta_of(id)?
         let w = std.num.max(1u32, (m.width * r.scale_pct + 50) / 100)
         let h = std.num.max(1u32, (m.height * r.scale_pct + 50) / 100)
@@ -60,7 +65,14 @@ pub fn add_recipe(
         if r.grayscale { id = heme.ops.add_grayscale(mut pipe, id)? }
         if r.negate { id = heme.ops.add_negate(mut pipe, id, false)? }
     }
-    id
+    (reference, id)
+}
+
+/// Append the engaged stages of `r` in rack order. The result stays 8-bit, in sRGB or gray.
+pub fn add_recipe(
+    mut pipe: heme.core.Pipeline, input: heme.core.NodeId, r: Recipe,
+) -> heme.core.NodeId fails { heme.core.HemeError } {
+    recipe_nodes(mut pipe, input, r)?.1
 }
 
 priv fn execute(
@@ -106,18 +118,37 @@ pub struct Rendered {
     pub telemetry: Telemetry,
 }
 
-pub struct Export { pub bytes: Vec<u8>, pub elapsed_ns: u64, pub fault: str = "" }
+pub struct Export {
+    pub bytes: Vec<u8>,
+    pub elapsed_ns: u64,
+    pub quality: Option<heme.wasm.QualityMetrics> = .None,
+    pub fault: str = "",
+}
 
 pub struct Done { pub rendered: Option<Rendered>, pub export: Export }
 
+// Measure the encoded file separately from the recipe and outside the encoder timer.
+priv fn export_quality(image: heme.core.RasterImage, bytes: [u8]) -> Option<heme.wasm.QualityMetrics> {
+    let decoded = heme.codecs.decode_image(bytes, heme.codecs.DecodeOptions {}) ?? return .None
+    .Some(heme.wasm.compute_psnr_ssim(image, decoded.image))
+}
+
 // An encoder can refuse an image the pipeline handled, so its failure is data here.
 priv fn export_image(image: heme.core.RasterImage, codec: Codec) -> Export {
+    let options = match codec {
+        .Png8 => heme.wasm.png8_options(),
+        .JpegTrellis => heme.wasm.jpeg_trellis_options(85),
+        .Jpeg444 => heme.wasm.jpeg_444_options(85),
+        _ => heme.codecs.EncodeOptions { quality: 85, lossless: codec == .WebpLossless },
+    }
     let t0 = std.perf.now_ns()
-    let options = heme.codecs.EncodeOptions { quality: 85, lossless: codec == .WebpLossless }
     let bytes = try heme.codecs.encode_image(image, codec.format(), heme.codecs.ImageMetadata.empty(), options)
     let elapsed_ns = std.perf.now_ns() - t0
     match move bytes {
-        .Ok(b) => Export { bytes: move b, elapsed_ns },
+        .Ok(b) => {
+            let quality = export_quality(image, b)
+            Export { bytes: move b, elapsed_ns, quality }
+        },
         .Err(e) => Export { bytes: [], elapsed_ns, fault: describe(e) },
     }
 }
@@ -152,19 +183,14 @@ pub fn Job.run(move job: Job) -> Done needs { std.tasks.Tasks } fails { heme.cor
                 },
                 .Pixels(img) => move img,
             }
-            // Metrics and the wipe compare against the source turned the same way, so
-            // they report what the ops did to the pixels and not where they moved.
-            let aligned: Option<heme.core.RasterImage> = .None
-            if recipe.is_engaged(.Geometry) {
-                let pipe = heme.core.Pipeline.new()
-                let root = pipe.add_raster(source.clone())?
-                root = add_geometry(mut pipe, root, recipe)?
-                aligned = .Some(execute(pipe, root, .Strips64)?.0)
-            }
             let pipe = heme.core.Pipeline.new()
-            let root = pipe.add_raster(source.clone())?
-            root = add_recipe(mut pipe, root, recipe)?
+            let input = pipe.add_raster(source.clone())?
+            let start = std.perf.now_ns()
+            let (before, root) = recipe_nodes(mut pipe, input, recipe)?
             let (output, stats) = execute(pipe, root, grid)?
+            let latency_ns = std.perf.now_ns() - start
+            let aligned: Option<heme.core.RasterImage> = .None
+            if before != input { aligned = .Some(execute(pipe, before, .Strips64)?.0) }
             let quality = if aligned is .Some(reference) { measure(reference, output)? } else { measure(source, output)? }
             let export = export_image(output, codec)
             Done {
@@ -173,7 +199,7 @@ pub fn Job.run(move job: Job) -> Done needs { std.tasks.Tasks } fails { heme.cor
                     aligned: move aligned
                     output: move output
                     telemetry: Telemetry {
-                        latency_ns: stats.elapsed_ns
+                        latency_ns
                         quality
                         chunks: stats.chunks_rendered
                         peak_chunk_bytes: stats.peak_chunk_bytes
@@ -190,6 +216,8 @@ pub fn Job.run(move job: Job) -> Done needs { std.tasks.Tasks } fails { heme.cor
 /// Collect the outstanding pipeline work as one job, unless one is already running.
 pub fn State.take_job(mut s: State) -> Option<Job> {
     if s.busy { return .None }
+    // A failed render can leave the last good picture, but never a previous codec's bytes.
+    if s.stale.encode { s.encoded.clear() }
     if s.stale.source && s.preset == .File && s.incoming.is_empty() { s.stale.source = false }
     if s.stale.source || s.stale.render {
         let origin: Origin = if !s.stale.source { .Pixels(s.source.clone()) }
@@ -232,6 +260,7 @@ pub fn State.settle(mut s: State, move done: std.Result<Done, heme.core.HemeErro
                 s.stale.after = true
             }
             s.telemetry.encode_ns = d.export.elapsed_ns
+            s.telemetry.export_quality = d.export.quality
             if !d.export.fault.is_empty() { s.notice = Notice { tone: .Bad, text: d.export.fault.clone() } }
             s.encoded = move d.export.bytes
         },

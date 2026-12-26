@@ -122,3 +122,75 @@ test "JPEG orientation swaps shrink axes and a preceding crop disables shrink" {
     let bytes = transcode_image(jpg, "orient", "jpeg", 85, false)?
     assert std.json.Cursor.new(probe_image_json(bytes)?).field("orientation")?.as_u64()? == 1
 }
+
+test "AVIF transcode, probe and RGBA render round-trip through ABI v1" {
+    let input = heme.codecs.encode_qoi(fixture()?)?
+    let out = Vec.filled<u8>(4096, 0)
+    let count = heme_transcode(input, b"", b"avif", 73, 0, mut out)
+    assert count > 0
+    let avif = out.view_of()[..count.to_u64()]
+    assert heme.codecs.sniff_format(avif) == .Some(.Avif)
+    let meta = Vec.filled<u8>(1024, 0)
+    let n = heme_probe_json(avif, mut meta)
+    assert n > 0
+    let info = std.json.Cursor.new(meta.view_of()[..n.to_u64()])
+    assert info.field("format")?.as_str()? == "avif"
+    assert info.field("width")?.as_u64()? == 32 && info.field("height")?.as_u64()? == 16
+    let pixels = Vec.filled<u8>(2048, 0)
+    assert heme_render_rgba(avif, b"orient", 8, mut pixels, mut meta) == 2048
+    let end = meta.view_of().find(0, meta.len(), b"\x00")
+    assert std.json.Cursor.new(meta.view_of()[..end]).field("input_format")?.as_str()? == "avif"
+    let decoded = heme.codecs.decode_avif(avif, heme.codecs.DecodeOptions {})?
+    for i in 0u64..512u64 {
+        for c in 0u64..3u64 { assert pixels[i * 4 + c] == decoded.image.tile.u8_data[i * 3 + c] }
+        assert pixels[i * 4 + 3] == 255
+    }
+}
+
+test "PNG-8 presets emit indexed color while PNG retains RGB" {
+    let input = heme.codecs.encode_qoi(fixture()?)?
+    for name in ["png8", "png-palette", ".PNG8"] {
+        let png = transcode_image(input, "", name, 85, false)?
+        assert png[25] == 3
+        assert run_pipeline_rgba(png, "", 8)?.rgba.len() == 2048
+    }
+    assert transcode_image(input, "", "png", 85, false)?[25] == 2
+}
+
+test "JPEG preset aliases match progressive trellis and full chroma encoders" {
+    let img = fixture()?
+    let input = heme.codecs.encode_qoi(img)?
+    let metadata = heme.codecs.ImageMetadata.empty()
+    let trellis = heme.codecs.encode_jpeg(img, metadata, heme.codecs.EncodeOptions {
+        quality: 76, progressive: true, trellis: true, overshoot_deringing: true,
+    })?
+    let full = heme.codecs.encode_jpeg(img, metadata, heme.codecs.EncodeOptions { quality: 76, subsampling: .Some(.Yuv444) })?
+    for name in ["jpg-trellis", "jpeg-trellis"] {
+        assert transcode_image(input, "", name, 76, false)? == trellis
+    }
+    for name in ["jpg-444", "jpeg-444"] {
+        assert transcode_image(input, "", name, 76, false)? == full
+    }
+    assert run_pipeline_rgba(trellis, "", 8)?.rgba.len() == 2048
+    assert run_pipeline_rgba(full, "", 8)?.rgba.len() == 2048
+}
+
+test "SmartCrop scores the current frame before resizing and honors kernel and mode aliases" {
+    let input = heme.codecs.encode_qoi(fixture()?)?
+    let turned = transcode_image(input, "flop,rotate:90", "qoi", 85, false)?
+    let img = heme.codecs.decode_image(turned, heme.codecs.DecodeOptions {})?.image
+    for (name, mode) in [("attention", heme.ops.SmartCropMode.Attention), ("entropy", .Entropy), ("centre", .Centre)] {
+        let rect = heme.ops.compute_smartcrop_aspect(img, 9, 6, mode)?.rect
+        let expected = run_pipeline_rgba(turned, "crop:${rect.x},${rect.y},${rect.w},${rect.h},resize:9x6:force:nearest,negate", 3)?
+        let actual = run_pipeline_rgba(input, "flop,rotate:90,smartcrop:9x6:$name:nearest,negate", 4)?
+        assert actual.width == 9 && actual.height == 6 && actual.rgba == expected.rgba
+    }
+    assert run_pipeline_rgba(input, "sc:8x8", 4)?.rgba == run_pipeline_rgba(input, "smartcrop:8x8:attention:lanczos3", 4)?.rgba
+    assert run_pipeline_rgba(input, "sc:8x8:box", 4)?.rgba == run_pipeline_rgba(input, "sc:8x8:attention:box", 4)?.rgba
+    let jpg = transcode_image(input, "", "jpeg", 80, false)?
+    let result = run_pipeline_rgba(jpg, "sc:16x16:center,sc:4x4:entropy", 4)?
+    assert result.width == 4 && result.meta_json.contains("\"shrink_factor\":1")
+    for bad in ["sc:8", "sc:0x7", "sc:1x0", "sc:8x8:bad", "sc:8x8:entropy:bad", "sc:65536x65536"] {
+        assert (try run_pipeline_rgba(input, bad, 4)).is_err()
+    }
+}

@@ -213,7 +213,9 @@ priv fn ledger(mut v: ui.View<Msg>, s: State, t: Styles) {
         reading(mut v, "rss", Reading { label: "Peak RSS", value: fixed(m.peak_rss_bytes.to_f64() / 1048576.0, 0), unit: "MiB" }, t)
         v.row("output", ui.Box { w: .Fixed { pt: 208.0 }, h: .Fill }) { mut v =>
             reading(mut v, "cell", Reading {
-                label: "Output, ${d.width} × ${d.height}", value: out.0, unit: "${out.1}  ${s.codec.label()}"
+                label: "Output, ${d.width} × ${d.height}"
+                value: if s.export_ready() { out.0 } else { "…" }
+                unit: if s.export_ready() { "${out.1}  ${s.codec.label()}" } else { s.codec.label() }
             }, t)
         }
     }
@@ -454,7 +456,7 @@ priv fn module_head(mut v: ui.View<Msg>, title: str, note: str, on: bool, t: Sty
 }
 
 priv const HEAD: ui.Box = ui.Box { h: .Fixed { pt: 22.0 }, align: .Center, pad: ui.Insets { left: 0.0, top: 0.0, right: RACK_PAD, bottom: 0.0 } }
-priv const CONTROLS: ui.Box = ui.Box { gap: 5.0, pad: ui.Insets { left: SPINE, top: 0.0, right: RACK_PAD, bottom: 0.0 } }
+priv const CONTROLS: ui.Box = ui.Box { gap: 4.0, pad: ui.Insets { left: SPINE, top: 0.0, right: RACK_PAD, bottom: 0.0 } }
 
 priv fn stage_head(mut v: ui.View<Msg>, s: State, stage: Stage, t: Styles) {
     let on = s.recipe.is_engaged(stage)
@@ -467,7 +469,7 @@ priv fn pairs(gap: f32) -> ui.Box { ui.Box { gap } }
 
 priv fn rack_stage(mut v: ui.View<Msg>, s: State, stage: Stage, t: Styles) {
     let r = s.recipe
-    v.col(stage.title(), ui.Box { gap: 6.0 }) { mut v =>
+    v.col(stage.title(), ui.Box { gap: 5.0 }) { mut v =>
         stage_head(mut v, s, stage, t)
         v.col("controls", CONTROLS) { mut v =>
             match stage {
@@ -482,6 +484,14 @@ priv fn rack_stage(mut v: ui.View<Msg>, s: State, stage: Stage, t: Styles) {
                     }
                 },
                 .Resize => {
+                    v.row("smartcrop", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+                        v.text("label", "SmartCrop 1:1", t.note)
+                        for i in 0..SMARTCROPS.len() {
+                            let mode = SMARTCROPS[i]
+                            let label = match mode { .Off => "Off", .Attention => "Attention", .Entropy => "Entropy" }
+                            segment(mut v, "mode", i, label, r.smartcrop == mode, t, .SmartCrop(mode))
+                        }
+                    }
                     v.row("scale", pairs(4.0)) { mut v =>
                         for i in 0u64..4u64 {
                             let pct = 100 - 25 * i.to_u32()
@@ -539,7 +549,7 @@ priv fn trace_chart(mut v: ui.View<Msg>, trace: [heme.core.TileTraceEntry]) {
 
 priv fn rack_execution(mut v: ui.View<Msg>, s: State, t: Styles) {
     let scale = heat_scale(s.telemetry.trace)
-    v.col("execution", ui.Box { gap: 6.0 }) { mut v =>
+    v.col("execution", ui.Box { gap: 5.0 }) { mut v =>
         v.row("head", HEAD) { mut v =>
             module_head(mut v, "Execution", "${millis(scale.0)} to ${millis(scale.1)} ms per chunk", s.overlay, t)
         }
@@ -558,20 +568,36 @@ priv fn rack_execution(mut v: ui.View<Msg>, s: State, t: Styles) {
 
 priv fn rack_export(mut v: ui.View<Msg>, s: State, t: Styles) {
     let raw = s.output.meta.total_bytes()
-    let n = s.encoded.len()
+    let ready = s.export_ready()
+    let n = if ready { s.encoded.len() } else { 0 }
     let ratio = if n == 0 { "" } else { "${fixed(raw.to_f64() / n.to_f64(), 1)}× smaller than raw" }
-    v.col("export", ui.Box { gap: 6.0 }) { mut v =>
-        v.row("head", HEAD) { mut v => module_head(mut v, "Export", "${millis(s.telemetry.encode_ns)} ms to encode", true, t) }
+    let kind = if s.codec == .JpegTrellis { "Progressive · " } else { "" }
+    let note = if ready { "$kind${millis(s.telemetry.encode_ns)} ms to encode" } else if s.busy { "Working…" } else { "" }
+    let score = if ready && s.telemetry.export_quality is .Some(q) {
+        let db = if q.mse == 0.0 { "∞" } else { fixed(q.psnr_db, 2) }
+        "PSNR $db dB · SSIM ${fixed(q.ssim, 4)}"
+    } else { "" }
+    v.col("export", ui.Box { gap: 5.0 }) { mut v =>
+        v.row("head", HEAD) { mut v => module_head(mut v, "Export", note, true, t) }
         v.col("controls", CONTROLS) { mut v =>
-            for line in 0u64..3u64 {
+            for line in 0..(CODECS.len() / 3) {
                 v.row_at("codecs", line, pairs(4.0)) { mut v =>
-                    for i in (line * 3)..std.num.min(line * 3 + 3, CODECS.len()) {
+                    for i in (line * 3)..(line * 3 + 3) {
                         segment(mut v, "codec", i, CODECS[i].label(), s.codec == CODECS[i], t, .Encoder(CODECS[i]))
                     }
-                    if line == 2 { v.button_box("save", "Save file", .Fixed { pt: 181.0 }, .Fixed { pt: 26.0 }, t.primary, .Save) }
                 }
             }
-            v.text("ratio", ratio, t.note)
+            v.row("result", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+                v.col("metrics", ui.Box { gap: 2.0 }) { mut v =>
+                    v.text("ratio", ratio, t.note)
+                    v.text("quality", score, t.note)
+                }
+                if ready {
+                    v.button_box("save", "Save file", .Fixed { pt: 89.0 }, .Fixed { pt: 28.0 }, t.primary, .Save)
+                } else {
+                    v.text_box("pending", "Save file", .Fixed { pt: 89.0 }, .Fixed { pt: 28.0 }, t.cell)
+                }
+            }
         }
     }
 }
@@ -581,7 +607,7 @@ priv fn rack(mut v: ui.View<Msg>, s: State, t: Styles) {
         v.col("spine-at", at(SPINE * 0.5 - 0.5, 20.0)) { mut v =>
             v.rect("spine", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: t.rule })
         }
-        v.scroll("modules", ui.Box { h: .Fill, gap: 14.0, pad: ui.Insets.xy(0.0, 12.0) }) { mut v =>
+        v.scroll("modules", ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets.xy(0.0, 10.0) }) { mut v =>
             v.row("source", HEAD) { mut v =>
                 let m = s.source.meta
                 module_head(mut v, "Source", "${m.width} × ${m.height}", true, t)

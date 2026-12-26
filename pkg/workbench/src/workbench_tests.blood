@@ -120,6 +120,34 @@ test "all kernels hit the requested size, and an aliased resize is not a perfect
     }
 }
 
+test "SmartCrop aligns the wipe at full scale and follows Resize bypass and reset" {
+    provide { std.tasks.PoolTasks } {
+        let s = session(.Studio)?
+        send(mut s, .Reset)
+        for (choice, mode) in [(SmartCrop.Attention, heme.ops.SmartCropMode.Attention), (.Entropy, .Entropy)] {
+            send(mut s, .SmartCrop(choice))
+            let expected = heme.ops.smartcrop_image(s.source, 80, 80, mode)?
+            assert s.recipe.is_engaged(.Resize)
+            assert s.before() == expected && s.output == expected
+            assert s.telemetry.quality.mse == 0.0
+            send(mut s, .Bypass(.Resize))
+            assert s.recipe.smartcrop == choice && !s.recipe.is_engaged(.Resize)
+            assert s.aligned is .None && s.output == s.source
+        }
+        send(mut s, .Scale(50))
+        assert s.before().meta.width == 80 && s.output.meta.width == 40 && s.output.meta.height == 40
+        send(mut s, .SmartCrop(.Off))
+        assert s.aligned is .None && s.output.meta.width == 60 && s.output.meta.height == 40
+        send(mut s, .Rotate(1))
+        let turned = s.before().to_owned()
+        send(mut s, .SmartCrop(.Attention))
+        assert s.before() == heme.ops.smartcrop_image(turned, 80, 80, .Attention)?
+        assert s.output.meta.width == 40 && s.output.meta.height == 40
+        send(mut s, .Reset)
+        assert s.recipe.smartcrop == .Off && s.output == s.source
+    }
+}
+
 test "geometry turns the reference too, so metrics measure pixels and not position" {
     provide { std.tasks.PoolTasks } {
         let s = session(.Studio)?
@@ -163,7 +191,47 @@ test "every codec exports a file its decoder reads back, without re-rendering" {
             std.test.assert_msg(heme.codecs.sniff_format(s.encoded) == .Some(c.format()), c.label())
             let back = heme.codecs.decode_image(s.encoded, heme.codecs.DecodeOptions {})?
             std.test.assert_msg(back.image.meta.width == 60 && back.image.meta.height == 40, c.label())
+            let score = heme.wasm.compute_psnr_ssim(s.output, back.image)
+            assert s.telemetry.export_quality is .Some(q) && q.mse == score.mse && q.ssim == score.ssim
+            assert s.telemetry.encode_ns > 0
         }
+    }
+}
+
+test "export presets use indexed PNG, progressive trellis, full chroma and AVIF at q85" {
+    provide { std.tasks.PoolTasks } {
+        let s = session(.Checker)?
+        let bytes = heme.codecs.encode_qoi(s.output)?
+        let latency = s.telemetry.latency_ns
+        for (codec, name) in [(Codec.Png8, "png8"), (.JpegTrellis, "jpeg-trellis"), (.Jpeg444, "jpeg-444"), (.Avif, "avif")] {
+            send(mut s, .Encoder(codec))
+            assert s.telemetry.latency_ns == latency
+            assert s.encoded == heme.wasm.transcode_image(bytes, "", name, 85, false)?
+            if codec == .Png8 { assert s.encoded[25] == 3 }
+            if codec == .JpegTrellis { assert s.encoded.view_of().find(0, s.encoded.len(), b"\xff\xc2") < s.encoded.len() }
+        }
+        send(mut s, .Reset)
+        s.offer(s.encoded.clone())
+        s.refresh()
+        assert s.notice.text.is_empty() && s.source.meta.width == 120 && s.source.meta.height == 80
+    }
+}
+
+test "save waits for the selected codec even when a previous export is in flight" {
+    provide { std.tasks.PoolTasks } {
+        let s = session(.Checker)?
+        s.apply(.Encoder(.Png8))
+        s.apply(.Save)
+        assert s.request == .None
+        let pending = s.take_job()
+        s.apply(.Encoder(.Avif))
+        s.apply(.Save)
+        assert s.busy && s.request == .None
+        if move pending is .Some(job) { s.settle(try Job.run(move job)) }
+        assert !s.export_ready()
+        s.refresh()
+        s.apply(.Save)
+        assert s.request == .Save && heme.codecs.sniff_format(s.encoded) == .Some(.Avif)
     }
 }
 
@@ -310,6 +378,8 @@ test "frames lay out cleanly in every state and at both window sizes" {
             let shell = ui.FakeShell {}
             let script: Vec<Msg> = [
                 .Overlay, .Overlay, .Partition(.Tiles64), .Rotate(1), .Scale(25), .Encoder(.Gif), .Set(.BlurSigma, 6.0)
+                .SmartCrop(.Attention), .Encoder(.Png8), .SmartCrop(.Entropy), .Encoder(.JpegTrellis)
+                .Encoder(.Jpeg444), .Encoder(.Avif), .SmartCrop(.Off), .Encoder(.WebpLossless)
                 .Flip(.Negate), .Bypass(.Tone), .Wipe(0.0), .Wipe(1.0), .Wipe(0.5), .Pick(.File), .EditPath("/tmp/a.png"), .Reset
             ]
             step(mut scene, s, mut shell)
@@ -327,6 +397,8 @@ test "frames lay out cleanly in every state and at both window sizes" {
 test "a headless window draws the same scene with readable text" {
     provide { std.tasks.PoolTasks } {
         let s = session(.Checker)?
+        send(mut s, .SmartCrop(.Attention))
+        send(mut s, .Encoder(.JpegTrellis))
         let win = ui.Window.headless(.Dark)
         let scene = ui.Scene.open<Msg>(1024, WINDOW_W, WINDOW_H)
         let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}) { s, mut v => draw(s, mut v) }
@@ -364,6 +436,9 @@ test "pointer and keyboard drive the wipe, sliders and switches" {
         assert !s.overlay
 
         let rack = ["root", "body", "rack", "modules"]
+        let attention = at_path(rack).child("Resize").child("controls").child("smartcrop").child("mode").index(1).child("pick")
+        input(mut scene, mut s, mut shell, .Activate { id: attention })
+        assert s.recipe.smartcrop == .Attention
         let blur = at_path(rack).child("Gaussian blur").child("controls").child("${Param.BlurSigma}").child("track").child("grab")
         let r = scene.rect_of(blur) ?? ui.Rect.zero()
         assert r.w > 100.0 && r.h >= 24.0

@@ -128,32 +128,58 @@ pub fn Grid.partition(g: Grid) -> heme.core.PartitionMode {
     }
 }
 
+/// Square framing before the Resize stage scales the shorter edge.
+@derive(Copy, Eq, Show)
+pub enum SmartCrop { Off, Attention, Entropy }
+
+pub const SMARTCROPS: [SmartCrop; 3] = [.Off, .Attention, .Entropy]
+
+pub fn SmartCrop.mode(c: SmartCrop) -> Option<heme.ops.SmartCropMode> {
+    match c {
+        .Off => .None,
+        .Attention => .Some(.Attention),
+        .Entropy => .Some(.Entropy),
+    }
+}
+
 /// One encoder configuration of the export inspector.
 @derive(Copy, Eq, Show)
-pub enum Codec { Png, Jpeg, WebpLossless, WebpLossy, Qoi, Tiff, Gif }
+pub enum Codec { Png, Png8, Avif, Jpeg, JpegTrellis, Jpeg444, WebpLossy, WebpLossless, Gif, Qoi, Tiff, Bmp }
 
-pub const CODECS: [Codec; 7] = [.Png, .Jpeg, .WebpLossless, .WebpLossy, .Qoi, .Tiff, .Gif]
+pub const CODECS: [Codec; 12] = [
+    .Png, .Png8, .Avif,
+    .Jpeg, .JpegTrellis, .Jpeg444,
+    .WebpLossy, .WebpLossless, .Gif,
+    .Qoi, .Tiff, .Bmp,
+]
 
 pub fn Codec.label(c: Codec) -> str {
     match c {
         .Png => "PNG",
+        .Png8 => "PNG-8 Palette",
+        .Avif => "AVIF q85",
         .Jpeg => "JPEG q85",
-        .WebpLossless => "WebP VP8L",
-        .WebpLossy => "WebP VP8",
+        .JpegTrellis => "JPEG Trellis",
+        .Jpeg444 => "JPEG 4:4:4",
+        .WebpLossless => "WebP Lossless",
+        .WebpLossy => "WebP Lossy",
         .Qoi => "QOI",
         .Tiff => "TIFF",
         .Gif => "GIF",
+        .Bmp => "BMP",
     }
 }
 
 pub fn Codec.format(c: Codec) -> heme.codecs.CodecFormat {
     match c {
-        .Png => .Png,
-        .Jpeg => .Jpeg,
+        .Png | .Png8 => .Png,
+        .Avif => .Avif,
+        .Jpeg | .JpegTrellis | .Jpeg444 => .Jpeg,
         .WebpLossless | .WebpLossy => .Webp,
         .Qoi => .Qoi,
         .Tiff => .Tiff,
         .Gif => .Gif,
+        .Bmp => .Bmp,
     }
 }
 
@@ -178,6 +204,7 @@ pub struct Recipe {
     pub flip: bool = false,
     pub flop: bool = false,
     pub scale_pct: u32 = 100,
+    pub smartcrop: SmartCrop = .Off,
     pub kernel: heme.core.ResizeKernel = .Lanczos3,
     pub blur_sigma: f32 = 0.0,
     pub sharpen_amount: f32 = 0.0,
@@ -234,7 +261,7 @@ pub fn Recipe.is_engaged(r: Recipe, s: Stage) -> bool {
     if r.is_bypassed(s) { return false }
     match s {
         .Geometry => r.turns % 4 != 0 || r.flip || r.flop,
-        .Resize => r.scale_pct != 100,
+        .Resize => r.scale_pct != 100 || r.smartcrop != .Off,
         .Blur => r.blur_sigma > 0.0,
         .Sharpen => r.sharpen_amount > 0.0,
         .Tone => r.brightness != 1.0 || r.saturation != 1.0 || r.gamma != 1.0 || r.grayscale || r.negate,
@@ -271,6 +298,8 @@ pub struct Telemetry {
     pub peak_chunk_bytes: u64 = 0,
     pub peak_rss_bytes: u64 = 0,
     pub encode_ns: u64 = 0,
+    /// Decoded file versus the processed pixels, excluding recipe changes.
+    pub export_quality: Option<heme.wasm.QualityMetrics> = .None,
     pub trace: Vec<heme.core.TileTraceEntry> = [],
 }
 
@@ -282,6 +311,7 @@ pub enum Msg {
     Reset,
     Set(Param, f32),
     Scale(u32),
+    SmartCrop(SmartCrop),
     Kernel(heme.core.ResizeKernel),
     Rotate(u32),
     Flip(Switch),
@@ -310,8 +340,8 @@ pub struct State {
     pub busy: bool = false,
     /// Decoded working copy, 8-bit sRGB or gray.
     pub source: heme.core.RasterImage,
-    /// `source` after the geometry stage, so both sides of the wipe line up.
-    /// `.None` while geometry leaves pixels where they are.
+    /// `source` after geometry and SmartCrop, so both sides of the wipe line up.
+    /// `.None` while framing leaves pixels where they are.
     pub aligned: Option<heme.core.RasterImage> = .None,
     pub output: heme.core.RasterImage,
     pub encoded: Vec<u8> = [],
@@ -331,6 +361,11 @@ pub fn State.open() -> State fails { heme.core.HemeError } {
 /// The left side of the wipe.
 pub fn State.before(s: State) -> view heme.core.RasterImage {
     if s.aligned is .Some(img) { img } else { s.source }
+}
+
+// The selected codec changes immediately, while its bytes arrive from the worker.
+pub fn State.export_ready(s: State) -> bool {
+    !s.busy && !s.stale.source && !s.stale.render && !s.stale.encode && !s.encoded.is_empty()
 }
 
 /// Queue the bytes of an image file as the next source.
@@ -358,7 +393,7 @@ pub fn State.apply(mut s: State, move msg: Msg) {
         },
         .EditPath(text) => s.path = move text,
         .Load => s.request = .Load,
-        .Save => s.request = .Save,
+        .Save => { if s.export_ready() { s.request = .Save } },
         .Reset => {
             s.recipe = Recipe {}
             s.stale.render = true
@@ -370,6 +405,10 @@ pub fn State.apply(mut s: State, move msg: Msg) {
         },
         .Scale(pct) => {
             s.recipe.scale_pct = std.num.clamp(pct, 1, 100)
+            s.edited(.Resize)
+        },
+        .SmartCrop(mode) => {
+            s.recipe.smartcrop = mode
             s.edited(.Resize)
         },
         .Kernel(k) => {
