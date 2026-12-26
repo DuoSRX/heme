@@ -1,0 +1,183 @@
+namespace heme.codecs
+
+// Read the baseline scan into its usual MCU batch, but stop the progressive
+// decoder before IDCT. This catches coefficient differences even when the
+// final rounded or clipped pixels would hide them.
+priv fn jpeg_compare_scans(baseline: [u8], progressive: [u8]) fails { heme.core.HemeError } {
+    let opts = DecodeOptions {}
+    let hdr = jpeg_headers(progressive, opts)?
+    let pos = 2u64
+    let count = 0u64
+    loop {
+        let start = jpeg_next_scan(progressive, mut pos, mut hdr, opts)?
+        if start == 0 { break }
+        assert progressive[start - 4] == 255 && progressive[start - 3] == 0xda
+        let scan = jpeg_scan_header(progressive, pos, progressive[start..pos], mut hdr.frame, hdr.q, hdr.restart)?
+        pos = jpeg_decode_mcus(progressive, pos, mut hdr.frame, hdr.tables, scan, scan.mcus, 0)?
+        count += 1
+    }
+    assert pos == progressive.len() && count >= 5 && hdr.frame.progressive
+    for plane in hdr.frame.planes {
+        for level in plane.levels { assert level == 0 }
+    }
+    let ref = jpeg_headers(baseline, opts)?
+    pos = 2
+    let start = jpeg_next_scan(baseline, mut pos, mut ref, opts)?
+    let scan = jpeg_scan_header(baseline, pos, baseline[start..pos], mut ref.frame, ref.q, ref.restart)?
+    assert ref.baseline && hdr.q == ref.q
+    let batch = jpeg_batch(scan, pos)
+    let first = 0u64
+    while first < scan.mcus / scan.cols {
+        let height = std.num.min(batch.capacity, scan.mcus / scan.cols - first)
+        jpeg_read_batch(mut batch, baseline, ref.tables, scan, first, height)?
+        let cursor = 0u64
+        for y in first..first + height {
+            for x in 0..scan.cols {
+                for sel in scan.selectors {
+                    for by in 0..sel.down {
+                        for bx in 0..sel.across {
+                            let col = x * sel.across + bx
+                            let row = y * sel.down + by
+                            let at = (row * hdr.frame.planes[sel.index].cols + col) * 64
+                            // Padded edge blocks only participate in interleaved DC scans.
+                            let visible = col * 8 < hdr.frame.planes[sel.index].width && row * 8 < hdr.frame.planes[sel.index].height
+                            let n = if visible { 64u64 } else { 1u64 }
+                            for k in 0..n {
+                                assert batch.coeff[cursor + k] == hdr.frame.planes[sel.index].coeff[at + k]
+                            }
+                            cursor += 64
+                        }
+                    }
+                }
+            }
+        }
+        first += height
+    }
+}
+
+test "progressive JPEG keeps baseline coefficients for gray and both chroma samplings" {
+    let md = ImageMetadata.empty()
+    for layout in [heme.core.ChannelLayout.Gray, .Rgb] {
+        for size in [(1u32, 1u32), (7, 13), (17, 33), (257, 193)] {
+            let image = jpeg_stream_pattern(size.0, size.1, layout)?
+            for quality in [10u8, 50, 85, 95, 100] {
+                let baseline = encode_jpeg(image, md, EncodeOptions { quality })?
+                let data = encode_jpeg(image, md, EncodeOptions { quality, progressive: true })?
+                let sof = std.bytes.find(data, 0, data.len(), b"\xff\xc2")
+                assert sof < data.len()
+                assert data[sof + 11] == (if layout == .Rgb && quality < 95 { 34u8 } else { 17u8 })
+                jpeg_compare_scans(baseline, data)?
+                assert decode_jpeg(data, DecodeOptions {})? == decode_jpeg(baseline, DecodeOptions {})?
+            }
+        }
+    }
+}
+
+test "progressive JPEG parallel and unaligned strip output preserve metadata and match serial bytes" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.tasks.PoolTasks } {
+        let md = ImageMetadata { exif: build_exif_orientation(.Rotate90), orientation: .Rotate90, icc: Vec.filled<u8>(131101, 17) }
+        md.icc[65519] = 21
+        md.icc[131038] = 22
+        for layout in [heme.core.ChannelLayout.Rgb, .Gray, .Rgba] {
+            let image = jpeg_stream_pattern(513, 277, layout)?
+            for quality in [90u8, 97] {
+                let strip_metadata = quality == 97
+                let options = EncodeOptions { quality, progressive: true, strip_metadata }
+                let data = encode_jpeg(image, md, options)?
+                assert encode_jpeg_parallel(image, md, options)? == data
+                assert jpeg_stream_encode_strips(image, md, options, 131)? == data
+                let expected = encode_jpeg(image, md, EncodeOptions { quality, strip_metadata })?
+                for shrink_factor in [1u32, 2, 4, 8] {
+                    let opts = DecodeOptions { shrink_factor }
+                    let decoded = decode_jpeg_parallel(data, opts)?
+                    assert decoded == decode_jpeg(expected, opts)?
+                    if strip_metadata { assert decoded.metadata == ImageMetadata.empty() }
+                    else { assert decoded.metadata == md }
+                }
+                assert JpegStreamReader.open(move data, DecodeOptions {})? is .Err
+            }
+        }
+    }
+}
+
+test "progressive JPEG EOB runs split at 32767 and restart markers reset all scans" {
+    provide { std.tasks.PoolTasks } {
+        // More than 32768 identical blocks, followed by a nonzero tail.
+        let m = heme.core.ImageMeta.new(2049, 1025, .U8, .GraySrgb, .Gray)?
+        let image = heme.core.RasterImage.zeros(m)?
+        image.tile.u8_data[m.total_samples() - 2] = 255
+        let options = EncodeOptions { quality: 100, progressive: true }
+        let data = encode_jpeg_parallel(image, ImageMetadata.empty(), options)?
+        assert data == encode_jpeg(image, ImageMetadata.empty(), options)?
+        assert std.bytes.find(data, 0, data.len(), b"\xff\xd0") < data.len()
+        let baseline = encode_jpeg(image, ImageMetadata.empty(), EncodeOptions { quality: 100 })?
+        jpeg_compare_scans(baseline, data)?
+        assert decode_jpeg(data, DecodeOptions {})? == decode_jpeg(baseline, DecodeOptions {})?
+    }
+}
+
+test "progressive JPEG package merge reserves the all ones code and bounds deep trees" {
+    let freq = [0u32; 256]
+    freq[0] = 1
+    freq[1] = 1
+    for k in 2..32u64 { freq[k] = freq[k - 1] + freq[k - 2] }
+    let dht: Vec<u8> = []
+    let codes = jpeg_optimal(mut dht, 16, freq)
+    let table = jpeg_huffman(dht.view_of()[1..17], dht.view_of()[17..])?
+    assert table.symbols.len() == 32 && codes[0].len == 16
+    let space = 0u32
+    for i in 0..32u64 {
+        assert codes[i].len > 0 && codes[i].len <= 16
+        assert codes[i].word < (1u32 << codes[i].len) - 1
+        space += 1u32 << (16 - codes[i].len)
+    }
+    assert space == 65535
+}
+
+test "progressive JPEG refinement orders correction bits across ZRL and multi-block EOB runs" {
+    // Decode a deliberately constructed chroma refinement. There are old
+    // coefficients on both sides of two ZRL boundaries, then a positive
+    // insertion, a long tail of corrections, and a negative insertion.
+    let row = JpegSpectralRow { blocks: Vec.filled<JpegSpectralBlock>(4, JpegSpectralBlock {}) }
+    let block = [0i32; 64]
+    for k in [1u64, 9, 19, 20, 33, 38, 41, 59] { block[JPEG_ZIG[k].to_u64()] = -3 }
+    block[JPEG_ZIG[42].to_u64()] = 1
+    jpeg_spectral_block(mut row, 0, block)
+    for k in 1..64u64 { block[JPEG_ZIG[k].to_u64()] = if k % 2 == 0 { 3i32 } else { -2i32 } }
+    jpeg_spectral_block(mut row, 1, block)
+    jpeg_spectral_block(mut row, 2, block)
+    block[JPEG_ZIG[63].to_u64()] = -1
+    jpeg_spectral_block(mut row, 3, block)
+
+    let pass = JpegPass { component: 2, start: 1, end: 63, high: 1, low: 0 }
+    let band = JpegBand { start: 1, end: 63, high: 1, low: 0, max_ac: 10 }
+    let empty: Vec<JpegCode> = []
+    let counts = JpegEntropy {}
+    for info in row.blocks { jpeg_ac_block(mut counts, empty, pass, row.values, info, std.u64.MAX - 1) }
+    assert counts.freq[240] == 2 && counts.freq[16] == 1
+    let dht: Vec<u8> = []
+    let codes = jpeg_optimal(mut dht, 16, counts.freq)
+    let state = JpegEntropy {}
+    for info in row.blocks { jpeg_ac_block(mut state, codes, pass, row.values, info, std.u64.MAX - 1) }
+    assert state.eob == 0
+    jpeg_pad(mut state.bytes, mut state.pending)
+    state.bytes.push_u16_be(0xffd9)
+    let table = jpeg_huffman(dht.view_of()[1..17], dht.view_of()[17..])?
+    assert table.symbols.len() == 4
+    let bits = JpegBits { pos: 0 }
+    let eob = 0u64
+    for info in row.blocks {
+        let expected = [0i16; 64]
+        let partial = [0i16; 64]
+        for k in 1..64u64 {
+            if (info.present[0] & (1u64 << k)) == 0 { continue }
+            let at = JPEG_ZIG[k].to_u64()
+            let v = jpeg_ac_value(row.values, info, k).to_i16()
+            expected[at] = v
+            partial[at] = (v / 2) * 2
+        }
+        jpeg_ac(state.bytes, mut bits, table, band, mut partial, mut eob)?
+        assert partial == expected
+    }
+    assert eob == 0 && bits.left < 8 && bits.pos == state.bytes.len() - 2
+}
