@@ -59,17 +59,17 @@ Measured via [`bench/compare.py`](bench/compare.py) against Homebrew **`libvips 
 
 | Workload | `heme` Initial | **`heme` Final (Pure Blood)** | `libvips 8.19` (C) | `ImageMagick 7.1` | Apple `sips` |
 |---|---:|---:|---:|---:|---:|
-| **vips-bench TIFF 5000²** (crop→0.9× Lanczos3→sharpen) | 521.6 ms · 422 MiB | **154.4 ms · 43.9 MiB** | 269.3 ms · 65.1 MiB | 1590.3 ms · 798.6 MiB | — |
-| **vips-bench JPEG 5000²** (crop→0.9× Lanczos3→sharpen, q90) | 1445.7 ms · 381 MiB | **251.1 ms** · 111.7 MiB | 347.6 ms · **72.2 MiB** | 1821.9 ms · 903.5 MiB | — |
-| **CDN JPEG Thumb 4000×3000→400×300** (shrink-on-load, q85) | 130.2 ms · 13.5 MiB | **33.3 ms · 12.3 MiB** | 80.5 ms · 34.4 MiB | 44.0 ms · 23.0 MiB | 50.7 ms · 18.3 MiB |
-| **PNG Resize 2048²→1024²** (Lanczos3, level 6) | 117.9 ms · 126 MiB | **60.0 ms** · 71.1 MiB | 114.1 ms · **36.4 MiB** | 230.4 ms · 105.5 MiB | 95.7 ms · 46.3 MiB |
-| **PNG→WebP Lossy Resize 2048²→1024²** (q85) | 125.3 ms · 126 MiB | **106.0 ms** · 68.9 MiB | 141.6 ms · **40.1 MiB** | 151.2 ms · 101.3 MiB | — |
-| **Pure Compute TIFF 2048²** (Rotate90→GaussBlur σ=2.0) | 92.6 ms · 110 MiB | **26.9 ms · 22.1 MiB** | 61.0 ms · 41.4 MiB | 1794.8 ms · 107.4 MiB | — |
+| **vips-bench TIFF 5000²** (crop→0.9× Lanczos3→sharpen) | 521.6 ms · 421.8 MiB | **158.4 ms · 43.7 MiB** | 269.4 ms · 65.2 MiB | 1583.5 ms · 798.6 MiB | — |
+| **vips-bench JPEG 5000²** (crop→0.9× Lanczos3→sharpen, q90) | 1445.7 ms · 380.9 MiB | **266.6 ms · 66.2 MiB** | 347.6 ms · 72.3 MiB | 1807.9 ms · 903.5 MiB | — |
+| **CDN JPEG Thumb 4000×3000→400×300** (shrink-on-load, q85) | 130.2 ms · 13.5 MiB | **39.8 ms · 16.5 MiB** | 79.8 ms · 34.5 MiB | 44.1 ms · 23.0 MiB | 50.3 ms · 18.3 MiB |
+| **PNG Resize 2048²→1024²** (Lanczos3, level 6) | 117.9 ms · 125.7 MiB | **59.6 ms** · 44.7 MiB | 113.2 ms · **36.5 MiB** | 230.0 ms · 105.5 MiB | 95.4 ms · 46.3 MiB |
+| **PNG→WebP Lossy Resize 2048²→1024²** (q85) | 125.3 ms · 125.5 MiB | **103.2 ms** · 42.0 MiB (**116.2 KiB**) | 140.0 ms · **40.1 MiB** (**116.2 KiB**) | 148.3 ms · 101.3 MiB (116.4 KiB) | — |
+| **Pure Compute TIFF 2048²** (Rotate90→GaussBlur σ=2.0) | 92.6 ms · 110.0 MiB | **26.7 ms · 22.0 MiB** | 61.4 ms · 41.4 MiB | 1791.5 ms · 107.4 MiB | — |
 
 **Honest notes:**
-- `heme` wins **6/6 workloads on wall-clock latency** and beats `libvips 8.19` on Peak RSS for streaming TIFF (`43.9 MiB` vs `65.1 MiB` on 5000²; `22.1 MiB` vs `41.4 MiB` on 2048²) and CDN JPEG thumbnailing (`12.3 MiB` vs `34.4 MiB`).
-- `libvips` still has lower Peak RSS on full-frame compressed decode workloads (`72.2 MiB` vs `111.7 MiB` on 5000² JPEG; `36–40 MiB` vs `69–71 MiB` on 2048² PNG/WebP) because `libvips` streams compressed `libjpeg`/`libpng` scanlines directly without buffering the full decoded raster.
-- `heme`'s PNG output is 43% smaller than `libvips` (`1584 KiB` vs `2769 KiB`), while `libwebp`'s full RD mode search yields ~13% smaller lossy WebP files (`116.2 KiB` vs `133.8 KiB`).
+- `heme` wins **6/6 workloads on wall-clock latency** (1.30×–2.30× faster than `libvips 8.19`) and **4/6 on Peak RSS**, beating `libvips` on **both** official 5000² `vips-bench` workloads (TIFF: `43.7 MiB` vs `65.2 MiB`; JPEG: `66.2 MiB` vs `72.3 MiB`), CDN thumbnailing (`16.5 MiB` vs `34.5 MiB`), and pure compute (`22.0 MiB` vs `41.4 MiB`).
+- `libvips` still edges out Heme on Peak RSS for PNG-input workloads (`36.5 MiB` vs `44.7 MiB` on PNG resize; `40.1 MiB` vs `42.0 MiB` on PNG→WebP) because `libvips` streams `libpng` scanlines directly while Heme inflates the 2048² PNG in-place before tiling.
+- `heme`'s PNG output is 43% smaller than `libvips` (`1584 KiB` vs `2769 KiB`), and lossy WebP `q=85` matches `libwebp` output size (`116.2 KiB` vs `116.2 KiB`, `34.87 dB` RGB PSNR).
 
 Reproduce on your own machine:
 ```sh
