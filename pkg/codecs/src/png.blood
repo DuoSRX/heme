@@ -1,0 +1,455 @@
+namespace heme.codecs
+
+@derive(Copy)
+priv struct PngHeader {
+    w: u64,
+    h: u64,
+    depth: u64,
+    color: u8,
+    interlace: bool,
+}
+
+@derive(Copy)
+priv struct PngPass {
+    x: u64,
+    y: u64,
+    dx: u64,
+    dy: u64,
+    width: u64,
+    height: u64,
+    bytes: u64,
+}
+
+priv fn png_channels(color: u8) -> u64 {
+    match color {
+        2 => 3,
+        4 => 2,
+        6 => 4,
+        _ => 1,
+    }
+}
+
+priv fn png_header(d: [u8], options: DecodeOptions) -> PngHeader fails { heme.core.HemeError } {
+    if d.len() != 13 { fail .MalformedInput { detail: "PNG IHDR size" } }
+    let width = d.load_u32_be(0)
+    let height = d.load_u32_be(4)
+    validate_decode_dims(width, height, options, "PNG")?
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if width > heme.core.MAX_DIMENSION || height > heme.core.MAX_DIMENSION || w * h > heme.core.MAX_BUFFER_SAMPLES {
+        fail .LimitExceeded { detail: "PNG raster exceeds core limits" }
+    }
+    let depth = d[8].to_u64()
+    let color = d[9]
+    let valid = match color {
+        0 => depth == 1 || depth == 2 || depth == 4 || depth == 8 || depth == 16,
+        3 => depth == 1 || depth == 2 || depth == 4 || depth == 8,
+        2 | 4 | 6 => depth == 8 || depth == 16,
+        _ => false,
+    }
+    if !valid || d[10] != 0 || d[11] != 0 || d[12] > 1 {
+        fail .MalformedInput { detail: "invalid PNG IHDR fields" }
+    }
+    PngHeader { w, h, depth, color, interlace: d[12] == 1 }
+}
+
+// The eighth entry is a single noninterlaced pass. Empty Adam7 passes have no filter bytes.
+priv fn png_passes(hdr: PngHeader) -> Vec<PngPass> {
+    let xs: [u64; 8] = [0, 4, 0, 2, 0, 1, 0, 0]
+    let ys: [u64; 8] = [0, 0, 4, 0, 2, 0, 1, 0]
+    let dxs: [u64; 8] = [8, 8, 4, 4, 2, 2, 1, 1]
+    let dys: [u64; 8] = [8, 8, 8, 4, 4, 2, 2, 1]
+    let passes: Vec<PngPass> = []
+    let first = if hdr.interlace { 0u64 } else { 7u64 }
+    let end = if hdr.interlace { 7u64 } else { 8u64 }
+    for i in first..end {
+        let x = xs[i]
+        let y = ys[i]
+        if x >= hdr.w || y >= hdr.h { continue }
+        let dx = dxs[i]
+        let dy = dys[i]
+        let width = (hdr.w - x + dx - 1) / dx
+        let height = (hdr.h - y + dy - 1) / dy
+        let bytes = (width * png_channels(hdr.color) * hdr.depth + 7) / 8
+        passes.push(PngPass { x, y, dx, dy, width, height, bytes })
+    }
+    passes
+}
+
+@inline
+priv fn png_predict(filter: u8, a: u8, b: u8, c: u8) -> u8 {
+    match filter {
+        0 => 0,
+        1 => a,
+        2 => b,
+        3 => ((a.to_u16() + b.to_u16()) / 2).to_u8(),
+        _ => {
+            let ac = a.to_i32() - c.to_i32()
+            let bc = b.to_i32() - c.to_i32()
+            let pa = std.i32.abs(bc)
+            let pb = std.i32.abs(ac)
+            let pc = std.i32.abs(ac + bc)
+            if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+        },
+    }
+}
+
+@overflow(wrap)
+priv fn png_unfilter(mut row: [u8], prev: [u8], bpp: u64, filter: u8) {
+    if filter == 0 { return }
+    for i in 0..row.len() {
+        let a = if i >= bpp { row[i - bpp] } else { 0u8 }
+        let c = if i >= bpp { prev[i - bpp] } else { 0u8 }
+        row[i] += png_predict(filter, a, prev[i], c)
+    }
+}
+
+priv fn png_inflate(d: [u8], limit: u64) -> Vec<u8> fails { heme.core.HemeError } {
+    let result = try std.compress.deflate.inflate_zlib(d, std.compress.deflate.Options { max_out: limit })
+    match move result {
+        .Ok(bytes) => bytes,
+        .Err(_) => fail .MalformedInput { detail: "invalid or overlong PNG zlib stream" },
+    }
+}
+
+priv fn png_profile(d: [u8]) -> Vec<u8> fails { heme.core.HemeError } {
+    let n = d.find_byte(0, d.len(), 0)
+    if n == 0 || n > 79 || n + 2 >= d.len() || d[n + 1] != 0 {
+        fail .MalformedInput { detail: "invalid PNG iCCP" }
+    }
+    png_inflate(d[n + 2..], PROFILE_LIMIT)?
+}
+
+priv fn png_unpack(row: [u8], sample: u64, depth: u64) -> u16 {
+    if depth == 16 { return row.load_u16_be(sample * 2) }
+    if depth == 8 { return row[sample].to_u16() }
+    let bit = sample * depth
+    let shift = 8u64 - depth - bit % 8
+    (row[bit / 8].to_u16() >> shift.to_u16()) & ((1u16 << depth.to_u16()) - 1)
+}
+
+priv fn png_decode_row(mut tile: heme.core.TileBuffer, hdr: PngHeader, pass: PngPass, y: u64,
+    row: [u8], palette: [u8], trns: [u8]) fails { heme.core.HemeError } {
+    let ch = tile.channels.to_u64()
+    let n = png_channels(hdr.color)
+    for i in 0..pass.width {
+        let p = y * tile.stride_elems + (pass.x + i * pass.dx) * ch
+        if hdr.color == 3 {
+            let index = png_unpack(row, i, hdr.depth).to_u64()
+            if index * 3 >= palette.len() { fail .MalformedInput { detail: "PNG palette index" } }
+            for k in 0..3u64 { tile.u8_data[p + k] = palette[index * 3 + k] }
+            if ch == 4 { tile.u8_data[p + 3] = if index < trns.len() { trns[index] } else { 255u8 } }
+        } else {
+            let transparent = trns.len() > 0
+            for k in 0..n {
+                let v = png_unpack(row, i * n + k, hdr.depth)
+                if transparent && v != trns.load_u16_be(2 * k) { transparent = false }
+                if hdr.depth == 16 { tile.u16_data[p + k] = v }
+                else if hdr.depth == 8 { tile.u8_data[p + k] = v.to_u8() }
+                else { tile.u8_data[p + k] = (v * 255 / ((1u16 << hdr.depth.to_u16()) - 1)).to_u8() }
+            }
+            if ch > n {
+                if hdr.depth == 16 { tile.u16_data[p + n] = if transparent { 0u16 } else { 65535u16 } }
+                else { tile.u8_data[p + n] = if transparent { 0u8 } else { 255u8 } }
+            }
+        }
+    }
+}
+
+priv fn png_pixels(hdr: PngHeader, compressed: [u8], palette: [u8], trns: [u8],
+    move metadata: ImageMetadata) -> DecodedImage fails { heme.core.HemeError } {
+    let gray = hdr.color == 0 || hdr.color == 4
+    let alpha = hdr.color >= 4 || trns.len() != 0
+    let layout: heme.core.ChannelLayout = if gray {
+        if alpha { .GrayAlpha } else { .Gray }
+    } else {
+        if alpha { .Rgba } else { .Rgb }
+    }
+    let cs: heme.core.ColorSpace = if gray { .GraySrgb } else { .Srgb }
+    let format: heme.core.PixelFormat = if hdr.depth == 16 { .U16 } else { .U8 }
+    let meta = heme.core.ImageMeta.new(hdr.w.to_u32(), hdr.h.to_u32(), format, cs, layout)?
+    if meta.total_samples() > heme.core.MAX_BUFFER_SAMPLES { fail .LimitExceeded { detail: "PNG sample count" } }
+    attach_profile(mut meta, mut metadata)
+    let passes = png_passes(hdr)
+    let expected = 0u64
+    for pass in passes { expected += (pass.bytes + 1) * pass.height }
+    let raw = png_inflate(compressed, expected)?
+    if raw.len() != expected { fail .MalformedInput { detail: "short PNG scanlines" } }
+    let image = heme.core.RasterImage.zeros(meta)?
+    let bpp = (hdr.depth * png_channels(hdr.color) + 7) / 8
+    let at = 0u64
+    for pass in passes {
+        let prev = Vec.filled<u8>(pass.bytes, 0)
+        for j in 0..pass.height {
+            let filter = raw[at]
+            if filter > 4 { fail .MalformedInput { detail: "invalid PNG filter" } }
+            at += 1
+            let row = raw.slice_mut(at, at + pass.bytes)
+            png_unfilter(mut row, prev, bpp, filter)
+            png_decode_row(mut image.tile, hdr, pass, pass.y + j * pass.dy, row, palette, trns)?
+            prev.copy_from_slice(0, row, 0, pass.bytes)
+            at += pass.bytes
+        }
+    }
+    DecodedImage { image, metadata, format: .Png }
+}
+
+pub fn decode_png(data: [u8], options: DecodeOptions) -> DecodedImage fails { heme.core.HemeError } {
+    if sniff_format(data) != .Some(.Png) { fail .MalformedInput { detail: "PNG signature" } }
+    let p = 8u64
+    let hdr = PngHeader { w: 0, h: 0, depth: 0, color: 0, interlace: false }
+    let compressed: Vec<u8> = []
+    let palette: Vec<u8> = []
+    let trns: Vec<u8> = []
+    let metadata = ImageMetadata.empty()
+    let idat = false
+    let closed = false
+    let iccp = false
+    let exif = false
+    while p + 12 <= data.len() {
+        let n = data.load_u32_be(p).to_u64()
+        let end = p + 8 + n
+        if n > 0x7fffffff || end + 4 > data.len() { fail .MalformedInput { detail: "PNG chunk length" } }
+        if data.load_u32_be(end) != std.hash.crc32(data[p + 4..end]) {
+            fail .MalformedInput { detail: "PNG CRC mismatch" }
+        }
+        let kind = data.load_u32_be(p + 4)
+        let d = data[p + 8..end]
+        if p == 8 && kind != 0x49484452 { fail .MalformedInput { detail: "missing PNG IHDR" } }
+        if idat && kind != 0x49444154 { closed = true }
+        match kind {
+            0x49484452 => { // IHDR
+                if p != 8 { fail .MalformedInput { detail: "repeated PNG IHDR" } }
+                hdr = png_header(d, options)?
+            },
+            0x504c5445 => { // PLTE
+                if idat || palette.len() != 0 || trns.len() != 0 || n == 0 || n > 768 || n % 3 != 0
+                    || hdr.color == 0 || hdr.color == 4 || (hdr.color == 3 && n / 3 > (1u64 << hdr.depth)) {
+                    fail .MalformedInput { detail: "invalid PNG PLTE" }
+                }
+                palette.push_bytes(d)
+            },
+            0x74524e53 => { // tRNS
+                let valid = match hdr.color {
+                    0 => n == 2,
+                    2 => n == 6,
+                    3 => n > 0 && n <= palette.len() / 3,
+                    _ => false,
+                }
+                if idat || trns.len() != 0 || !valid { fail .MalformedInput { detail: "invalid PNG tRNS" } }
+                trns.push_bytes(d)
+            },
+            0x69434350 => { // iCCP
+                if idat || iccp || palette.len() > 0 { fail .MalformedInput { detail: "misplaced PNG iCCP" } }
+                iccp = true
+                if options.preserve_metadata { metadata.icc = png_profile(d)? }
+            },
+            0x65584966 => { // eXIf stores the TIFF payload without the JPEG signature.
+                if exif { fail .MalformedInput { detail: "duplicate PNG eXIf" } }
+                exif = true
+                if options.preserve_metadata {
+                    if n > PROFILE_LIMIT { fail .LimitExceeded { detail: "PNG EXIF exceeds limit" } }
+                    metadata.exif.push_bytes(d)
+                }
+            },
+            0x49444154 => { // IDAT
+                if closed || (hdr.color == 3 && palette.len() == 0) { fail .MalformedInput { detail: "misplaced PNG IDAT" } }
+                idat = true
+                compressed.push_bytes(d)
+            },
+            0x49454e44 => { // IEND
+                if !idat || n != 0 || end + 4 != data.len() { fail .MalformedInput { detail: "invalid PNG IEND" } }
+                return png_pixels(hdr, compressed, palette, trns, move metadata)?
+            },
+            _ => {
+                if (kind & 0x20000000) == 0 { fail .UnsupportedFormat { detail: "unknown critical PNG chunk" } }
+            },
+        }
+        p = end + 4
+    }
+    fail .MalformedInput { detail: "missing PNG IEND" }
+}
+
+priv fn png_chunk(mut out: Vec<u8>, tag: [u8], bytes: [u8]) {
+    out.push_u32_be(bytes.len().to_u32())
+    let start = out.len()
+    out.push_bytes(tag)
+    out.push_bytes(bytes)
+    let crc = std.hash.crc32(out.view_of()[start..])
+    out.push_u32_be(crc)
+}
+
+@overflow(wrap)
+priv fn png_filter(mut out: Vec<u8>, row: [u8], prev: [u8], bpp: u64, mut scratch: [u8]) {
+    let best = std.u64.MAX
+    let at = out.len()
+    out.push(0)
+    out.push_bytes(row)
+    for filter in 0u8..=4u8 {
+        let score = 0u64
+        for i in 0..row.len() {
+            let a = if i >= bpp { row[i - bpp] } else { 0u8 }
+            let c = if i >= bpp { prev[i - bpp] } else { 0u8 }
+            let v = row[i] - png_predict(filter, a, prev[i], c)
+            scratch[i] = v
+            score += std.num.min(v, 0u8 - v).to_u64()
+            if score >= best { break }
+        }
+        if score < best {
+            best = score
+            out[at] = filter
+            out.copy_from_slice(at + 1, scratch, 0, row.len())
+        }
+    }
+}
+
+priv struct PngPalette {
+    colors: Vec<u8>,
+    alpha: Vec<u8>,
+    index: Map<u32, u8>,
+}
+
+priv fn png_depth(n: u64) -> u64 {
+    if n <= 2 { 1 } else if n <= 4 { 2 } else if n <= 16 { 4 } else { 8 }
+}
+
+priv fn png_choose_depth(image: heme.core.RasterImage, mut hdr: PngHeader, mut pal: PngPalette) {
+    if hdr.depth != 8 { return }
+    if hdr.color == 0 {
+        let depth = 1u64
+        for y in 0..hdr.h {
+            for x in 0..hdr.w {
+                let v = image.tile.u8_data[y * image.tile.stride_elems + x]
+                if v % 17 != 0 { return }
+                if v % 85 != 0 { depth = 4 }
+                else if v % 255 != 0 && depth < 2 { depth = 2 }
+            }
+        }
+        hdr.depth = depth
+    } else if hdr.color == 2 || hdr.color == 6 {
+        for y in 0..hdr.h {
+            for x in 0..hdr.w {
+                let c = raster_rgba(image.tile, x, y)
+                let key = std.bytes.load_u32_be(c, 0)
+                if pal.index.get_cloned(key) is .None {
+                    if pal.index.len() == 256 { return }
+                    let idx = pal.index.len().to_u8()
+                    pal.index.insert(key, idx)
+                    pal.colors.push_bytes(c[..3])
+                    if hdr.color == 6 { pal.alpha.push(c[3]) }
+                }
+            }
+        }
+        let depth = png_depth(pal.index.len())
+        let bytes = (hdr.w * depth + 7) / 8 * hdr.h
+        if bytes + pal.colors.len() + pal.alpha.len() + 24 < image.meta.total_samples() {
+            hdr.color = 3
+            hdr.depth = depth
+        }
+    }
+}
+
+priv fn png_scanlines(image: heme.core.RasterImage, hdr: PngHeader, pal: PngPalette) -> Vec<u8> fails { heme.core.HemeError } {
+    let passes = png_passes(hdr)
+    let size = 0u64
+    for pass in passes { size += pass.height * (pass.bytes + 1) }
+    let out = Vec.with_capacity<u8>(size)
+    let n = png_channels(hdr.color)
+    let bpp = (n * hdr.depth + 7) / 8
+    for pass in passes {
+        let prev = Vec.filled<u8>(pass.bytes, 0)
+        let tmp = Vec.filled<u8>(pass.bytes, 0)
+        let row = Vec.with_capacity<u8>(pass.bytes)
+        for j in 0..pass.height {
+            let y = pass.y + j * pass.dy
+            row.clear()
+            let packed = 0u8
+            for i in 0..pass.width {
+                let x = pass.x + i * pass.dx
+                let p = y * image.tile.stride_elems + x * n
+                if hdr.color == 3 || hdr.depth < 8 {
+                    let v = 0u8
+                    if hdr.color == 3 {
+                        let c = raster_rgba(image.tile, x, y)
+                        let .Some(idx) = pal.index.get_cloned(std.bytes.load_u32_be(c, 0)) else {
+                            fail .InvalidParameter { detail: "PNG color missing from palette" }
+                        }
+                        v = idx
+                    } else {
+                        v = image.tile.u8_data[p] >> (8 - hdr.depth.to_u8())
+                    }
+                    let shift = (8 - hdr.depth - i * hdr.depth % 8).to_u8()
+                    packed |= v << shift
+                    if shift == 0 || i + 1 == pass.width {
+                        row.push(packed)
+                        packed = 0
+                    }
+                } else {
+                    for k in 0..n {
+                        if hdr.depth == 8 { row.push(image.tile.u8_data[p + k]) }
+                        else if image.meta.format == .U16 { row.push_u16_be(image.tile.u16_data[p + k]) }
+                        else { row.push_u16_be(heme.core.f32_to_u16_round(image.tile.f32_data[p + k])) }
+                    }
+                }
+            }
+            png_filter(mut out, row, prev, bpp, mut tmp.view_of_mut())
+            prev.copy_from_slice(0, row, 0, pass.bytes)
+        }
+    }
+    out
+}
+
+pub fn encode_png(image: heme.core.RasterImage, metadata: ImageMetadata, options: EncodeOptions) -> Vec<u8> fails { heme.core.HemeError } {
+    check_raster(image)?
+    let color: u8 = match image.meta.layout {
+        .Gray => 0,
+        .GrayAlpha => 4,
+        .Rgb => 2,
+        .Rgba => 6,
+        .Cmyk => fail .UnsupportedFormat { detail: "PNG cannot represent CMYK" },
+    }
+    let depth = if image.meta.format == .U8 { 8u64 } else { 16u64 }
+    let hdr = PngHeader {
+        w: image.meta.width.to_u64(), h: image.meta.height.to_u64(),
+        depth, color, interlace: options.progressive,
+    }
+    let pal = PngPalette { colors: [], alpha: [], index: Map.new<u32, u8>() }
+    png_choose_depth(image, mut hdr, mut pal)
+    let out: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
+    let info: Vec<u8> = []
+    info.push_u32_be(image.meta.width)
+    info.push_u32_be(image.meta.height)
+    info.push(hdr.depth.to_u8())
+    info.push(hdr.color)
+    info.push_u16_be(0)
+    info.push(if hdr.interlace { 1u8 } else { 0u8 })
+    png_chunk(mut out, b"IHDR", info)
+    let scratch = std.compress.deflate.CompressScratch.new()
+    let compressed: Vec<u8> = []
+    if !options.strip_metadata {
+        if metadata.icc.len() > PROFILE_LIMIT || metadata.exif.len() > PROFILE_LIMIT {
+            fail .LimitExceeded { detail: "PNG metadata exceeds limit" }
+        }
+        if metadata.icc.len() != 0 {
+            compressed.push_bytes(b"ICC\x00\x00")
+            let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(metadata.icc, options.compression_level, mut scratch, mut compressed)
+            png_chunk(mut out, b"iCCP", compressed)
+            compressed.clear()
+        }
+        if metadata.exif.len() != 0 {
+            png_chunk(mut out, b"eXIf", metadata.exif.view_of()[exif_prefix(metadata.exif)..])
+        } else if metadata.orientation != .Normal {
+            let bytes = build_exif_orientation(metadata.orientation)
+            png_chunk(mut out, b"eXIf", bytes.view_of()[6..])
+        }
+    }
+    if hdr.color == 3 {
+        png_chunk(mut out, b"PLTE", pal.colors)
+        if pal.alpha.len() > 0 { png_chunk(mut out, b"tRNS", pal.alpha) }
+    }
+    let scanlines = png_scanlines(image, hdr, pal)?
+    let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(scanlines, options.compression_level, mut scratch, mut compressed)
+    png_chunk(mut out, b"IDAT", compressed)
+    png_chunk(mut out, b"IEND", b"")
+    out
+}

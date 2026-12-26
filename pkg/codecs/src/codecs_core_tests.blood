@@ -1,0 +1,434 @@
+namespace heme.codecs
+
+priv fn sample_raster(layout: heme.core.ChannelLayout, format: heme.core.PixelFormat) -> heme.core.RasterImage fails { heme.core.HemeError } {
+    let cs: heme.core.ColorSpace = if layout.channels() < 3 { .GraySrgb } else { .Srgb }
+    let m = heme.core.ImageMeta.new(37, 19, format, cs, layout)?
+    let image = heme.core.RasterImage.zeros(m)?
+    for i in 0..m.total_samples() {
+        let v = if i < 270 { 0u64 } else { (i * 137 + i / 3) % 65536 }
+        if format == .U16 { image.tile.u16_data[i] = v.to_u16() }
+        else { image.tile.u8_data[i] = v.to_u8() }
+    }
+    image
+}
+
+test "EXIF raw TIFF and APP1 orientation, bad offsets and truncation" {
+    for tag in 1u16..=8u16 {
+        let o = heme.core.ExifOrientation.from_tag(tag)
+        let bytes = build_exif_orientation(o)
+        assert parse_exif_orientation(bytes) == o
+        assert parse_exif_orientation(bytes.view_of()[6..]) == o
+        for n in 0..bytes.len() { assert parse_exif_orientation(bytes.view_of()[..n]) == .Normal }
+        bytes.put_u32_le(10, 0xffffffff)
+        assert parse_exif_orientation(bytes) == .Normal
+    }
+    let mm: Vec<u8> = b"MM"
+    mm.push_u16_be(42)
+    mm.push_u32_be(8)
+    mm.push_u16_be(1)
+    mm.push_u32_be(0x01120003)
+    mm.push_u32_be(1)
+    mm.push_u32_be(0x00070000)
+    mm.push_u32_be(8)
+    assert parse_exif_orientation(mm) == .Transverse
+}
+
+test "BMP and QOI round-trip RGB and RGBA with odd strides and runs" {
+    for layout in [heme.core.ChannelLayout.Rgb, heme.core.ChannelLayout.Rgba] {
+        let image = sample_raster(layout, .U8)?
+        let q = encode_qoi(image)?
+        let b = encode_bmp(image)?
+        assert decode_qoi(q, DecodeOptions {})?.image == image
+        assert decode_bmp(b, DecodeOptions {})?.image == image
+        let short_q = try decode_qoi(q.view_of()[..q.len() - 1], DecodeOptions {})
+        let short_b = try decode_bmp(b.view_of()[..b.len() - 1], DecodeOptions {})
+        assert short_q.is_err() && short_b.is_err()
+    }
+}
+
+test "PNG 8 and 16 bit Adam7 and plain rows with all raster layouts" {
+    for layout in [heme.core.ChannelLayout.Gray, heme.core.ChannelLayout.GrayAlpha, heme.core.ChannelLayout.Rgb, heme.core.ChannelLayout.Rgba] {
+        for format in [heme.core.PixelFormat.U8, heme.core.PixelFormat.U16] {
+            let original = sample_raster(layout, format)?
+            for interlace in [false, true] {
+                let bytes = encode_png(original, ImageMetadata.empty(), EncodeOptions { progressive: interlace })?
+                assert decode_png(bytes, DecodeOptions {})?.image == original
+            }
+        }
+    }
+}
+
+test "PNG packed palette with alpha, grayscale depths and metadata" {
+    let metadata = ImageMetadata { exif: build_exif_orientation(.Rotate90), icc: [8, 7, 6, 5, 4, 3] }
+    for n in [2u64, 4u64, 16u64, 256u64] {
+        for layout in [heme.core.ChannelLayout.Gray, heme.core.ChannelLayout.Rgba] {
+            let original = sample_raster(layout, .U8)?
+            for i in 0..original.meta.total_samples() {
+                let v = i / original.meta.channels().to_u64() % n
+                original.tile.u8_data[i] = (v * (255 / (n - 1))).to_u8()
+            }
+            let bytes = encode_png(original, metadata, EncodeOptions { progressive: true })?
+            assert bytes[24].to_u64() == png_depth(n)
+            if layout == .Rgba { assert bytes[25] == 3 }
+            let decoded = decode_png(bytes, DecodeOptions {})?
+            assert decoded.image.tile == original.tile
+            assert decoded.metadata.orientation == .Rotate90
+            assert decoded.metadata.icc == metadata.icc
+            assert decoded.metadata.exif == metadata.exif.slice(6, metadata.exif.len())
+            assert decode_png(bytes, DecodeOptions { preserve_metadata: false })?.metadata == ImageMetadata.empty()
+            let clean = encode_png(original, metadata, EncodeOptions { strip_metadata: true })?
+            assert decode_png(clean, DecodeOptions {})?.metadata == ImageMetadata.empty()
+            bytes[24] = 7
+            let invalid = try decode_png(bytes, DecodeOptions {})
+            assert invalid.is_err()
+        }
+    }
+}
+
+priv fn jpeg_pattern(checker: bool) -> heme.core.RasterImage fails { heme.core.HemeError } {
+    let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(63, 45)?)?
+    for y in 0..45u64 {
+        for x in 0..63u64 {
+            let p = (y * 63 + x) * 3
+            if checker {
+                let value = if (x / 7 + y / 7) % 2 == 0 { 15u8 } else { 240u8 }
+                for k in 0..3u64 { image.tile.u8_data[p + k] = value }
+            } else {
+                image.tile.u8_data[p] = (x * 4).to_u8()
+                image.tile.u8_data[p + 1] = (y * 5).to_u8()
+                image.tile.u8_data[p + 2] = (x * 2 + y * 2).to_u8()
+            }
+        }
+    }
+    image
+}
+
+priv fn jpeg_mse(reference: heme.core.RasterImage, result: heme.core.RasterImage, scale: u64) -> f32 {
+    let sum = 0.0f32
+    for y in 0..result.meta.height.to_u64() {
+        for x in 0..result.meta.width.to_u64() {
+            for k in 0..3u64 {
+                let total = 0u64
+                let count = 0u64
+                for sy in y * scale..std.num.min((y + 1) * scale, reference.meta.height.to_u64()) {
+                    for sx in x * scale..std.num.min((x + 1) * scale, reference.meta.width.to_u64()) {
+                        total += reference.tile.u8_data[sy * reference.tile.stride_elems + sx * 3 + k].to_u64()
+                        count += 1
+                    }
+                }
+                let v = result.tile.u8_data[y * result.tile.stride_elems + x * 3 + k].to_f32()
+                let diff = v - total.to_f32() / count.to_f32()
+                sum += diff * diff
+            }
+        }
+    }
+    sum / result.meta.total_samples().to_f32()
+}
+
+test "JPEG gradients and checkers exceed 32 dB at quality 90 and 97" {
+    for checker in [false, true] {
+        let image = jpeg_pattern(checker)?
+        for quality in [90u8, 97u8] {
+            let data = encode_jpeg(image, ImageMetadata.empty(), EncodeOptions { quality })?
+            let sof = std.bytes.find(data, 0, data.len(), b"\xff\xc0")
+            assert sof < data.len()
+            assert data[sof + 11] == (if quality < 95 { 34u8 } else { 17u8 })
+            let result = decode_jpeg(data, DecodeOptions {})?
+            assert image.meta == result.image.meta
+            // 255^2 / 10^(32/10) = 41.02799...
+            assert jpeg_mse(image, result.image, 1) < 41.02f32
+            data[sof + 1] = 0xc1
+            assert decode_jpeg(data, DecodeOptions {})?.image == result.image
+        }
+    }
+}
+
+test "JPEG reduced IDCT matches box means on odd-size gradients" {
+    let image = jpeg_pattern(false)?
+    for quality in [90u8, 97u8] {
+        let data = encode_jpeg(image, ImageMetadata.empty(), EncodeOptions { quality })?
+        for scale in [2u32, 4u32, 8u32] {
+            let result = decode_jpeg(data, DecodeOptions { shrink_factor: scale })?
+            assert result.image.meta.width == (63 + scale - 1) / scale
+            assert result.image.meta.height == (45 + scale - 1) / scale
+            assert jpeg_mse(image, result.image, scale.to_u64()) < 50.0f32
+        }
+    }
+}
+
+test "JPEG grayscale, EXIF and multi-part ICC round-trip and stripping" {
+    let original = sample_raster(.Gray, .U8)?
+    let metadata = ImageMetadata { exif: build_exif_orientation(.Rotate270), orientation: .Rotate270, icc: Vec.filled<u8>(131101, 17) }
+    metadata.icc[65519] = 21
+    metadata.icc[131038] = 22
+    let data = encode_jpeg(original, metadata, EncodeOptions {})?
+    let result = decode_jpeg(data, DecodeOptions {})?
+    assert result.metadata == metadata
+    assert result.image.meta.layout == .Gray
+    assert result.image.meta.orientation == .Rotate270
+    assert result.image.meta.icc == .Custom
+    assert decode_jpeg(data, DecodeOptions { preserve_metadata: false })?.metadata == ImageMetadata.empty()
+    let clean = encode_jpeg(original, metadata, EncodeOptions { strip_metadata: true })?
+    assert decode_jpeg(clean, DecodeOptions {})?.metadata == ImageMetadata.empty()
+}
+
+priv fn synthetic_frame(marker: u8, width: u16, height: u16, sampling: [u8]) -> Vec<u8> {
+    let data: Vec<u8> = [255, 216]
+    let q = Vec.filled<u8>(65, 8)
+    q[0] = 0
+    jpeg_segment(mut data, 0xdb, q)
+    let sof: Vec<u8> = [8]
+    sof.push_u16_be(height)
+    sof.push_u16_be(width)
+    sof.push(sampling.len().to_u8())
+    for i in 0..sampling.len() {
+        sof.push(i.to_u8() + 1)
+        sof.push(sampling[i])
+        sof.push(0)
+    }
+    jpeg_segment(mut data, marker, sof)
+    data
+}
+
+priv fn synthetic_tables(mut data: Vec<u8>) {
+    // DC categories 0,1 have codes 0,10. AC symbols 01,10,00 have codes 00,01,10.
+    let dht: Vec<u8> = [
+        0, 1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,1,
+        16, 0,3,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 1,16,0,
+    ]
+    jpeg_segment(mut data, 0xc4, dht)
+}
+
+priv fn progressive_fixture() -> Vec<u8> {
+    let data = synthetic_frame(0xc2, 16, 8, b"\x11")
+    synthetic_tables(mut data)
+    jpeg_segment(mut data, 0xda, b"\x01\x01\x00\x00\x00\x01")
+    data.push(0xaf) // DC high bits, deltas +1, 0
+    jpeg_segment(mut data, 0xda, b"\x01\x01\x00\x01\x3f\x01")
+    data.push(0x2b) // AC(1) = +2, EOB run covers both blocks
+    jpeg_segment(mut data, 0xda, b"\x01\x01\x00\x00\x00\x10")
+    data.push(0xbf) // refine first DC to 3, leave second at 2
+    jpeg_segment(mut data, 0xda, b"\x01\x01\x00\x01\x3f\x10")
+    data.push(0x15) // refine AC(1) to +3, insert AC(2) = -1, EOB run
+    data.push_u16_be(0xffd9)
+    data
+}
+
+test "JPEG SOF2 spectral selection, DC and AC refinement and EOBRUN" {
+    let data = progressive_fixture()
+    let decoded = decode_jpeg(data, DecodeOptions {})?
+    assert decoded.image.tile.u8_data[0] == 134
+    assert decoded.image.tile.u8_data[7] == 125
+    assert decoded.image.tile.u8_data[112] == 137
+    for i in 0..8u64 {
+        for j in 8..16u64 { assert decoded.image.tile.u8_data[i * 16 + j] == 130 }
+    }
+    let dc = decode_jpeg(data, DecodeOptions { shrink_factor: 8 })?
+    assert dc.image.tile.u8_data == [131u8, 130u8]
+    for i in 0..data.len() {
+        let truncated = try decode_jpeg(data.view_of()[..i], DecodeOptions {})
+        assert truncated.is_err()
+    }
+}
+
+test "JPEG restart interval resets predictors and rejects wrong marker" {
+    let data = synthetic_frame(0xc0, 16, 8, b"\x11")
+    synthetic_tables(mut data)
+    jpeg_segment(mut data, 0xdd, b"\x00\x01")
+    jpeg_segment(mut data, 0xda, b"\x01\x01\x00\x00\x3f\x00")
+    data.push_bytes(b"\xb7\xff\xd0\xb7\xff\xd9")
+    let result = decode_jpeg(data, DecodeOptions {})?
+    for v in result.image.tile.u8_data { assert v == 129 }
+    let marker = data.len() - 4
+    data[marker] = 0xd2
+    let bad = try decode_jpeg(data, DecodeOptions {})
+    assert bad.is_err()
+}
+
+priv fn adobe_fixture(transform: u8) -> Vec<u8> {
+    let data = synthetic_frame(0xc0, 8, 8, b"\x11\x11\x11\x11")
+    let adobe: Vec<u8> = b"Adobe"
+    adobe.push_u16_be(100)
+    adobe.push_u32_be(0)
+    adobe.push(transform)
+    jpeg_segment(mut data, 0xee, adobe)
+    let dht: Vec<u8> = []
+    let dc = jpeg_codes(mut dht, 0, JPEG_DC_Y, JPEG_DC)
+    let ac = jpeg_codes(mut dht, 16, JPEG_AC_Y, JPEG_VALUES_Y)
+    jpeg_segment(mut data, 0xc4, dht)
+    let scan: Vec<u8> = [4, 1,0, 2,0, 3,0, 4,0, 0,63,0]
+    jpeg_segment(mut data, 0xda, scan)
+    let bits = JpegCode { word: 0, len: 0 }
+    for v in [16i32, -12i32, 8i32, -8i32] {
+        jpeg_number(mut data, mut bits, dc, 0, v)
+        jpeg_emit(mut data, mut bits, ac[0])
+    }
+    let n = (8u32 - bits.len) % 8
+    jpeg_emit(mut data, mut bits, JpegCode { word: (1u32 << n) - 1, len: n })
+    data.push_u16_be(0xffd9)
+    data
+}
+
+test "Adobe CMYK and YCCK normalize to CMYK ink values" {
+    let cmyk = decode_jpeg(adobe_fixture(0), DecodeOptions { shrink_factor: 8 })?
+    assert cmyk.image.meta.layout == .Cmyk
+    assert cmyk.image.tile.u8_data == [111u8, 139u8, 119u8, 135u8]
+    let ycck = decode_jpeg(adobe_fixture(2), DecodeOptions { shrink_factor: 8 })?
+    assert ycck.image.tile.u8_data == [155u8, 142u8, 123u8, 135u8]
+}
+
+priv fn png_fixture(width: u32, height: u32, depth: u8, color: u8, trns: [u8], rows: [u8]) -> Vec<u8> {
+    let data: Vec<u8> = [137,80,78,71,13,10,26,10]
+    let header: Vec<u8> = []
+    header.push_u32_be(width)
+    header.push_u32_be(height)
+    header.push(depth)
+    header.push(color)
+    header.push_u24_be(0)
+    png_chunk(mut data, b"IHDR", header)
+    if trns.len() != 0 { png_chunk(mut data, b"tRNS", trns) }
+    let compressed = std.compress.deflate.deflate_zlib(rows)
+    png_chunk(mut data, b"IDAT", compressed.view_of()[..3])
+    png_chunk(mut data, b"IDAT", compressed.view_of()[3..])
+    png_chunk(mut data, b"IEND", b"")
+    data
+}
+
+test "PNG filters on split IDAT, gray and RGB transparency keys at source depth" {
+    // Unfiltered rows 10,20 then 15,25 then 20,30 then 25,35 then 30,40.
+    let rows: Vec<u8> = [0,10,20, 1,15,10, 2,5,5, 3,15,8, 4,5,5]
+    let data = png_fixture(2, 5, 8, 0, b"", rows)
+    let expected: Vec<u8> = [10,20,15,25,20,30,25,35,30,40]
+    assert decode_png(data, DecodeOptions {})?.image.tile.u8_data == expected
+    let gray = png_fixture(4, 1, 2, 0, b"\x00\x02", b"\x00\x1b")
+    let ga: Vec<u8> = [0,255,85,255,170,0,255,255]
+    assert decode_png(gray, DecodeOptions {})?.image.tile.u8_data == ga
+    let rgb: Vec<u8> = [0, 1,2,3,4,5,6, 1,2,3,4,5,7]
+    let rgb16 = png_fixture(2, 1, 16, 2, rgb.view_of()[1..7], rgb)
+    let rgba: Vec<u16> = [258,772,1286,0,258,772,1287,65535]
+    assert decode_png(rgb16, DecodeOptions {})?.image.tile.u16_data == rgba
+}
+
+test "PNG malformed filter, CRC, truncation and inflate limits" {
+    let valid = png_fixture(1, 1, 8, 0, b"", b"\x00\x08")
+    for i in 0..valid.len() {
+        let short = try decode_png(valid.view_of()[..i], DecodeOptions {})
+        assert short.is_err()
+    }
+    let bad_filter = try decode_png(png_fixture(1, 1, 8, 0, b"", b"\x05\x08"), DecodeOptions {})
+    let too_long = try decode_png(png_fixture(1, 1, 8, 0, b"", b"\x00\x08\x00"), DecodeOptions {})
+    let crc = valid.len() - 1
+    valid[crc] ^= 1
+    let bad_crc = try decode_png(valid, DecodeOptions {})
+    assert bad_filter.is_err() && too_long.is_err() && bad_crc.is_err()
+}
+
+test "BMP top-down indexed and V5 bitfields with non-byte-aligned components" {
+    let data = Vec.filled<u8>(70, 0)
+    data.put_u16_le(0, 0x4d42)
+    data.put_u32_le(2, 70)
+    data.put_u32_le(10, 62)
+    data.put_u32_le(14, 40)
+    data.put_u32_le(18, 2)
+    data.put_u32_le(22, 0xfffffffe)
+    data.put_u16_le(26, 1)
+    data.put_u16_le(28, 8)
+    data.put_u32_le(46, 2)
+    data.put_u32_le(54, 0xff0000)
+    data.put_u32_le(58, 0xff)
+    data[63] = 1
+    data[66] = 1
+    let expected: Vec<u8> = [255,0,0, 0,0,255, 0,0,255, 255,0,0]
+    assert decode_bmp(data, DecodeOptions {})?.image.tile.u8_data == expected
+    data[63] = 2
+    let invalid = try decode_bmp(data, DecodeOptions {})
+    assert invalid.is_err()
+    data.resize_u8(142, 0)
+    data.put_u32_le(2, 142)
+    data.put_u32_le(10, 138)
+    data.put_u32_le(14, 124)
+    data.put_u32_le(18, 1)
+    data.put_u32_le(22, 1)
+    data.put_u16_le(28, 32)
+    data.put_u32_le(30, 3)
+    data.put_u32_le(46, 0)
+    data.put_u32_le(54, 0x3ff)
+    data.put_u32_le(58, 0xffc00)
+    data.put_u32_le(62, 0x3ff00000)
+    data.put_u32_le(66, 0xc0000000)
+    data.put_u32_le(138, 0x800803ff)
+    assert decode_bmp(data, DecodeOptions {})?.image.tile.u8_data == [255u8,128u8,0u8,170u8]
+    data.put_u32_le(66, 0xff)
+    let overlap = try decode_bmp(data, DecodeOptions {})
+    assert overlap.is_err()
+}
+
+test "QOI all six opcodes, wraparound and malformed runs" {
+    let data: Vec<u8> = b"qoif"
+    data.push_u32_be(7)
+    data.push_u32_be(1)
+    let payload: Vec<u8> = [4,0, 0x55, 0xa8,0x79, 0xfe,1,2,3, 0xff,4,5,6,7, 0xc1,23]
+    data.append_copy(payload)
+    data.push_u64_be(1)
+    let pixels: Vec<u8> = [255,255,255,255, 6,7,8,255, 1,2,3,255, 4,5,6,7, 4,5,6,7, 4,5,6,7, 1,2,3,255]
+    let result = decode_qoi(data, DecodeOptions {})?
+    assert result.image.tile.u8_data == pixels
+    let encoded = encode_qoi(result.image)?
+    assert decode_qoi(encoded, DecodeOptions {})?.image == result.image
+    data[14] = 0xfd
+    let overrun = try decode_qoi(data, DecodeOptions {})
+    assert overrun.is_err()
+}
+
+test "decode bounds reject dimensions before pixel allocation" {
+    let opts = DecodeOptions { max_pixels: 1 }
+    let src = sample_raster(.Rgb, .U8)?
+    let png = encode_png(src, ImageMetadata.empty(), EncodeOptions {})?
+    let qoi = encode_qoi(src)?
+    let bmp = encode_bmp(src)?
+    let jpg = progressive_fixture()
+    let p = try decode_png(png, opts)
+    let q = try decode_qoi(qoi, opts)
+    let b = try decode_bmp(bmp, opts)
+    let j = try decode_jpeg(jpg, opts)
+    let scale = try decode_jpeg(jpg, DecodeOptions { shrink_factor: 3 })
+    assert p.is_err() && q.is_err() && b.is_err() && j.is_err() && scale.is_err()
+}
+
+test "12-bit sequential and progressive JPEG expand to normalized U16" {
+    for progressive in [false, true] {
+        let data = synthetic_frame(0xc1, 8, 8, b"\x11")
+        if progressive { data = progressive_fixture() }
+        else {
+            synthetic_tables(mut data)
+            jpeg_segment(mut data, 0xda, b"\x01\x01\x00\x00\x3f\x00")
+            data.push_bytes(b"\xb7\xff\xd9")
+        }
+        let sof = std.bytes.find(data, 0, data.len(), if progressive { b"\xff\xc2" } else { b"\xff\xc1" })
+        data[sof + 4] = 12
+        let result = decode_jpeg(data, DecodeOptions { shrink_factor: 8 })?
+        assert result.image.meta.format == .U16
+        let v = if progressive { 2051u32 } else { 2049u32 }
+        assert result.image.tile.u16_data[0] == ((v * 65535 + 2047) / 4095).to_u16()
+    }
+}
+
+test "single byte mutations keep progressive JPEG decoding bounded" {
+    let data = progressive_fixture()
+    let options = DecodeOptions { max_width: 64, max_height: 64 }
+    let rejected = 0u64
+    for i in 0..data.len() {
+        let original = data[i]
+        for v in [0u8, 1u8, 15u8, 128u8, 255u8] {
+            data[i] = v
+            let result = try decode_jpeg(data, options)
+            if result is .Ok(decoded) {
+                assert decoded.image.meta.width <= 64 && decoded.image.meta.height <= 64
+            } else {
+                rejected += 1
+            }
+        }
+        data[i] = original
+    }
+    assert rejected > 0 && rejected < data.len() * 5
+}
