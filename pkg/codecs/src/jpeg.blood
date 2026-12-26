@@ -819,7 +819,7 @@ priv fn jpeg_write_block(mut out: Vec<u8>, mut pending: JpegCode, block: [i32],
 priv fn jpeg_channel(image: heme.core.RasterImage, x: u64, y: u64, component: u64) -> f32 {
     let sx = std.num.min(x, image.meta.width.to_u64() - 1)
     let sy = std.num.min(y, image.meta.height.to_u64() - 1)
-    let c = raster_rgba(image.tile, sx, sy)
+    let c = raster_rgba_straight(image, sx, sy)
     let r = c[0].to_f32()
     let g = c[1].to_f32()
     let b = c[2].to_f32()

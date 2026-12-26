@@ -120,7 +120,7 @@ pub fn encode_bmp(image: heme.core.RasterImage) -> Vec<u8> fails { heme.core.Hem
     for y in 0..h {
         let row = offset + (h - 1 - y) * stride
         for x in 0..w {
-            let c = raster_rgba(image.tile, x, y)
+            let c = raster_rgba_straight(image, x, y)
             let p = row + x * bytes
             out[p] = c[2]
             out[p + 1] = c[1]

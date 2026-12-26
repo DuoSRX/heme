@@ -13,18 +13,18 @@ priv fn audit_dims(mut t: std.Tape) -> [u32; 2] {
     AUDIT_DIMS[t.pick(12)]
 }
 
-priv fn audit_layout(channels: u64) -> heme.core.ChannelLayout {
+priv fn ext_audit_layout(channels: u64) -> heme.core.ChannelLayout {
     if channels == 1 { .Gray } else if channels == 2 { .GrayAlpha } else if channels == 3 { .Rgb } else { .Rgba }
 }
 
 priv fn audit_blank(w: u32, h: u32, channels: u64, deep: bool) -> heme.core.RasterImage fails { heme.core.HemeError } {
     let space: heme.core.ColorSpace = if channels < 3 { .GraySrgb } else { .Srgb }
     let format: heme.core.PixelFormat = if deep { .U16 } else { .U8 }
-    heme.core.RasterImage.zeros(heme.core.ImageMeta.new(w, h, format, space, audit_layout(channels))?)?
+    heme.core.RasterImage.zeros(heme.core.ImageMeta.new(w, h, format, space, ext_audit_layout(channels))?)?
 }
 
 // Noise, runs, or a ramp. The three shapes stress literals, matches and filters.
-priv fn audit_image(mut t: std.Tape, w: u32, h: u32, channels: u64, deep: bool) -> heme.core.RasterImage fails { heme.core.HemeError } {
+priv fn ext_audit_image(mut t: std.Tape, w: u32, h: u32, channels: u64, deep: bool) -> heme.core.RasterImage fails { heme.core.HemeError } {
     let image = audit_blank(w, h, channels, deep)?
     let shape = t.pick(3)
     let rng = std.rand.seeded(t.pick_any())
@@ -39,7 +39,7 @@ priv fn audit_image(mut t: std.Tape, w: u32, h: u32, channels: u64, deep: bool) 
 }
 
 // Point edits, extreme values, truncation, and copying one span over another.
-priv fn audit_mutate(mut t: std.Tape, mut bytes: Vec<u8>) {
+priv fn ext_audit_mutate(mut t: std.Tape, mut bytes: Vec<u8>) {
     let extremes: [u8; 6] = [0, 1, 127, 128, 254, 255]
     for _ in 0..1 + t.pick(8) {
         if bytes.len() == 0 { return }
@@ -275,9 +275,9 @@ priv fn audit_corpus() -> Vec<Vec<u8>> fails { heme.core.HemeError } {
     let t = std.tape.fresh(9)
     let seeds: Vec<Vec<u8>> = []
     let md = ImageMetadata { exif: build_exif_orientation(.Rotate90), icc: [1, 2, 3], orientation: .Rotate90 }
-    let rgba = audit_image(mut t, 17, 15, 4, false)?
-    let rgb = audit_image(mut t, 9, 21, 3, false)?
-    let gray = audit_image(mut t, 23, 5, 1, true)?
+    let rgba = ext_audit_image(mut t, 17, 15, 4, false)?
+    let rgb = ext_audit_image(mut t, 9, 21, 3, false)?
+    let gray = ext_audit_image(mut t, 23, 5, 1, true)?
     for lossless in [false, true] {
         seeds.push(encode_webp(rgba, md, EncodeOptions { lossless })?)
         seeds.push(encode_webp(rgb, ImageMetadata.empty(), EncodeOptions { lossless })?)
@@ -309,7 +309,7 @@ test "audit fuzz: mutated files never trap any decoder" {
     assert accepted == seeds.len()
     verify.property(seed: 20261, trials: 3000, name: "mutated files") { mut t =>
         let bytes = seeds[t.pick(seeds.len())].clone()
-        audit_mutate(mut t, mut bytes)
+        ext_audit_mutate(mut t, mut bytes)
         audit_decode_all(bytes.view_of(), mut accepted)
     }
     assert accepted > 700
@@ -415,15 +415,15 @@ test "audit fuzz: LZW, VP8L and alpha payloads never trap" {
 
 // ------------------------------------------------- edge-dimension round trips
 
-priv fn audit_same(got: heme.core.RasterImage, want: heme.core.RasterImage) -> bool {
+priv fn ext_audit_same(got: heme.core.RasterImage, want: heme.core.RasterImage) -> bool {
     got.tile == want.tile && got.meta.layout == want.meta.layout
 }
 
 priv fn audit_vp8l_trip(mut t: std.Tape) -> bool fails { heme.core.HemeError } {
     let d = audit_dims(mut t)
-    let image = audit_image(mut t, d[0], d[1], 3 + t.pick(2), false)?
+    let image = ext_audit_image(mut t, d[0], d[1], 3 + t.pick(2), false)?
     let bytes = encode_webp(image, ImageMetadata.empty(), EncodeOptions { lossless: true })?
-    audit_same(decode_webp(bytes.view_of(), AUDIT_LIMITS)?.image, image)
+    ext_audit_same(decode_webp(bytes.view_of(), AUDIT_LIMITS)?.image, image)
 }
 
 // Lossy color is only bounded on smooth input. Alpha must survive exactly.
@@ -490,9 +490,9 @@ priv fn audit_tiff_trip(mut t: std.Tape) -> bool fails { heme.core.HemeError } {
     let d = audit_dims(mut t)
     let channels = 1 + t.pick(4)
     let deep = t.bool()
-    let image = audit_image(mut t, d[0], d[1], channels, deep)?
+    let image = ext_audit_image(mut t, d[0], d[1], channels, deep)?
     let strips = encode_tiff(image, ImageMetadata.empty(), EncodeOptions { compression_level: t.pick(10).to_u8() })?
-    if !audit_same(decode_tiff(strips.view_of(), AUDIT_LIMITS)?.image, image) { return false }
+    if !ext_audit_same(decode_tiff(strips.view_of(), AUDIT_LIMITS)?.image, image) { return false }
     let samples: Vec<u16> = []
     for i in 0..image.meta.total_samples() {
         samples.push(if deep { image.tile.u16_data[i] } else { image.tile.u8_data[i].to_u16() })
@@ -508,7 +508,7 @@ priv fn audit_tiff_trip(mut t: std.Tape) -> bool fails { heme.core.HemeError } {
         predict: (compression == 5 || compression == 8) && t.bool(),
         photo: if channels < 3 { 1u64 } else { 2u64 },
     }
-    audit_same(decode_tiff(audit_tiff(c, samples.view_of()).view_of(), AUDIT_LIMITS)?.image, image)
+    ext_audit_same(decode_tiff(audit_tiff(c, samples.view_of()).view_of(), AUDIT_LIMITS)?.image, image)
 }
 
 test "audit round trip: VP8L is exact at prime and unit dimensions" {
@@ -534,7 +534,7 @@ test "audit round trip: all VP8L predictors at unit and prime dimensions" {
     for d in AUDIT_DIMS {
         let w = d[0].to_u64()
         let h = d[1].to_u64()
-        let pixels = ext_pixels(audit_image(mut t, d[0], d[1], 4, false)?)?
+        let pixels = ext_pixels(ext_audit_image(mut t, d[0], d[1], 4, false)?)?
         for mode in 0..14u64 {
             let b = LowBits { bytes: [] }
             low_put(mut b, 1, 6) // predictor, 4x4 blocks
@@ -593,7 +593,7 @@ test "audit regression: explicit VP8 zero tokens set the neighbor context" {
 // end used to pass for up to eight bits and could yield wrong pixels.
 test "audit regression: short VP8 token partitions never decode differently" {
     let t = std.tape.fresh(5)
-    let image = audit_image(mut t, 17, 15, 3, false)?
+    let image = ext_audit_image(mut t, 17, 15, 3, false)?
     let file = encode_webp(image, ImageMetadata.empty(), EncodeOptions { quality: 40 })?
     let frame = file.view_of()[20..20 + std.bytes.load_u32_le(file.view_of(), 16).to_u64()]
     let full = vp_decode(frame, 17, 15)?

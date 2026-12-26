@@ -331,7 +331,7 @@ priv fn png_choose_depth(image: heme.core.RasterImage, mut hdr: PngHeader, mut p
     } else if hdr.color == 2 || hdr.color == 6 {
         for y in 0..hdr.h {
             for x in 0..hdr.w {
-                let c = raster_rgba(image.tile, x, y)
+                let c = raster_rgba_straight(image, x, y)
                 let key = std.bytes.load_u32_be(c, 0)
                 if pal.index.get_cloned(key) is .None {
                     if pal.index.len() == 256 { return }
@@ -372,7 +372,7 @@ priv fn png_scanlines(image: heme.core.RasterImage, hdr: PngHeader, pal: PngPale
                 if hdr.color == 3 || hdr.depth < 8 {
                     let v = 0u8
                     if hdr.color == 3 {
-                        let c = raster_rgba(image.tile, x, y)
+                        let c = raster_rgba_straight(image, x, y)
                         let .Some(idx) = pal.index.get_cloned(std.bytes.load_u32_be(c, 0)) else {
                             fail .InvalidParameter { detail: "PNG color missing from palette" }
                         }
@@ -387,10 +387,20 @@ priv fn png_scanlines(image: heme.core.RasterImage, hdr: PngHeader, pal: PngPale
                         packed = 0
                     }
                 } else {
+                    let unpremul = image.meta.layout.has_alpha() && image.meta.alpha == .Premultiplied
                     for k in 0..n {
-                        if hdr.depth == 8 { row.push(image.tile.u8_data[p + k]) }
-                        else if image.meta.format == .U16 { row.push_u16_be(image.tile.u16_data[p + k]) }
-                        else { row.push_u16_be(heme.core.f32_to_u16_round(image.tile.f32_data[p + k])) }
+                        let is_color = unpremul && k + 1 < n
+                        if hdr.depth == 8 {
+                            let s = image.tile.u8_data[p + k]
+                            row.push(if is_color { unpremul_u8(s, image.tile.u8_data[p + n - 1]) } else { s })
+                        } else if image.meta.format == .U16 {
+                            let s = image.tile.u16_data[p + k]
+                            row.push_u16_be(if is_color { unpremul_u16(s, image.tile.u16_data[p + n - 1]) } else { s })
+                        } else {
+                            let s = heme.core.f32_to_u16_round(image.tile.f32_data[p + k])
+                            let a = heme.core.f32_to_u16_round(image.tile.f32_data[p + n - 1])
+                            row.push_u16_be(if is_color { unpremul_u16(s, a) } else { s })
+                        }
                     }
                 }
             }

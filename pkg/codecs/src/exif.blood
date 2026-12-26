@@ -114,3 +114,26 @@ priv fn raster_rgba(tile: heme.core.TileBuffer, x: u64, y: u64) -> [u8; 4] {
     let a = if tile.channels % 2 == 0 { raster_byte(tile, p + tile.channels.to_u64() - 1) } else { 255u8 }
     [r, g, b, a]
 }
+
+@inline
+priv fn unpremul_u8(v: u8, a: u8) -> u8 {
+    if a == 0u8 || a == 255u8 { return v }
+    std.num.min((v.to_u32() * 255u32 + a.to_u32() / 2u32) / a.to_u32(), 255u32).to_u8()
+}
+
+@inline
+priv fn unpremul_u16(v: u16, a: u16) -> u16 {
+    if a == 0u16 || a == 65535u16 { return v }
+    std.num.min((v.to_u64() * 65535u64 + a.to_u64() / 2u64) / a.to_u64(), 65535u64).to_u16()
+}
+
+@inline
+priv fn raster_rgba_straight(image: heme.core.RasterImage, x: u64, y: u64) -> [u8; 4] {
+    let c = raster_rgba(image.tile, x, y)
+    if image.meta.layout.has_alpha() && image.meta.alpha == .Premultiplied {
+        let a = c[3]
+        [unpremul_u8(c[0], a), unpremul_u8(c[1], a), unpremul_u8(c[2], a), a]
+    } else {
+        c
+    }
+}
