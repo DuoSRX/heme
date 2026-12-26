@@ -87,7 +87,7 @@ export class HemeWasm {
       ([json]) => JSON.parse(decoder.decode(json)));
   }
 
-  // Example ops string "orient,resize:800x600:lanczos3,sharpen:1:0.5".
+  // Example ops string "orient,smartcrop:800x600:attention:lanczos3,sharpen:1:0.5".
   render(input, ops = "", stripHeight = 64) {
     if (!Number.isInteger(stripHeight) || stripHeight < 1 || stripHeight > 0xffffffff) {
       throw new RangeError("Invalid strip height");
@@ -106,15 +106,19 @@ export class HemeWasm {
       });
   }
 
+  // AVIF takes quality like JPEG. Preset names select encoder options while
+  // the returned MIME type describes the actual PNG or JPEG container.
   transcode(input, ops = "", format = "png", quality = 85, lossless = false) {
     if (!Number.isInteger(quality) || quality < 0 || quality > 100) {
       throw new RangeError("Quality must be an integer from 0 to 100");
     }
     const ext = format.trim().toLowerCase().replace(/^\./, "");
     const name = ext === "jpg" || ext === "jpe" ? "jpeg" : ext === "tif" ? "tiff" : ext;
+    const container = /^(png8|png-palette)$/.test(name) ? "png"
+      : /^jpe?g-(trellis|444)$/.test(name) ? "jpeg" : name;
     const data = asBytes(input);
     return this.#call(this.#e.heme_transcode, [data, String(ops), name, quality, lossless ? 1 : 0],
-      [Math.max(65536, data.length)], ([out]) => ({ bytes: out.slice(), mime: `image/${name}` }));
+      [Math.max(65536, data.length)], ([out]) => ({ bytes: out.slice(), mime: `image/${container}` }));
   }
 }
 

@@ -16,6 +16,7 @@ priv struct Resize {
 @derive(Copy)
 priv enum Step {
     Scale(Resize),
+    SmartCrop(u32, u32, heme.ops.SmartCropMode, heme.core.ResizeKernel),
     Crop(heme.core.TileRect),
     Rotate(f32),
     Flip,
@@ -58,7 +59,11 @@ priv fn resize_spec(w: u32, h: u32, mode: str, filter: str) -> Resize fails { he
         "force" => .Force,
         _ => fail .InvalidParameter { detail: "unknown resize mode '$mode'" },
     }
-    let kernel: heme.core.ResizeKernel = match filter {
+    Resize { width: w, height: h, fit, kernel: parse_kernel(filter)? }
+}
+
+priv fn parse_kernel(filter: str) -> heme.core.ResizeKernel fails { heme.core.HemeError } {
+    match filter {
         "lanczos3" => .Lanczos3,
         "lanczos2" => .Lanczos2,
         "mitchell" => .Mitchell,
@@ -68,7 +73,6 @@ priv fn resize_spec(w: u32, h: u32, mode: str, filter: str) -> Resize fails { he
         "box" => .Box,
         _ => fail .InvalidParameter { detail: "unknown kernel '$filter'" },
     }
-    Resize { width: w, height: h, fit, kernel }
 }
 
 priv fn parse_resize(p: Vec<str>) -> Resize fails { heme.core.HemeError } {
@@ -97,6 +101,31 @@ priv fn parse_resize(p: Vec<str>) -> Resize fails { heme.core.HemeError } {
     fail .InvalidParameter { detail: "expected resize:WxH[:mode][:kernel]" }
 }
 
+priv fn parse_smartcrop(p: Vec<str>) -> Step fails { heme.core.HemeError } {
+    let dims = p[1].split("x")
+    if dims.len() != 2 || p.len() > 4 {
+        fail .InvalidParameter { detail: "expected smartcrop:WxH[:attention|entropy|centre][:kernel]" }
+    }
+    let w = dimension(dims[0])?
+    let h = dimension(dims[1])?
+    if w == 0 || h == 0 { fail .InvalidParameter { detail: "smartcrop requires positive WxH" } }
+    let mode = heme.ops.SmartCropMode.Attention
+    let kernel = heme.core.ResizeKernel.Lanczos3
+    if p.len() >= 3 {
+        match p[2] {
+            "attention" | "smart" => mode = .Attention,
+            "entropy" => mode = .Entropy,
+            "centre" | "center" => mode = .Centre,
+            _ => {
+                if p.len() == 4 { fail .InvalidParameter { detail: "unknown smartcrop mode '${p[2]}'" } }
+                kernel = parse_kernel(p[2])?
+            },
+        }
+    }
+    if p.len() == 4 { kernel = parse_kernel(p[3])? }
+    .SmartCrop(w, h, mode, kernel)
+}
+
 priv fn parse_step(s: str) -> Step fails { heme.core.HemeError } {
     let p = s.split(":")
     let n = p.len()
@@ -115,6 +144,7 @@ priv fn parse_step(s: str) -> Step fails { heme.core.HemeError } {
     if n >= 2 {
         let name = p[0]
         if name == "resize" || name == "rs" { return .Scale(parse_resize(p)?) }
+        if name == "smartcrop" || name == "sc" { return parse_smartcrop(p)? }
         if (name == "sharpen" || name == "sh") && n <= 4 {
             let amount = if n > 2 { real(p[2])? } else { 1.0f32 }
             let threshold = if n > 3 { real(p[3])? } else { 0.0f32 }
@@ -269,6 +299,23 @@ priv fn check_pixels(w: u32, h: u32, limit: u64) fails { heme.core.HemeError } {
     if w.to_u64() * h.to_u64() > limit { fail .LimitExceeded { detail: "pixel budget exceeded" } }
 }
 
+/// Score the current frame, including all preceding geometry and filters.
+/// A decoded source already has a full raster, so borrow it directly.
+pub fn smartcrop_rect(
+    pipe: heme.core.Pipeline, input: heme.core.NodeId, w: u32, h: u32, mode: heme.ops.SmartCropMode,
+) -> heme.core.TileRect fails { heme.core.HemeError } {
+    let node = pipe.get_node(input)?
+    if node.op is .Source { source } {
+        if pipe.sources[source.id.to_u64()] is .Raster(img) {
+            return heme.ops.compute_smartcrop_aspect(img, w, h, mode)?.rect
+        }
+    }
+    let meta = node.meta
+    let (tile, _) = heme.core.render_sequential(heme.ops.FullBackend.new(), pipe, input, meta.bounds(), heme.core.RenderConfig.strips(64))?
+    let img = heme.core.RasterImage { meta, tile: move tile }
+    heme.ops.compute_smartcrop_aspect(img, w, h, mode)?.rect
+}
+
 priv fn apply_step(
     mut pipe: heme.core.Pipeline, input: heme.core.NodeId, step: Step, first: Option<Size>, limit: u64,
 ) -> heme.core.NodeId fails { heme.core.HemeError } {
@@ -290,6 +337,13 @@ priv fn apply_step(
                 })?
             }
             id
+        },
+        .SmartCrop(w, h, mode, kernel) => {
+            check_pixels(w, h, limit)?
+            let rect = smartcrop_rect(pipe, input, w, h, mode)?
+            check_pixels(w, rect.h, limit)?
+            let crop = pipe.add_crop(input, rect)?
+            heme.ops.resize_linear(mut pipe, crop, w, h, kernel)?
         },
         .Crop(rect) => pipe.add_crop(input, rect)?,
         .Rotate(deg) => heme.ops.add_rotate_deg(mut pipe, input, deg, .Bicubic, bg)?,

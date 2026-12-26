@@ -217,12 +217,16 @@ export function geometryOf(r) {
   return [r.turns && `rotate:${90 * r.turns}`, r.flip && "flip", r.flop && "flop"].filter(Boolean);
 }
 
+const crops = r => r.resize && (r.smartcrop === "attention" || r.smartcrop === "entropy");
+const square = (side, mode) => `smartcrop:${side}x${side}:${mode}`;
+
 // `w` by `h` is the size after geometry, which is what resize sees.
 export function opsOf(r, w, h) {
   const ops = geometryOf(r);
-  if (r.resize && r.scale !== 100) {
+  if (r.resize) {
     const to = n => Math.max(1, Math.floor((n * r.scale + 50) / 100));
-    ops.push(`resize:${to(w)}x${to(h)}:force:${r.kernel}`);
+    if (crops(r)) ops.push(`${square(to(Math.min(w, h)), r.smartcrop)}:${r.kernel}`);
+    else if (r.scale !== 100) ops.push(`resize:${to(w)}x${to(h)}:force:${r.kernel}`);
   }
   if (r.blur && r.blurSigma > 0) ops.push(`blur:${r.blurSigma}`);
   if (r.sharpen && r.sharpenAmount > 0) ops.push(`sharpen:${r.sharpenSigma}:${r.sharpenAmount}`);
@@ -330,36 +334,49 @@ function startWorker() {
     return { name, orient: ["orient"], bytes, format: info.format, upright: heme.render(bytes, "orient", 64) };
   }
 
-  // The left side of the wipe: the source with only the geometry ops applied.
+  // Align the reference at full resolution. A quarter turn keeps the shorter edge.
   function align(recipe) {
-    const key = geometryOf(recipe).join();
+    const framing = geometryOf(recipe);
+    const { width, height } = source.upright;
+    if (crops(recipe)) framing.push(square(Math.min(width, height), recipe.smartcrop));
+    const key = framing.join();
     if (source.aligned?.key === key) return false;
     source.aligned = { key, ...(key ? heme.render(source.bytes, [...source.orient, key].join(), 64) : source.upright) };
     return true;
   }
 
-  // The worker keeps its own copy, so only copies are transferred.
-  const copyOf = ({ width, height, rgba }) => ({ width, height, rgba: rgba.slice() });
+  // postMessage copies these pixels. Leave cached strip traces in the worker.
+  const pixelsOf = ({ width, height, rgba }) => ({ width, height, rgba });
 
   async function preview({ id, open, recipe }) {
     if (open?.fixture) source = openFixture(open.fixture);
     // A fixture needs no Wasm to draw, so show it while the module loads.
-    if (open?.fixture) postMessage({ type: "before", before: copyOf(source.upright) });
+    if (open?.fixture) postMessage({ type: "before", before: pixelsOf(source.upright) });
     heme ??= await loadHeme();
     if (open?.bytes) source = openFile(open.bytes, open.name);
     const turned = align(recipe) || open, before = source.aligned;
     const ops = [...source.orient, ...opsOf(recipe, before.width, before.height)].join();
     const after = heme.render(source.bytes, ops, recipe.strip);
-    const input = { format: source.format, bytes: source.bytes.length };
+    const input = { format: source.format, bytes: source.bytes.length, width: source.upright.width, height: source.upright.height };
     const scores = quality(before, after);
-    postMessage({ type: "after", id, after, ops, input, scores, before: turned ? copyOf(before) : null }, [after.rgba.buffer]);
-    return ops;
+    // Keep the worker's pixels for the export comparison until the next edit.
+    postMessage({ type: "after", id, after, ops, input, scores, before: turned ? pixelsOf(before) : null });
+    return { ops, after };
   }
 
-  function encode(id, ops, { format, quality, lossless }) {
+  function encode(id, { ops, after }, { format, quality: q }) {
+    const lossless = format === "webp-lossless";
     const start = performance.now();
-    const { bytes, mime } = heme.transcode(source.bytes, ops, format, quality, lossless);
-    postMessage({ type: "file", id, bytes, mime, format, ms: performance.now() - start }, [bytes.buffer]);
+    const { bytes, mime } = heme.transcode(source.bytes, ops, lossless ? "webp" : format, q, lossless);
+    const ms = performance.now() - start;
+    // An optional comparison must not prevent downloading a successful encode.
+    let scores = null;
+    try {
+      scores = quality(after, heme.render(bytes));
+    } catch (error) {
+      if (error instanceof WebAssembly.RuntimeError) heme = null;
+    }
+    postMessage({ type: "file", id, bytes, mime, format, ms, scores }, [bytes.buffer]);
   }
 
   async function drain() {
@@ -369,10 +386,10 @@ function startWorker() {
       waiting = null;
       let step = job.open ? "open" : "render";
       try {
-        const ops = await preview(job);
+        const result = await preview(job);
         step = "encode";
         await yieldToMessages();
-        if (!waiting) encode(job.id, ops, job.recipe);
+        if (!waiting) encode(job.id, result, job.recipe);
       } catch (error) {
         // A trap leaves the instance unusable, so the next job starts a fresh one.
         if (error instanceof WebAssembly.RuntimeError) heme = null;
@@ -396,7 +413,11 @@ function startWorker() {
 // Page.
 
 const EXTENSIONS = { jpeg: "jpg", tiff: "tif" };
-const FORMATS = { png: "PNG", jpeg: "JPEG", webp: "WebP", qoi: "QOI", gif: "GIF", tiff: "TIFF", bmp: "BMP" };
+const containerOf = file => file.type.slice("image/".length);
+const FORMATS = {
+  png: "PNG", png8: "PNG-8", avif: "AVIF", jpeg: "JPEG", "jpeg-trellis": "JPEG Trellis", "jpeg-444": "JPEG 4:4:4",
+  webp: "WebP", "webp-lossless": "WebP Lossless", qoi: "QOI", gif: "GIF", tiff: "TIFF", bmp: "BMP",
+};
 const HINT = "Drag the picture or press ← → to move the wipe, with Shift for 10 % steps. T toggles the overlay. Files stay in this browser.";
 
 export function byteSize(n) {
@@ -431,7 +452,6 @@ function startPage() {
       else if (el.type === "range") recipe[el.name] = Number(el.value);
       else if (el.type === "radio" && el.checked) recipe[el.name] = Number.isNaN(Number(el.value)) ? el.value : Number(el.value);
     }
-    recipe.lossless &&= recipe.format === "webp";
     return recipe;
   }
 
@@ -449,7 +469,7 @@ function startPage() {
     const tone = [r.brightness !== 1, r.saturation !== 1, r.hue !== 0, r.gamma !== 1, r.grayscale, r.negate].filter(Boolean).length;
     const notes = {
       geometry: geometryOf({ ...r, geometry: true }).join(", ").replace(/rotate:(\d+)/, "$1°"),
-      resize: r.scale === 100 ? "" : d ? `${d.width} × ${d.height}` : `${r.scale} %`,
+      resize: r.scale === 100 && !crops(r) ? "" : d ? `${d.width} × ${d.height}` : `${r.scale} %`,
       blur: r.blurSigma > 0 ? `±${Math.ceil(3 * r.blurSigma)} px halo` : "",
       sharpen: r.sharpenAmount > 0 ? `±${Math.ceil(3 * r.sharpenSigma)} px halo` : "",
       tone: tone ? `${tone} of 6 active` : "",
@@ -460,8 +480,7 @@ function startPage() {
       module.querySelector("output").value = !r[name] ? "Bypassed" : note || "Off";
     }
     rack.querySelectorAll("input[type=range]").forEach(showSlider);
-    $("quality").firstElementChild.disabled = !(r.format === "jpeg" || (r.format === "webp" && !r.lossless));
-    $("lossless").firstElementChild.disabled = r.format !== "webp";
+    $("quality").firstElementChild.disabled = !["avif", "jpeg", "jpeg-trellis", "jpeg-444", "webp"].includes(r.format);
     $("download").textContent = `Download ${FORMATS[r.format]}`;
   }
 
@@ -469,6 +488,9 @@ function startPage() {
     const recipe = readRecipe();
     showRack(recipe);
     file = null;
+    $("export-score").value = "";
+    rack.querySelector('[data-stage="export"] output').value = "Working…";
+    tell("output", "…", "");
     document.body.classList.add("busy");
     worker.postMessage({ id: ++newest, open, recipe });
   }
@@ -499,7 +521,7 @@ function startPage() {
     for (const el of rack.elements) {
       if (el.type === "range" && el.dataset.neutral) el.value = el.dataset.neutral;
       else if (el.type === "radio" && "neutral" in el.dataset) el.checked = true;
-      else if (el.type === "checkbox" && el.name !== "lossless") el.checked = Boolean(el.closest(".head"));
+      else if (el.type === "checkbox") el.checked = Boolean(el.closest(".head"));
     }
     edit();
   });
@@ -588,8 +610,8 @@ function startPage() {
       tell("chunks", meta.chunks_rendered);
       tell("peak", ...peak);
       const size = byteSize(input.bytes);
-      tell("input", size[0], `${size[1]}  ${FORMATS[input.format] ?? input.format}`, undefined, `Input, ${view.before.width} × ${view.before.height}`);
-      $("source-note").value = `${view.before.width} × ${view.before.height}`;
+      tell("input", size[0], `${size[1]}  ${FORMATS[input.format] ?? input.format}`, undefined, `Input, ${input.width} × ${input.height}`);
+      $("source-note").value = `${input.width} × ${input.height}`;
       $("ops").textContent = ops || "(no operations)";
       const share = 100 * rows / height;
       rack.querySelector('[data-stage="execution"] output').value = `one strip is ${share < 10 ? share.toFixed(1) : Math.round(share)} % of the output`;
@@ -598,25 +620,32 @@ function startPage() {
       if (id === newest && status.textContent.startsWith("Opening")) say();
       if (status.textContent.startsWith("Starting")) say();
     },
-    file({ id, bytes, mime, format, ms }) {
+    file({ id, bytes, mime, ms, scores }) {
       if (id !== newest) return;
       file = new Blob([bytes], { type: mime });
       const size = byteSize(bytes.length);
-      tell("output", size[0], `${size[1]}  ${FORMATS[format]}`, undefined, `Output, ${view.after.width} × ${view.after.height}`);
+      tell("output", size[0], `${size[1]}  ${FORMATS[containerOf(file)]}`, undefined, `Output, ${view.after.width} × ${view.after.height}`);
       rack.querySelector('[data-stage="export"] output').value = `${(view.rawBytes / bytes.length).toFixed(1)}:1 against raw, ${Math.round(ms)} ms`;
+      $("export-score").value = scores
+        ? `PSNR ${Number.isFinite(scores.psnr) ? scores.psnr.toFixed(2) : "∞"} dB · SSIM ${scores.ssim.toFixed(4)}`
+        : "Export quality unavailable";
       $("download").disabled = false;
       document.body.classList.remove("busy");
       if (wantsDownload) save();
     },
     error({ id, step, text }) {
-      if (id === newest) document.body.classList.remove("busy");
+      if (id === newest) {
+        document.body.classList.remove("busy");
+        rack.querySelector('[data-stage="export"] output').value = "";
+        $("download").disabled = true;
+      }
       wantsDownload = false;
       if (step === "load") {
         $("setup").hidden = false;
         say("The controls need heme.wasm.", "bad");
       } else if (step === "open") {
         if (pickedSource === "file") markSource(shownSource);
-        say("Heme could not open that file. It reads PNG, JPEG, WebP, GIF, TIFF, QOI and BMP.", "bad");
+        say("Heme could not open that file. It reads AVIF, PNG, JPEG, WebP, GIF, TIFF, QOI and BMP.", "bad");
         // The previous picture is still open. Render it with whatever the rack says now.
         if (id === newest && view.after) submit();
       } else if (step === "encode") {
@@ -633,7 +662,7 @@ function startPage() {
 
   function save() {
     wantsDownload = false;
-    const { format } = readRecipe(), url = URL.createObjectURL(file), link = document.createElement("a");
+    const format = containerOf(file), url = URL.createObjectURL(file), link = document.createElement("a");
     link.href = url;
     link.download = `heme-export.${EXTENSIONS[format] ?? format}`;
     link.click();
