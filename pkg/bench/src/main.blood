@@ -1,5 +1,142 @@
 namespace heme.bench
 
+priv const HELP: str = r#"Usage: heme-bench [--quick | --full | --vips-bench] [--size N] [--strips H] [--threads N] [--json] [--compare]
+
+Run all workloads on a square RGB fixture (default 2048 px).
+  --quick       Run all workloads at 512 px
+  --full        Run all workloads at 5000 px
+  --vips-bench  Run the JPEG and TIFF pipelines only at 5000 px
+  --size N      Override the fixture size (201..10000 px)
+  --strips H    Set strip height (default 64 rows)
+  --threads N   Limit render workers (default Blood pool width)
+  --json        Emit one JSON report
+  --compare     Time installed magick and vips CLIs on the same JPEG
+"#
+
+@derive(Copy)
+priv struct Options {
+    size: u32 = 2048,
+    strips: u32 = 64,
+    threads: u64 = 0,
+    pipelines_only: bool = false,
+    json: bool = false,
+    compare: bool = false,
+}
+
+priv fn parse(args: Vec<str>) -> Options fails { heme.core.HemeError } {
+    let options = Options {}
+    let size = 0u32
+    let preset = false
+    let i = 0u64
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        match flag {
+            "--quick" | "--full" | "--vips-bench" => {
+                if preset { fail .InvalidParameter { detail: "select only one workload preset" } }
+                preset = true
+                options.size = if flag == "--quick" { 512u32 } else { 5000u32 }
+                options.pipelines_only = flag == "--vips-bench"
+            },
+            "--size" | "--strips" | "--threads" => {
+                if i == args.len() { fail .InvalidParameter { detail: "missing value for $flag" } }
+                let n = std.num.parse_u64(args[i]) ?? fail .InvalidParameter { detail: "invalid integer for $flag" }
+                i += 1
+                let low = if flag == "--size" { 201u64 } else { 1u64 }
+                // The largest raster in the suite is the 15-degree affine
+                // bounding box. Leave room for it under MAX_BUFFER_SAMPLES.
+                let high = match flag {
+                    "--size" => 10000u64,
+                    "--threads" => 4096u64,
+                    _ => heme.core.MAX_DIMENSION.to_u64(),
+                }
+                if n < low || n > high { fail .InvalidParameter { detail: "$flag expects $low..$high" } }
+                if flag == "--size" { size = n.to_u32() }
+                else if flag == "--strips" { options.strips = n.to_u32() }
+                else { options.threads = n }
+            },
+            "--json" => options.json = true,
+            "--compare" => options.compare = true,
+            _ => fail .InvalidParameter { detail: "unknown option '$flag'" },
+        }
+    }
+    if size != 0 { options.size = size }
+    options
+}
+
+@derive(std.Json)
+priv struct Report {
+    size: u32,
+    strip_height: u32,
+    threads: u64,
+    pipelines: Vec<PipelineResult>,
+    thumbnail: Option<Thumbnail>,
+    codecs: Vec<CodecResult>,
+    operations: Vec<Measurement>,
+    comparisons: Vec<Comparison>,
+    peak_rss_bytes: Option<u64>,
+}
+
+priv fn run(
+    options: Options, move img: heme.core.RasterImage, jpeg: [u8],
+) -> Report needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let width = std.tasks.Tasks.width()
+    let threads = if options.threads == 0 { width } else { std.num.min(width, options.threads) }
+    let config = heme.core.RenderConfig {
+        partition: .Strips { strip_height: options.strips }, max_concurrency: threads,
+    }
+    let report = Report {
+        size: options.size, strip_height: options.strips, threads,
+        pipelines: [], thumbnail: .None, codecs: [], operations: [], comparisons: [], peak_rss_bytes: .None,
+    }
+    let quality = heme.codecs.EncodeOptions { quality: 90 }
+    report.pipelines.push(vips_pipeline("JPEG q90", jpeg, quality, config)?)
+    {
+        let raw = heme.codecs.EncodeOptions { compression_level: 0 }
+        let tiff = encode(img, .Tiff, raw)?
+        report.pipelines.push(vips_pipeline("TIFF raw", tiff, raw, config)?)
+    }
+    if !options.pipelines_only {
+        report.thumbnail = .Some(thumbnails(jpeg, config)?)
+        report.codecs = codecs(img)?
+        report.operations = operations(move img, config)?
+    }
+    report.peak_rss_bytes = std.perf.peak_rss_bytes()
+    report
+}
+
+priv fn execute(args: Vec<str>) -> str
+    needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { heme.core.HemeError, std.sys.IoError } {
+    if args.contains("--help") || args.contains("-h") { return HELP }
+    let options = parse(args)?
+    let img = fixture(options.size)?
+    let jpeg = encode(img, .Jpeg, heme.codecs.EncodeOptions { quality: 90 })?
+    let report = run(options, move img, jpeg)?
+    if options.compare { report.comparisons = compare(jpeg, options.size)? }
+    if options.json { return "${std.json.encode(report)}\n" }
+    tables(report)
+}
+
 pub fn main() -> u8 {
-    0u8
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            let output = execute(std.os.args())?
+            std.sys.Stdio.write_out(output)?
+            0u8
+        } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("heme-bench: I/O error at $path")
+                1u8
+            },
+            heme.core.HemeError.InvalidParameter { detail } => {
+                std.sys.Stdio.eprintln("heme-bench: $detail (see --help)")
+                2u8
+            },
+            e => {
+                std.sys.Stdio.eprintln("heme-bench: $e")
+                1u8
+            },
+        }
+    }
 }

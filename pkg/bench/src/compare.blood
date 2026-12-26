@@ -1,0 +1,60 @@
+namespace heme.bench
+
+@derive(std.Json)
+priv struct Comparison {
+    name: str,
+    elapsed_ms: f64,
+}
+
+// Use argv directly. The vips CLI exposes one operation per invocation, so
+// these external timings include process startup and intermediate file I/O.
+priv fn commands(program: str, path: str, size: u32) -> Vec<Vec<str>> {
+    let n = size - 200
+    let target = scaled(n)
+    if program == "magick" {
+        return [[path.clone(), "in.jpg", "-crop", "${n}x${n}+100+100", "+repage",
+            "-colorspace", "RGB", "-filter", "Lanczos", "-resize", "${target}x${target}!",
+            "-unsharp", "0x1+0.8+0", "-colorspace", "sRGB", "-quality", "90", "magick.jpg"]]
+    }
+    [
+        [path.clone(), "crop", "in.jpg", "crop.v", "100", "100", "$n", "$n"],
+        [path.clone(), "colourspace", "crop.v", "linear.v", "scrgb"],
+        [path.clone(), "resize", "linear.v", "resized.v", "0.9", "--kernel", "lanczos3"],
+        [path.clone(), "gaussblur", "resized.v", "blur.v", "1"],
+        [path.clone(), "subtract", "resized.v", "blur.v", "diff.v"],
+        [path.clone(), "linear", "diff.v", "detail.v", "0.8", "0"],
+        [path.clone(), "add", "resized.v", "detail.v", "sharp.v"],
+        [path.clone(), "colourspace", "sharp.v", "vips.jpg[Q=90]", "srgb"],
+    ]
+}
+
+priv fn compare(jpeg: Vec<u8>, size: u32) -> Vec<Comparison>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let rows: Vec<Comparison> = []
+    for program in ["vips", "magick"] {
+        let .Some(path) = std.sys.which(program, .BinaryOnly) else { continue }
+        let dir = std.r#test.TempDir.with_prefix("heme-bench")?
+        defer std.r#test.TempDir.close(move dir)?
+        std.sys.Fs.write(dir.join("in.jpg")?, jpeg)?
+        let steps = commands(program, path, size)
+        let start = std.perf.now_ns()
+        let ok = for step in steps {
+            let cmd = std.sys.argv_command(step)
+            std.sys.in_dir(mut cmd, dir.path())
+            try {
+                let _ = std.sys.Process.run(cmd)?
+            } catch {
+                std.sys.Nonzero { output } => {
+                    std.sys.Stdio.eprintln("heme-bench: $program failed: ${output.stderr}")
+                    break false
+                },
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("heme-bench: could not run $program")
+                    break false
+                },
+            }
+        } else { true }
+        if ok { rows.push(Comparison { name: program.clone(), elapsed_ms: ms(std.perf.now_ns() - start) }) }
+    }
+    rows
+}

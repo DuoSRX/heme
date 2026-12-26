@@ -1,0 +1,77 @@
+namespace heme.bench
+
+// Build the source and DAG before b.step starts the clock. Use the sequential
+// renderer to isolate the operation from scheduler width and thread startup.
+priv fn time_filter(mut b: std.perf.Bencher, filter: Filter) -> u64 fails { heme.core.HemeError } {
+    let pipe = heme.core.Pipeline.new()
+    let src = pipe.add_raster(fixture(512)?)?
+    let root = filter_node(mut pipe, src, filter)?
+    let bounds = pipe.meta_of(root)?.bounds()
+    let checksum = 0u64
+    while b.step() {
+        let result = heme.core.render_sequential(heme.ops.FullBackend.new(), pipe, root,
+            bounds, heme.core.RenderConfig.strips(64))?
+        checksum = checksum.wrapping_add(sample_output(result.0))
+    }
+    checksum
+}
+
+priv fn sample_output(tile: heme.core.TileBuffer) -> u64 {
+    let data = tile.u8_data.view_of()
+    data.len() + data[data.len() / 2].black_box().to_u64()
+}
+
+priv fn time_roundtrip(mut b: std.perf.Bencher, format: heme.codecs.CodecFormat) -> u64 fails { heme.core.HemeError } {
+    let img = fixture(256)?
+    let options = heme.codecs.EncodeOptions { lossless: true }
+    let checksum = 0u64
+    while b.step() {
+        let bytes = encode(img, format, options)?
+        let decoded = heme.codecs.decode_image(bytes, heme.codecs.DecodeOptions {})?
+        checksum = checksum.wrapping_add(sample_output(decoded.image.tile) + bytes.len())
+    }
+    checksum
+}
+
+priv fn time_shrink(mut b: std.perf.Bencher) -> u64 fails { heme.core.HemeError } {
+    let jpeg = encode(fixture(512)?, .Jpeg, heme.codecs.EncodeOptions { quality: 90 })?
+    let checksum = 0u64
+    while b.step() {
+        let decoded = heme.codecs.decode_jpeg(jpeg, heme.codecs.DecodeOptions { shrink_factor: 8 })?
+        checksum = checksum.wrapping_add(sample_output(decoded.image.tile))
+    }
+    checksum
+}
+
+// A failed operation must stop the benchmark, never register a fast sample.
+priv fn checked(result: Result<u64, heme.core.HemeError>) -> u64 {
+    assert result.is_ok()
+    match result {
+        .Ok(checksum) => checksum,
+        .Err(_) => 0,
+    }
+}
+
+pub fn bench_lanczos3_resize_512(mut b: std.perf.Bencher) -> u64 {
+    checked(try time_filter(mut b, .Lanczos3))
+}
+
+pub fn bench_gaussian_blur_512(mut b: std.perf.Bencher) -> u64 {
+    checked(try time_filter(mut b, .Gaussian))
+}
+
+pub fn bench_unsharp_mask_512(mut b: std.perf.Bencher) -> u64 {
+    checked(try time_filter(mut b, .Unsharp))
+}
+
+pub fn bench_png_roundtrip_256(mut b: std.perf.Bencher) -> u64 {
+    checked(try time_roundtrip(mut b, .Png))
+}
+
+pub fn bench_jpeg_dct_shrink8_512(mut b: std.perf.Bencher) -> u64 {
+    checked(try time_shrink(mut b))
+}
+
+pub fn bench_webp_vp8l_roundtrip_256(mut b: std.perf.Bencher) -> u64 {
+    checked(try time_roundtrip(mut b, .Webp))
+}

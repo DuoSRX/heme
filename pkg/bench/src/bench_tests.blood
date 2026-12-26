@@ -1,0 +1,97 @@
+namespace heme.bench
+
+priv fn positive(n: f64) -> bool { std.f64.is_finite(n) && n > 0.0 }
+
+test "workload presets, scheduler settings and input limits" {
+    assert parse([])?.size == 2048
+    let quick = parse(["--quick", "--json", "--compare", "--strips", "128", "--threads", "2"])?
+    assert quick.size == 512 && quick.json && quick.compare && !quick.pipelines_only
+    assert quick.strips == 128 && quick.threads == 2
+    let full = parse(["--full"])?
+    assert full.size == 5000 && !full.pipelines_only
+    let vips = parse(["--vips-bench"])?
+    assert vips.size == 5000 && vips.pipelines_only
+    assert parse(["--size", "768", "--vips-bench"])?.size == 768
+    assert (try parse(["--size", "200"])).is_err()
+    assert (try parse(["--threads", "0"])).is_err()
+    assert (try parse(["--strips", "4294967296"])).is_err()
+    assert (try parse(["--size"])).is_err()
+    assert (try parse(["--quick", "--full"])).is_err()
+}
+
+test "quick vips-bench decodes, crops, resizes, sharpens and encodes both formats" {
+    provide { std.tasks.PoolTasks } {
+        let options = parse(["--quick"])?
+        let img = fixture(options.size)?
+        let jpeg = encode(img, .Jpeg, heme.codecs.EncodeOptions { quality: 90 })?
+        let report = run(Options { pipelines_only: true, ..options }, move img, jpeg)?
+        assert report.pipelines.len() == 2
+        assert report.pipelines[0].input_bytes == jpeg.len()
+        for row in report.pipelines {
+            assert row.input_bytes > 0 && row.output_bytes > 0
+            assert row.timing.width == 281 && row.timing.height == 281
+            assert row.timing.chunks_rendered == 5 && row.timing.peak_strip_bytes == 281 * 64 * 3
+            assert positive(row.decode_ms) && positive(row.render_ms) && positive(row.encode_ms)
+            assert positive(row.timing.elapsed_ms) && positive(row.timing.mpx_per_s)
+        }
+        let json = std.json.Cursor.new(std.json.encode(report))
+        assert json.field("size")?.as_u64()? == 512
+        let tiff = json.field("pipelines")?.index(1)?
+        assert tiff.field("output_bytes")?.as_u64()? == report.pipelines[1].output_bytes
+        assert tiff.field("timing")?.field("chunks_rendered")?.as_u64()? == 5
+        let output = tables(report)
+        assert output.contains("281x281") && output.contains("JPEG q90") && output.contains("TIFF raw")
+    }
+}
+
+test "JPEG shrink8 accelerates the quick 400px thumbnail" {
+    provide { std.tasks.PoolTasks } {
+        let jpeg = encode(fixture(512)?, .Jpeg, heme.codecs.EncodeOptions { quality: 90 })?
+        let config = heme.core.RenderConfig { max_concurrency: 1 }
+        // Require a majority across paired trials to tolerate a scheduling outlier.
+        let faster = 0u64
+        for _ in 0u64..3u64 {
+            let row = thumbnails(jpeg, config)?
+            assert row.width == 400 && row.height == 400
+            assert positive(row.shrink1_ms) && positive(row.shrink8_ms) && positive(row.speedup)
+            if row.speedup > 1.0 && row.shrink8_ms < row.shrink1_ms { faster += 1 }
+            assert positive(row.psnr_db) && row.psnr_db < 100.0
+            assert positive(row.ssim) && row.ssim < 1.0
+        }
+        assert faster >= 2
+    }
+}
+
+test "codec and op matrices cover both WebP variants and twenty distinct blend modes" {
+    let img = fixture(33)?
+    let matrix = codecs(img)?
+    assert matrix.len() == 8 && matrix[2].name == "WebP VP8L" && matrix[3].name == "WebP VP8 q90"
+    for row in matrix {
+        assert positive(row.encode_ms) && positive(row.decode_ms) && row.output_bytes > 0
+        assert positive(row.compression_ratio) && positive(row.psnr_db) && positive(row.ssim)
+    }
+    assert matrix[2].ssim == 1.0 && matrix[3].ssim < 1.0
+    provide { std.tasks.PoolTasks } {
+        let ops = operations(move img, heme.core.RenderConfig.strips(16))?
+        assert ops.len() == 25
+        let blends = Set.new<str>()
+        for op in ops {
+            assert positive(op.elapsed_ms) && positive(op.mpx_per_s)
+            assert op.peak_strip_bytes == op.width.to_u64() * 16 * 3
+            if op.name.starts_with("Blend ") { assert blends.insert(op.name.clone()) }
+        }
+        assert blends.len() == 20
+    }
+}
+
+test "quality reports exact lossless matches and known PSNR and SSIM for a constant offset" {
+    let row = codec_row(fixture(17)?, "PNG", .Png, heme.codecs.EncodeOptions {})?
+    assert row.psnr_db == 100.0 && row.ssim == 1.0
+    let meta = heme.core.ImageMeta.rgb_u8(9, 11)?
+    let black = heme.core.RasterImage.zeros(meta)?
+    let gray = heme.core.RasterImage.from_u8(meta, Vec.filled<u8>(meta.total_samples(), 51))?
+    let q = heme.wasm.compute_psnr_ssim(black, gray)
+    assert q.mse == 2601.0
+    assert std.f64.abs(q.psnr_db - 13.97940008672) < 0.000000001
+    assert std.f64.abs(q.ssim - 1.0 / 401.0) < 0.000000001
+}
