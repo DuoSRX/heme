@@ -390,3 +390,68 @@ test "unsharp reuses each strip halo and counts only consumers reachable from th
         assert result.0.tile == pull_tile(DefaultBackend.new(), pipe, sharp, result.0.meta.bounds())?
     }
 }
+
+test "strip stream bounds source windows, merges diamond halos and emits ordered rows" {
+    provide { std.tasks.PoolTasks } {
+        let image = make_gradient_rgba_u8(47, 63)?
+        let backend = DefaultBackend.new()
+        let reference = Pipeline.new()
+        let src = reference.add_raster(image.clone())?
+        let flipped = reference.add_flip(src)?
+        let sharp = reference.add_unsharp_mask(flipped, 1.0f32, 0.8f32, 0.0f32)?
+        let expected = pull_tile(backend, reference, sharp, image.meta.bounds())?
+
+        let pipe = Pipeline.new()
+        let source = pipe.add_windowed_source(image.meta)?
+        let flip = pipe.add_flip(source)?
+        let root = pipe.add_unsharp_mask(flip, 1.0f32, 0.8f32, 0.0f32)?
+        for workers in [1u64, 3u64] {
+            let config = RenderConfig { partition: .Tiles { tile_w: 11, tile_h: 5 }, max_concurrency: workers, trace_tiles: true }
+            let stream = StripStream.new(pipe, root, config)?
+            let plan = StripPlan.new(image.meta.bounds(), config.partition)?
+            let actual = TileBuffer.zeros(image.meta.bounds(), .U8, 4)?
+            let y = 0i64
+            while stream.window() is .Some(window) {
+                assert window.y == y && window.h.to_u64() <= 5 * workers
+                let rect = pipe.source_demand(root, source, window)?
+                assert rect.h <= window.h + 6 && rect.w == 47
+                let _ = pipe.take_window(source)?
+                assert (try pull_tile(backend, pipe, source, rect)).is_err()
+                let tile = TileBuffer.zeros(rect, .U8, 4)?
+                tile.blit_from(image.tile, rect)?
+                pipe.set_window(source, move tile)?
+                let strips = stream.pull(backend, pipe)?
+                assert strips.len() <= workers
+                for strip in strips {
+                    assert strip.rect.y == y && strip.rect.h <= 5 && strip.rect.w == 47
+                    actual.blit_from(strip, strip.rect)?
+                    y = strip.rect.bottom()
+                }
+            }
+            assert y == 63 && actual == expected
+            assert stream.pull(backend, pipe)?.is_empty()
+            assert stream.stats.total_pixels == 47 * 63
+            assert stream.stats.chunks_rendered == plan.total_chunks.to_u64()
+            assert stream.stats.peak_chunk_bytes == 11 * 5 * 4
+            for i in 0..stream.stats.trace.len() {
+                assert stream.stats.trace[i].chunk_index == i.to_u32()
+                assert stream.stats.trace[i].rect == plan.rect_at(i.to_u32())
+            }
+        }
+    }
+}
+
+test "streaming strip callback stops immediately on sink failure" {
+    provide { std.tasks.PoolTasks } {
+        let pipe = Pipeline.new()
+        let src = pipe.add_raster(make_gradient_rgba_u8(11, 33)?)?
+        let y = 0i64
+        let result = try render_strips_streaming(
+            DefaultBackend.new(), pipe, src, 5, mut y, { mut next, move tile =>
+                assert tile.rect.y == next
+                if next == 10 { fail HemeError.InvalidNode { id: 42 } }
+                next = tile.rect.bottom()
+            })
+        assert result is .Err(.InvalidNode { id: 42 }) && y == 10
+    }
+}

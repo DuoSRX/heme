@@ -102,9 +102,48 @@ priv fn run(args: Vec<str>) -> str needs {
 
 priv fn write_image(input: str, output: str, job: Job) needs { std.sys.Fs, std.tasks.Tasks }
     fails { std.sys.IoError, heme.core.HemeError } {
-    let data = std.sys.Fs.read(input)?
-    let product = transform(move data, job)?
-    std.sys.Fs.write_atomic(output, product.bytes)?
+    let fd = std.sys.Fs.open(input, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let probe = heme.codecs.probe_uncompressed_tiff_fd(fd, heme.codecs.DecodeOptions { max_pixels: job.max_pixels })?
+    let pipe = heme.core.Pipeline.new()
+    let target: Option<Size> = .None
+    let format = job.format ?? heme.codecs.CodecFormat.Tiff
+    let graph = match move probe {
+        .Some(tiff) => {
+            let source = pipe.add_windowed_source(tiff.layout.meta())?
+            FileGraph { pipe: move pipe, source, root: source, metadata: move tiff.metadata, layout: .Some(move tiff.layout) }
+        },
+        .None => {
+            let data = read_input(fd)?
+            let destination = if job.format is .Some { job.format } else { heme.codecs.sniff_format(data) }
+            if destination != .Some(.Tiff) {
+                let product = transform(move data, job)?
+                return std.sys.Fs.write_atomic(output, product.bytes)?
+            }
+            let decoded = decode_owned(move data, job)?
+            target = decoded.1
+            let source = pipe.add_raster(move decoded.0.image)?
+            FileGraph { pipe: move pipe, source, root: source, metadata: move decoded.0.metadata, layout: .None }
+        },
+    }
+    for step in job.steps {
+        if graph.layout is .Some && (step is .Trim | .Normalize) {
+            reduce_global(mut graph, fd, step)?
+        } else {
+            graph.root = append_step(mut graph.pipe, graph.root, step, mut target, mut graph.metadata, job.max_pixels)?
+        }
+    }
+    if format == .Tiff { return write_tiff_file(mut graph, fd, output, job)? }
+    let image = render_to_raster(mut graph, fd, job)?
+    let bytes = heme.codecs.encode_image(image, format, graph.metadata, job.encode)?
+    std.sys.Fs.write_atomic(output, bytes)?
+}
+
+priv fn read_input(fd: std.os.Fd) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stat = std.sys.Fs.stat_fd(fd)?
+    let data = std.bytes.Bytes.with_capacity(std.num.min(stat.len, 16777216u64) + std.sys.READ_SPARE)
+    while std.sys.Fs.read_some(fd, mut data)? > 0 {}
+    std.bytes.Bytes.into_vec(move data)
 }
 
 priv fn process_batch(input: str, output: str, job: Job) -> str needs { std.sys.Fs, std.tasks.Tasks }
@@ -138,13 +177,21 @@ priv struct Info {
 }
 
 priv fn info(path: str, json: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError, heme.core.HemeError } {
-    let bytes = std.sys.Fs.read(path)?
-    let d = heme.codecs.decode_image(bytes, heme.codecs.DecodeOptions {})?
-    let m = d.image.meta
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let options = heme.codecs.DecodeOptions {}
+    let (m, format, size) = match heme.codecs.probe_uncompressed_tiff_fd(fd, options)? {
+        .Some(tiff) => (tiff.layout.meta(), heme.codecs.CodecFormat.Tiff, tiff.file_size),
+        .None => {
+            let bytes = read_input(fd)?
+            let d = heme.codecs.decode_image(bytes, options)?
+            (d.image.meta, d.format, bytes.len())
+        },
+    }
     let report = Info {
-        format: d.format.extension(), width: m.width, height: m.height, channels: m.channels(),
+        format: format.extension(), width: m.width, height: m.height, channels: m.channels(),
         color_space: std.text.show(m.color_space), orientation: m.orientation.to_tag(),
-        icc: std.text.show(m.icc), bytes: bytes.len(),
+        icc: std.text.show(m.icc), bytes: size,
     }
     if json { return std.json.encode(report) }
     let s = "${report.format}  ${m.width}x${m.height}  ${report.channels} channels  ${report.color_space}\n"
