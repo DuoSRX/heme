@@ -50,7 +50,7 @@ priv fn bench_command(args: Vec<str>) -> str needs { std.tasks.Tasks } fails { h
     let start = std.perf.now_ns()
     for iteration in 0..iters {
         let encoded = heme.codecs.encode_image(src, format, heme.codecs.ImageMetadata.empty(), job.encode)?
-        let _ = transform(encoded, job)?
+        let _ = transform(move encoded, job)?
     }
     let elapsed = std.num.max(1u64, std.perf.now_ns() - start)
     let ms = elapsed.to_f64() / (iters.to_f64() * 1000000.0f64)

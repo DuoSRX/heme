@@ -71,7 +71,7 @@ priv fn run(args: Vec<str>) -> str needs {
                 } else if cmd == "pipeline" && flag == "--ops" {
                     job.steps = parse_ops(argument(args, mut i)?)?
                 } else if cmd == "pipeline" && flag == "--strips" {
-                    job.strips = number(argument(args, mut i)?, 1, 1000000)?.to_u32()
+                    job.strips = .Some(number(argument(args, mut i)?, 1, 1000000)?.to_u32())
                 } else if cmd == "resize" && flag == "--width" {
                     w = dimension(argument(args, mut i)?)?
                 } else if cmd == "resize" && flag == "--height" {
@@ -103,7 +103,7 @@ priv fn run(args: Vec<str>) -> str needs {
 priv fn write_image(input: str, output: str, job: Job) needs { std.sys.Fs, std.tasks.Tasks }
     fails { std.sys.IoError, heme.core.HemeError } {
     let data = std.sys.Fs.read(input)?
-    let product = transform(data, job)?
+    let product = transform(move data, job)?
     std.sys.Fs.write_atomic(output, product.bytes)?
 }
 

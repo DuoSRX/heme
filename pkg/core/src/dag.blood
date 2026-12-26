@@ -131,6 +131,8 @@ pub enum OpKind {
     Source { source: SourceId },
     CastFormat { input: NodeId, target: PixelFormat },
     ConvertColor { input: NodeId, target: ColorSpace },
+    // Round linear RGB(A) to the sRGB/P3 byte grid and return linear F32.
+    QuantizeSrgb8 { input: NodeId },
     Premultiply { input: NodeId },
     Unpremultiply { input: NodeId },
     Crop { input: NodeId, rect: TileRect },
@@ -165,6 +167,7 @@ pub fn OpKind.inputs(op: OpKind) -> (Option<NodeId>, Option<NodeId>) {
         .Source { .. } => (.None, .None),
         .CastFormat { input, .. }
         | .ConvertColor { input, .. }
+        | .QuantizeSrgb8 { input }
         | .Premultiply { input }
         | .Unpremultiply { input }
         | .Crop { input, .. }
@@ -316,10 +319,31 @@ pub fn Pipeline.add_solid(mut p: Pipeline, meta: ImageMeta, rgba: [f32; 4]) -> N
     push_node(mut p, meta, .Source { source: sid })?
 }
 
+// Recognize only a change of transfer curve, with no change of primaries,
+// channel layout or alpha convention. Other conversions still use pack/unpack.
+priv fn linear_rgb_input(p: Pipeline, id: NodeId) -> Option<NodeId> fails { HemeError } {
+    let node = p.get_node(id)?
+    let .ConvertColor { input, target } = node.op else { return .None }
+    let meta = node.meta
+    if !(target is .Srgb | .DisplayP3) || target != meta.color_space
+        || !(meta.layout is .Rgb | .Rgba) || meta.alpha is .Premultiplied { return .None }
+    let src = p.meta_of(input)?
+    if src.format is .F32 && src.color_space == target.to_linear() && src.layout == meta.layout
+        && src.alpha == meta.alpha && src.width == meta.width && src.height == meta.height {
+        return .Some(input)
+    }
+    .None
+}
+
 pub fn Pipeline.add_cast(mut p: Pipeline, input: NodeId, target: PixelFormat) -> NodeId fails { HemeError } {
     let in_meta = p.meta_of(input)?
     if in_meta.format == target {
         return input
+    }
+    // Integer outputs need the exact rounding curve. Keep the F32 node
+    // intact for other consumers and retain the output profile on this branch.
+    if in_meta.format is .F32 && linear_rgb_input(p, input)? is .Some(linear) {
+        return push_node(mut p, in_meta.with_format(target), .ConvertColor { input: linear, target: in_meta.color_space })?
     }
     push_node(mut p, in_meta.with_format(target), .CastFormat { input, target })?
 }
@@ -347,6 +371,11 @@ pub fn Pipeline.add_convert_color(mut p: Pipeline, input: NodeId, target: ColorS
     if target.is_linear() && !(in_meta.alpha is .Premultiplied)
         && in_meta.color_space is .Srgb | .DisplayP3 | .AdobeRgb {
         if p.get_node(input)?.op is .CastFormat { input: raw, target: .F32 } && p.meta_of(raw)?.format is .U8 {
+            // Adjacent linear filters still have an observable byte rounding
+            // boundary. Apply it in one F32 pass without a temporary byte tile.
+            if in_meta.color_space.to_linear() == target && linear_rgb_input(p, raw)? is .Some(linear) {
+                return push_node(mut p, out_meta, .QuantizeSrgb8 { input: linear })?
+            }
             return push_node(mut p, out_meta, .ConvertColor { input: raw, target })?
         }
     }
@@ -624,6 +653,7 @@ pub fn Pipeline.input_demands(p: Pipeline, node_id: NodeId, out_rect: TileRect) 
         .Source { .. } => out,
         .CastFormat { input, .. }
         | .ConvertColor { input, .. }
+        | .QuantizeSrgb8 { input }
         | .Premultiply { input }
         | .Unpremultiply { input }
         | .GainOffset { input, .. }
@@ -903,7 +933,7 @@ pub fn Pipeline.shrink_hint_for(p: Pipeline, root: NodeId, source_node: NodeId) 
             match node.op {
                 .ResizeH { .. } | .ResizeV { .. } | .BoxShrink { .. } => chain[at - first] = .Some(base),
                 .CastFormat { .. } | .ConvertColor { .. } | .Premultiply { .. } | .Unpremultiply { .. }
-                | .Flip { .. } | .Flop { .. } | .Rotate90 { .. } | .AutoOrient { .. } if untouched => {
+                | .QuantizeSrgb8 { .. } | .Flip { .. } | .Flop { .. } | .Rotate90 { .. } | .AutoOrient { .. } if untouched => {
                     chain[at - first] = .Some((node.meta.width, node.meta.height))
                 },
                 _ => ratio = std.num.min(ratio, std.num.min(base.0 / meta.width, base.1 / meta.height)),

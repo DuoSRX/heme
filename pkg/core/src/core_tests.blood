@@ -340,6 +340,19 @@ test "parallel partial-width strips preserve offsets, ordered traces, short tail
                 assert result.1.trace[i].rect == plan.rect_at(i.to_u32())
             }
         }
+        // Check both multiple parallel bands and a single wide band, with
+        // an offset target and a short final tile on each axis.
+        for height in [4u32, 19u32] {
+            let tiled = RenderConfig { partition: .Tiles { tile_w: 3u32, tile_h: height }, ..config }
+            let plan_tiles = StripPlan.new(rect, tiled.partition)?
+            let result = render_rect(backend, pipe, src, rect, tiled)?
+            assert result.0 == pull_tile(backend, pipe, src, rect)?
+            assert result.1.trace.len() == plan_tiles.total_chunks.to_u64()
+            for i in 0u32..plan_tiles.total_chunks {
+                assert result.1.trace[i.to_u64()].chunk_index == i
+                assert result.1.trace[i.to_u64()].rect == plan_tiles.rect_at(i)
+            }
+        }
         let unsupported = pipe.add_convert_color(src, .LinearSrgb)?
         assert (try render_rect(backend, pipe, unsupported, rect, config)) is .Err(.UnsupportedOp { .. })
     }

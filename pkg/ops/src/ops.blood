@@ -51,6 +51,13 @@ impl heme.core.OpBackend for FullBackend {
             .Blend { base, overlay, mode, dx, dy, opacity } => {
                 blend(inputs, mut dst, pipe.meta_of(base)?, pipe.meta_of(overlay)?, mode, dx, dy, opacity)?
             },
+            .QuantizeSrgb8 { .. } => {
+                if inputs[0].format != .F32 || dst.format != .F32 || inputs[0].channels != dst.channels
+                    || !(node.meta.layout is .Rgb | .Rgba) {
+                    fail .InvalidParameter { detail: "sRGB quantization requires matching F32 RGB or RGBA buffers" }
+                }
+                quantize_srgb8(inputs[0].f32_data.view_of(), mut dst.f32_data[..], node.meta.layout.has_alpha())
+            },
             .Premultiply { input } | .Unpremultiply { input } | .ConvertColor { input, .. }
             | .Gamma { input, .. } | .Modulate { input, .. } | .Grayscale { input }
             | .Threshold { input, .. } | .Negate { input, .. } | .Normalize { input, .. }
