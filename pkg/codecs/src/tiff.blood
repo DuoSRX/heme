@@ -174,6 +174,22 @@ pub fn decode_tiff(data: [u8], options: DecodeOptions) -> DecodedImage fails { h
     if encoded > data.len() + 2 * padded * channels * unit + 64 * blocks * planes {
         fail .LimitExceeded { detail: "TIFF blocks overlap excessively" }
     }
+    // Packed gray/RGB strips are already in raster order. Append only the
+    // visible rows, ignoring any trailing bytes in the declared strip span.
+    if compression == 1 && predictor == 1 && unit == 1 && !tiled && (photo == 1 || photo == 2) && planar == 1 {
+        if meta.total_samples() > heme.core.MAX_BUFFER_SAMPLES {
+            fail .LimitExceeded { detail: "TIFF raster too large" }
+        }
+        let pixels = Vec.with_capacity<u8>(meta.total_samples())
+        for i in 0..blocks {
+            let size = std.num.min(th, h - i * th) * meta.row_bytes()
+            let off = offsets.get(data, i, 0)
+            if lengths.get(data, i, 0) < size { fail .MalformedInput { detail: "short TIFF strip" } }
+            pixels.push_bytes(data[off..off + size])
+        }
+        let image = heme.core.RasterImage.from_u8(meta, move pixels)?
+        return DecodedImage { image, metadata, format: .Tiff }
+    }
     let image = heme.core.RasterImage.zeros(meta)?
     for i in 0..blocks * planes {
         let x0 = (i % across) * tw
@@ -233,28 +249,57 @@ pub fn encode_tiff(image: heme.core.RasterImage, metadata: ImageMetadata, option
     let h = m.height.to_u64()
     let rows = std.num.min(h, std.num.max(1u64, 65536u64 / m.row_bytes()))
     let strips = (h + rows - 1) / rows
-    let out: Vec<u8> = [73, 73, 42, 0, 0, 0, 0, 0]
-    let offsets: Vec<u8> = []
-    let sizes: Vec<u8> = []
-    let raw = Vec.with_capacity<u8>(rows * m.row_bytes())
+    let icc = !options.strip_metadata && metadata.icc.len() != 0
+    if icc && metadata.icc.len() > heme.core.MAX_BUFFER_SAMPLES { fail .LimitExceeded { detail: "TIFF profile too large" } }
+
+    // Ten required IFD tags, a count and the next-directory pointer. All
+    // out-of-line values and each strip start on a word boundary.
+    let capacity = 8u64 + 6 + 10 * 12
+    if !options.strip_metadata { capacity += 12 }
+    if m.layout.has_alpha() { capacity += 12 }
+    if strips > 1 { capacity += strips * 8 }
+    if ch > 2 { capacity += ch * 2 }
+    if icc {
+        capacity += 12
+        if metadata.icc.len() > 4 { capacity += metadata.icc.len() + metadata.icc.len() % 2 }
+    }
+    let strip_bytes = rows * m.row_bytes()
+    if compressed { capacity += 12 + strip_bytes }
+    else {
+        let last = m.total_bytes() - (strips - 1) * strip_bytes
+        capacity += m.total_bytes() + (strips - 1) * (strip_bytes % 2) + last % 2
+    }
+    let out = Vec.with_capacity<u8>(capacity)
+    out.push_bytes(b"II\x2a\x00\x00\x00\x00\x00")
+    let offsets = Vec.with_capacity<u8>(strips * 4)
+    let sizes = Vec.with_capacity<u8>(strips * 4)
+    let raw: Vec<u8> = []
+    if compressed { raw.reserve(strip_bytes) }
     for strip in 0..strips {
-        raw.clear()
-        for y in strip * rows..std.num.min(h, (strip + 1) * rows) {
-            let prev: [u32; 4] = [0, 0, 0, 0]
-            for i in 0..m.row_elems() {
-                let p = y * m.row_elems() + i
-                let v = if bits == 8 { image.tile.u8_data[p].to_u32() } else { image.tile.u16_data[p].to_u32() }
-                let delta = (65536u32 + v) - prev[i % ch]
-                if compressed { prev[i % ch] = v }
-                if bits == 8 { raw.push(delta.to_u8()) } else { raw.push_u16_le(delta.to_u16()) }
-            }
-        }
+        let first = strip * rows
+        let end = std.num.min(h, first + rows)
         let start = out.len()
         offsets.push_u32_le(start.to_u32())
-        if compressed {
+        if !compressed {
+            let lo = first * m.row_elems()
+            let hi = end * m.row_elems()
+            if bits == 8 { out.push_bytes(image.tile.u8_data.view_of()[lo..hi]) }
+            else { for v in image.tile.u16_data.view_of()[lo..hi] { out.push_u16_le(v) } }
+        } else {
+            raw.clear()
+            for y in first..end {
+                let prev: [u32; 4] = [0, 0, 0, 0]
+                for i in 0..m.row_elems() {
+                    let p = y * m.row_elems() + i
+                    let v = if bits == 8 { image.tile.u8_data[p].to_u32() } else { image.tile.u16_data[p].to_u32() }
+                    let delta = (65536u32 + v) - prev[i % ch]
+                    prev[i % ch] = v
+                    if bits == 8 { raw.push(delta.to_u8()) } else { raw.push_u16_le(delta.to_u16()) }
+                }
+            }
             let bytes = std.compress.deflate.deflate_zlib_level(raw.view_of(), std.num.min(9u8, options.compression_level))
             out.append_copy(bytes)
-        } else { out.append_copy(raw) }
+        }
         sizes.push_u32_le((out.len() - start).to_u32())
         if out.len() % 2 != 0 { out.push(0) }
     }
@@ -266,14 +311,10 @@ pub fn encode_tiff(image: heme.core.RasterImage, metadata: ImageMetadata, option
     if ch > 2 {
         for _ in 0..ch { out.push_u16_le(bits.to_u16()) }
     }
-    let icc = !options.strip_metadata && metadata.icc.len() != 0
     let icc_at = out.len()
-    if icc {
-        if metadata.icc.len() > heme.core.MAX_BUFFER_SAMPLES { fail .LimitExceeded { detail: "TIFF profile too large" } }
-        if metadata.icc.len() > 4 {
-            out.append_copy(metadata.icc)
-            if out.len() % 2 != 0 { out.push(0) }
-        }
+    if icc && metadata.icc.len() > 4 {
+        out.append_copy(metadata.icc)
+        if out.len() % 2 != 0 { out.push(0) }
     }
     let ifd = out.len()
     out.put_u32_le(4, ifd.to_u32())
