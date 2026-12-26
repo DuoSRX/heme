@@ -8,18 +8,33 @@ priv const JPEG_ZIG: [u8; 64] = [
     58,59,52,45,38,31,39,46,53,60,61,54,47,55,62,63,
 ]
 
-// The DC normalization stays at 1/sqrt(8) for every output size. Sample the
-// first n basis functions at the n reduced pixel centers, once per image.
+// Each of the n outputs is the mean of 8/n neighbors of the full 8-point IDCT,
+// so a reduced decode equals box-downscaling the full decode. Truncating to the
+// first n frequencies instead would ring at edges and alias noise.
 priv fn jpeg_basis(n: u64) -> Vec<f32> {
-    let basis = Vec.filled<f32>(n * n, 0.0f32)
-    for u in 0..n {
-        for x in 0..n {
-            let angle = (x.to_f32() + 0.5f32) * u.to_f32() * std.f32.PI / n.to_f32()
-            basis[u * n + x] = if u == 0 { 0.35355339f32 } else { 0.5f32 * std.f32.cos(angle) }
+    let basis = Vec.filled<f32>(8 * n, 0.0f32)
+    let step = 8u64 / n
+    for u in 0..8u64 {
+        for x in 0..8u64 {
+            let angle = (x.to_f32() + 0.5f32) * u.to_f32() * std.f32.PI / 8.0f32
+            let v = if u == 0 { 0.35355339f32 } else { 0.5f32 * std.f32.cos(angle) }
+            basis[u * n + x / step] += v / step.to_f32()
         }
     }
     basis
 }
+
+// Decode subsampled planes with a larger IDCT when the output is reduced: 4:2:0
+// chroma at 1/8 scale uses 2x2 blocks and needs no upsampling at all.
+priv fn jpeg_reduced(n: u64, sampling: u64, max_sampling: u64) -> u64 {
+    let size = n
+    while size < 8 && sampling * (size / n) * 2 <= max_sampling { size *= 2 }
+    size
+}
+
+// Blocks any progressive image may visit across its scans, plus passes allowed over the whole image.
+priv const JPEG_FREE_BLOCKS: u64 = 4194304
+priv const JPEG_MAX_PASSES: u64 = 32
 
 priv struct JpegPlane {
     id: u8,
@@ -30,6 +45,10 @@ priv struct JpegPlane {
     rows: u64,
     width: u64,
     height: u64,
+    nx: u64,
+    ny: u64,
+    across: Vec<f32>,
+    down: Vec<f32>,
     quant: Vec<u16>,
     levels: Vec<u8>,
     coeff: Vec<i16>,
@@ -44,6 +63,7 @@ priv struct JpegFrame {
     max_v: u64 = 1,
     progressive: bool = false,
     wide: bool = false,
+    visited: u64 = 0,
     planes: Vec<JpegPlane>,
 }
 
@@ -80,6 +100,7 @@ priv fn jpeg_frame(mut f: JpegFrame, d: [u8], marker: u8, options: DecodeOptions
         blocks += h * v
         f.planes.push(JpegPlane {
             id, h, v, tq, cols: 0, rows: 0, width: 0, height: 0,
+            nx: 8, ny: 8, across: [], down: [],
             quant: [], levels: Vec.filled<u8>(64, 255), coeff: [], pixels: [], pixels12: [],
         })
     }
@@ -87,14 +108,17 @@ priv fn jpeg_frame(mut f: JpegFrame, d: [u8], marker: u8, options: DecodeOptions
     let scale = options.shrink_factor.to_u64()
     let width = jpeg_ceil(f.w, scale)
     let height = jpeg_ceil(f.h, scale)
-    let samples_per_block = if progressive { 64u64 } else { 64 / scale / scale }
     let samples = 0u64
     for plane in mut f.planes {
         plane.cols = jpeg_ceil(f.w, 8 * f.max_h) * plane.h
         plane.rows = jpeg_ceil(f.h, 8 * f.max_v) * plane.v
-        plane.width = jpeg_ceil(f.w * plane.h, f.max_h * scale)
-        plane.height = jpeg_ceil(f.h * plane.v, f.max_v * scale)
-        samples += plane.cols * plane.rows * samples_per_block
+        plane.nx = jpeg_reduced(8 / scale, plane.h, f.max_h)
+        plane.ny = jpeg_reduced(8 / scale, plane.v, f.max_v)
+        plane.across = jpeg_basis(plane.nx)
+        plane.down = jpeg_basis(plane.ny)
+        plane.width = jpeg_ceil(f.w * plane.h * plane.nx, f.max_h * 8)
+        plane.height = jpeg_ceil(f.h * plane.v * plane.ny, f.max_v * 8)
+        samples += plane.cols * plane.rows * (if progressive { 64u64 } else { plane.nx * plane.ny })
     }
     if samples > heme.core.MAX_BUFFER_SAMPLES || width * height * count > heme.core.MAX_BUFFER_SAMPLES {
         fail .LimitExceeded { detail: "JPEG planes exceed sample limit" }
@@ -102,28 +126,39 @@ priv fn jpeg_frame(mut f: JpegFrame, d: [u8], marker: u8, options: DecodeOptions
 }
 
 @overflow(wrap)
-priv fn jpeg_idct(mut samples: [u8], mut wide: [u16], stride: u64, dest: u64, coef: [i16], quant: [u16], basis: [f32], n: u64, mut tmp: [f32]) {
+priv fn jpeg_idct(mut samples: [u8], mut wide: [u16], stride: u64, dest: u64, coef: [i16], quant: [u16],
+    across: [f32], down: [f32], mut tmp: [f32]) {
     let bias = if wide.len() == 0 { 128.5f32 } else { 2048.5f32 }
-    if n == 1 {
+    let nx = across.len() / 8
+    let ny = down.len() / 8
+    if nx == 1 && ny == 1 {
         let dc = bias + coef[0].to_f32() * quant[0].to_f32() * 0.125f32
         if wide.len() == 0 { samples[dest] = dc.to_u8() }
         else { wide[dest] = std.num.min(dc.to_u16(), 4095) }
         return
     }
-    for v in 0..n {
-        for x in 0..n {
+    // Rows past the last nonzero coefficient contribute nothing.
+    let rows = 8u64
+    while rows > 1 {
+        let any = 0i16
+        for u in 0..8u64 { any |= coef[8 * rows - 8 + u] }
+        if any != 0 { break }
+        rows -= 1
+    }
+    for v in 0..rows {
+        for x in 0..nx {
             let sum = 0.0f32
-            for u in 0..n {
+            for u in 0..8u64 {
                 let k = 8 * v + u
-                sum += coef[k].to_f32() * quant[k].to_f32() * basis[u * n + x]
+                sum += coef[k].to_f32() * quant[k].to_f32() * across[u * nx + x]
             }
-            tmp[v * n + x] = sum
+            tmp[v * nx + x] = sum
         }
     }
-    for y in 0..n {
-        for x in 0..n {
+    for y in 0..ny {
+        for x in 0..nx {
             let sum = bias
-            for v in 0..n { sum += tmp[v * n + x] * basis[v * n + y] }
+            for v in 0..rows { sum += tmp[v * nx + x] * down[v * ny + y] }
             let pos = dest + y * stride + x
             if wide.len() == 0 { samples[pos] = sum.to_u8() }
             else { wide[pos] = std.num.min(sum.to_u16(), 4095) }
@@ -351,7 +386,7 @@ priv fn jpeg_band(s: [u8], progressive: bool, wide: bool) -> JpegBand fails { he
     JpegBand { start, end, high, low, progressive, max_ac: if wide { 14u8 } else { 10u8 } }
 }
 
-priv fn jpeg_prepare(mut f: JpegFrame, s: [u8], band: JpegBand, q: Vec<Vec<u16>>, n: u64) -> Vec<JpegSelector> fails { heme.core.HemeError } {
+priv fn jpeg_prepare(mut f: JpegFrame, s: [u8], band: JpegBand, q: Vec<Vec<u16>>) -> Vec<JpegSelector> fails { heme.core.HemeError } {
     let list: Vec<JpegSelector> = []
     for i in 0..s[0].to_u64() {
         let id = s[1 + i * 2]
@@ -375,20 +410,32 @@ priv fn jpeg_prepare(mut f: JpegFrame, s: [u8], band: JpegBand, q: Vec<Vec<u16>>
             if q[tq].len() != 64 { fail .MalformedInput { detail: "missing JPEG quantizer" } }
             f.planes[index].quant.append_copy(q[tq])
             let blocks = f.planes[index].cols * f.planes[index].rows
+            let size = blocks * f.planes[index].nx * f.planes[index].ny
             if band.progressive {
                 f.planes[index].coeff = Vec.filled<i16>(blocks * 64, 0)
             } else if f.wide {
-                f.planes[index].pixels12 = Vec.filled<u16>(blocks * n * n, 0)
+                f.planes[index].pixels12 = Vec.filled<u16>(size, 0)
             } else {
-                f.planes[index].pixels = Vec.filled<u8>(blocks * n * n, 0)
+                f.planes[index].pixels = Vec.filled<u8>(size, 0)
             }
         }
     }
     list
 }
 
+// An EOB run covers 32767 blocks in under three bytes, so a small progressive
+// file can request hundreds of passes over a huge image. Encoders use about ten.
+priv fn jpeg_budget(mut f: JpegFrame, selectors: Vec<JpegSelector>, mcus: u64) fails { heme.core.HemeError } {
+    let blocks = 0u64
+    for plane in f.planes { blocks += plane.cols * plane.rows }
+    for sel in selectors { f.visited += mcus * sel.across * sel.down }
+    if f.visited > JPEG_FREE_BLOCKS + JPEG_MAX_PASSES * blocks {
+        fail .LimitExceeded { detail: "too many JPEG scans" }
+    }
+}
+
 priv fn jpeg_scan(data: [u8], pos: u64, s: [u8], mut f: JpegFrame,
-    tables: Vec<JpegHuffman>, q: Vec<Vec<u16>>, restart: u64, n: u64, basis: [f32]) -> u64 fails { heme.core.HemeError } {
+    tables: Vec<JpegHuffman>, q: Vec<Vec<u16>>, restart: u64) -> u64 fails { heme.core.HemeError } {
     let band = jpeg_band(s, f.progressive, f.wide)?
     let cols = jpeg_ceil(f.w, f.max_h * 8)
     let rows = jpeg_ceil(f.h, f.max_v * 8)
@@ -404,7 +451,8 @@ priv fn jpeg_scan(data: [u8], pos: u64, s: [u8], mut f: JpegFrame,
     if band.start == 0 && cols * rows > (data.len() - pos) * 8 {
         fail .MalformedInput { detail: "insufficient JPEG entropy data" }
     }
-    let selectors = jpeg_prepare(mut f, s, band, q, n)?
+    let selectors = jpeg_prepare(mut f, s, band, q)?
+    jpeg_budget(mut f, selectors, cols * rows)?
     let bits = JpegBits { pos }
     let predictors: [i32; 4] = [0, 0, 0, 0]
     let eob = 0u64
@@ -422,7 +470,8 @@ priv fn jpeg_scan(data: [u8], pos: u64, s: [u8], mut f: JpegFrame,
         }
         for sel in selectors {
             let i = sel.index
-            let stride = f.planes[i].cols * n
+            let nx = f.planes[i].nx
+            let stride = f.planes[i].cols * nx
             for by in 0..sel.down {
                 for bx in 0..sel.across {
                     let x = m % cols * sel.across + bx
@@ -435,8 +484,8 @@ priv fn jpeg_scan(data: [u8], pos: u64, s: [u8], mut f: JpegFrame,
                         for v in mut block { v = 0 }
                         jpeg_block(data, mut bits, tables, sel, band, mut block.view_of_mut(), mut predictors[i], mut eob)?
                         jpeg_idct(mut f.planes[i].pixels.view_of_mut(), mut f.planes[i].pixels12.view_of_mut(),
-                            stride, (y * stride + x) * n,
-                            block, f.planes[i].quant, basis, n, mut tmp.view_of_mut())
+                            stride, y * f.planes[i].ny * stride + x * nx, block, f.planes[i].quant,
+                            f.planes[i].across, f.planes[i].down, mut tmp.view_of_mut())
                     }
                 }
             }
@@ -446,18 +495,19 @@ priv fn jpeg_scan(data: [u8], pos: u64, s: [u8], mut f: JpegFrame,
     bits.pos
 }
 
-priv fn jpeg_finish_plane(mut plane: JpegPlane, basis: [f32], n: u64, wide: bool) fails { heme.core.HemeError } {
+priv fn jpeg_finish_plane(mut plane: JpegPlane, wide: bool) fails { heme.core.HemeError } {
     if plane.levels[0] == 255 { fail .MalformedInput { detail: "missing JPEG DC scan" } }
     if plane.coeff.len() == 0 { return }
-    let stride = plane.cols * n
-    if wide { plane.pixels12 = Vec.filled<u16>(stride * plane.rows * n, 0) }
-    else { plane.pixels = Vec.filled<u8>(stride * plane.rows * n, 0) }
+    let stride = plane.cols * plane.nx
+    if wide { plane.pixels12 = Vec.filled<u16>(stride * plane.rows * plane.ny, 0) }
+    else { plane.pixels = Vec.filled<u8>(stride * plane.rows * plane.ny, 0) }
     let tmp = Vec.filled<f32>(64, 0.0f32)
     for y in 0..plane.rows {
         for x in 0..plane.cols {
             let pos = (y * plane.cols + x) * 64
-            jpeg_idct(mut plane.pixels.view_of_mut(), mut plane.pixels12.view_of_mut(), stride, (y * stride + x) * n,
-                plane.coeff.view_of()[pos..pos + 64], plane.quant, basis, n, mut tmp.view_of_mut())
+            jpeg_idct(mut plane.pixels.view_of_mut(), mut plane.pixels12.view_of_mut(), stride,
+                y * plane.ny * stride + x * plane.nx, plane.coeff.view_of()[pos..pos + 64], plane.quant,
+                plane.across, plane.down, mut tmp.view_of_mut())
         }
     }
     plane.coeff = []
@@ -471,10 +521,12 @@ priv fn jpeg_value(plane: JpegPlane, pos: u64) -> f32 {
 
 // Centered chroma, bilinear interpolation with replicated visible edges.
 priv fn jpeg_sample(plane: JpegPlane, x: u64, y: u64, max_h: u64, max_v: u64, n: u64) -> f32 {
-    let stride = plane.cols * n
-    if plane.h == max_h && plane.v == max_v { return jpeg_value(plane, y * stride + x) }
-    let u = std.f32.clamp((x.to_f32() + 0.5f32) * plane.h.to_f32() / max_h.to_f32() - 0.5f32, 0.0f32, (plane.width - 1).to_f32())
-    let v = std.f32.clamp((y.to_f32() + 0.5f32) * plane.v.to_f32() / max_v.to_f32() - 0.5f32, 0.0f32, (plane.height - 1).to_f32())
+    let stride = plane.cols * plane.nx
+    let rx = plane.h * plane.nx
+    let ry = plane.v * plane.ny
+    if rx == max_h * n && ry == max_v * n { return jpeg_value(plane, y * stride + x) }
+    let u = std.f32.clamp((x.to_f32() + 0.5f32) * rx.to_f32() / (max_h * n).to_f32() - 0.5f32, 0.0f32, (plane.width - 1).to_f32())
+    let v = std.f32.clamp((y.to_f32() + 0.5f32) * ry.to_f32() / (max_v * n).to_f32() - 0.5f32, 0.0f32, (plane.height - 1).to_f32())
     let x0 = u.to_u64()
     let y0 = v.to_u64()
     let x1 = std.num.min(x0 + 1, plane.width - 1)
@@ -484,10 +536,10 @@ priv fn jpeg_sample(plane: JpegPlane, x: u64, y: u64, max_h: u64, max_v: u64, n:
     std.f32.lerp(top, bottom, v - y0.to_f32())
 }
 
-priv fn jpeg_render(mut f: JpegFrame, basis: [f32], n: u64, adobe: u8, move metadata: ImageMetadata) -> DecodedImage fails { heme.core.HemeError } {
+priv fn jpeg_render(mut f: JpegFrame, n: u64, adobe: u8, move metadata: ImageMetadata) -> DecodedImage fails { heme.core.HemeError } {
     let count = f.planes.len()
     if count == 0 { fail .MalformedInput { detail: "missing JPEG frame" } }
-    for plane in mut f.planes { jpeg_finish_plane(mut plane, basis, n, f.wide)? }
+    for plane in mut f.planes { jpeg_finish_plane(mut plane, f.wide)? }
     let width = jpeg_ceil(f.w * n, 8)
     let height = jpeg_ceil(f.h * n, 8)
     let layout: heme.core.ChannelLayout = match count { 1 => .Gray, 4 => .Cmyk, _ => .Rgb }
@@ -545,7 +597,6 @@ pub fn decode_jpeg(data: [u8], options: DecodeOptions) -> DecodedImage fails { h
     let scale = options.shrink_factor.to_u64()
     if scale != 1 && scale != 2 && scale != 4 && scale != 8 { fail .InvalidParameter { detail: "JPEG shrink factor must be 1, 2, 4 or 8" } }
     let n = 8u64 / scale
-    let basis = jpeg_basis(n)
     let frame = JpegFrame { planes: [] }
     let tables = Vec.filled<JpegHuffman>(8, JpegHuffman { first: [], offsets: [], symbols: [] })
     let q = Vec.filled<Vec<u16>>(4, [])
@@ -561,7 +612,7 @@ pub fn decode_jpeg(data: [u8], options: DecodeOptions) -> DecodedImage fails { h
                 if part.len() == 0 { fail .MalformedInput { detail: "missing JPEG ICC part" } }
                 metadata.icc.append_copy(part)
             }
-            return jpeg_render(mut frame, basis, n, adobe, move metadata)?
+            return jpeg_render(mut frame, n, adobe, move metadata)?
         }
         if p + 2 > data.len() { fail .MalformedInput { detail: "missing JPEG segment length" } }
         let len = data.load_u16_be(p).to_u64()
@@ -576,7 +627,7 @@ pub fn decode_jpeg(data: [u8], options: DecodeOptions) -> DecodedImage fails { h
                 if d.len() != 2 { fail .MalformedInput { detail: "JPEG DRI size" } }
                 restart = d.load_u16_be(0).to_u64()
             },
-            0xda => p = jpeg_scan(data, p, d, mut frame, tables, q, restart, n, basis)?,
+            0xda => p = jpeg_scan(data, p, d, mut frame, tables, q, restart)?,
             0xe1 => {
                 if options.preserve_metadata && exif_prefix(d) != 0 && metadata.exif.len() == 0 {
                     metadata.exif.push_bytes(d)

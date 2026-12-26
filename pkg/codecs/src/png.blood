@@ -132,6 +132,8 @@ priv fn png_decode_row(mut tile: heme.core.TileBuffer, hdr: PngHeader, pass: Png
     row: [u8], palette: [u8], trns: [u8]) fails { heme.core.HemeError } {
     let ch = tile.channels.to_u64()
     let n = png_channels(hdr.color)
+    // tRNS keys are always 16 bits wide, but only the low `depth` bits count.
+    let key_mask = 65535u16 >> (16 - hdr.depth).to_u16()
     for i in 0..pass.width {
         let p = y * tile.stride_elems + (pass.x + i * pass.dx) * ch
         if hdr.color == 3 {
@@ -143,7 +145,7 @@ priv fn png_decode_row(mut tile: heme.core.TileBuffer, hdr: PngHeader, pass: Png
             let transparent = trns.len() > 0
             for k in 0..n {
                 let v = png_unpack(row, i * n + k, hdr.depth)
-                if transparent && v != trns.load_u16_be(2 * k) { transparent = false }
+                if transparent && v != (trns.load_u16_be(2 * k) & key_mask) { transparent = false }
                 if hdr.depth == 16 { tile.u16_data[p + k] = v }
                 else if hdr.depth == 8 { tile.u8_data[p + k] = v.to_u8() }
                 else { tile.u8_data[p + k] = (v * 255 / ((1u16 << hdr.depth.to_u16()) - 1)).to_u8() }

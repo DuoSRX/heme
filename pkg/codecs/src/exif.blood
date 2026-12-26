@@ -49,12 +49,22 @@ pub fn build_exif_orientation(o: heme.core.ExifOrientation) -> Vec<u8> {
 
 priv const PROFILE_LIMIT: u64 = 16777216
 
+// ICC v2 names are ASCII. Version 4 (every Apple Display P3 profile) uses UTF-16BE.
+priv fn profile_names(icc: [u8], name: [u8]) -> bool {
+    let wide = Vec.with_capacity<u8>(name.len() * 2)
+    for c in name {
+        wide.push(0)
+        wide.push(c)
+    }
+    icc.find(0, icc.len(), name) < icc.len() || icc.find(0, icc.len(), wide) < icc.len()
+}
+
 priv fn profile_kind(icc: [u8]) -> heme.core.IccProfileKind {
     if icc.len() == 0 { return .None }
     if icc.len() >= 20 && icc[16..].starts_with(b"CMYK") { return .Cmyk }
-    if icc.find(0, icc.len(), b"Display P3") < icc.len() { return .DisplayP3 }
-    if icc.find(0, icc.len(), b"Adobe RGB") < icc.len() { return .AdobeRgb }
-    if icc.find(0, icc.len(), b"sRGB") < icc.len() { return .Srgb }
+    if profile_names(icc, b"Display P3") { return .DisplayP3 }
+    if profile_names(icc, b"Adobe RGB") { return .AdobeRgb }
+    if profile_names(icc, b"sRGB") { return .Srgb }
     .Custom
 }
 
