@@ -1,0 +1,242 @@
+namespace heme.codecs
+
+priv fn jpeg_rgb_error(a: [u8], b: [u8]) -> f64 {
+    assert a.len() == b.len()
+    let error = 0.0
+    for i in 0..a.len() {
+        let d = a[i].to_f64() - b[i].to_f64()
+        error += d * d
+    }
+    error / a.len().to_f64()
+}
+
+test "JPEG explicit sampling and both optimizations round trip all 32 scan combinations" {
+    provide { std.tasks.PoolTasks } {
+        // Partial MCUs on both axes, including a padded block in the DC
+        // scan that must be omitted from noninterleaved progressive AC.
+        let meta = heme.core.ImageMeta.new(35, 23, .U8, .Srgb, .Rgba)?
+        let image = heme.core.RasterImage.zeros(meta)?
+        let rgb: Vec<u8> = []
+        let gray: Vec<u8> = []
+        for i in 0..35u64 * 23 {
+            let x = i % 35
+            let y = i / 35
+            let c = if x < 4 { [0u8; 3] } else if x >= 32 { [255u8; 3] }
+                else { [(x * 6).to_u8(), (y * 9).to_u8(), (x * 3 + y * 4).to_u8()] }
+            rgb.push_bytes(c)
+            gray.push(((299 * c[0].to_u32() + 587 * c[1].to_u32() + 114 * c[2].to_u32() + 500) / 1000).to_u8())
+            for j in 0..3u64 { image.tile.u8_data[i * 4 + j] = c[j] }
+            image.tile.u8_data[i * 4 + 3] = 255
+        }
+        let md = ImageMetadata { exif: build_exif_orientation(.Rotate90), orientation: .Rotate90, icc: [3, 7, 9] }
+        for sampling in [JpegSubsampling.Yuv420, .Yuv422, .Yuv444, .Gray] {
+            let factor = match sampling { .Yuv420 => 0x22u8, .Yuv422 => 0x21u8, _ => 0x11u8 }
+            for trellis in [false, true] {
+                for dering in [false, true] {
+                    let baseline: Vec<u8> = []
+                    let sequential: Vec<u8> = []
+                    for progressive in [false, true] {
+                        let config = JpegEncodeConfig { quality: 92, subsampling: sampling, progressive, trellis,
+                            overshoot_deringing: dering, strip_metadata: trellis }
+                        let data = encode_jpeg_with_config(image, md, config)?
+                        let header = jpeg_headers(data, DecodeOptions {})?
+                        let pos = 2u64
+                        let _ = jpeg_next_scan(data, mut pos, mut header, DecodeOptions {})?
+                        assert header.frame.progressive == progressive && header.baseline != progressive
+                        let planes = header.frame.planes.view_of()
+                        assert planes[0].h == (factor >> 4).to_u64() && planes[0].v == (factor & 15).to_u64()
+                        assert planes.len() == (if sampling == .Gray { 1u64 } else { 3u64 })
+                        for k in 1..planes.len() { assert planes[k].h == 1 && planes[k].v == 1 }
+                        let decoded = decode_jpeg(data, DecodeOptions {})?
+                        assert decoded.image.meta.width == 35 && decoded.image.meta.height == 23
+                        if trellis { assert decoded.metadata == ImageMetadata.empty() }
+                        else { assert decoded.metadata == md }
+                        let pixels = decoded.image.tile.u8_data.view_of()
+                        if sampling == .Gray {
+                            assert decoded.image.meta.layout == .Gray && jpeg_rgb_error(gray, pixels) < 9.0
+                        } else {
+                            assert decoded.image.meta.layout == .Rgb && jpeg_rgb_error(rgb, pixels) < 120.0
+                        }
+                        if progressive {
+                            assert baseline == decoded.image.tile.u8_data
+                            if sampling != .Gray { jpeg_compare_scans(sequential, data)? }
+                        } else {
+                            sequential = move data
+                            baseline = move decoded.image.tile.u8_data
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "JPEG 444 preserves vertical red blue stripes and 422 preserves horizontal stripes" {
+    provide { std.tasks.PoolTasks } {
+        let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(65, 33)?)?
+        for vertical in [false, true] {
+            for i in 0..65u64 * 33 {
+                let alternate = (if vertical { i % 65 } else { i / 65 }) % 2 == 1
+                image.tile.u8_data[3 * i] = if alternate { 255u8 } else { 0u8 }
+                image.tile.u8_data[3 * i + 2] = if alternate { 0u8 } else { 255u8 }
+            }
+            for sampling in [JpegSubsampling.Yuv420, .Yuv422, .Yuv444] {
+                let config = JpegEncodeConfig { quality: 97, trellis: true, subsampling: sampling }
+                let data = encode_jpeg_with_config(image, ImageMetadata.empty(), config)?
+                let decoded = decode_jpeg(data, DecodeOptions {})?
+                let error = jpeg_rgb_error(image.tile.u8_data, decoded.image.tile.u8_data)
+                if sampling == .Yuv444 || (sampling == .Yuv422 && !vertical) { assert error < 10.0 }
+                else { assert error > 4000.0 }
+            }
+        }
+    }
+}
+
+test "JPEG rate distortion search matches exhaustive paths across ZRL and EOB boundaries" {
+    let table = jpeg_trellis_table(JPEG_AC_Y, JPEG_VALUES_Y)
+    let coeff = [0.0f32; 64]
+    let points = [1u64, 17, 18, 37, 63]
+    let amplitudes = [1.88f32, -1.07f32, 0.69f32, 2.1f32, -1.31f32]
+    for i in 0..5u64 {
+        coeff[JPEG_ZIG[points[i]].to_u64()] = amplitudes[i]
+    }
+    for weight in [1.0f32, 2.0f32, 4.0f32, 12.0f32] {
+        let adjust = jpeg_activity_weight(coeff)
+        for k in 1..64u64 { table.weight[k] = weight / adjust }
+        let block = [0i32; 64]
+        jpeg_trellis(coeff, table, mut block)
+        let best = std.f32.MAX
+        let actual = std.f32.MAX
+        // Enumerate all signed levels 0..2 at each of five positions.
+        for path in 0..243u64 {
+            let index = path
+            let cost = 0.0f32
+            let prev = 0u64
+            let chosen = true
+            for i in 0..5u64 {
+                let k = points[i]
+                let level = (index % 3).to_i32() * (if amplitudes[i] < 0.0f32 { -1i32 } else { 1i32 })
+                index /= 3
+                if block[JPEG_ZIG[k].to_u64()] != level { chosen = false }
+                let diff = amplitudes[i] - level.to_f32()
+                cost += diff * diff * weight
+                if level != 0 {
+                    let run = k - prev - 1
+                    let size = if std.i32.abs(level) == 2 { 2u64 } else { 1u64 }
+                    cost += (run / 16).to_f32() * 11.0f32 + table.rate[(run % 16) * 16 + size].to_f32()
+                    prev = k
+                }
+            }
+            if prev < 63 { cost += 4.0f32 }
+            best = std.f32.min(best, cost)
+            if chosen { actual = cost }
+        }
+        assert std.f32.abs(actual - best) < 0.001f32
+    }
+}
+
+test "JPEG trellis reduces textured image size at comparable PSNR with deterministic parallel output" {
+    provide { std.tasks.PoolTasks } {
+        // 65 x 65 luma blocks straddle both the optimized baseline row
+        // interval and a progressive restart in the middle of a block row.
+        let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(513, 513)?)?
+        let rng = std.rand.seeded(913)
+        for i in 0..513u64 * 513 {
+            let x = (i % 513).to_f32()
+            let y = (i / 513).to_f32()
+            let texture = (rng.next() % 49).to_f32() - 24.0f32
+            let light = 127.0f32 + 42.0f32 * std.f32.sin(0.07f32 * x + 0.04f32 * y) + texture
+            image.tile.u8_data[3 * i] = (light + 46.0f32 * std.f32.cos(y * 0.03f32)).to_u8()
+            image.tile.u8_data[3 * i + 1] = light.to_u8()
+            image.tile.u8_data[3 * i + 2] = (light + 51.0f32 * std.f32.sin(x * 0.05f32)).to_u8()
+        }
+        let md = ImageMetadata.empty()
+        for progressive in [false, true] {
+            let config = JpegEncodeConfig { progressive }
+            let plain = encode_jpeg_with_config(image, md, config)?
+            assert plain == encode_jpeg_parallel(image, md, EncodeOptions { progressive })?
+            config.trellis = true
+            let coded = encode_jpeg_with_config(image, md, config)?
+            config.parallel = false
+            assert encode_jpeg_with_config(image, md, config)? == coded
+            let reference = decode_jpeg(plain, DecodeOptions {})?
+            let decoded = decode_jpeg_parallel(coded, DecodeOptions {})?
+            let a = jpeg_rgb_error(image.tile.u8_data, reference.image.tile.u8_data)
+            let b = jpeg_rgb_error(image.tile.u8_data, decoded.image.tile.u8_data)
+            assert coded.len() * 100 <= plain.len() * 95
+            assert 10.0 * std.f64.log10(b / a) < 0.2
+        }
+    }
+}
+
+test "JPEG overshoot extends only clipped runs and suppresses ringing on both sides of an edge" {
+    provide { std.tasks.PoolTasks } {
+        let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.new(8, 8, .U8, .GraySrgb, .Gray)?)?
+        let row = [0u8, 0, 0, 53, 200, 255, 255, 255]
+        let ys = [0.0f32; 256]
+        for i in 0..64u64 {
+            image.tile.u8_data[i] = row[i % 8]
+            ys[i] = row[i % 8].to_f32() - 128.0f32
+        }
+        let before = jpeg_forward([-128.0f32, -128.0, -128.0, -75.0, 72.0, 127.0, 127.0, 127.0])
+        jpeg_dering(mut ys, 0, 8, 10.0f32)
+        let arc = [0.0f32; 8]
+        for i in 0..8u64 { arc[i] = ys[i] }
+        assert arc[0] < arc[1] && arc[1] < arc[2] && arc[2] < -128.0f32
+        assert arc[7] > arc[6] && arc[6] > arc[5] && arc[5] > 127.0f32
+        assert arc[3] == -75.0f32 && arc[4] == 72.0f32
+        let after = jpeg_forward(arc)
+        let old_energy = 0.0f32
+        let new_energy = 0.0f32
+        for k in 4..8u64 {
+            old_energy += before[k] * before[k] / (JPEG_AAN[k] * JPEG_AAN[k])
+            new_energy += after[k] * after[k] / (JPEG_AAN[k] * JPEG_AAN[k])
+        }
+        assert new_energy < old_energy * 0.95f32
+        let config = JpegEncodeConfig { subsampling: .Gray }
+        let md = ImageMetadata.empty()
+        let plain = decode_jpeg(encode_jpeg_with_config(image, md, config)?, DecodeOptions {})?
+        config.overshoot_deringing = true
+        let smooth = decode_jpeg(encode_jpeg_with_config(image, md, config)?, DecodeOptions {})?
+        let a = jpeg_rgb_error(image.tile.u8_data, plain.image.tile.u8_data)
+        let b = jpeg_rgb_error(image.tile.u8_data, smooth.image.tile.u8_data)
+        assert b < a
+        for i in 0..64u64 {
+            if i % 8 < 3 || i % 8 >= 5 { assert smooth.image.tile.u8_data[i] == row[i % 8] }
+        }
+    }
+}
+
+test "JPEG trellis accepts single pixels and keeps extreme AC and DC categories decodable" {
+    provide { std.tasks.PoolTasks } {
+        let md = ImageMetadata.empty()
+        for w in [1u32, 49] {
+            let h = if w == 1 { 1u32 } else { 9u32 }
+            let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.new(w, h, .U8, .GraySrgb, .Gray)?)?
+            for i in 0..image.meta.total_samples() {
+                let x = i % w.to_u64()
+                if x < 8 || (x >= 16 && (x + 1) % 4 < 2) { image.tile.u8_data[i] = 255 }
+            }
+            for sampling in [JpegSubsampling.Gray, .Yuv444, .Yuv422, .Yuv420] {
+                for quality in [1u8, 100] {
+                    let config = JpegEncodeConfig { quality, subsampling: sampling, trellis: true, overshoot_deringing: true }
+                    let base = encode_jpeg_with_config(image, md, config)?
+                    config.progressive = true
+                    let prog = encode_jpeg_with_config(image, md, config)?
+                    let decoded = decode_jpeg(base, DecodeOptions {})?
+                    assert decoded == decode_jpeg(prog, DecodeOptions {})?
+                    let data = decoded.image.tile.u8_data.view_of()
+                    let channels = decoded.image.meta.channels().to_u64()
+                    assert channels == (if sampling == .Gray { 1u64 } else { 3u64 })
+                    for i in 0..image.meta.total_samples() {
+                        let value = data[i * channels]
+                        for c in 1..channels { assert data[i * channels + c] == value }
+                        if quality == 100 {
+                            assert std.i32.abs(value.to_i32() - image.tile.u8_data[i].to_i32()) <= 3
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
