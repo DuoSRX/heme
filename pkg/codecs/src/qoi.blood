@@ -1,0 +1,138 @@
+namespace heme.codecs
+
+@overflow(wrap)
+priv fn qoi_hash(c: [u8; 4]) -> u64 {
+    ((c[0] * 3 + c[1] * 5 + c[2] * 7 + c[3] * 11) & 63).to_u64()
+}
+
+@overflow(wrap)
+priv fn qoi_delta(mut c: [u8; 4], tag: u8, extra: u8) {
+    if tag < 128 {
+        c[0] += ((tag >> 4) & 3) - 2
+        c[1] += ((tag >> 2) & 3) - 2
+        c[2] += (tag & 3) - 2
+    } else {
+        let dg = (tag & 63) - 32
+        c[0] += dg + (extra >> 4) - 8
+        c[1] += dg
+        c[2] += dg + (extra & 15) - 8
+    }
+}
+
+pub fn decode_qoi(data: [u8], options: DecodeOptions) -> DecodedImage fails { heme.core.HemeError } {
+    if data.len() < 23 || !data.starts_with(b"qoif") || data.load_u64_be(data.len() - 8) != 1 {
+        fail .MalformedInput { detail: "QOI signature or end marker" }
+    }
+    let w = data.load_u32_be(4)
+    let h = data.load_u32_be(8)
+    validate_decode_dims(w, h, options, "QOI")?
+    let ch = data[12]
+    if (ch != 3 && ch != 4) || data[13] > 1 {
+        fail .MalformedInput { detail: "QOI channels or colorspace" }
+    }
+    let space: heme.core.ColorSpace = if data[13] == 0 { .Srgb } else { .LinearSrgb }
+    let meta = heme.core.ImageMeta.new(w, h, .U8, space, heme.core.ChannelLayout.from_channels(ch)?)?
+    let end = data.len() - 8
+    let count = w.to_u64() * h.to_u64()
+    if (count + 61) / 62 > end - 14 {
+        fail .MalformedInput { detail: "insufficient QOI data" }
+    }
+    let image = heme.core.RasterImage.zeros(meta)?
+    let table = Vec.filled<[u8; 4]>(64, [0, 0, 0, 0])
+    let c: [u8; 4] = [0, 0, 0, 255]
+    let p = 14u64
+    let at = 0u64
+    while at < count {
+        if p >= end { fail .MalformedInput { detail: "missing QOI opcode" } }
+        let tag = data[p]
+        p += 1
+        let run = 1u64
+        if tag >= 254 {
+            let n = if tag == 254 { 3u64 } else { 4u64 }
+            if p + n > end { fail .MalformedInput { detail: "short QOI literal" } }
+            for k in 0..n { c[k] = data[p + k] }
+            p += n
+        } else if tag >= 192 {
+            run += (tag & 63).to_u64()
+        } else if tag >= 64 {
+            let extra = 0u8
+            if tag >= 128 {
+                if p == end { fail .MalformedInput { detail: "short QOI luma" } }
+                extra = data[p]
+                p += 1
+            }
+            qoi_delta(mut c, tag, extra)
+        } else {
+            c = table[tag.to_u64()]
+        }
+        if run > count - at { fail .MalformedInput { detail: "QOI run exceeds raster" } }
+        table[qoi_hash(c)] = c
+        for i in at..at + run {
+            for k in 0..ch.to_u64() { image.tile.u8_data[i * ch.to_u64() + k] = c[k] }
+        }
+        at += run
+    }
+    if p != end { fail .MalformedInput { detail: "extra QOI opcodes" } }
+    DecodedImage { image, metadata: ImageMetadata.empty(), format: .Qoi }
+}
+
+@overflow(wrap)
+priv fn qoi_change(mut out: Vec<u8>, c: [u8; 4], prev: [u8; 4]) {
+    if c[3] != prev[3] {
+        out.push(255)
+        out.push_bytes(c)
+        return
+    }
+    let r = c[0] - prev[0]
+    let g = c[1] - prev[1]
+    let b = c[2] - prev[2]
+    if r + 2 < 4 && g + 2 < 4 && b + 2 < 4 {
+        out.push(64 | ((r + 2) << 4) | ((g + 2) << 2) | (b + 2))
+    } else if g + 32 < 64 && r - g + 8 < 16 && b - g + 8 < 16 {
+        out.push(128 | (g + 32))
+        out.push(((r - g + 8) << 4) | (b - g + 8))
+    } else {
+        out.push(254)
+        out.push_bytes(c[..3])
+    }
+}
+
+pub fn encode_qoi(image: heme.core.RasterImage) -> Vec<u8> fails { heme.core.HemeError } {
+    check_raster(image)?
+    let out: Vec<u8> = b"qoif"
+    out.push_u32_be(image.meta.width)
+    out.push_u32_be(image.meta.height)
+    out.push(if image.meta.layout.has_alpha() { 4u8 } else { 3u8 })
+    out.push(if image.meta.color_space.is_linear() { 1u8 } else { 0u8 })
+    let table = Vec.filled<[u8; 4]>(64, [0, 0, 0, 0])
+    let prev: [u8; 4] = [0, 0, 0, 255]
+    let run = 0u8
+    for y in 0..image.meta.height.to_u64() {
+        for x in 0..image.meta.width.to_u64() {
+            let c = raster_rgba(image.tile, x, y)
+            if c == prev {
+                run += 1
+                if run == 62 {
+                    out.push(253)
+                    run = 0
+                }
+                continue
+            }
+            if run > 0 {
+                out.push(191 + run)
+                run = 0
+            }
+            let idx = qoi_hash(c)
+            if table[idx] == c {
+                out.push(idx.to_u8())
+            } else {
+                table[idx] = c
+                qoi_change(mut out, c, prev)
+            }
+            prev = c
+        }
+    }
+    if run > 0 { out.push(191 + run) }
+    out.push_u64_be(1)
+    out
+}

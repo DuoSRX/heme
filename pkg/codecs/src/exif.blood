@@ -1,0 +1,106 @@
+namespace heme.codecs
+
+priv fn exif_u16(d: [u8], p: u64, little: bool) -> u16 {
+    if little { d.load_u16_le(p) } else { d.load_u16_be(p) }
+}
+
+priv fn exif_u32(d: [u8], p: u64, little: bool) -> u32 {
+    if little { d.load_u32_le(p) } else { d.load_u32_be(p) }
+}
+
+priv fn exif_prefix(d: [u8]) -> u64 {
+    if d.starts_with(b"Exif\x00\x00") { 6u64 } else { 0u64 }
+}
+
+/// Only the primary image's IFD0 matters. Never follow thumbnail or sub-IFD links.
+pub fn parse_exif_orientation(exif_bytes: [u8]) -> heme.core.ExifOrientation {
+    let d = exif_bytes[exif_prefix(exif_bytes)..]
+    let little = d.starts_with(b"II")
+    if d.len() < 8 || (!little && !d.starts_with(b"MM")) || exif_u16(d, 2, little) != 42 {
+        return .Normal
+    }
+    let pos = exif_u32(d, 4, little).to_u64()
+    if pos < 8 || pos + 2 > d.len() { return .Normal }
+    let count = exif_u16(d, pos, little).to_u64()
+    if pos + 2 + count * 12 + 4 > d.len() { return .Normal }
+    for i in 0..count {
+        let p = pos + 2 + 12u64 * i
+        if exif_u16(d, p, little) == 0x0112 && exif_u16(d, p + 2, little) == 3
+            && exif_u32(d, p + 4, little) == 1 {
+            return heme.core.ExifOrientation.from_tag(exif_u16(d, p + 8, little))
+        }
+    }
+    .Normal
+}
+
+pub fn build_exif_orientation(o: heme.core.ExifOrientation) -> Vec<u8> {
+    let d: Vec<u8> = b"Exif\x00\x00II"
+    d.push_u16_le(42)
+    d.push_u32_le(8)
+    d.push_u16_le(1)
+    d.push_u16_le(0x0112)
+    d.push_u16_le(3)
+    d.push_u32_le(1)
+    d.push_u16_le(o.to_tag())
+    d.push_u16_le(0)
+    d.push_u32_le(0)
+    d
+}
+
+priv const PROFILE_LIMIT: u64 = 16777216
+
+priv fn profile_kind(icc: [u8]) -> heme.core.IccProfileKind {
+    if icc.len() == 0 { return .None }
+    if icc.len() >= 20 && icc[16..].starts_with(b"CMYK") { return .Cmyk }
+    if icc.find(0, icc.len(), b"Display P3") < icc.len() { return .DisplayP3 }
+    if icc.find(0, icc.len(), b"Adobe RGB") < icc.len() { return .AdobeRgb }
+    if icc.find(0, icc.len(), b"sRGB") < icc.len() { return .Srgb }
+    .Custom
+}
+
+priv fn attach_profile(mut meta: heme.core.ImageMeta, mut metadata: ImageMetadata) {
+    metadata.orientation = parse_exif_orientation(metadata.exif)
+    meta.orientation = metadata.orientation
+    meta.icc = profile_kind(metadata.icc)
+}
+
+// Encoders accept padded rows, but must never read past a manually built tile.
+priv fn check_raster(image: heme.core.RasterImage) fails { heme.core.HemeError } {
+    let m = image.meta
+    m.validate()?
+    if m.layout == .Cmyk {
+        fail .UnsupportedFormat { detail: "convert CMYK before encoding" }
+    }
+    let stride = image.tile.stride_elems
+    if image.tile.format != m.format || image.tile.channels != m.channels()
+        || image.tile.rect != m.bounds() || stride < m.row_elems()
+        || stride > heme.core.MAX_BUFFER_SAMPLES {
+        fail .InvalidParameter { detail: "inconsistent raster descriptor" }
+    }
+    let needed = stride * (m.height.to_u64() - 1) + m.row_elems()
+    if needed > image.tile.sample_len() {
+        fail .BufferTooSmall { needed, actual: image.tile.sample_len() }
+    }
+    if needed > heme.core.MAX_BUFFER_SAMPLES {
+        fail .LimitExceeded { detail: "raster exceeds sample limit" }
+    }
+}
+
+@inline
+priv fn raster_byte(tile: heme.core.TileBuffer, i: u64) -> u8 {
+    match tile.format {
+        .U8 => tile.u8_data[i],
+        .U16 => ((tile.u16_data[i].to_u32() + 128) / 257).to_u8(),
+        .F32 => heme.core.f32_to_u8_round(tile.f32_data[i]),
+    }
+}
+
+@inline
+priv fn raster_rgba(tile: heme.core.TileBuffer, x: u64, y: u64) -> [u8; 4] {
+    let p = y * tile.stride_elems + x * tile.channels.to_u64()
+    let r = raster_byte(tile, p)
+    let g = if tile.channels >= 3 { raster_byte(tile, p + 1) } else { r }
+    let b = if tile.channels >= 3 { raster_byte(tile, p + 2) } else { r }
+    let a = if tile.channels % 2 == 0 { raster_byte(tile, p + tile.channels.to_u64() - 1) } else { 255u8 }
+    [r, g, b, a]
+}
