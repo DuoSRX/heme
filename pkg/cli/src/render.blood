@@ -144,9 +144,14 @@ priv fn decode_owned(
     move data: Vec<u8>, job: Job,
 ) -> (heme.codecs.DecodedImage, Option<Size>) needs { std.tasks.Tasks } fails { heme.core.HemeError } {
     let plan = shrink_plan(data, job.steps)
-    let decoded = heme.codecs.decode_image_parallel(data, heme.codecs.DecodeOptions {
+    let options = heme.codecs.DecodeOptions {
         shrink_factor: plan.0, max_pixels: job.max_pixels,
-    })?
+    }
+    let decoded = if heme.codecs.sniff_format(data) == .Some(.Png) {
+        heme.codecs.decode_png_owned(move data, options)?
+    } else {
+        heme.codecs.decode_image_parallel(data, options)?
+    }
     (move decoded, plan.1)
 }
 
