@@ -137,16 +137,25 @@ priv fn write_image(input: str, output: str, job: Job) needs { std.sys.Fs, std.t
                     let data = read_input(fd)?
                     let detected = heme.codecs.sniff_format(data)
                     let destination = if job.format is .Some { job.format } else { detected }
-                    let want_stream_jpeg = detected == .Some(.Jpeg) && can_stream_jpeg_steps(job.steps)
+                    let stream_dest = destination == .Some(.Jpeg) || destination == .Some(.Tiff)
+                        || (destination == .Some(.Png) && !job.encode.progressive)
+                    let plan = if detected == .Some(.Jpeg) { shrink_plan(data, job.steps) } else { (1u32, Option<Size>.None) }
+                    let est_bytes = if detected == .Some(.Jpeg) {
+                        let s = jpeg_header(data).0
+                        let sw = ((s.w + plan.0 - 1u32) / plan.0).to_u64()
+                        let sh = ((s.h + plan.0 - 1u32) / plan.0).to_u64()
+                        sw * sh * 3u64
+                    } else { 0u64 }
+                    let want_stream_jpeg = detected == .Some(.Jpeg) && stream_dest
+                        && est_bytes >= 4194304u64 && can_stream_jpeg_steps(job.steps)
                     if want_stream_jpeg {
-                        let plan = shrink_plan(data, job.steps)
                         let opened = heme.codecs.JpegStreamReader.open(move data, heme.codecs.DecodeOptions {
                             shrink_factor: plan.0, max_pixels: job.max_pixels,
                         })?
                         match move opened {
                             .Ok(reader) => {
                                 let meta = reader.meta()
-                                if meta.total_bytes() >= 4194304u64 && (destination == .Some(.Jpeg) || destination == .Some(.Tiff)) {
+                                if meta.total_bytes() >= 4194304u64 {
                                     target = plan.1
                                     let source = pipe.add_windowed_source(meta)?
                                     let metadata = reader.metadata()
@@ -156,7 +165,6 @@ priv fn write_image(input: str, output: str, job: Job) needs { std.sys.Fs, std.t
                                         layout: .None, jpeg: .Some(move reader),
                                     }
                                 } else {
-                                    // Small image (e.g. 1/8 shrink thumbnail): pull full window cleanly
                                     let metadata = reader.metadata()
                                     let full_tile = reader.read_window(meta.bounds())?
                                     heme.codecs.JpegStreamReader.finish(move reader)?
@@ -170,9 +178,7 @@ priv fn write_image(input: str, output: str, job: Job) needs { std.sys.Fs, std.t
                                 }
                             },
                             .Err(fallback_data) => {
-                                let stream_out = destination == .Some(.Tiff) || destination == .Some(.Jpeg)
-                                    || (destination == .Some(.Png) && !job.encode.progressive)
-                                if !stream_out {
+                                if !stream_dest {
                                     let product = transform(move fallback_data, job)?
                                     return std.sys.Fs.write_atomic(output, product.bytes)?
                                 }
@@ -187,9 +193,7 @@ priv fn write_image(input: str, output: str, job: Job) needs { std.sys.Fs, std.t
                             },
                         }
                     } else {
-                        let stream_out = destination == .Some(.Tiff) || destination == .Some(.Jpeg)
-                            || (destination == .Some(.Png) && !job.encode.progressive)
-                        if !stream_out {
+                        if !stream_dest {
                             let product = transform(move data, job)?
                             return std.sys.Fs.write_atomic(output, product.bytes)?
                         }

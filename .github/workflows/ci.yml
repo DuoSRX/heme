@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    name: Check, Test (Release) & Lint
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.23
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Typecheck & ownership verification
+        run: blood check
+
+      - name: Run full release test suite
+        run: blood test --release
+
+      - name: Soundness & style lint
+        run: blood lint
+
+      - name: Verify Wasm target check
+        run: blood check pkg/wasm
+
+      - name: Build release CLI binary
+        run: blood build heme.cli.main --opt 3 --lto thin -o ./heme && ./heme --version

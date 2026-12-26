@@ -4,6 +4,8 @@
 
 A clean-room, **zero-`unsafe`**, **zero-GC**, **zero-C-dependency** demand-driven streaming image processing engine, CLI (`heme`), `imgproxy`-style HTTP CDN server (`heme serve`), WebAssembly library (`heme.wasm`), and dark crimson/obsidian Split-Wipe Workbench — written in **Blood** (`blood 0.0.23`).
 
+![Heme Dark Crimson/Obsidian Split-Wipe Workbench](assets/workbench-hero.png)
+
 ---
 
 ## Architecture & Packages
@@ -61,7 +63,7 @@ Measured via [`bench/compare.py`](bench/compare.py) against Homebrew **`libvips 
 |---|---:|---:|---:|---:|
 | **Custom 5000² TIFF** (crop→0.9× Lanczos3→sharpen) | **160.7 ms · 44.0 MiB** | 268.3 ms · 65.2 MiB | 1593.4 ms · 798.6 MiB | — |
 | **Custom 5000² JPEG** (q90, matched 4:2:0) | **226.9 ms · 66.4 MiB** (4535 KiB) | 342.9 ms · 72.2 MiB (**3732 KiB**) | 1748.3 ms · 850.1 MiB (4427 KiB) | — |
-| **CDN JPEG Thumb 4000×3000→400×300** (q85, matched 1/8 4:2:0) | **28.7 ms** · 16.8 MiB (22.2 KiB) | 79.6 ms · 34.5 MiB (22.7 KiB) | 37.2 ms · **14.1 MiB** (**21.4 KiB**) | 51.6 ms · 18.3 MiB |
+| **CDN JPEG Thumb 4000×3000→400×300** (q85, matched 1/8 4:2:0) | **24.7 ms · 13.8 MiB** (22.2 KiB) | 78.3 ms · 34.4 MiB (22.7 KiB) | 36.8 ms · 14.1 MiB (**21.4 KiB**) | 50.7 ms · 18.3 MiB |
 | **PNG Resize 2048²→1024²** (comp=6) | **53.6 ms · 26.8 MiB** (**1573 KiB**) | 113.4 ms · 36.4 MiB (2769 KiB) | 235.5 ms · 105.5 MiB (1575 KiB) | 95.5 ms · 46.3 MiB |
 | **PNG→WebP Lossy Resize 2048²→1024²** (q85) | **72.4 ms · 28.8 MiB** (**115.1 KiB**, **41.16 dB Y**) | 142.2 ms · 40.0 MiB (116.2 KiB, 40.98 dB) | 150.7 ms · 101.3 MiB (116.4 KiB, 41.05 dB) | — |
 | **TIFF 2048² Rotate90 → GaussBlur σ=2.0** | **28.5 ms · 22.6 MiB** | 60.9 ms · 41.3 MiB | 1797.9 ms · 107.4 MiB | — |
@@ -73,10 +75,11 @@ Measured via [`bench/compare.py`](bench/compare.py) against Homebrew **`libvips 
 | **Layered Vector SVG → PNG 2048²** (216 paths, 73 grads) | **56.9 ms · 33.5 MiB** (1763 KiB) | 210.5 ms · 45.9 MiB (1951 KiB) | 1383.2 ms · 222.0 MiB (828 KiB*) | — |
 
 **Methodology & honest trade-offs:**
-- **Wins vs losses:** Across both the synthetic corpus and real DSLR photography (`--corpus public`, Yosemite Tunnel View by David Iliff, CC BY-SA 3.0 / GFDL via Wikimedia Commons), `heme` wins **12/12 on wall-clock latency** and **11/12 on OS Peak RSS** — matched 1/8 ImageMagick thumbnailing uses slightly less Peak RSS (`14.1` vs `16.8 MiB` synthetic; `15.3` vs `18.1 MiB` Yosemite) while Heme is 23%–25% faster (`28.7` vs `37.2 ms`; `31.5` vs `42.3 ms`).
+- **Wins vs trade-offs:** Across both the synthetic corpus and real DSLR photography (`--corpus public`, Yosemite Tunnel View by David Iliff, CC BY-SA 3.0 / GFDL via Wikimedia Commons), `heme` wins **12/12 on wall-clock latency** and **12/12 on OS Peak RSS** (matched 1/8 Yosemite thumbnail: **28.3 ms / 15.0 MiB / 33.8 KiB** vs matched ImageMagick `41.5 ms / 15.3 MiB / 36.9 KiB`, `sips` `55.9 ms / 21.0 MiB`, and `vipsthumbnail` `82.9 ms / 35.9 MiB`).
 - **Custom vs upstream `vips-bench`:** The 5000² pipelines above use Lanczos3 resize + unsharp mask rather than upstream `libvips/vips-bench`'s bilinear shrink + integer 3×3 convolution. Sharpening also differs by engine convention (Heme linear RGB 7-tap unsharp, ImageMagick encoded sRGB unsharp, `libvips` selective Lab lightness sharpen).
 - **Color space & codec quality:** Heme resizes in linear light while `libvips`/`ImageMagick` default to sRGB, so PSNR against an sRGB vs linear reference flips on natural photography (on Yosemite `PNG→WebP q85`, Heme scores `40.40 dB` vs `libvips` `37.15 dB` against a linear Lanczos3 reference, and `37.67` vs `39.30 dB` against sRGB). On matched 4:2:0 synthetic JPEG, `libvips` (`mozjpeg`) produces smaller files (`3.73` vs `4.53 MB` baseline; `3.46` vs `4.16 MB` progressive); on Yosemite progressive JPEG, Heme is smaller (`6.01` vs `6.25 MB`) and 2.52× faster.
 - **\*SVG note:** Heme matches `librsvg` (`libvips`) at **43.66 dB RGB PSNR / 0.9989 SSIM**; ImageMagick's built-in `MSVG` renderer diverged at 9.15 dB (14k vs 82k–87k colors), explaining its 828 KiB file. Unsupported SVG features (`<clipPath>`, `<use>`, `<mask>`, `<filter>`, `<pattern>`, `<image>`) fail explicitly with `UnsupportedFormat`; `<text>` is omitted.
+- **HTTP CDN server (`heme serve`, Apple M4, 8 concurrent clients on Yosemite 4000×3000 JPEG):** **40.0 req/s** live `4000×3000 → 400×300` transforms (`p50=197 ms`), **1,061.5 req/s** on `If-None-Match` HTTP 304 ETag short-circuits (`p50=7.50 ms`), **17.3 MiB** live RSS across 520 requests.
 - **Raw codec face-off vs Blood's first-party `pkg/image` (`image 0.1.0`, Yosemite 2048²):** Heme beats `pkg/image` on JPEG decode (`5.26` vs `7.07 ms`), JPEG 4:2:0 q85 encode (`5.56` vs `7.78 ms`), PNG encode at level 1 (`6.21 ms` / `7.02 MB` vs `11.98 ms` / `7.47 MB`; level 6 is `36.75 ms` / `6.79 MB`), WebP VP8 decode (`40.97` vs `51.35 ms`), and WebP VP8L lossless encode (`12.11 ms` / `5.67 MB` vs `19.27 ms` / `5.95 MB`).
 
 Reproduce on your own machine (synthetic or real photography):
@@ -95,4 +98,4 @@ python3 bench/compare.py --heme /tmp/heme --vips-driver /tmp/vips-driver --runs 
 - **284/284 workspace tests passing** in release mode, including **22 `pkg/verify` differential seam & boundary properties** (100,480 trials/run; 1.88M trials in release sweep; ThreadSanitizer clean).
 - **Adversarial codec verification:** 540M+ hostile inputs fuzzed across PNG/JPEG/QOI/BMP/EXIF + 525k across WebP/GIF/TIFF with **0 traps**; byte-exact interop verified against `libpng` (624/624), `libwebp` (3,000/3,000), `libjpeg-turbo` (702/702 within ±3 across 1/2, 1/4, 1/8 DCT shrink-on-load), `libtiff`, and Pillow.
 
-See [CONVENTIONS.md](CONVENTIONS.md) for Blood `v0.0.23` idioms and workflow guidelines.
+See [CONVENTIONS.md](CONVENTIONS.md) for Blood `v0.0.23` idioms and workflow guidelines. Licensed under the [MIT License](LICENSE).
