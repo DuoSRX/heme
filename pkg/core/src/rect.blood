@@ -93,6 +93,47 @@ pub fn BorderMode.map_coord(mode: BorderMode, coord: i64, limit: u32) -> Option<
     }
 }
 
+/// Smallest contiguous in-range span `(start, len)` holding every coordinate that `mode` maps
+/// `[lo, lo + len)` onto. Empty only for `.Constant` windows lying wholly outside `[0, limit)`.
+pub fn BorderMode.map_span(mode: BorderMode, lo: i64, len: u64, limit: u32) -> (i64, u32) {
+    if limit == 0u32 || len == 0u64 {
+        return (0i64, 0u32)
+    }
+    let last = limit.to_i64() - 1i64
+    let count = len.to_i64()
+    let ends: (i64, i64) = match mode {
+        .Constant => (std.num.max(lo, 0i64), std.num.min(lo + count - 1i64, last)),
+        .ClampEdge => (std.num.clamp(lo, 0i64, last), std.num.clamp(lo + count - 1i64, 0i64, last)),
+        .Wrap => {
+            let a = std.i64.rem_floor(lo, limit.to_i64())
+            let b = a + count - 1i64
+            if b <= last { (a, b) } else { (0i64, last) }
+        },
+        .Mirror => {
+            if last == 0i64 {
+                return (0i64, 1u32)
+            }
+            // The reflected index is a triangle wave: monotone between its troughs (0) and peaks (last).
+            let period = 2i64 * last
+            let a = std.i64.rem_floor(lo, period)
+            let b = a + count - 1i64
+            let first = if a <= last { a } else { period - a }
+            let rem = std.i64.rem_floor(b, period)
+            let end = if rem <= last { rem } else { period - rem }
+            let trough = a == 0i64 || b >= period
+            let peak = (a <= last && b >= last) || b >= last + period
+            (
+                if trough { 0i64 } else { std.num.min(first, end) },
+                if peak { last } else { std.num.max(first, end) },
+            )
+        },
+    }
+    if ends.1 < ends.0 {
+        return (0i64, 0u32)
+    }
+    (ends.0, (ends.1 - ends.0 + 1i64).to_u32())
+}
+
 /// Integer image-space rectangle representing a tile, strip, crop, or full bounds.
 /// Note: Named `TileRect` (never `region`, which is a reserved keyword in Blood).
 @derive(Copy, Eq, Hash, Show)
@@ -115,12 +156,14 @@ pub fn TileRect.is_empty(r: TileRect) -> bool {
     r.w == 0u32 || r.h == 0u32
 }
 
+/// Exclusive right edge, saturating so hostile origins near `i64.MAX` compare instead of trapping.
 pub fn TileRect.right(r: TileRect) -> i64 {
-    r.x + r.w.to_i64()
+    std.i64.saturating_add(r.x, r.w.to_i64())
 }
 
+/// Exclusive bottom edge, saturating like `TileRect.right`.
 pub fn TileRect.bottom(r: TileRect) -> i64 {
-    r.y + r.h.to_i64()
+    std.i64.saturating_add(r.y, r.h.to_i64())
 }
 
 pub fn TileRect.area(r: TileRect) -> u64 {
@@ -161,7 +204,11 @@ pub fn TileRect.intersect(a: TileRect, b: TileRect) -> TileRect {
     }
 }
 
-/// Bounding union of two rectangles.
+priv fn saturated_extent(lo: i64, hi: i64) -> u32 {
+    std.num.clamp(std.i64.saturating_sub(hi, lo), 0i64, std.u32.MAX.to_i64()).to_u32()
+}
+
+/// Bounding union of two rectangles. Extents beyond `u32` saturate instead of wrapping.
 pub fn TileRect.union_bounds(a: TileRect, b: TileRect) -> TileRect {
     if a.is_empty() {
         return b
@@ -176,8 +223,8 @@ pub fn TileRect.union_bounds(a: TileRect, b: TileRect) -> TileRect {
     TileRect {
         x: x0,
         y: y0,
-        w: (x1 - x0).to_u32(),
-        h: (y1 - y0).to_u32(),
+        w: saturated_extent(x0, x1),
+        h: saturated_extent(y0, y1),
     }
 }
 
@@ -186,8 +233,8 @@ pub fn TileRect.expand(r: TileRect, h: Halo) -> TileRect {
     if r.is_empty() {
         return r
     }
-    let nx = r.x - h.left.to_i64()
-    let ny = r.y - h.top.to_i64()
+    let nx = std.i64.saturating_sub(r.x, h.left.to_i64())
+    let ny = std.i64.saturating_sub(r.y, h.top.to_i64())
     let nw = std.num.min(r.w.to_u64() + h.left.to_u64() + h.right.to_u64(), MAX_DIMENSION.to_u64() * 3u64).to_u32()
     let nh = std.num.min(r.h.to_u64() + h.top.to_u64() + h.bottom.to_u64(), MAX_DIMENSION.to_u64() * 3u64).to_u32()
     TileRect { x: nx, y: ny, w: nw, h: nh }
@@ -199,10 +246,10 @@ pub fn TileRect.expand_clamped(r: TileRect, h: Halo, bounds: TileRect) -> TileRe
     if r.is_empty() || bounds.is_empty() {
         return TileRect.empty()
     }
-    let x0 = std.num.max(r.x - h.left.to_i64(), bounds.x)
-    let y0 = std.num.max(r.y - h.top.to_i64(), bounds.y)
-    let x1 = std.num.min(r.right() + h.right.to_i64(), bounds.right())
-    let y1 = std.num.min(r.bottom() + h.bottom.to_i64(), bounds.bottom())
+    let x0 = std.num.max(std.i64.saturating_sub(r.x, h.left.to_i64()), bounds.x)
+    let y0 = std.num.max(std.i64.saturating_sub(r.y, h.top.to_i64()), bounds.y)
+    let x1 = std.num.min(std.i64.saturating_add(r.right(), h.right.to_i64()), bounds.right())
+    let y1 = std.num.min(std.i64.saturating_add(r.bottom(), h.bottom.to_i64()), bounds.bottom())
     if x1 <= x0 || y1 <= y0 {
         return TileRect.empty()
     }

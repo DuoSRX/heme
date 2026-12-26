@@ -71,6 +71,92 @@ test "border mode coordinate mapping" {
     assert BorderMode.Mirror.map_coord(-7i64, 1u32) == .Some(0u32)
 }
 
+test "border spans cover every mapped coordinate and nothing more" {
+    let modes: [BorderMode; 4] = [.ClampEdge, .Mirror, .Wrap, .Constant]
+    for mode in modes {
+        for limit in 1u32..=6u32 {
+            for lo in -15i64..=15i64 {
+                for len in 1u64..=14u64 {
+                    let first = limit.to_i64()
+                    let last = -1i64
+                    for i in 0i64..len.to_i64() {
+                        if mode.map_coord(lo + i, limit) is .Some(at) {
+                            first = std.num.min(first, at.to_i64())
+                            last = std.num.max(last, at.to_i64())
+                        }
+                    }
+                    let want = if last < 0i64 { (0i64, 0u32) } else { (first, (last - first + 1i64).to_u32()) }
+                    assert mode.map_span(lo, len, limit) == want
+                }
+            }
+        }
+    }
+}
+
+test "rectangles at the edge of the coordinate range compare instead of trapping" {
+    let bounds = TileRect.from_size(10u32, 10u32)
+    let far = TileRect { x: std.i64.MAX, y: std.i64.MAX, w: std.u32.MAX, h: 1u32 }
+    let low = TileRect { x: std.i64.MIN, y: std.i64.MIN, w: 1u32, h: 1u32 }
+    assert !bounds.contains_rect(far)
+    assert !bounds.contains_rect(low)
+    assert bounds.intersect(far).is_empty()
+    assert low.expand_clamped(Halo.uniform(5u32), bounds).is_empty()
+    assert low.expand(Halo.uniform(5u32)).x == std.i64.MIN
+    // The true extent does not fit in u32 and used to wrap to 1.
+    let gap = TileRect { x: 4294967296i64, y: 0i64, w: 1u32, h: 1u32 }
+    assert bounds.union_bounds(gap).w == std.u32.MAX
+    assert low.union_bounds(far).w == std.u32.MAX
+
+    let pipe = Pipeline.new()
+    let src = pipe.add_solid(ImageMeta.rgba_u8(10u32, 10u32)?, [0.5f32, 0.5f32, 0.5f32, 1.0f32])?
+    assert (try pipe.add_crop(src, far)).is_err()
+    let offsets: [i64; 4] = [std.i64.MIN, std.i64.MAX, -10i64, 10i64]
+    for d in offsets {
+        let id = pipe.add_blend(src, src, .Over, d, d, 1.0f32)?
+        assert pipe.input_demands(id, bounds)?.len() == 1u64
+    }
+}
+
+test "graphs reject cycles and pulls reject rectangles outside the image" {
+    let pipe = Pipeline.new()
+    let meta = ImageMeta.rgba_u8(8u32, 6u32)?
+    let src = pipe.add_solid(meta, [0.5f32, 0.5f32, 0.5f32, 1.0f32])?
+    let next = NodeId { id: pipe.node_count().to_u32() }
+    assert (try pipe.add_custom_op(meta, .Flip { input: next })).is_err()
+    assert (try pipe.add_custom_op(meta, .UnsharpMask { input: src, blurred: next, amount: 1.0f32, threshold: 0.0f32 })).is_err()
+    let id = pipe.add_gaussian_blur(src, 1.0f32, .ClampEdge)?
+    let backend = DefaultBackend.new()
+    let outside: [TileRect; 3] = [
+        TileRect { x: 7i64, y: 0i64, w: 2u32, h: 1u32 },
+        TileRect { x: 500i64, y: 0i64, w: 1u32, h: 1u32 },
+        TileRect { x: -1i64, y: 0i64, w: 1u32, h: 1u32 },
+    ]
+    for r in outside {
+        assert (try pull_tile(backend, pipe, id, r)).is_err()
+    }
+    assert pull_tile(backend, pipe, id, TileRect.empty())?.sample_len() == 0u64
+}
+
+test "gaussian kernels stay finite, normalized, and true to sigma" {
+    assert build_gaussian_kernel_1d(1.0e-30f32)? == [0.0f32, 1.0f32, 0.0f32]
+    let sigmas: [f32; 4] = [1.0f32, 40.0f32, 200.0f32, 1000.0f32]
+    for sigma in sigmas {
+        let k = build_gaussian_kernel_1d(sigma)?
+        let sum = 0.0f64
+        let variance = 0.0f64
+        for i in 0u64..k.len() {
+            let d = i.to_f64() - (k.len() / 2u64).to_f64()
+            sum += k[i].to_f64()
+            variance += d * d * k[i].to_f64()
+        }
+        assert std.f64.abs(sum - 1.0f64) < 1.0e-5f64
+        // Truncation at three sigma keeps 98.7% of the spread. A tighter cap would keep far less.
+        assert std.f64.abs(std.f64.sqrt(variance) / sigma.to_f64() - 0.987f64) < 0.02f64
+    }
+    assert (try build_gaussian_kernel_1d(1001.0f32)).is_err()
+    assert (try build_gaussian_kernel_1d(std.f32.NAN)).is_err()
+}
+
 test "tile rect halo and strip plan partition coverage" {
     let bounds = TileRect.from_size(37u32, 29u32)
     let tile = TileRect { x: 2i64, y: 1i64, w: 8u32, h: 6u32 }
@@ -195,4 +281,27 @@ test "shrink hint recommends jpeg dct factors" {
     assert pipe.shrink_hint_for(r2, src) == 2u32
     assert pipe.shrink_hint_for(r4, src) == 4u32
     assert pipe.shrink_hint_for(r8, src) == 8u32
+}
+
+test "shrink hint ignores pipelines that need full-resolution pixels" {
+    let pipe = Pipeline.new()
+    let src = pipe.add_solid(ImageMeta.rgb_u8(4000u32, 3000u32)?, [0.5f32, 0.5f32, 0.5f32, 1.0f32])?
+    let bounds = TileRect { x: 0i64, y: 0i64, w: 400u32, h: 300u32 }
+    let cropped = pipe.add_crop(src, bounds)?
+    assert pipe.shrink_hint_for(cropped, src) == 1u32
+    assert pipe.shrink_hint_for(src, src) == 1u32
+    // A crop after the downscale is fine, and conversions and rotations are transparent.
+    let linear = pipe.add_convert_color(pipe.add_cast(src, .F32)?, .LinearSrgb)?
+    let turned = pipe.add_rotate90(linear, .Deg90)?
+    let small = pipe.add_resize(turned, 300u32, 400u32, .Lanczos3)?
+    let tail = pipe.add_crop(small, TileRect { x: 1i64, y: 1i64, w: 9u32, h: 9u32 })?
+    assert pipe.shrink_hint_for(tail, src) == 8u32
+    // One consumer at full resolution, or a milder downscale, limits the whole graph.
+    let half = pipe.add_resize(src, 2000u32, 1500u32, .Lanczos3)?
+    let mixed = pipe.add_blend(half, small, .Over, 0i64, 0i64, 1.0f32)?
+    assert pipe.shrink_hint_for(mixed, src) == 2u32
+    let sharp = pipe.add_blend(small, src, .Over, 0i64, 0i64, 1.0f32)?
+    assert pipe.shrink_hint_for(sharp, src) == 1u32
+    let wide = pipe.add_resize(src, 400u32, 3000u32, .Lanczos3)?
+    assert pipe.shrink_hint_for(wide, src) == 1u32
 }

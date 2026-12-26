@@ -56,6 +56,7 @@ pub fn add_grayscale(
 pub fn add_threshold(
     mut pipe: heme.core.Pipeline, input: heme.core.NodeId, cutoff: f32, invert: bool,
 ) -> heme.core.NodeId fails { heme.core.HemeError } {
+    if std.f32.is_nan(cutoff) { fail .InvalidParameter { detail: "threshold cutoff must not be NaN" } }
     let meta = pipe.meta_of(input)?
     pipe.add_custom_op(meta, .Threshold { input, cutoff, invert })?
 }
@@ -70,6 +71,9 @@ pub fn add_negate(
 pub fn add_color_matrix(
     mut pipe: heme.core.Pipeline, input: heme.core.NodeId, m: [f32; 9],
 ) -> heme.core.NodeId fails { heme.core.HemeError } {
+    for v in m {
+        if !std.f32.is_finite(v) { fail .InvalidParameter { detail: "color matrix must be finite" } }
+    }
     let meta = pipe.meta_of(input)?
     pipe.add_custom_op(meta, .ColorMatrix3x3 { input, m })?
 }
@@ -100,6 +104,9 @@ pub fn add_levels(
 pub fn add_brightness_contrast(
     mut pipe: heme.core.Pipeline, input: heme.core.NodeId, brightness: f32, contrast: f32,
 ) -> heme.core.NodeId fails { heme.core.HemeError } {
+    if !std.f32.is_finite(brightness) || !std.f32.is_finite(contrast) {
+        fail .InvalidParameter { detail: "brightness and contrast must be finite" }
+    }
     let meta = pipe.meta_of(input)?
     let d = brightness + 0.5f32 * (1.0f32 - contrast)
     let gain = [contrast, contrast, contrast, contrast]

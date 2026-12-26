@@ -67,7 +67,8 @@ pub fn add_rotate_deg(
     let meta = pipe.meta_of(input)?
     if !std.f32.is_finite(angle_deg) { fail .InvalidParameter { detail: "nonfinite angle" } }
     let angle = std.f64.rem_euclid(angle_deg.to_f64(), 360.0f64)
-    if angle == 0.0f64 { return input }
+    // A tiny negative angle rounds up to a whole turn.
+    if angle == 0.0f64 || angle == 360.0f64 { return input }
     if angle == 90.0f64 { return pipe.add_rotate90(input, .Deg90)? }
     if angle == 180.0f64 { return pipe.add_rotate90(input, .Deg180)? }
     if angle == 270.0f64 { return pipe.add_rotate90(input, .Deg270)? }
@@ -76,8 +77,10 @@ pub fn add_rotate_deg(
     let c = trig.1
     let w = meta.width.to_f64()
     let h = meta.height.to_f64()
-    let ow = std.f64.ceil(w * std.f64.abs(c) + h * std.f64.abs(s))
-    let oh = std.f64.ceil(w * std.f64.abs(s) + h * std.f64.abs(c))
+    // Without slack, a rotation far below one pixel adds a row and shifts everything by half a pixel.
+    let slack = 1.0e-6f64
+    let ow = std.f64.ceil(w * std.f64.abs(c) + h * std.f64.abs(s) - slack)
+    let oh = std.f64.ceil(w * std.f64.abs(s) + h * std.f64.abs(c) - slack)
     let tx = (w - 1.0f64 - c * (ow - 1.0f64) - s * (oh - 1.0f64)) * 0.5f64
     let ty = (h - 1.0f64 + s * (ow - 1.0f64) - c * (oh - 1.0f64)) * 0.5f64
     add_affine(mut pipe, input, heme.core.AffineParams {

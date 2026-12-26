@@ -42,11 +42,19 @@ priv fn composite(mode: heme.core.BlendMode, s: [f32; 4], d: [f32; 4], opacity: 
         for i in 0u64..3u64 {
             let v = fs * s[i] + fd * d[i]
             if factors.2 > 0.0f32 { v += factors.2 * photo(mode, s[i], d[i]) }
-            if mode is .Add { v = std.f32.min(1.0f32, v) }
+            // Saturate the sum, but never darken an HDR backdrop that exceeds 1 by itself: a
+            // transparent source has to leave the backdrop alone.
+            if mode is .Add { v = std.f32.min(std.f32.max(1.0f32, fd * d[i]), v) }
             p[i] = v / alpha
         }
     }
     p
+}
+
+// Modes that change the base even where the overlay is transparent. They act on the whole
+// canvas, treating pixels the overlay does not cover as transparent black (as libvips does).
+priv fn affects_uncovered(mode: heme.core.BlendMode) -> bool {
+    mode is .Clear | .Source | .In | .Out | .DestIn | .DestAtop
 }
 
 priv fn blend(
@@ -58,16 +66,20 @@ priv fn blend(
         fail .InvalidParameter { detail: "opacity must be in [0, 1]" }
     }
     dst.blit_from(inputs[0], dst.rect)?
-    if inputs.len() == 1u64 || mode is .Dest { return }
-    let src = inputs[1]
+    let covered = if inputs.len() > 1u64 {
+        let r = inputs[1].rect
+        heme.core.TileRect { x: r.x + dx, y: r.y + dy, w: r.w, h: r.h }
+    } else { heme.core.TileRect.empty() }
+    let area = if affects_uncovered(mode) { dst.rect } else { covered }
+    if mode is .Dest || area.is_empty() { return }
     let space = if base.color_space.to_linear() is .GrayLinear {
         heme.core.ColorSpace.LinearSrgb
     } else { base.color_space.to_linear() }
-    for sy in src.rect.y..src.rect.bottom() {
-        for sx in src.rect.x..src.rect.right() {
-            let x = sx + dx
-            let y = sy + dy
-            let s = convert(read_pixel(src, overlay, sx, sy), overlay.color_space, space)
+    for y in area.y..area.bottom() {
+        for x in area.x..area.right() {
+            let s = if covered.contains_point(x, y) {
+                convert(read_pixel(inputs[1], overlay, x - dx, y - dy), overlay.color_space, space)
+            } else { [0.0f32, 0.0f32, 0.0f32, 0.0f32] }
             let d = convert(read_pixel(inputs[0], base, x, y), base.color_space, space)
             let p = composite(mode, s, d, opacity)
             write_pixel(mut dst, base, x, y, convert(p, space, base.color_space))

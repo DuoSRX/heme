@@ -83,6 +83,9 @@ pub fn eval_default_node(
     inputs: [TileBuffer],
     mut dst: TileBuffer,
 ) fails { HemeError } {
+    if out_rect.is_empty() {
+        return
+    }
     let node = pipe.get_node(node_id)?
     let ch = node.meta.channels()
     match node.op {
@@ -260,17 +263,17 @@ pub fn eval_default_node(
                 for x in out_rect.x..out_rect.right() {
                     let sx0 = x * fx
                     let sx1 = std.num.min(sx0 + fx, in_bounds.right())
-                    let count = ((sx1 - sx0) * (sy1 - sy0)).to_f32()
-                    let inv = if count > 0.0f32 { 1.0f32 / count } else { 0.0f32 }
+                    let count = ((sx1 - sx0) * (sy1 - sy0)).to_f64()
                     for c in 0..ch.to_u64() {
                         let cu = c.to_u8()
-                        let sum: f32 = 0.0f32
+                        // f32 accumulation drifts by ~1% over a million-sample cell.
+                        let sum: f64 = 0.0f64
                         for sy in sy0..sy1 {
                             for sx in sx0..sx1 {
-                                sum = sum + src.sample_f32(sx, sy, cu)
+                                sum = sum + src.sample_f32(sx, sy, cu).to_f64()
                             }
                         }
-                        dst.set_f32(x, y, cu, sum * inv)
+                        dst.set_f32(x, y, cu, (sum / count).to_f32())
                     }
                 }
             }
@@ -310,12 +313,17 @@ priv struct PullKey {
 
 /// Pull a single demand-driven tile recursively from `root` for `out_rect`,
 /// memoizing identical `(node, rect)` pulls within this tile for diamond DAGs.
+/// `out_rect` must lie inside the node's bounds: border sampling clamps into the pulled tile,
+/// so an out-of-bounds pull would otherwise trap or return fabricated pixels.
 pub fn pull_tile<B: OpBackend>(
     backend: B,
     pipe: Pipeline,
     root: NodeId,
     out_rect: TileRect,
 ) -> TileBuffer fails { HemeError } {
+    if !pipe.meta_of(root)?.bounds().contains_rect(out_rect) {
+        fail .InvalidRect { x: out_rect.x, y: out_rect.y, w: out_rect.w, h: out_rect.h }
+    }
     let cache = Map.new<PullKey, TileBuffer>()
     pull_tile_cached(backend, pipe, root, out_rect, mut cache)?
 }

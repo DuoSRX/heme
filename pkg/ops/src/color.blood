@@ -89,6 +89,9 @@ priv fn convert(pixel: [f32; 4], source: heme.core.ColorSpace, target: heme.core
     }
     for i in 0u64..3u64 { p[i] = transfer(p[i], target, false) }
     if target is .Cmyk {
+        // Ink cannot express out-of-gamut light. An unclipped maximum above 1 would make K
+        // negative and darken the lanes that are in range.
+        for i in 0u64..3u64 { p[i] = std.f32.clamp(p[i], 0.0f32, 1.0f32) }
         let white = std.f32.max(p[0], std.f32.max(p[1], p[2]))
         if white <= 0.0f32 { return [0.0f32, 0.0f32, 0.0f32, 1.0f32] }
         return [1.0f32 - p[0] / white, 1.0f32 - p[1] / white, 1.0f32 - p[2] / white, 1.0f32 - white]
@@ -155,7 +158,8 @@ priv fn point_op(
     let r = dst.rect
     let channels = if meta.layout is .Cmyk { 4u64 } else { 3u64 }
     let trig = match op {
-        .Modulate { hue_deg, .. } => std.f32.sin_cos(hue_deg * (std.f32.PI / 180.0f32)),
+        // The remainder is exact, so whole turns are the identity at any magnitude.
+        .Modulate { hue_deg, .. } => std.f32.sin_cos((hue_deg % 360.0f32) * (std.f32.PI / 180.0f32)),
         _ => (0.0f32, 1.0f32),
     }
     let empty: Vec<f32> = []
@@ -174,7 +178,12 @@ priv fn point_op(
                     p = convert(p, meta.color_space, gray)
                 },
                 .ColorMatrix3x3 { m, .. } => p = matrix_rgb(m, p),
-                .Modulate { brightness, saturation, .. } => p = modulate(p, brightness, saturation, trig),
+                .Modulate { brightness, saturation, .. } => {
+                    // Scaling ink would invert brightness, so CMYK is modulated as RGB.
+                    if meta.color_space is .Cmyk { p = convert(p, .Cmyk, .Srgb) }
+                    p = modulate(p, brightness, saturation, trig)
+                    if meta.color_space is .Cmyk { p = convert(p, .Srgb, .Cmyk) }
+                },
                 .Gamma { gamma, .. } => {
                     for i in 0..channels { p[i] = std.f32.pow(std.f32.max(0.0f32, p[i]), 1.0f32 / gamma) }
                 },
