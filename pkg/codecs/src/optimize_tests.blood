@@ -1,0 +1,158 @@
+namespace heme.codecs
+
+// A smooth color gradient with two scales of luminance texture and fine grain.
+priv fn optimize_photo() -> heme.core.RasterImage fails { heme.core.HemeError } {
+    let meta = heme.core.ImageMeta.rgb_u8(192, 192)?
+    let pixels = Vec.with_capacity<u8>(meta.total_samples())
+    for y in 0..192u64 {
+        for x in 0..192u64 {
+            let light = 62.0 + 37.0 * std.f64.sin(0.23 * x.to_f64() + 0.08 * y.to_f64())
+                + 19.0 * std.f64.cos(0.15 * x.to_f64() - 0.32 * y.to_f64())
+            let v = light.to_u64() + (x * 13 + y * 19 + x * y) % 5
+            pixels.push((v + x * 2 / 3).to_u8())
+            pixels.push((v + y * 2 / 3).to_u8())
+            pixels.push((v + (x + y) / 3).to_u8())
+        }
+    }
+    heme.core.RasterImage.from_u8(meta, move pixels)?
+}
+
+test "optimizer meets measured SSIM with smaller JPEG, WebP and AVIF than Q95" {
+    let image = optimize_photo()?
+    let md = ImageMetadata.empty()
+    for format in [CodecFormat.Jpeg, .Webp, .Avif] {
+        let jpeg = format == .Jpeg
+        let high = encode_image(image, format, md, EncodeOptions { quality: 95, progressive: jpeg,
+            trellis: jpeg, overshoot_deringing: jpeg })?
+        let result = optimize_image(image, md, OptimizeOptions { formats: [format], try_lossless: false })?
+        let c = result.best
+        let decoded = decode_image(result.data, DecodeOptions {})?
+        let actual = heme.ops.compare_images(image, decoded.image, heme.ops.DiffOptions { generate_heatmap: false })?
+        std.r#test.assert_msg(c.meets_target && c.quality < 95 && c.bytes * 5 < high.len() * 4, "$c vs Q95 ${high.len()}")
+        assert actual.ssim >= 0.985 && actual.ssim == c.ssim
+        assert actual.psnr_rgb == c.psnr && actual.mean_delta_e == c.mean_delta_e
+    }
+}
+
+test "optimizer shootout keeps one candidate per format and agrees across workers" {
+    provide { std.tasks.PoolTasks } {
+        let image = optimize_photo()?
+        let md = ImageMetadata.empty()
+        let options = OptimizeOptions { formats: [.Webp, .Avif, .Jpeg] }
+        let r = optimize_image(image, md, options)?
+        assert r.candidates.len() == 3 && r.best.meets_target
+        assert r.data.len() == r.best.bytes && sniff_format(r.data) == .Some(r.best.format)
+        for i in 0..3u64 {
+            let c = r.candidates[i]
+            assert c.format == options.formats[i]
+            assert !c.meets_target || r.best.bytes <= c.bytes
+        }
+        assert optimize_image_parallel(image, md, options)? == r
+    }
+}
+
+test "optimizer selects indexed PNG or lossless WebP for transparent UI" {
+    let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgba_u8(128, 96)?)?
+    for i in 0..128u64 * 96 {
+        let x = i % 32
+        let y = i / 128 % 24
+        if x > 3 && x < 29 && y > 3 && y < 20 {
+            image.tile.u8_data.put_u32_be(4 * i, if x + y < 26 { 0xd22a55ffu32 } else { 0x1c4a9180u32 })
+        }
+    }
+    let md = ImageMetadata.empty()
+    let lossy = optimize_image(image, md, OptimizeOptions { formats: [.Webp], try_lossless: false })?
+    let r = optimize_image(image, md, OptimizeOptions { formats: [.Jpeg, .Webp, .Png], min_ssim: 1.0 })?
+    assert r.candidates.len() == 2 && r.candidates[0].format == .Webp && r.candidates[0].lossless
+    assert r.candidates[1].format == .Png && r.candidates[1].palette && r.candidates[1].ssim == 1.0
+    assert r.best.meets_target && r.best.bytes < lossy.best.bytes
+    assert decode_image(r.data, DecodeOptions {})?.image.tile == image.tile
+}
+
+test "optimizer defaults inspect opacity at original depth and skip only optional JPEG" {
+    let md = ImageMetadata.empty()
+    let opts = OptimizeOptions { min_quality: 70, max_quality: 70, try_lossless: false }
+    let img = heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgba_u8(1, 1)?, [20, 80, 96, 255])?
+    let opaque = optimize_image(img, md, opts)?
+    assert opaque.candidates[2].format == .Jpeg
+    img.tile.u8_data[3] = 254
+    let alpha = optimize_image(img, md, opts)?
+    assert alpha.candidates[2].format == .Png
+    let only = optimize_image(img, md, OptimizeOptions { formats: [.Jpeg], max_delta_e: 0.01 })?
+    assert only.best.format == .Jpeg && !only.best.meets_target
+    let gray = heme.core.ImageMeta.new(1, 1, .U16, .GraySrgb, .GrayAlpha)?
+    let deep = heme.core.RasterImage.from_u16(gray, [32768, 65534])?
+    let real = heme.core.RasterImage.from_f32(gray.with_format(.F32), [0.5f32, 0.9999f32])?
+    assert optimize_transparent(deep) && optimize_transparent(real)
+}
+
+test "optimizer byte budget finds highest fitting JPEG quality and handles an impossible cap" {
+    let image = optimize_photo()?
+    let md = ImageMetadata.empty()
+    let enc = EncodeOptions { quality: 72, trellis: true, progressive: true, overshoot_deringing: true }
+    let limit = encode_jpeg(image, md, enc)?.len()
+    let opts = OptimizeOptions { formats: [.Jpeg], min_quality: 60, max_quality: 80, max_bytes: limit }
+    let r = optimize_image(image, md, opts)?
+    assert r.best.quality >= 72 && r.best.quality < 80 && r.data.len() <= limit
+    for q in r.best.quality + 1..=opts.max_quality {
+        enc.quality = q
+        assert encode_jpeg(image, md, enc)?.len() > limit
+    }
+    opts.max_bytes = 1
+    let over = optimize_image(image, md, opts)?
+    assert !over.best.meets_target && over.best.quality == opts.min_quality
+}
+
+test "optimizer delta E, fallback ordering and lossless alternatives" {
+    let image = ext_gradient(37, 29, false)?
+    let md = ImageMetadata.empty()
+    let opts = OptimizeOptions { formats: [.Jpeg, .Webp], min_ssim: 0.51, max_delta_e: 0.00001,
+        min_quality: 30, max_quality: 40, try_lossless: false }
+    let failed = optimize_image(image, md, opts)?
+    for c in failed.candidates {
+        assert !c.meets_target && c.ssim > opts.min_ssim && c.quality == 40
+        assert failed.best.ssim >= c.ssim
+    }
+    opts.max_bytes = 1
+    let tiny = optimize_image(image, md, opts)?
+    for c in tiny.candidates { assert tiny.best.bytes <= c.bytes && c.quality == 30 }
+    let exact = optimize_image(image, md, OptimizeOptions { formats: [.Jxl, .Avif, .Gif, .Qoi], min_ssim: 1.0 })?
+    assert exact.best.meets_target && exact.candidates.len() == 4
+    assert exact.candidates[2].palette
+    for i in [0u64, 1, 3] { assert exact.candidates[i].lossless && exact.candidates[i].ssim == 1.0 }
+}
+
+test "optimizer converts profiled colors before stripping, preserves tags and tolerates broken ICC" {
+    // Two Display P3 pixels with source RGB (128, 64, 32).
+    let file = std.enc.base64_decode_vec("iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAjWlDQ1BQMwAAeJxjYGDUYAACFgYICHJ3UoiIjFJgQAKJycUFDLQDbEVAC4H0GSAWSYewH4DYSRD2FxC7KCTImYGBkQPIVkhHYichsRHubr7PwGC7/////7sRYl77GRg2mjMwcO1EiGlYMDAIcjMwnNhZkFiUCBZiBmKmtDQGhk/LGRh4IxkYhC8A9UQDAGhQI6517DcRAAAADUlEQVR4nGNocFAAIgAG5wHBU4xUgwAAAABJRU5ErkJggg==", .Standard)?
+    let src = decode_png(file, DecodeOptions {})?
+    let opts = OptimizeOptions { formats: [.Png], min_ssim: 1.0 }
+    let kept = optimize_image(src.image, src.metadata, opts)?
+    assert kept.best.meets_target && decode_png(kept.data, DecodeOptions {})?.metadata == src.metadata
+    opts.strip_metadata = true
+    src.metadata.exif = build_exif_orientation(.Rotate90)
+    let stripped = optimize_image(src.image, src.metadata, opts)?
+    let rgb = decode_png(stripped.data, DecodeOptions {})?
+    assert stripped.best.meets_target && rgb.metadata == ImageMetadata.empty()
+    assert rgb.image.tile.u8_data == [138u8, 59, 21, 138, 59, 21]
+    src.metadata.icc = [1, 2, 3]
+    let bad = optimize_image(src.image, src.metadata, opts)?
+    assert decode_png(bad.data, DecodeOptions {})?.image.tile == src.image.tile
+    let inks = heme.core.ImageMeta.new(1, 1, .U8, .Cmyk, .Cmyk)?
+    let red = heme.core.RasterImage.from_u8(inks, [0, 255, 255, 0])?
+    let converted = optimize_image(red, src.metadata, opts)?
+    assert decode_png(converted.data, DecodeOptions {})?.image.tile.u8_data == [255u8, 0, 0]
+}
+
+test "optimizer validates all formats and numerical bounds before encoding" {
+    let image = ext_gradient(4, 4, false)?
+    for opts in [
+        OptimizeOptions { min_ssim: 1.5 }, OptimizeOptions { min_ssim: 0.5 }, OptimizeOptions { min_ssim: std.f64.NAN },
+        OptimizeOptions { min_quality: 95, max_quality: 94 }, OptimizeOptions { min_quality: 0 },
+        OptimizeOptions { max_quality: 101 }, OptimizeOptions { max_delta_e: -1.0 },
+        OptimizeOptions { max_delta_e: std.f64.INFINITY }, OptimizeOptions { max_delta_e: std.f64.NAN },
+        OptimizeOptions { formats: [.Webp, .Pdf] }, OptimizeOptions { formats: [.Raw] },
+    ] {
+        assert (try optimize_image(image, ImageMetadata.empty(), opts)) is .Err(.InvalidParameter { .. })
+    }
+}
