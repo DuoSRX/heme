@@ -17,6 +17,9 @@ Download the verified single-file binary (~2 MB compressed, zero runtime depende
 ```sh
 # macOS (Apple Silicon) & Linux
 curl -fsSL https://xavier-perez.com/heme/install.sh | sh
+
+# Homebrew (macOS Apple Silicon & Linux)
+brew install DuoSRX/heme/heme
 ```
 
 ```powershell

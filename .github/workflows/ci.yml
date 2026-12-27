@@ -7,10 +7,20 @@ on:
 
 jobs:
   verify:
-    name: Check, Test (Release) & Lint
+    name: Check, Test (Release), Lint & All 5 Bindings (Linux)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Setup Node.js & Go
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
 
       - name: Install Blood 0.0.23
         run: |
@@ -35,15 +45,106 @@ jobs:
       - name: Soundness & style lint
         run: blood lint
 
-      - name: Verify Wasm target check
-        run: blood check pkg/wasm
+      - name: Verify Wasm target check & JS wrapper tests
+        run: |
+          blood check pkg/wasm
+          node --check site/app.js
+          node --check pkg/wasm/web/heme-wasm.js
+          node --test pkg/wasm/web/heme-wasm.test.mjs
 
       - name: Build release CLI binary
         run: blood build heme.cli.main --opt 3 --lto thin -o ./heme && ./heme --version
 
-      - name: Build libheme C ABI and run C & Python binding tests
+      - name: Build libheme (shared + static) and run C, Python, Node, Rust & Go binding tests
         run: |
-          blood build heme.ffi --emit cdylib --opt 3 -o ./libheme.so
-          cc -O2 -Wall -Wextra -Werror -Ibindings/c bindings/c/test_heme.c -L. -lheme -Wl,-rpath,'$ORIGIN' -pthread -o ./test_heme
+          blood build heme.ffi --emit cdylib --opt 3 -o "$PWD/libheme.so"
+          blood build heme.ffi --emit staticlib --opt 3 -o "$PWD/libheme.a"
+
+          # 1. C binding (shared + static)
+          cc -O2 -Wall -Wextra -Werror -Ibindings/c bindings/c/test_heme.c -L"$PWD" -lheme -Wl,-rpath,'$ORIGIN' -pthread -o ./test_heme
           ./test_heme
+
+          # 2. Python binding
           HEME_LIB_PATH="$PWD/libheme.so" PYTHONPATH=bindings/python python3 -m unittest discover -s bindings/python/tests -v
+
+          # 3. Node.js N-API binding
+          mkdir -p bindings/node/build/Release
+          cc -std=c11 -O2 -Wall -Wextra -Werror -fPIC -shared \
+            -I"$(node -p 'process.config.variables.node_prefix')/include/node" -Ibindings/c \
+            bindings/node/src/heme_napi.c -L"$PWD" -lheme -Wl,-rpath,"$PWD" \
+            -o bindings/node/build/Release/heme.node
+          node --test bindings/node/test.mjs
+
+          # 4. Rust binding + Clippy
+          (cd bindings/rust && HEME_LIB_DIR="$PWD/../.." RUSTFLAGS="-C link-arg=-Wl,-rpath,$PWD/../.." cargo test && HEME_LIB_DIR="$PWD/../.." cargo clippy --all-targets -- -D warnings)
+
+          # 5. Go binding + vet + race detector
+          (cd bindings/go && CGO_ENABLED=1 CGO_LDFLAGS="-L$PWD/../.." go vet ./... && CGO_ENABLED=1 CGO_LDFLAGS="-L$PWD/../.." go test -race -ldflags="-extldflags=-Wl,-rpath,$PWD/../.." ./...)
+
+  verify-wasm:
+    name: Build & Execute Compiled heme.wasm (Node E2E)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install Blood 0.0.23 & lld-23 (wasm-ld-23)
+        run: |
+          CODENAME="$(lsb_release -cs)"
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-23.list
+          sudo apt-get update && sudo apt-get install -y lld-23
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.23
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch Blood workspace packages
+        run: |
+          for attempt in 1 2 3; do
+            blood pkg fetch && break
+            [ "$attempt" -eq 3 ] && exit 1
+            sleep 5
+          done
+
+      - name: Build heme.wasm and run live Node.js E2E tests
+        run: |
+          BLOOD_WASM_LD="$(command -v wasm-ld-23)" \
+            blood build heme.wasm --target wasm32-unknown-unknown --emit cdylib --opt 3 -o /tmp/heme.wasm
+          ls -lh /tmp/heme.wasm
+          HEME_WASM_PATH=/tmp/heme.wasm node --test pkg/wasm/web/heme-wasm.e2e.mjs
+
+  verify-windows:
+    name: Check, Test (Release) & Build (Windows x86_64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.23 (Windows)
+        shell: pwsh
+        run: |
+          $ver = "0.0.23"
+          $zip = "$env:TEMP\blood-$ver-windows-x86_64.zip"
+          $dest = "$env:USERPROFILE\.blood\toolchains\v$ver"
+          Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v$ver/blood-$ver-windows-x86_64.zip" -OutFile $zip
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          $bloodExe = Get-ChildItem -Path $dest -Recurse -Filter "blood.exe" | Select-Object -First 1
+          if (-not $bloodExe) { throw "blood.exe not found after extraction" }
+          $bloodExe.Directory.FullName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & $bloodExe.FullName --version
+
+      - name: Fetch, check, test, and build CLI
+        shell: bash
+        run: |
+          for attempt in 1 2 3; do
+            blood pkg fetch && break
+            [ "$attempt" -eq 3 ] && exit 1
+            sleep 5
+          done
+          blood check
+          blood test --release
+          blood build heme.cli.main --opt 3 --lto thin -o heme.exe
+          ./heme.exe --version

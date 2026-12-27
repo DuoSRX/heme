@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   build-cli:
-    name: Build CLI (${{ matrix.target }})
+    name: Build CLI & libheme (${{ matrix.target }})
     strategy:
       fail-fast: false
       matrix:
@@ -24,18 +24,26 @@ jobs:
           - target: macos-arm64
             os: macos-latest
             ext: ""
+            cdylib: "libheme.dylib"
+            staticlib: "libheme.a"
             archive: tar.gz
           - target: linux-x86_64
             os: ubuntu-latest
             ext: ""
+            cdylib: "libheme.so"
+            staticlib: "libheme.a"
             archive: tar.gz
           - target: linux-arm64
             os: ubuntu-24.04-arm
             ext: ""
+            cdylib: "libheme.so"
+            staticlib: "libheme.a"
             archive: tar.gz
           - target: windows-x86_64
             os: windows-latest
             ext: ".exe"
+            cdylib: "heme.dll"
+            staticlib: "heme.lib"
             archive: zip
     runs-on: ${{ matrix.os }}
     steps:
@@ -75,26 +83,39 @@ jobs:
             sleep 5
           done
 
-      - name: Build release CLI binary
+      - name: Build release CLI binary and libheme C ABI
         shell: bash
         run: |
           blood build heme.cli.main --opt 3 --lto thin -o "heme${{ matrix.ext }}"
           "./heme${{ matrix.ext }}" --version
+          blood build heme.ffi --emit cdylib --opt 3 -o "${{ matrix.cdylib }}"
+          blood build heme.ffi --emit staticlib --opt 3 -o "${{ matrix.staticlib }}"
 
-      - name: Package release archive
+      - name: Package CLI & libheme release archives
         shell: bash
         run: |
           TAG="${GITHUB_REF_NAME}"
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             TAG="${{ inputs.tag }}"
           fi
+          mkdir -p dist
+
           STAGE="heme-${TAG}-${{ matrix.target }}"
-          mkdir -p "$STAGE" dist
+          mkdir -p "$STAGE"
           cp "heme${{ matrix.ext }}" README.md LICENSE CHANGELOG.md "$STAGE/"
+
+          LIB_STAGE="libheme-${TAG}-${{ matrix.target }}"
+          mkdir -p "$LIB_STAGE/include" "$LIB_STAGE/lib"
+          cp bindings/c/heme.h "$LIB_STAGE/include/"
+          cp "${{ matrix.cdylib }}" "${{ matrix.staticlib }}" "$LIB_STAGE/lib/"
+          cp README.md LICENSE CHANGELOG.md "$LIB_STAGE/"
+
           if [ "${{ matrix.archive }}" = "zip" ]; then
             7z a -tzip "dist/${STAGE}.zip" "$STAGE"
+            7z a -tzip "dist/${LIB_STAGE}.zip" "$LIB_STAGE"
           else
             tar -czf "dist/${STAGE}.tar.gz" "$STAGE"
+            tar -czf "dist/${LIB_STAGE}.tar.gz" "$LIB_STAGE"
           fi
           ls -lh dist/
 
@@ -108,6 +129,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
 
       - name: Install Blood & lld-23 (wasm-ld-23)
         run: |
@@ -129,7 +154,7 @@ jobs:
             sleep 5
           done
 
-      - name: Build & package heme.wasm
+      - name: Build, test & package heme.wasm
         run: |
           TAG="${GITHUB_REF_NAME}"
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
@@ -139,6 +164,7 @@ jobs:
           mkdir -p "$STAGE" dist
           BLOOD_WASM_LD="$(command -v wasm-ld-23)" \
             blood build heme.wasm --target wasm32-unknown-unknown --emit cdylib --opt 3 -o "$STAGE/heme.wasm"
+          HEME_WASM_PATH="$PWD/$STAGE/heme.wasm" node --test pkg/wasm/web/heme-wasm.e2e.mjs
           cp pkg/wasm/web/heme-wasm.js README.md LICENSE CHANGELOG.md "$STAGE/"
           zip -r "dist/${STAGE}.zip" "$STAGE"
           ls -lh dist/ "$STAGE/heme.wasm"
@@ -160,11 +186,59 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
+      - name: Generate SHA256SUMS.txt & Homebrew formula
         run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          fi
+          VER="${TAG#v}"
           cd release-assets
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+          SHA_MAC="$(awk "/heme-${TAG}-macos-arm64\\.tar\\.gz/{print \$1}" SHA256SUMS.txt)"
+          SHA_LX64="$(awk "/heme-${TAG}-linux-x86_64\\.tar\\.gz/{print \$1}" SHA256SUMS.txt)"
+          SHA_LARM="$(awk "/heme-${TAG}-linux-arm64\\.tar\\.gz/{print \$1}" SHA256SUMS.txt)"
+          python3 - "$VER" "$TAG" "$SHA_MAC" "$SHA_LX64" "$SHA_LARM" <<'PY'
+          import sys
+          ver, tag, mac, lx64, larm = sys.argv[1:6]
+          formula = f'''class Heme < Formula
+            desc "Demand-driven streaming image engine and 15 built-in codecs in pure Blood"
+            homepage "https://xavier-perez.com/heme/"
+            version "{ver}"
+            license "MIT"
+
+            on_macos do
+              if Hardware::CPU.arm?
+                url "https://github.com/DuoSRX/heme/releases/download/{tag}/heme-{tag}-macos-arm64.tar.gz"
+                sha256 "{mac}"
+              end
+            end
+
+            on_linux do
+              if Hardware::CPU.arm?
+                url "https://github.com/DuoSRX/heme/releases/download/{tag}/heme-{tag}-linux-arm64.tar.gz"
+                sha256 "{larm}"
+              else
+                url "https://github.com/DuoSRX/heme/releases/download/{tag}/heme-{tag}-linux-x86_64.tar.gz"
+                sha256 "{lx64}"
+              end
+            end
+
+            def install
+              bin.install "heme"
+              doc.install "README.md", "CHANGELOG.md", "LICENSE"
+            end
+
+            test do
+              assert_match "heme #{{version}}", shell_output("#{{bin}}/heme --version")
+            end
+          end
+          '''
+          lines = [ln[10:] if ln.startswith("          ") else ln for ln in formula.splitlines()]
+          open("heme.rb", "w").write("\n".join(lines) + "\n")
+          PY
 
       - name: Upload bundled release artifact (workflow_dispatch)
         if: github.event_name == 'workflow_dispatch'
