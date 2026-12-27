@@ -1,0 +1,196 @@
+namespace heme.codecs
+
+// Real libheif 1.23.7 / x265 4.4 outputs. The small images use geometric
+// shapes and gradients so the vectors require no external files or tools.
+// 65x65 RGB, four independent 64x64 tiles, idat grid descriptor.
+priv const HC_GRID: str = "AAAAHGZ0eXBoZWljAAAAAG1pZjFoZWljbWlhZgAAAlttZXRhAAAAAAAAACFoZGxyAAAAAAAAAABwaWN0AAAAAAAAAAAAAAAAAAAAABBpZGF0AAABAQBBAEEAAAB0aWxvYwEAAABEQAAFAAEAAQAAAAAAAAABAAAAAAAAAAgAAgAAAAAAAAJ/AAEAAAAAAAAAHQADAAAAAAAAApwAAQAAAAAAAAAvAAQAAAAAAAACywABAAAAAAAAAC8ABQAAAAAAAAL6AAEAAAAAAAAAOwAAAHdpaW5mAAAAAAAFAAAAFWluZmUCAAAAAAEAAGdyaWQAAAAAFWluZmUCAAABAAIAAGh2YzEAAAAAFWluZmUCAAABAAMAAGh2YzEAAAAAFWluZmUCAAABAAQAAGh2YzEAAAAAFWluZmUCAAABAAUAAGh2YzEAAAAADnBpdG0AAAAAAAEAAAEFaXBycAAAAMtpcGNvAAAAFGlzcGUAAAAAAAAAQQAAAEEAAAB4aHZjQwEDcAAAAJAAAAAAAB7wAPz9+PgAAA8DYAABABhAAQwB//8DcAAAAwCQAAADAAADAB66AkBhAAEAK0IBAQNwAAADAJAAAAMAAAMAHqAggQWW6kkprm4CGgwIAAADAMgAAAMACEBiAAEAB0QBwXKwIkAAAAATY29scm5jbHgAAQANAAaAAAAAFGlzcGUAAAAAAAAAQAAAAEAAAAAQcGl4aQAAAAADCAgIAAAAMmlwbWEAAAAAAAAABQABAwGFAwACBIIDBAUAAwSCAwQFAAQEggMEBQAFBIIDBAUAAAAgaXJlZgAAAAAAAAAUZGltZwABAAQAAgADAAQABQAAAL5tZGF0AAAAGSgBrxOA5qhw0//+JpR//Trnh+nl0tJ5v3wAAAArKAGvE4BVGg2dBf6TLl/iNGQyZCfufaoevDyMzTFFRCN6ZDa+CEicg8iDgAAAACsoAa8TgFt4CzEDAQG3mOvywg8U1c2EVepqVKDI4Btuc1pU/kn8mByP/e2MAAAANygBrxOAVLTx4Bhj5mvuV9pWhRQtDZtEUR20f/////uZgAGW4t14epUA0Pp0GcGPRno9SdXam2A="
+
+// 17x19 red-blue 16-bit gradient encoded at 10 bits, Q95.
+priv const HC_MAIN10: str = "AAAAGGZ0eXBoZWl4AAAAAG1pZjFoZWl4AAABfG1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAHBpY3QAAAAAAAAAAAAAAAAAAAAAImlsb2MAAAAAREAAAQABAAAAAAGcAAEAAAAAAAAAfwAAACNpaW5mAAAAAAABAAAAFWluZmUCAAAAAAEAAGh2YzEAAAAADnBpdG0AAAAAAAEAAAD8aXBycAAAANxpcGNvAAAAdWh2Y0MBBAgAAACduAAAAAAe8AD8/fr6AAAPA2AAAQAXQAEMAf//BAgAAAMAnbgAAAMAAB66AkBhAAEAKkIBAQQIAAADAJ24AAADAAAeoCCBBNluqumubgIaDAgAAAMAyAAAAwAIQGIAAQAGRAHBc8GJAAAAE2NvbHJuY2x4AAEADQAGgAAAABRpc3BlAAAAAAAAAEAAAABAAAAAKGNsYXAAAAARAAAAAQAAABMAAAAB////0QAAAAL////TAAAAAgAAABBwaXhpAAAAAAMKCgoAAAAYaXBtYQAAAAAAAAABAAEFgQIDBYQAAACHbWRhdAAAAHsoAa8Gsht6h4CRry71bZirG7fn0J4vH8jf93gzB1wcaaFVeLHpHnbph1mv+z9er/xP/4DJnlwh9kX/6y9/4F83JqEC+OdwXJ7Pz3SJzXN2bEVXpXFF4naz2STpa6373Ytv+3IGIJ7n/TUuG9BX/FQhzuGboE735u+/NzA="
+
+// 17x19 RGBA gradient, clean aperture, clockwise 90 and mirror.
+priv const HC_TURN: str = "AAAAGGZ0eXBoZWljAAAAAG1pZjFoZWljAAACgW1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAHBpY3QAAAAAAAAAAAAAAAAAAAAANGlsb2MAAAAAREAAAgABAAAAAAKhAAEAAAAAAAAAmgACAAAAAAM7AAEAAAAAAAAAdwAAADhpaW5mAAAAAAACAAAAFWluZmUCAAAAAAEAAGh2YzEAAAAAFWluZmUCAAAAAAIAAGh2YzEAAAAADnBpdG0AAAAAAAEAAAHAaXBycAAAAZRpcGNvAAAAdWh2Y0MBA3AAAACQAAAAAAAe8AD8/fj4AAAPA2AAAQAYQAEMAf//A3AAAAMAkAAAAwAAAwAeugJAYQABAClCAQEDcAAAAwCQAAADAAADAB6gIIEFluqumubgIaDAgAAADIAAAAMAhGIAAQAGRAHBc8GJAAAAE2NvbHJuY2x4AAEADQAGgAAAABRpc3BlAAAAAAAAAEAAAABAAAAAKGNsYXAAAAARAAAAAQAAABMAAAAB////0QAAAAL////TAAAAAgAAABBwaXhpAAAAAAMICAgAAAAJaXJvdAMAAAAJaW1pcgAAAABxaHZjQwEECAAAAJ/4AAAAAB7wAPz8+PgAAA8DYAABABdAAQwB//8ECAAAAwCf+AAAAwAAHroCQGEAAQAmQgEBBAgAAAMAn/gAAAMAAB7AggQWW6q6a5sCAAADADIAAAMAAhBiAAEABkQBwXPBiQAAAA5waXhpAAAAAAEIAAAAJ2F1eEMAAAAAdXJuOm1wZWc6aGV2YzoyMDE1OmF1eGlkOjEAAAAAJGlwbWEAAAAAAAAAAgABB4ECAwWEhocAAgeIAwmKhIaHAAAAGmlyZWYAAAAAAAAADmF1eGwAAgABAAEAAAEZbWRhdAAAAJYoAa8E8h1NUNBxe5J/9W89LolfsXHw8B+yttdnXv8H1DY9mZ/N+QvtWRVJT82IT4F629BUAj+chTOPJpzJo7WqLG14L2Rv9yeAYIqq7zuw1j3eSsa50rxVZAR0rdPd6JNBjXh+6NSd0OoVOPYPn9akK2N2o4rqePD/9JPk+s4zyHqJUjne92VKQFjzuu+xwlRFoBenTqYAAABzKAGuCeQ08Refw3A8BAmGZjt2NfsJgbMUWv99bx+XXybWPYdg9jSbX2eaEtSqEw7UpJImUQ+eScGu9gf7voDEE+cSih42HYJBeYmatcqeDVWvWoBwRqx9AVVTAFZT4G05hov9B+lDn8dTKPeJUtdLk3ndpw=="
+
+// 16x16 flat RGBA, lossless GBR, monochrome alpha and Exif orientation edited to 6.
+priv const HC_LOSSLESS: str = "AAAAHGZ0eXBoZWl4AAAAAG1pZjFoZWl4bWlhZgAAAqJtZXRhAAAAAAAAACFoZGxyAAAAAAAAAABwaWN0AAAAAAAAAAAAAAAAAAAAAEZpbG9jAAAAAERAAAMAAQAAAAACxgABAAAAAAAAAIAAAgAAAAADRgABAAAAAAAAADcAAwAAAAADfQABAAAAAAAAAB4AAABNaWluZgAAAAAAAwAAABVpbmZlAgAAAAABAABodmMxAAAAABVpbmZlAgAAAAACAABodmMxAAAAABVpbmZlAgAAAQADAABFeGlmAAAAAA5waXRtAAAAAAABAAABrGlwcnAAAAGEaXBjbwAAAHdodmNDAQQIAAAAnjgAAAAA//AA/P/4+AAADwNgAAEAF0ABDAH//wQIAAADAJ44AAADAAD/ugJAYQABACpCAQEECAAAAwCeOAAAAwAA/5AEECCy3VXTXNwENAAQAAADAZAAAAMAEIBiAAEACEQBwXAwYLEgAAAAE2NvbHJuY2x4AAEADQAAgAAAABRpc3BlAAAAAAAAAEAAAABAAAAAKGNsYXAAAAAQAAAAAQAAABAAAAAB////0AAAAAL////QAAAAAgAAABBwaXhpAAAAAAMICAgAAABxaHZjQwEECAAAAJ/4AAAAAP/wAPz8+PgAAA8DYAABABdAAQwB//8ECAAAAwCf+AAAAwAA/7oCQGEAAQAmQgEBBAgAAAMAn/gAAAMAAP/AggQWW6q6a5sCAAADADIAAAMAAhBiAAEABkQBwXGLEgAAAA5waXhpAAAAAAEIAAAAJ2F1eEMAAAAAdXJuOm1wZWc6aGV2YzoyMDE1OmF1eGlkOjEAAAAAIGlwbWEAAAAAAAAAAgABBYECAwWEAAIFhgMHiIQAAAAoaXJlZgAAAAAAAAAOYXV4bAACAAEAAQAAAA5jZHNjAAMAAQABAAAA3W1kYXQAAAB8KAGvBbIe6HDQLwXEs//+3/a/W+d3d3d3d/f39/f39/eVD//5E1cAXsqOSIGNcqqqqqrCgoKCgoKCcOf/sg5///V/6r+m/PfHfHfHfHfH/H/H/H/H/H/H/H3gTMVsSxCyXGuAyTdnQF/gYaLYWmNAYr8F/yALYE/g6/InDAAAADMoAa4LZC7ISD+4VoA/s/X8/e+++/BgwYMGDBg/8NCHECbrjdR0NjMfvXay1s6wYOUIcYAAAAAASUkqAAgAAAABABIBAwABAAAABgAAAAAAAAA="
+
+test "HEIC file brands exclude AVIF and ignore the minor version" {
+    assert sniff_heic(b"\x00\x00\x00\x10ftypheic\x00\x00\x00\x00")
+    assert sniff_heic(b"\x00\x00\x00\x14ftypmif1avifheix")
+    assert sniff_heic(b"\x00\x00\x00\x14ftypmif1\x00\x00\x00\x00hvc1")
+    assert !sniff_heic(b"\x00\x00\x00\x14ftypheic\x00\x00\x00\x00avif")
+    assert !sniff_heic(b"\x00\x00\x00\x10ftypmif1heic")
+    assert !sniff_heic(b"\x00\x00\x00\x11ftypheic\x00\x00\x00\x00")
+}
+
+test "HEIC real x265 grid crops edge tiles and agrees in parallel" {
+    let data = std.enc.base64_decode_vec(HC_GRID, .Standard)?
+    let info = probe_heic(data.view_of(), DecodeOptions {})?
+    assert info.width == 65 && info.height == 65 && info.layout == .Rgb
+    let image = decode_heic(data.view_of(), DecodeOptions {})?
+    assert image.image.meta == info
+    assert std.hash.crc32(image.image.tile.u8_data.view_of()) == 2788214794
+    provide { std.tasks.PoolTasks } {
+        let par = decode_heic_parallel(data.view_of(), DecodeOptions {})?
+        assert image == par
+    }
+    assert (try decode_heic(data.view_of(), DecodeOptions { max_width: 64 })).is_err()
+    assert (try probe_heic(data.view_of(), DecodeOptions { max_pixels: 4224 })).is_err()
+}
+
+test "HEIC Main10 returns left aligned samples and applies clap" {
+    let d = std.enc.base64_decode_vec(HC_MAIN10, .Standard)?
+    let image = decode_heic(d.view_of(), DecodeOptions { max_width: 17, max_height: 19 })?
+    assert image.image.meta.width == 17 && image.image.meta.height == 19
+    assert image.image.tile.u16_data.len() == 17 * 19 * 3
+    let bytes: Vec<u8> = []
+    for v in image.image.tile.u16_data.view_of() {
+        assert (v & 63) == 0
+        bytes.push_u16_be(v)
+    }
+    assert std.hash.crc32(bytes.view_of()) == 2204621891
+}
+
+test "HEIC ordered irot and imir with separately coded alpha" {
+    let d = std.enc.base64_decode_vec(HC_TURN, .Standard)?
+    let image = decode_heic(d.view_of(), DecodeOptions {})?
+    assert image.image.meta.width == 19 && image.image.meta.height == 17
+    assert image.image.meta.layout == .Rgba
+    assert std.hash.crc32(image.image.tile.u8_data.view_of()) == 2308564386
+}
+
+test "HEIC lossless GBR, alpha, Exif, ICC and metadata stripping" {
+    let d = std.enc.base64_decode_vec(HC_LOSSLESS, .Standard)?
+    let result = decode_heic(d.view_of(), DecodeOptions {})?
+    assert result.metadata.orientation == .Rotate90
+    assert result.image.meta.width == 16 && result.image.meta.height == 16
+    let expected: [u8; 4] = [16,64,192,161]
+    for i in 0..1024u64 { assert result.image.tile.u8_data[i] == expected[i % 4] }
+    // Substitute a same-sized opaque ICC payload for nclx. This preserves
+    // the original item locations, property associations, and VUI matrix.
+    let replaced = false
+    for i in 0..d.len() - 11 {
+        if d.view_of().load_u32_be(i) == 0x6e636c78 {
+            std.bytes.store_u32_be_slice(mut d.view_of_mut(), i, 0x72494343)
+            let profile = decode_heic(d.view_of(), DecodeOptions {})?
+            assert profile.metadata.icc.len() == 7
+            assert profile.metadata.orientation == .Rotate90
+            let bare = decode_heic(d.view_of(), DecodeOptions { preserve_metadata: false })?
+            assert bare.metadata == ImageMetadata.empty() && bare.image == profile.image
+            replaced = true
+            break
+        }
+    }
+    assert replaced
+}
+
+test "HEIC iloc v0 v1 v2 and offset validation for split extents" {
+    for version in 0..3u32 {
+        let d: Vec<u8> = b"abcdefgh"
+        d.push_u32_be(version << 24)
+        d.push_u16_be(0x4440)
+        if version == 2 { d.push_u32_be(1)
+            d.push_u32_be(70000)
+        } else { d.push_u16_be(1)
+            d.push_u16_be(1)
+        }
+        if version != 0 { d.push_u16_be(1) }
+        d.push_u16_be(0)
+        d.push_u32_be(1)
+        d.push_u16_be(2)
+        for i in [0u32,4u32] { d.push_u32_be(i)
+            d.push_u32_be(2)
+        }
+        let loc = AvBox { p: 8, end: d.len() }
+        let idat = AvBox { end: 8 }
+        let item = HcItem { id: if version == 2 { 70000u64 } else { 1u64 }, kind: AvBox {} }
+        let items: Vec<HcItem> = [item.clone()]
+        hc_locations(d.view_of(), loc, idat, mut items.view_of_mut())?
+        let payload = hc_payload(d.view_of(), items[0], 4)?
+        assert payload.view_of().starts_with(b"bcfg")
+        let pos = d.len() - 8
+        std.bytes.store_u32_be_slice(mut d.view_of_mut(), pos, 0xffffffff)
+        items = [move item]
+        assert (try hc_locations(d.view_of(), loc, idat, mut items.view_of_mut())).is_err()
+    }
+}
+
+test "HEIC truncated boxes, damaged headers and CABAC mutations never trap" {
+    for payload in [HC_GRID, HC_MAIN10, HC_TURN, HC_LOSSLESS] {
+        let d = std.enc.base64_decode_vec(payload, .Standard)?
+        let opts = DecodeOptions { max_width: 256, max_height: 256, max_pixels: 65536 }
+        for i in 0..d.len() {
+            assert (try decode_heic(d.view_of()[0..i], opts)).is_err()
+            for bit in 0..8u64 {
+                let mask = (1u64 << bit).to_u8()
+                d[i] ^= mask
+                let _ = try decode_heic(d.view_of(), opts)
+                d[i] ^= mask
+            }
+        }
+    }
+}
+
+test "HEIC CABAC initialization, renormalization, Rice limits and byte escapes" {
+    let b = hv_rbsp(b"\x28\x01\x00\x00\x03\x01\x00\x00\x03\x02", 20)?
+    assert b.data.len() == 6 && b.data[2] == 1 && b.data[5] == 2
+    hv_init(mut b, 26)
+    assert b.ctx[0] == 14 && b.ctx[1] == 17 && b.ctx[2] == 0
+    hv_start(mut b)
+    assert b.offset == 0 && b.span == 510 && hv_bin(mut b, 0) == 0
+    assert b.ctx[0] == 16 && b.span == 344
+    assert hv_bin(mut b, 1) == 1 && b.span == 456
+    assert hv_ep(mut b) == 0 && !hv_end_flag(mut b) && !b.bad
+    let offsets: Vec<u64> = [3,4]
+    b.pos = 8
+    hv_entries(b"\x28\x01\x00\x00\x03\x01\x00\x00\x03\x02", b, mut offsets.view_of_mut())?
+    assert offsets[0] == 24 && offsets[1] == 48
+    assert (try hv_rbsp(b"\x28\x01\x00\x00\x03\x07", 20)).is_err()
+    let bad = HvBits { data: b"\xff\xff\xff\xff" }
+    hv_start(mut bad)
+    assert bad.bad
+    let escape = HvBits { data: b"\xff\xff\xff\xff\xff\xff", offset: 509 }
+    let _ = hv_remaining(mut escape, 0)
+    assert escape.bad
+}
+
+test "HEIC transform sizes, diagonal scan and default scaling lists" {
+    let order = [0u64; 16]
+    hv_scan(mut order, 4, 0)
+    assert order == [0u64,4,1,8,5,2,12,9,6,3,13,10,7,14,11,15]
+    hv_scan(mut order, 4, 1)
+    for i in 0..16u64 { assert order[i] == i }
+    hv_scan(mut order, 4, 2)
+    for i in 0..16u64 { assert order[i] == i % 4 * 4 + i / 4 }
+    let p = HvParams {}
+    let b = HvBits {}
+    hv_scaling(mut b, mut p, false)?
+    assert p.weights[15] == 16 && p.weights[6 * 65 + 63] == 115
+    for n in [4u64,8,16,32] {
+        let coeff = [0i64; 1024]
+        coeff[0] = 128
+        hv_inverse(mut coeff, n, false, 8)
+        for i in 0..n * n { assert coeff[i] == 1 }
+    }
+    let dst = [0i64; 16]
+    dst[0] = 8192
+    hv_inverse(mut dst, 4, true, 8)
+    assert dst[0] == 13 && dst[15] == 110
+}
+
+test "HEIC sample adaptive offsets use deblocked source and preserve bypass blocks" {
+    let p = HvParams { mono: true, w: 16, h: 16, ctu: 4, cols: [0,1], rows: [0,1] }
+    let f = HvFrame {
+        pixels: Vec.filled<u16>(256, 128),
+        blocks: Vec.filled<HvBlock>(16, HvBlock {}),
+        sao: Vec.filled<HvSao>(3, HvSao {}),
+    }
+    f.blocks[0].lossless = true
+    f.sao[0] = HvSao { kind: 1, band: 16, delta: [3,0,0,0] }
+    hv_apply_sao(mut f, p)
+    assert f.pixels[0] == 128 && f.pixels[4] == 131
+    f.pixels[6] = 130
+    f.sao[0] = HvSao { kind: 2, band: 0, delta: [2,1,-1,-2] }
+    hv_apply_sao(mut f, p)
+    assert f.pixels[5] == 130 && f.pixels[6] == 132 && f.pixels[7] == 130
+}

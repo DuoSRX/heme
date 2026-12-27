@@ -1,0 +1,305 @@
+namespace heme.codecs
+
+// H.265 clauses 9.3.2 and 9.3.4. The context array contains only the
+// contexts used by intra pictures. Each byte holds (pStateIdx << 1) | MPS.
+priv const HV_INIT: [u8; 137] = [
+    153,200, 139,141,157, 154,184,184,63, 153,138,138, 111,141, 94,138,182,154,149,
+    154,154, 139,139,
+    110,110,124,125,140,153,125,127,140,109,111,143,127,111,79,108,123,63,
+    110,110,124,125,140,153,125,127,140,109,111,143,127,111,79,108,123,63,
+    91,171,134,141,
+    111,111,125,110,110,94,124,108,124,107,125,141,179,153,125,107,
+    125,141,179,153,125,107,125,141,179,153,125,140,139,182,182,152,
+    136,152,136,153,136,139,111,136,139,111,
+    140,92,137,138,140,152,138,139,153,74,149,92,139,107,122,152,
+    140,179,166,182,140,227,122,197, 138,153,136,167,152,152, 141,111,
+]
+priv const HV_LPS: [u8; 256] = [
+    128,176,208,240,128,167,197,227,128,158,187,216,123,150,178,205,
+    116,142,169,195,111,135,160,185,105,128,152,175,100,122,144,166,
+    95,116,137,158,90,110,130,150,85,104,123,142,81,99,117,135,
+    77,94,111,128,73,89,105,122,69,85,100,116,66,80,95,110,
+    62,76,90,104,59,72,86,99,56,69,81,94,53,65,77,89,
+    51,62,73,85,48,59,69,80,46,56,66,76,43,53,63,72,
+    41,50,59,69,39,48,56,65,37,45,54,62,35,43,51,59,
+    33,41,48,56,32,39,46,53,30,37,43,50,29,35,41,48,
+    27,33,39,45,26,31,37,43,24,30,35,41,23,28,33,39,
+    22,27,32,37,21,26,30,35,20,24,29,33,19,23,27,31,
+    18,22,26,30,17,21,25,28,16,20,23,27,15,19,22,25,
+    14,18,21,24,14,17,20,23,13,16,19,22,12,15,18,21,
+    12,14,17,20,11,14,16,19,11,13,15,18,10,12,15,17,
+    10,12,14,16,9,11,13,15,9,11,12,14,8,10,12,14,
+    8,9,11,13,7,9,11,12,7,9,10,12,7,8,10,11,
+    6,8,9,11,6,7,9,10,6,7,8,9,2,2,2,2,
+]
+priv const HV_NEXT: [u8; 64] = [
+    0,0,1,2,2,4,4,5,6,7,8,9,9,11,11,12,13,13,15,15,16,16,18,18,19,19,21,21,22,22,23,24,
+    24,25,26,26,27,27,28,29,29,30,30,30,31,32,32,33,33,33,34,34,35,35,35,36,36,36,37,37,37,38,38,63,
+]
+
+priv struct HvBits {
+    data: Vec<u8> = [],
+    pos: u64 = 0,
+    bad: bool = false,
+    span: u64 = 510,
+    offset: u64 = 0,
+    ctx: [u8; 137] = [0u8; 137],
+}
+
+@inline
+priv fn hv_bit(mut b: HvBits) -> u64 {
+    let i = b.pos
+    if i >> 3 >= b.data.len() { b.bad = true
+        return 0
+    }
+    b.pos += 1
+    (b.data[i >> 3].to_u64() >> (7 - (i & 7))) & 1
+}
+
+priv fn hv_read(mut b: HvBits, n: u64) -> u64 {
+    let v = 0u64
+    for _ in 0..n { v = v * 2 + hv_bit(mut b) }
+    v
+}
+
+priv fn hv_ue(mut b: HvBits) -> u64 {
+    let n = 0u64
+    while hv_bit(mut b) == 0 {
+        n += 1
+        if n > 30 || b.bad { b.bad = true
+            return 0
+        }
+    }
+    (1u64 << n) - 1 + hv_read(mut b, n)
+}
+
+priv fn hv_se(mut b: HvBits) -> i64 {
+    let v = hv_ue(mut b).to_i64()
+    if (v & 1) == 0 { -(v / 2) } else { (v + 1) / 2 }
+}
+
+priv fn hv_init(mut b: HvBits, qp: i64) {
+    for i in 0..137u64 {
+        let v = HV_INIT[i].to_i64()
+        let slope = (v >> 4) * 5 - 45
+        let intercept = (v & 15) * 8 - 16
+        let p = std.num.clamp(((slope * std.num.clamp(qp, 0i64, 51i64)) >> 4) + intercept, 1i64, 126i64)
+        b.ctx[i] = (if p >= 64 { 2 * p - 127 } else { 126 - 2 * p }).to_u8()
+    }
+}
+
+priv fn hv_start(mut b: HvBits) {
+    b.span = 510
+    b.offset = hv_read(mut b, 9)
+    if b.offset >= 510 { b.bad = true
+        b.offset = 0
+    }
+}
+
+@inline
+priv fn hv_normalize(mut b: HvBits) {
+    while b.span < 256 {
+        b.span *= 2
+        b.offset = b.offset * 2 + hv_bit(mut b)
+    }
+}
+
+@inline
+priv fn hv_bin(mut b: HvBits, i: u64) -> u64 {
+    let state = b.ctx[i].to_u64()
+    let idx = state >> 1
+    let mps = state & 1
+    let lps = HV_LPS[idx * 4 + ((b.span >> 6) & 3)].to_u64()
+    b.span -= lps
+    if b.offset < b.span {
+        if idx < 62 { b.ctx[i] += 2 }
+        hv_normalize(mut b)
+        return mps
+    }
+    b.offset -= b.span
+    b.span = lps
+    b.ctx[i] = 2 * HV_NEXT[idx] + (mps ^ av_flag(idx == 0)).to_u8()
+    hv_normalize(mut b)
+    1 - mps
+}
+
+@inline
+priv fn hv_ep(mut b: HvBits) -> u64 {
+    b.offset = b.offset * 2 + hv_bit(mut b)
+    if b.offset < b.span { return 0 }
+    b.offset -= b.span
+    1
+}
+
+priv fn hv_raw(mut b: HvBits, n: u64) -> u64 {
+    let value = 0u64
+    for _ in 0..n { value = 2 * value + hv_ep(mut b) }
+    value
+}
+
+priv fn hv_unary(mut b: HvBits, cap: u64) -> u64 {
+    let v = 0u64
+    while v < cap && hv_ep(mut b) != 0 { v += 1 }
+    v
+}
+
+priv fn hv_end_flag(mut b: HvBits) -> bool {
+    b.span -= 2
+    if b.offset >= b.span { return true }
+    hv_normalize(mut b)
+    false
+}
+
+priv fn hv_delta_qp(mut b: HvBits) -> i64 {
+    if hv_bin(mut b, 19) == 0 { return 0 }
+    let a = 1u64
+    while a < 5 && hv_bin(mut b, 20) != 0 { a += 1 }
+    if a == 5 {
+        let n = hv_unary(mut b, 6)
+        a += (1u64 << n) - 1 + hv_raw(mut b, n)
+    }
+    if a > 32 { b.bad = true
+        return 0
+    }
+    if hv_ep(mut b) == 0 { a.to_i64() } else { -a.to_i64() }
+}
+
+priv fn hv_prefix(mut b: HvBits, ctx: u64, log: u64, uv: bool) -> u64 {
+    let off = if uv { 15u64 } else { 3 * (log - 2) + ((log - 1) >> 2) }
+    let shift = if uv { log - 2 } else { (log + 1) >> 2 }
+    let i = 0u64
+    while i < 2 * log - 1 && hv_bin(mut b, ctx + off + (i >> shift)) != 0 { i += 1 }
+    i
+}
+
+priv fn hv_suffix(mut b: HvBits, p: u64) -> u64 {
+    if p < 4 { return p }
+    let shift = (p >> 1) - 1
+    ((2 + (p & 1)) << shift) + hv_raw(mut b, shift)
+}
+
+// Scan index -> raster location, for both coefficient groups and their contents.
+priv fn hv_scan(mut order: [u64], n: u64, dir: u64) {
+    if dir != 0 {
+        for i in 0..n * n { order[i] = if dir == 1 { i } else { (i % n) * n + i / n } }
+        return
+    }
+    let i = 0u64
+    for d in 0..2 * n - 1 {
+        for x in 0..n {
+            if x <= d && d - x < n { order[i] = (d - x) * n + x
+                i += 1
+            }
+        }
+    }
+}
+
+priv fn hv_sig(log: u64, dir: u64, uv: bool, group: u64, p: u64, adj: u64) -> u64 {
+    let base = if uv { 90u64 } else { 63u64 }
+    if log == 2 {
+        let map: [u64; 16] = [0,1,4,5,2,3,4,5,6,6,8,8,7,7,8,8]
+        return base + map[p]
+    }
+    if group == 0 && p == 0 { return base }
+    let x = p % 4
+    let y = p / 4
+    let inc = match adj {
+        0 => av_flag(x + y == 0) + av_flag(x + y < 3),
+        1 => av_flag(y == 0) + av_flag(y < 2),
+        2 => av_flag(x == 0) + av_flag(x < 2),
+        _ => 2u64,
+    }
+    if uv { return base + inc + if log == 3 { 9u64 } else { 12u64 } }
+    base + inc + 3 * av_flag(group != 0) + if log != 3 { 21u64 } else if dir == 0 { 9u64 } else { 15u64 }
+}
+
+priv fn hv_remaining(mut b: HvBits, rice: u64) -> u64 {
+    let p = hv_unary(mut b, 20)
+    if p < 3 { return (p << rice) + hv_raw(mut b, rice) }
+    if p >= 20 { b.bad = true }
+    ((2 + (1u64 << (p - 3))) << rice) + hv_raw(mut b, p - 3 + rice)
+}
+
+// H.265 7.3.8.11. Walk backwards, first coding the significance map,
+// then greater-than flags, signs and Rice escapes for each 4x4 group.
+priv fn hv_coeff(mut b: HvBits, mut coeff: [i64], log: u64, uv: bool, mode: u64, hide: bool, skip_ctx: bool) {
+    let n = 1u64 << log
+    let m = n >> 2
+    let dir = if log > 3 { 0u64 } else if mode >= 6 && mode <= 14 { 2u64 }
+        else if mode >= 22 && mode <= 30 { 1u64 } else { 0u64 }
+    let px = hv_prefix(mut b, 23, log, uv)
+    let py = hv_prefix(mut b, 41, log, uv)
+    let lx = hv_suffix(mut b, px)
+    let ly = hv_suffix(mut b, py)
+    if dir == 2 { let tmp = lx
+        lx = ly
+        ly = tmp
+    }
+    let groups = [0u64; 64]
+    let scan = [0u64; 16]
+    hv_scan(mut groups, m, dir)
+    hv_scan(mut scan, 4, dir)
+    let gi = m * m - 1
+    while gi > 0 && groups[gi] != (ly / 4) * m + lx / 4 { gi -= 1 }
+    let last = gi
+    let si = 15u64
+    while si > 0 && scan[si] != (ly % 4) * 4 + lx % 4 { si -= 1 }
+    let coded = [0u64; 64]
+    let c1 = 1u64
+    for s in 0..=last {
+        gi = last - s
+        let g = groups[gi]
+        let adj = 0u64
+        if g % m + 1 < m { adj += coded[g + 1] }
+        if g + m < m * m { adj += 2 * coded[g + m] }
+        if gi != last && gi != 0 && hv_bin(mut b, 59 + 2 * av_flag(uv) + av_flag(adj != 0)) == 0 { continue }
+        coded[g] = 1
+        let positions = [0u64; 16]
+        let count = 0u64
+        let first = 0u64
+        let high = 0u64
+        let stop = if gi == last { si } else { 15u64 }
+        for j in 0..=stop {
+            let k = stop - j
+            let p = scan[k]
+            let implicit = (gi == last && j == 0) || (k == 0 && gi != 0 && count == 0)
+            let ctx = if skip_ctx { 135 + av_flag(uv) } else { hv_sig(log, dir, uv, g, p, adj) }
+            if implicit || hv_bin(mut b, ctx) != 0 {
+                if count == 0 { high = k }
+                first = k
+                positions[count] = (4 * (g / m) + p / 4) * n + 4 * (g % m) + p % 4
+                count += 1
+            }
+        }
+        if count == 0 { continue }
+        let set = 4 * av_flag(uv) + 2 * av_flag(!uv && gi != 0) + av_flag(c1 == 0)
+        c1 = 1
+        let levels = [1u64; 16]
+        let gt = 16u64
+        for j in 0..std.num.min(count, 8u64) {
+            if hv_bin(mut b, 105 + set * 4 + c1) != 0 {
+                levels[j] = 2
+                c1 = 0
+                if gt == 16 { gt = j }
+            } else if c1 > 0 && c1 < 3 { c1 += 1 }
+        }
+        if gt != 16 { levels[gt] += hv_bin(mut b, 129 + set) }
+        let hidden = hide && high - first >= 4
+        let signs = hv_raw(mut b, count - av_flag(hidden))
+        let rice = 0u64
+        let sum = 0u64
+        for j in 0..count {
+            let a = levels[j]
+            if j >= 8 || a == 2 + av_flag(j == gt) {
+                a += hv_remaining(mut b, rice)
+                if rice < 4 && a > (3u64 << rice) { rice += 1 }
+            }
+            if a > 32768 { b.bad = true
+                return
+            }
+            sum += a
+            let neg = if hidden && j + 1 == count { sum & 1 } else { (signs >> (count - 1 - j - av_flag(hidden))) & 1 }
+            coeff[positions[j]] = if neg != 0 { -a.to_i64() } else { a.to_i64() }
+        }
+    }
+}

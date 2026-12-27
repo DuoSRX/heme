@@ -1,0 +1,569 @@
+namespace heme.codecs
+
+// Keep offsets absolute. Each read must fit inside its immediate parent.
+priv fn hc_take(mut b: AvBox, d: [u8], n: u64) -> u64 fails { heme.core.HemeError } {
+    if n > 8 || n > b.end - b.p { fail .MalformedInput { detail: "HEIF truncated field" } }
+    let v = 0u64
+    for i in b.p..b.p + n { v = (v << 8) | d[i].to_u64() }
+    b.p += n
+    v
+}
+
+priv fn hc_box(mut b: AvBox, d: [u8]) -> AvBox fails { heme.core.HemeError } {
+    let start = b.p
+    let n = hc_take(mut b, d, 4)?
+    let tag = hc_take(mut b, d, 4)?
+    if n == 1 { n = hc_take(mut b, d, 8)? } else if n == 0 { n = b.end - start }
+    if n < b.p - start || n > b.end - start { fail .MalformedInput { detail: "HEIF box length" } }
+    let child = AvBox { tag, p: b.p, end: start + n }
+    b.p = child.end
+    child
+}
+
+priv fn hc_is(b: AvBox, name: [u8]) -> bool { b.tag == name.load_u32_be(0).to_u64() }
+
+/// AVIF brands take precedence over generic HEIF compatible brands.
+pub fn sniff_heic(data: [u8]) -> bool {
+    let file = AvBox { end: data.len() }
+    let b = hc_box(mut file, data) ?? AvBox {}
+    if !hc_is(b, b"ftyp") || b.end - b.p < 8 || (b.end - b.p) % 4 != 0 { return false }
+    let hevc = false
+    let mif = false
+    let image = false
+    for i in 0..(b.end - b.p) / 4 {
+        if i == 1 { continue }
+        let brand = AvBox { tag: data.load_u32_be(b.p + 4 * i).to_u64() }
+        if hc_is(brand, b"avif") || hc_is(brand, b"avis") { return false }
+        if hc_is(brand, b"heic") || hc_is(brand, b"heix") || hc_is(brand, b"hevc") || hc_is(brand, b"hevx") { hevc = true }
+        if hc_is(brand, b"mif1") { mif = true }
+        if hc_is(brand, b"hvc1") || hc_is(brand, b"grid") { image = true }
+    }
+    if hevc || (mif && image) { return true }
+    if !mif { return false }
+    let meta = av_find(data, file, b"meta") ?? AvBox {}
+    if meta.end - meta.p < 4 { return false }
+    meta.p += 4
+    let props = av_find(data, meta, b"iprp") ?? AvBox {}
+    let co = av_find(data, props, b"ipco") ?? AvBox {}
+    while co.p < co.end {
+        let child = hc_box(mut co, data) ?? AvBox {}
+        if child.end == 0 { return false }
+        if hc_is(child, b"hvcC") { return true }
+    }
+    false
+}
+
+priv struct HcItem {
+    id: u64,
+    kind: AvBox,
+    spans: Vec<AvBox> = [],
+    size: u64 = 0,
+    tiles: Vec<u64> = [],
+    alpha: u64 = 0,
+    aux: bool = false,
+    unknown: bool = false,
+    w: u64 = 0,
+    h: u64 = 0,
+    depth: u64 = 0,
+    config: AvBox = AvBox {},
+    icc: AvBox = AvBox {},
+    matrix: u64 = 256,
+    full: bool = false,
+    crop: AvBox = AvBox {},
+    rotation: u64 = 0,
+    mirror: u64 = 0,
+}
+
+priv fn hc_index(items: [HcItem], id: u64) -> u64 fails { heme.core.HemeError } {
+    for i in 0..items.len() { if items[i].id == id { return i } }
+    fail .MalformedInput { detail: "HEIF item reference" }
+}
+
+// Resolve all extents in one pass. Do not materialize image bytes at probe
+// time, or allocate based on unverified base offsets and lengths.
+priv fn hc_locations(d: [u8], loc: AvBox, idat: AvBox, mut items: [HcItem]) fails { heme.core.HemeError } {
+    let b = loc
+    let v = hc_take(mut b, d, 4)? >> 24
+    if v > 2 { fail .UnsupportedFormat { detail: "HEIF location version" } }
+    let sizes = hc_take(mut b, d, 2)?
+    let os = sizes >> 12
+    let ls = (sizes >> 8) & 15
+    let bs = (sizes >> 4) & 15
+    let ix = if v == 0 { 0u64 } else { sizes & 15 }
+    let ids = if v == 2 { 4u64 } else { 2u64 }
+    let count = hc_take(mut b, d, ids)?
+    if count > items.len() { fail .MalformedInput { detail: "HEIF location count" } }
+    let extents = 0u64
+    for _ in 0..count {
+        let id = hc_take(mut b, d, ids)?
+        let idx = hc_index(items, id)?
+        let method = if v == 0 { 0u64 } else { hc_take(mut b, d, 2)? & 15 }
+        let reference = hc_take(mut b, d, 2)?
+        let base = hc_take(mut b, d, bs)?
+        let n = hc_take(mut b, d, 2)?
+        if reference != 0 || method > 1 { fail .UnsupportedFormat { detail: "HEIF external or indirect extent" } }
+        let src = if method == 1 { idat } else { AvBox { end: d.len() } }
+        extents += n
+        if extents > 32768 || items[idx].spans.len() != 0 { fail .LimitExceeded { detail: "HEIF extent count" } }
+        for _ in 0..n {
+            hc_take(mut b, d, ix)?
+            let offset = hc_take(mut b, d, os)?
+            let size = hc_take(mut b, d, ls)?
+            if base > src.end - src.p || offset > src.end - src.p - base { fail .MalformedInput { detail: "HEIF extent offset" } }
+            let pos = src.p + base + offset
+            if size == 0 { size = src.end - pos }
+            if size > src.end - pos || size > d.len() - items[idx].size { fail .MalformedInput { detail: "HEIF extent size" } }
+            items[idx].size += size
+            items[idx].spans.push(AvBox { p: pos, end: pos + size })
+        }
+    }
+}
+
+priv fn hc_payload(d: [u8], item: HcItem, cap: u64) -> Vec<u8> fails { heme.core.HemeError } {
+    if item.size == 0 || item.size > cap { fail .LimitExceeded { detail: "HEIF item size" } }
+    let out = Vec.with_capacity<u8>(item.size)
+    for span in item.spans.view_of() { out.push_bytes(d[span.p..span.end]) }
+    out
+}
+
+priv fn hc_prop(d: [u8], box: AvBox, mut item: HcItem, essential: bool) fails { heme.core.HemeError } {
+    let b = box
+    if hc_is(b, b"ispe") {
+        hc_take(mut b, d, 4)?
+        item.w = hc_take(mut b, d, 4)?
+        item.h = hc_take(mut b, d, 4)?
+    } else if hc_is(b, b"hvcC") { item.config = b }
+    else if hc_is(b, b"pixi") {
+        hc_take(mut b, d, 4)?
+        let count = hc_take(mut b, d, 1)?
+        for i in 0..count {
+            let depth = hc_take(mut b, d, 1)?
+            if i == 0 { item.depth = depth }
+        }
+    } else if hc_is(b, b"colr") {
+        let kind = AvBox { tag: hc_take(mut b, d, 4)? }
+        if hc_is(kind, b"nclx") {
+            hc_take(mut b, d, 4)?
+            item.matrix = hc_take(mut b, d, 2)?
+            item.full = hc_take(mut b, d, 1)? >= 128
+        } else if hc_is(kind, b"prof") || hc_is(kind, b"rICC") { item.icc = b }
+    } else if hc_is(b, b"clap") {
+        if item.rotation != 0 || item.mirror != 0 || item.crop.end != 0 { item.unknown = true }
+        item.crop = b
+    } else if hc_is(b, b"irot") {
+        let r = hc_take(mut b, d, 1)? & 3
+        item.rotation = (item.rotation + (if item.mirror == 0 { r } else { 4 - r })) % 4
+    } else if hc_is(b, b"imir") {
+        let m = 1 + (hc_take(mut b, d, 1)? & 1)
+        if item.mirror == 0 { item.mirror = m } else {
+            if m != item.mirror { item.rotation = (item.rotation + 2) % 4 }
+            item.mirror = 0
+        }
+    } else if hc_is(b, b"auxC") {
+        hc_take(mut b, d, 4)?
+        item.aux = d[b.p..b.end].starts_with(b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha\x00") ||
+            d[b.p..b.end].starts_with(b"urn:mpeg:hevc:2015:auxid:1\x00")
+    } else if essential && !hc_is(b, b"pasp") { item.unknown = true }
+}
+
+priv fn hc_properties(d: [u8], iprp: AvBox, mut items: [HcItem]) fails { heme.core.HemeError } {
+    let co = av_find(d, iprp, b"ipco")?
+    let props: Vec<AvBox> = []
+    while co.p < co.end {
+        if props.len() >= 32767 { fail .LimitExceeded { detail: "HEIF property count" } }
+        props.push(hc_box(mut co, d)?)
+    }
+    let boxes = iprp
+    let total = 0u64
+    while boxes.p < boxes.end {
+        let b = hc_box(mut boxes, d)?
+        if !hc_is(b, b"ipma") { continue }
+        let v = hc_take(mut b, d, 1)?
+        let size = 1 + (hc_take(mut b, d, 3)? & 1)
+        let count = hc_take(mut b, d, 4)?
+        total += count
+        if v > 1 || total > 8192 { fail .LimitExceeded { detail: "HEIF item associations" } }
+        for _ in 0..count {
+            let id = hc_take(mut b, d, 2 + 2 * v)?
+            let idx = hc_index(items, id)?
+            let n = hc_take(mut b, d, 1)?
+            for _ in 0..n {
+                let entry = hc_take(mut b, d, size)?
+                let k = entry & ((1u64 << (8 * size - 1)) - 1)
+                if k > props.len() { fail .MalformedInput { detail: "HEIF property index" } }
+                if k > 0 { hc_prop(d, props[k - 1], mut items[idx], k != entry)? }
+            }
+        }
+    }
+}
+
+priv fn hc_refs(d: [u8], refs: AvBox, main: u64, mut items: [HcItem]) -> u64 fails { heme.core.HemeError } {
+    let r = refs
+    let exif = 0u64
+    if r.end == 0 { return exif }
+    let version = hc_take(mut r, d, 4)? >> 24
+    if version > 1 { fail .UnsupportedFormat { detail: "HEIF reference version" } }
+    let size = 2 + 2 * version
+    let total = 0u64
+    while r.p < r.end {
+        let b = hc_box(mut r, d)?
+        if !hc_is(b, b"dimg") && !hc_is(b, b"auxl") && !hc_is(b, b"cdsc") { continue }
+        let from = hc_take(mut b, d, size)?
+        let src = hc_index(items, from)?
+        let n = hc_take(mut b, d, 2)?
+        total += n
+        if n == 0 || total > 16384 { fail .LimitExceeded { detail: "HEIF references" } }
+        for _ in 0..n {
+            let to = hc_take(mut b, d, size)?
+            let dst = hc_index(items, to)?
+            if hc_is(b, b"dimg") { items[src].tiles.push(dst) }
+            if hc_is(b, b"auxl") && items[src].aux && from != to { items[dst].alpha = src + 1 }
+            if hc_is(b, b"cdsc") && to == main && hc_is(items[src].kind, b"Exif") { exif = src + 1 }
+        }
+    }
+    exif
+}
+
+@derive(Copy)
+priv struct HcView {
+    x: u64 = 0,
+    y: u64 = 0,
+    w: u64 = 0,
+    h: u64 = 0,
+    rotation: u64 = 0,
+    mirror: u64 = 0,
+}
+
+priv fn hc_axis(size: u64, extent: u64, divisor: u64, offset: u64, den: u64) -> (u64, u64) fails { heme.core.HemeError } {
+    if den == 0 || divisor == 0 || extent % divisor != 0 { fail .MalformedInput { detail: "HEIF aperture fraction" } }
+    let n = extent / divisor
+    if n == 0 || n > size { fail .MalformedInput { detail: "HEIF aperture dimension" } }
+    let num = (size - n).to_i64() * den.to_i64() + 2 * offset.to_i32().to_i64()
+    let scale = 2 * den.to_i64()
+    if num < 0 || num % scale != 0 || (num / scale).to_u64() > size - n { fail .MalformedInput { detail: "HEIF aperture position" } }
+    ((num / scale).to_u64(), n)
+}
+
+priv fn hc_view(d: [u8], item: HcItem) -> HcView fails { heme.core.HemeError } {
+    if item.unknown { fail .UnsupportedFormat { detail: "HEIF essential image property" } }
+    if item.w == 0 || item.h == 0 || item.w > 65536 || item.h > 65536 || item.w * item.h > 67108864 {
+        fail .LimitExceeded { detail: "HEIF image size" }
+    }
+    let v = HcView { w: item.w, h: item.h, rotation: item.rotation, mirror: item.mirror }
+    let b = item.crop
+    if b.end != 0 {
+        let a = [0u64; 8]
+        for i in 0..8u64 { a[i] = hc_take(mut b, d, 4)? }
+        let (x, w) = hc_axis(v.w, a[0], a[1], a[4], a[5])?
+        let (y, h) = hc_axis(v.h, a[2], a[3], a[6], a[7])?
+        v.x = x
+        v.y = y
+        v.w = w
+        v.h = h
+    }
+    v
+}
+
+priv struct HcJob {
+    index: u64,
+    x: u64,
+    y: u64,
+    width: u64,
+    height: u64,
+    crop_x: u64,
+    crop_y: u64,
+    alpha: bool,
+    params: HvParams,
+}
+
+priv struct HcPlan {
+    items: Vec<HcItem> = [],
+    jobs: Vec<HcJob> = [],
+    transform: HcView = HcView {},
+    metadata: ImageMetadata,
+    alpha: bool = false,
+    mono: bool = false,
+    depth: u64 = 0,
+    pixels: u64 = 0,
+    compressed: u64 = 0,
+}
+
+priv fn hc_job(d: [u8], mut plan: HcPlan, root: u64, idx: u64, col: u64, row: u64, alpha: bool) fails { heme.core.HemeError } {
+    if !hc_is(plan.items[idx].kind, b"hvc1") { fail .UnsupportedFormat { detail: "HEIF requires hvc1 image tiles" } }
+    let v = hc_view(d, plan.items[idx])?
+    let p = hv_config(d, plan.items[idx].config)?
+    if p.width != plan.items[idx].w || p.height != plan.items[idx].h ||
+        (plan.items[idx].depth != 0 && plan.items[idx].depth != p.depth) {
+        fail .MalformedInput { detail: "HEIF inconsistent coded image properties" }
+    }
+    if plan.items[root].matrix != 256 {
+        p.matrix = plan.items[root].matrix
+        p.full = plan.items[root].full
+    } else if plan.items[idx].matrix != 256 {
+        p.matrix = plan.items[idx].matrix
+        p.full = plan.items[idx].full
+    }
+    if !alpha {
+        if plan.depth == 0 { plan.depth = p.depth
+            plan.mono = p.mono
+        }
+        if plan.depth != p.depth || plan.mono != p.mono { fail .MalformedInput { detail: "HEIF inconsistent tile formats" } }
+        if !p.mono && p.matrix != 0 && p.matrix != 1 && p.matrix != 2 && p.matrix != 5 && p.matrix != 6 && p.matrix != 9 {
+            fail .UnsupportedFormat { detail: "HEIF matrix coefficients" }
+        }
+    } else { plan.alpha = true }
+    let tile = root != idx
+    if tile && (v.rotation != 0 || v.mirror != 0) { fail .UnsupportedFormat { detail: "HEIF transformed grid tile" } }
+    let width = if tile { v.w } else { p.width }
+    let height = if tile { v.h } else { p.height }
+    plan.pixels += p.w * p.h
+    plan.compressed += plan.items[idx].size
+    if plan.pixels > 134217728 || plan.compressed > 268435456 || plan.items[idx].size == 0 {
+        fail .LimitExceeded { detail: "HEIF aggregate decode size" }
+    }
+    plan.jobs.push(HcJob { index: idx, x: col * width, y: row * height, width, height,
+        crop_x: if tile { v.x } else { 0u64 }, crop_y: if tile { v.y } else { 0u64 }, alpha, params: move p })
+}
+
+priv fn hc_layer(d: [u8], mut plan: HcPlan, root: u64, alpha: bool) fails { heme.core.HemeError } {
+    let v = hc_view(d, plan.items[root])?
+    if !alpha { plan.transform = v }
+    if hc_is(plan.items[root].kind, b"hvc1") {
+        hc_job(d, mut plan, root, root, 0, 0, alpha)?
+        return
+    }
+    if !hc_is(plan.items[root].kind, b"grid") { fail .UnsupportedFormat { detail: "HEIF primary item type" } }
+    let grid = hc_payload(d, plan.items[root], 12)?
+    if grid.len() < 8 || grid[0] != 0 || grid[1] > 1 { fail .MalformedInput { detail: "HEIF grid header" } }
+    let rows = grid[2].to_u64() + 1
+    let cols = grid[3].to_u64() + 1
+    let size = 2 + 2 * grid[1].to_u64()
+    let cursor = AvBox { p: 4, end: grid.len() }
+    let w = hc_take(mut cursor, grid.view_of(), size)?
+    let h = hc_take(mut cursor, grid.view_of(), size)?
+    if w != plan.items[root].w || h != plan.items[root].h || rows * cols > 4096 || rows * cols != plan.items[root].tiles.len() {
+        fail .MalformedInput { detail: "HEIF grid dimensions or references" }
+    }
+    let tw = 0u64
+    let th = 0u64
+    let count = 0u64
+    for i in 0..rows * cols {
+        let idx = plan.items[root].tiles[i]
+        let k = plan.jobs.len()
+        hc_job(d, mut plan, root, idx, i % cols, i / cols, alpha)?
+        if i == 0 {
+            tw = plan.jobs[k].width
+            th = plan.jobs[k].height
+            if tw * cols < w || th * rows < h || tw * (cols - 1) >= w || th * (rows - 1) >= h {
+                fail .MalformedInput { detail: "HEIF grid coverage" }
+            }
+        }
+        if tw != plan.jobs[k].width || th != plan.jobs[k].height { fail .MalformedInput { detail: "HEIF uneven tile sizes" } }
+        let aux = plan.items[idx].alpha
+        if !alpha && plan.items[root].alpha == 0 && aux != 0 {
+            hc_job(d, mut plan, root, aux - 1, i % cols, i / cols, true)?
+            if plan.jobs[k + 1].width != tw || plan.jobs[k + 1].height != th {
+                fail .MalformedInput { detail: "HEIF tile alpha dimensions" }
+            }
+            count += 1
+        }
+    }
+    if count != 0 && count != rows * cols { fail .MalformedInput { detail: "HEIF missing tile alpha" } }
+}
+
+priv fn hc_meta(plan: HcPlan) -> heme.core.ImageMeta fails { heme.core.HemeError } {
+    let v = plan.transform
+    let swap = v.rotation % 2 != 0
+    let w = if swap { v.h } else { v.w }
+    let h = if swap { v.w } else { v.h }
+    let ch = 1 + 2 * av_flag(!plan.mono) + av_flag(plan.alpha)
+    heme.core.ImageMeta.new(w.to_u32(), h.to_u32(), if plan.depth == 8 { .U8 } else { .U16 },
+        if plan.mono { .GraySrgb } else { .Srgb }, heme.core.ChannelLayout.from_channels(ch.to_u8())?)?
+}
+
+priv fn hc_plan(d: [u8], options: DecodeOptions) -> HcPlan fails { heme.core.HemeError } {
+    if !sniff_heic(d) { fail .MalformedInput { detail: "HEIF file type" } }
+    let meta = av_find(d, AvBox { end: d.len() }, b"meta")?
+    hc_take(mut meta, d, 4)?
+    let handler = av_find(d, meta, b"hdlr")?
+    hc_take(mut handler, d, 8)?
+    if hc_take(mut handler, d, 4)? != 0x70696374 { fail .MalformedInput { detail: "HEIF picture handler" } }
+    let pitm = av_find(d, meta, b"pitm")?
+    let pv = hc_take(mut pitm, d, 4)? >> 24
+    if pv > 1 { fail .UnsupportedFormat { detail: "HEIF primary item version" } }
+    let main = hc_take(mut pitm, d, 2 + 2 * pv)?
+    let info = av_find(d, meta, b"iinf")?
+    let iv = hc_take(mut info, d, 4)? >> 24
+    let n = hc_take(mut info, d, 2 + 2 * av_flag(iv != 0))?
+    if n == 0 || n > 4096 { fail .LimitExceeded { detail: "HEIF item count" } }
+    let plan = HcPlan { metadata: ImageMetadata.empty() }
+    for _ in 0..n {
+        let b = hc_box(mut info, d)?
+        if !hc_is(b, b"infe") { fail .MalformedInput { detail: "HEIF item info" } }
+        let v = hc_take(mut b, d, 4)? >> 24
+        if v > 3 { fail .UnsupportedFormat { detail: "HEIF item info version" } }
+        let id = hc_take(mut b, d, if v == 3 { 4u64 } else { 2u64 })?
+        let protection = hc_take(mut b, d, 2)?
+        let kind = if v >= 2 { hc_take(mut b, d, 4)? } else { 0u64 }
+        for existing in plan.items.view_of() { if existing.id == id { fail .MalformedInput { detail: "HEIF duplicate item" } } }
+        plan.items.push(HcItem { id, kind: AvBox { tag: kind }, unknown: protection != 0 })
+    }
+    let root = hc_index(plan.items.view_of(), main)?
+    hc_locations(d, av_find(d, meta, b"iloc")?, av_find(d, meta, b"idat")?, mut plan.items.view_of_mut())?
+    hc_properties(d, av_find(d, meta, b"iprp")?, mut plan.items.view_of_mut())?
+    let exif = hc_refs(d, av_find(d, meta, b"iref")?, main, mut plan.items.view_of_mut())?
+    hc_layer(d, mut plan, root, false)?
+    let alpha = plan.items[root].alpha
+    if alpha != 0 {
+        if plan.items[root].w != plan.items[alpha - 1].w || plan.items[root].h != plan.items[alpha - 1].h {
+            fail .MalformedInput { detail: "HEIF alpha dimensions" }
+        }
+        hc_layer(d, mut plan, alpha - 1, true)?
+    }
+    let output = hc_meta(plan)?
+    validate_decode_dims(output.width, output.height, options, "HEIC")?
+    // Permit padding to a minimum coding size or an incomplete grid tile,
+    // but never allow a tiny aperture to hide an arbitrarily large picture.
+    let padded = (plan.transform.w + 127) * (plan.transform.h + 127)
+    if output.total_samples() > heme.core.MAX_BUFFER_SAMPLES || plan.pixels > 4 * padded * (1 + av_flag(plan.alpha)) {
+        fail .LimitExceeded { detail: "HEIF raster or padding size" }
+    }
+    if options.preserve_metadata {
+        let icc = plan.items[root].icc
+        if icc.end - icc.p > 16777216 { fail .LimitExceeded { detail: "HEIF ICC profile" } }
+        plan.metadata.icc.push_bytes(d[icc.p..icc.end])
+        if exif != 0 {
+            let bytes = hc_payload(d, plan.items[exif - 1], 16777216)?
+            if bytes.len() < 4 { fail .MalformedInput { detail: "HEIF Exif item" } }
+            let skip = bytes.view_of().load_u32_be(0).to_u64()
+            if skip > bytes.len() - 4 { fail .MalformedInput { detail: "HEIF Exif offset" } }
+            let pos = if skip == 6 && bytes.view_of()[4..].starts_with(b"Exif\x00\x00") { 4u64 } else { 4 + skip }
+            plan.metadata.exif.push_bytes(bytes.view_of()[pos..])
+            plan.metadata.orientation = parse_exif_orientation(plan.metadata.exif.view_of())
+        }
+    }
+    plan
+}
+
+/// Read the primary item, its grid and parameter sets without decoding pixels.
+pub fn probe_heic(data: [u8], options: DecodeOptions) -> heme.core.ImageMeta fails { heme.core.HemeError } {
+    hc_meta(hc_plan(data, options)?)?
+}
+
+priv fn hc_chroma(samples: [u16], base: u64, x: u64, y: u64, p: HvParams, interpolate: bool) -> i64 {
+    let stride = p.w >> p.sub
+    let cx = x >> p.sub
+    let cy = y >> p.sub
+    let here = samples[base + cy * stride + cx].to_i64()
+    if !interpolate { return here }
+    let nx = if x % 2 == 0 { std.num.max(1u64, cx) - 1 } else { std.num.min(cx + 1, stride - 1) }
+    let ny = if y % 2 == 0 { std.num.max(1u64, cy) - 1 } else { std.num.min(cy + 1, (p.h >> 1) - 1) }
+    let a = samples[base + cy * stride + nx].to_i64()
+    let b = samples[base + ny * stride + cx].to_i64()
+    let c = samples[base + ny * stride + nx].to_i64()
+    (9 * here + 3 * (a + b) + c + 8) >> 4
+}
+
+priv fn hc_render(mut image: heme.core.RasterImage, v: HcView, depth: u64, job: HcJob, frame: HvFrame) {
+    let p = job.params
+    let w = image.meta.width.to_u64()
+    let h = image.meta.height.to_u64()
+    let ch = image.meta.channels().to_u64()
+    let scale = 1i64 << (p.depth.to_i64() - 8)
+    let peak = 256 * scale - 1
+    // Odd mirrored or rotated planes cannot retain the original 4:2:0
+    // sample positions. Interpolate at luma resolution before reordering.
+    let interpolate = p.sub == 1 && (v.rotation != 0 || v.mirror != 0) && ((v.w | v.h) & 1) != 0
+    let matrix: [i64; 4] = if p.matrix == 1 { [103206,12276,30679,121609] }
+        else if p.matrix == 9 { [96639,10784,37444,123299] } else { [91881,22554,46802,116130] }
+    for j in 0..job.height {
+        if job.y + j < v.y || job.y + j >= v.y + v.h { continue }
+        let y = job.y + j - v.y
+        let sy = p.top + job.crop_y + j
+        for i in 0..job.width {
+            if job.x + i < v.x || job.x + i >= v.x + v.w { continue }
+            let x = job.x + i - v.x
+            let sx = p.left + job.crop_x + i
+            let xx = match v.rotation { 1 => y, 2 => w - 1 - x, 3 => w - 1 - y, _ => x }
+            let yy = match v.rotation { 1 => h - 1 - x, 2 => h - 1 - y, 3 => x, _ => y }
+            if v.mirror == 2 { xx = w - 1 - xx }
+            if v.mirror == 1 { yy = h - 1 - yy }
+            let pos = (yy * w + xx) * ch
+            let l = frame.pixels[sy * p.w + sx].to_i64()
+            let yq = if p.full || job.alpha { l * 65536 } else { (l - 16 * scale) * peak * 65536 / (219 * scale) }
+            let values: [i64; 3] = [yq,0,0]
+            let color = !p.mono && !job.alpha
+            if color {
+                let u = hc_chroma(frame.pixels.view_of(), hv_plane(p, 1), sx, sy, p, interpolate)
+                let r = hc_chroma(frame.pixels.view_of(), hv_plane(p, 2), sx, sy, p, interpolate)
+                if p.matrix == 0 { values = [r * 65536,l * 65536,u * 65536] }
+                else {
+                    let range = if p.full { peak } else { 224 * scale }
+                    let cb = (u - 128 * scale) * peak
+                    let cr = (r - 128 * scale) * peak
+                    values[0] = yq + matrix[0] * cr / range
+                    values[1] = yq - (matrix[1] * cb + matrix[2] * cr) / range
+                    values[2] = yq + matrix[3] * cb / range
+                }
+            }
+            for c in 0..1 + 2 * av_flag(color) {
+                let idx = pos + (if job.alpha { ch - 1 } else { c })
+                let value = std.num.clamp((values[c] + 32768) >> 16, 0i64, peak)
+                if depth == 8 { image.tile.u8_data[idx] = ((value * 255 + peak / 2) / peak).to_u8() }
+                else { image.tile.u16_data[idx] = (((value * 1023 + peak / 2) / peak) << 6).to_u16() }
+            }
+        }
+    }
+}
+
+priv fn hc_decode_job(d: [u8], plan: HcPlan, idx: u64) -> HvFrame fails { heme.core.HemeError } {
+    let job = plan.jobs[idx]
+    let data = hc_payload(d, plan.items[job.index], 268435456)?
+    hv_decode(data.view_of(), job.params)?
+}
+
+priv service HcExecution {
+    fn decode_jobs(d: [u8], plan: HcPlan, first: u64, count: u64) -> Vec<HvFrame> fails { heme.core.HemeError }
+}
+
+priv layer HcSerial: HcExecution {
+    fn decode_jobs(d: [u8], plan: HcPlan, first: u64, count: u64) -> Vec<HvFrame> fails { heme.core.HemeError } {
+        let frames: Vec<HvFrame> = []
+        for i in 0..count { frames.push(hc_decode_job(d, plan, first + i)?) }
+        frames
+    }
+}
+
+priv layer HcParallel: HcExecution needs { std.tasks.Tasks } {
+    fn decode_jobs(d: [u8], plan: HcPlan, first: u64, count: u64) -> Vec<HvFrame> fails { heme.core.HemeError } {
+        std.tasks.all_n(count, std.tasks.Tasks.width(), { i => try hc_decode_job(d, plan, first + i) })?
+    }
+}
+
+priv fn hc_decode(data: [u8], options: DecodeOptions) -> DecodedImage needs { HcExecution } fails { heme.core.HemeError } {
+    let plan = hc_plan(data, options)?
+    let image = heme.core.RasterImage.zeros(hc_meta(plan)?)?
+    let first = 0u64
+    while first < plan.jobs.len() {
+        let count = 0u64
+        let pixels = 0u64
+        while first + count < plan.jobs.len() && count < 16 && pixels < 4194304 {
+            let p = plan.jobs[first + count].params
+            pixels += p.w * p.h
+            count += 1
+        }
+        let frames = HcExecution.decode_jobs(data, plan, first, count)?
+        for i in 0..count { hc_render(mut image, plan.transform, plan.depth, plan.jobs[first + i], frames[i]) }
+        first += count
+    }
+    // Coordinator: change this temporary tag to .Heic when registering CodecFormat.Heic.
+    DecodedImage { image: move image, metadata: move plan.metadata, format: .Png }
+}
+
+pub fn decode_heic(data: [u8], options: DecodeOptions) -> DecodedImage fails { heme.core.HemeError } {
+    provide { HcSerial } { hc_decode(data, options)? }
+}
+
+pub fn decode_heic_parallel(data: [u8], options: DecodeOptions) -> DecodedImage needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    provide { HcParallel } { hc_decode(data, options)? }
+}
