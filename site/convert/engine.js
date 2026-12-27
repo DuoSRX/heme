@@ -119,7 +119,7 @@ export class Engine {
       }
       throw new Error(`Couldn’t decode this ${source.format.toUpperCase()}. It may be damaged.`);
     }
-    // Heme's lossy WebP stores transparency raw, a byte per pixel. Flat art is often far smaller lossless.
+    // Flat graphics can occasionally beat lossy WebP in lossless mode; keep whichever is smaller.
     let exact = false;
     if (plan.format === "webp" && !plan.lossless && out.bytes.length > width * height) {
       const lossless = this.#heme.transcode(input, ops, "webp", plan.quality, true);
