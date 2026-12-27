@@ -1,0 +1,10 @@
+{
+  "name": "@heme/sharp",
+  "version": "0.2.4",
+  "type": "module",
+  "main": "./index.mjs",
+  "types": "./index.d.ts",
+  "exports": { ".": { "types": "./index.d.ts", "default": "./index.mjs" } },
+  "engines": { "node": ">=18", "bun": ">=1.4.5" },
+  "scripts": { "test": "node --test test.mjs" }
+}
