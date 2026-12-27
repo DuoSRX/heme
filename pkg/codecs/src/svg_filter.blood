@@ -3,6 +3,7 @@ namespace heme.codecs
 priv struct SvgFilter {
     w: u64,
     h: u64,
+    // Filter window in primitive units, and the map from those units to pixels.
     window: SvgMatrix,
     space: SvgMatrix,
     basis: SvgPoint,
@@ -92,13 +93,78 @@ priv fn svg_color_matrix(t: SvgTag, tr: SvgTransfer, src: [u8], mut dst: [u8]) f
     }
 }
 
+// Only the in-bounds samples enter the running sum. Keep the full divisor
+// so the missing samples contribute transparent black, even for tiny images.
+priv fn svg_box_line(src: [[f64; 4]], mut dst: [[f64; 4]], width: f64) {
+    let radius = std.num.min(src.len(), (width*0.5).to_u64())
+    let scale = 1.0/width
+    let sum: [f64; 4] = [0.0; 4]
+    for i in 0..radius {
+        for c in 0..4u64 { sum[c] += src[i][c] }
+    }
+    for i in 0..src.len() {
+        if i + radius < src.len() {
+            for c in 0..4u64 { sum[c] += src[i+radius][c] }
+        }
+        if i > radius {
+            for c in 0..4u64 { sum[c] -= src[i-radius-1][c] }
+        }
+        for c in 0..4u64 { dst[i][c] = sum[c]*scale }
+    }
+}
+
+priv fn svg_box_blur(spec: SvgFilter, mut budget: SvgBudget, tr: SvgTransfer, sigma: f64, vertical: bool,
+    src: [u8], mut dst: [u8]) fails { heme.core.HemeError } {
+    let length = if vertical { spec.h } else { spec.w }
+    let lines = if vertical { spec.w } else { spec.h }
+    let stride = if vertical { 4*spec.w } else { 4u64 }
+    // Even a fully opaque line rounds to zero after the first such box.
+    if sigma > 256.0*length.to_f64() { return }
+    budget.samples += 6*spec.w*spec.h
+    if budget.samples > 268435456 { fail .LimitExceeded { detail: "excessive SVG filter sampling" } }
+    // Kovesi's three boxes. Mix adjacent odd widths to match the variance
+    // of the requested Gaussian as closely as possible without a phase shift.
+    let ideal2 = 4.0*sigma*sigma + 1.0
+    let lower = 2.0*std.f64.floor((std.f64.sqrt(ideal2)-1.0)*0.5) + 1.0
+    let upper = lower + 2.0
+    let count = (3.0*(upper*upper - ideal2)/(upper*upper - lower*lower) + 0.5).to_u64()
+    // Two premultiplied RGBA64F lines, accounted in RGBA8 pixel units.
+    svg_reserve(mut budget, 16*length)?
+    let a = Vec.filled<[f64; 4]>(length, [0.0f64; 4])
+    let b = Vec.filled<[f64; 4]>(length, [0.0f64; 4])
+    for line in 0..lines {
+        let start = if vertical { 4*line } else { 4*line*spec.w }
+        for i in 0..length {
+            let p = start + i*stride
+            let alpha = src[p+3].to_f64()
+            a[i] = [tr.decode[src[p].to_u64()]*alpha, tr.decode[src[p+1].to_u64()]*alpha,
+                tr.decode[src[p+2].to_u64()]*alpha, alpha]
+        }
+        svg_box_line(a, mut b.view_of_mut(), if count >= 1 { lower } else { upper })
+        svg_box_line(b, mut a.view_of_mut(), if count >= 2 { lower } else { upper })
+        svg_box_line(a, mut b.view_of_mut(), if count >= 3 { lower } else { upper })
+        for i in 0..length {
+            let p = start + i*stride
+            let alpha = b[i][3]
+            if alpha >= 0.5 {
+                for c in 0..3u64 { dst[p+c] = svg_encoded(tr, b[i][c]/alpha) }
+                dst[p+3] = svg_byte(alpha).to_u8()
+            }
+        }
+    }
+}
+
 priv fn svg_gaussian(spec: SvgFilter, mut budget: SvgBudget, tr: SvgTransfer, sigma: f64, vertical: bool,
     src: [u8], mut dst: [u8]) fails { heme.core.HemeError } {
     if sigma < 0.05 {
         for i in 0..src.len() { dst[i] = src[i] }
         return
     }
-    let radius = std.num.min(std.f64.ceil(3.0*sigma).to_u64(), 64u64)
+    let radius = std.f64.ceil(3.0*sigma).to_u64()
+    if radius > 64 {
+        svg_box_blur(spec, mut budget, tr, sigma, vertical, src, mut dst)?
+        return
+    }
     budget.samples += spec.w * spec.h * (2*radius + 1)
     if budget.samples > 268435456 { fail .LimitExceeded { detail: "excessive SVG filter sampling" } }
     let kernel = Vec.with_capacity<f64>(2*radius + 1)
@@ -284,6 +350,22 @@ priv fn svg_input(names: Map<str, u64>, t: SvgTag, key: str, previous: u64) -> u
     names.lookup(name) ?? fail .MalformedInput { detail: "unresolved SVG filter input" }
 }
 
+priv fn svg_union(a: SvgMatrix, b: SvgMatrix) -> SvgMatrix {
+    if a.a <= 0.0 || a.d <= 0.0 { return b }
+    if b.a <= 0.0 || b.d <= 0.0 { return a }
+    let x = std.f64.min(a.e, b.e)
+    let y = std.f64.min(a.f, b.f)
+    SvgMatrix { e: x, f: y, a: std.f64.max(a.e+a.a, b.e+b.a)-x, d: std.f64.max(a.f+a.d, b.f+b.d)-y }
+}
+
+priv fn svg_subregion(spec: SvgFilter, t: SvgTag, base: SvgMatrix) -> SvgMatrix fails { heme.core.HemeError } {
+    let r = svg_rect(t, spec.basis, base)?
+    let w = spec.window
+    let x = std.f64.max(r.e, w.e)
+    let y = std.f64.max(r.f, w.f)
+    SvgMatrix { e: x, f: y, a: std.f64.min(r.e+r.a, w.e+w.a)-x, d: std.f64.min(r.f+r.d, w.f+w.d)-y }
+}
+
 priv fn svg_primitives(doc: SvgDocument, mut budget: SvgBudget, id: u64, spec: SvgFilter,
     move source: Vec<u8>) -> Vec<u8> fails { heme.core.HemeError } {
     let n = spec.w * spec.h
@@ -293,6 +375,9 @@ priv fn svg_primitives(doc: SvgDocument, mut budget: SvgBudget, id: u64, spec: S
     let inputs: Vec<Vec<u8>> = []
     inputs.push(move source)
     inputs.push(move alpha)
+    // Each primitive defaults to the union of its inputs' subregions. Source
+    // inputs and generators such as feFlood default to the whole filter.
+    let regions: Vec<SvgMatrix> = [spec.window, spec.window]
     let names = Map.new<str, u64>()
     names.insert("SourceGraphic", 0)
     names.insert("SourceAlpha", 1)
@@ -309,6 +394,7 @@ priv fn svg_primitives(doc: SvgDocument, mut budget: SvgBudget, id: u64, spec: S
         }
         if inputs.len() >= 66 { fail .LimitExceeded { detail: "excessive SVG filter primitives" } }
         let a = svg_input(names, t, "in", previous)?
+        let base = regions[a]
         svg_reserve(mut budget, n)?
         let out = Vec.zeroed_u8(4*n)
         match t.name {
@@ -321,6 +407,7 @@ priv fn svg_primitives(doc: SvgDocument, mut budget: SvgBudget, id: u64, spec: S
                 svg_merge(tr, inputs[a], mut out.view_of_mut())
             },
             "feFlood" => {
+                base = spec.window
                 let c = svg_flood(t, spec.current)?
                 for p in 0..n { std.bytes.store_u32_be_slice(mut out.view_of_mut(), p*4, c) }
             },
@@ -328,9 +415,11 @@ priv fn svg_primitives(doc: SvgDocument, mut budget: SvgBudget, id: u64, spec: S
             "feColorMatrix" => svg_color_matrix(t, tr, inputs[a], mut out.view_of_mut())?,
             "feComposite" | "feBlend" => {
                 let b = svg_input(names, t, "in2", 0)?
+                base = svg_union(base, regions[b])
                 svg_combine(t, tr, inputs[a], inputs[b], mut out.view_of_mut())?
             },
             "feMerge" => {
+                base = SvgMatrix { a: 0.0, d: 0.0 }
                 let j = i + 1
                 while j < end {
                     svg_visit(mut budget, doc.nodes[j])?
@@ -339,6 +428,7 @@ priv fn svg_primitives(doc: SvgDocument, mut budget: SvgBudget, id: u64, spec: S
                         budget.samples += n
                         if budget.samples > 268435456 { fail .LimitExceeded { detail: "excessive SVG merge work" } }
                         let index = svg_input(names, node, "in", previous)?
+                        base = svg_union(base, regions[index])
                         svg_merge(tr, inputs[index], mut out.view_of_mut())
                     }
                     j = doc.nodes[j].end
@@ -346,16 +436,19 @@ priv fn svg_primitives(doc: SvgDocument, mut budget: SvgBudget, id: u64, spec: S
             },
             _ => fail .UnsupportedFormat { detail: "unsupported SVG filter primitive" },
         }
+        let rect = svg_subregion(spec, t, base)?
+        let window = svg_clip_matrix(spec.space, rect)
         for y in 0..spec.h {
             for x in 0..spec.w {
                 let p = 4*(y*spec.w + x)
-                if out[p+3] == 0 || !svg_inside(spec.window, x, y) {
+                if out[p+3] == 0 || !svg_inside(window, x, y) {
                     std.bytes.store_u32_be_slice(mut out.view_of_mut(), p, 0)
                 }
             }
         }
         previous = inputs.len()
         inputs.push(move out)
+        regions.push(rect)
         let result = svg_attr(t, "result", "")
         if result != "" && result != "SourceGraphic" && result != "SourceAlpha" { names.insert(move result, previous) }
         i = end
