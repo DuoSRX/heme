@@ -5,15 +5,15 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#090909">
   <title>Heme — Stupidly fast image processing</title>
-  <meta name="description" content="Resize, convert and serve images with Heme. Fifteen codecs, one streaming engine written in pure Blood, zero C dependencies.">
+  <meta name="description" content="Resize, convert and serve images with Heme. 15 codecs in pure Blood. Zero crashes across 12 real-world test corpora and ~3,500 files.">
   <meta property="og:title" content="Heme — Stupidly fast image processing">
-  <meta property="og:description" content="15 built-in codecs, ~3 MB standalone binary, zero C dependencies, zero std.Unsafe. 3.4×–13.5× faster than libvips 8.19 with ~45% lower peak memory.">
+  <meta property="og:description" content="15 codecs in a ~4.8 MB standalone binary. Zero crashes across 12 real-world corpora. 3.4×–13.5× faster than libvips 8.19 with ~45% lower peak memory.">
   <meta property="og:image" content="assets/logo.png">
   <link rel="icon" href="assets/favicon.png">
   <link rel="preload" href="assets/fonts/d-din-condensed-bold.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="assets/fonts/openmono-regular.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="./styles.css?v=2">
-  <script type="module" src="./app.js?v=2"></script>
+  <link rel="stylesheet" href="./styles.css?v=3">
+  <script type="module" src="./app.js?v=3"></script>
 </head>
 <body id="top">
 <a class="skip" href="#main">Skip to content</a>
@@ -45,6 +45,7 @@
   <nav class="wrap" aria-label="Main">
     <a class="brand" href="#top"><img src="assets/logo-208.png" width="40" height="40" alt="">Heme</a>
     <div class="links" id="links">
+      <a href="#conformance">Conformance</a>
       <a href="#benchmarks">Benchmarks</a>
       <a href="#showcase">Showcase</a>
       <a href="#features">Features</a>
@@ -112,7 +113,7 @@
           <span class="lockup"><img src="assets/logo-208.png" width="152" height="152" alt=""><span>Heme</span></span>
           <span class="headline"><em>Stupidly fast</em><br> image processing.</span>
         </h1>
-        <p>A demand-driven streaming image engine in <strong>100% pure, safe Blood</strong> with zero C libraries, zero <code>std.Unsafe</code> and no GC. Run it as a CLI or <code>imgproxy</code>-style HTTP server, or embed it via five language bindings and zero-import Wasm.</p>
+        <p>15 codecs in one demand-driven streaming engine written in <strong>100% pure, safe Blood</strong>. No C libraries, <code>std.Unsafe</code> or GC. Run it as a CLI or <code>imgproxy</code>-style HTTP server, or embed it via five language bindings and zero-import Wasm.</p>
         <div class="actions">
           <a class="cta" data-live href="./playground/"><svg aria-hidden="true"><use href="#play"/></svg>Try Live Wasm Playground</a>
           <a class="cta secondary" href="https://github.com/DuoSRX/heme"><svg aria-hidden="true"><use href="#github"/></svg>GitHub <span>· v0.2.4</span></a>
@@ -176,23 +177,93 @@
       </div>
       <div>
         <svg aria-hidden="true"><use href="#box"/></svg>
-        <strong>~3 MB <span>·</span> 0 deps</strong>
-        <h3>One standalone binary</h3>
-        <p>Zero shared libraries to install<br>vs 60 .dylibs (34.3 MB) for libvips</p>
+        <strong>~4.8 MB</strong>
+        <h3>One binary · 0 deps</h3>
+        <p>No shared libraries to install<br> vs 60 .dylibs (34.3 MB) for libvips</p>
       </div>
       <div>
         <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 5h20v13H2zM2 15h20M5 18v3m3-3v3m3-3v3m5-3v3m3-3v3M6 8v4m4-4v4m4-4v4m4-4v4"/></svg>
         <strong>−45%</strong>
         <h3>Lower peak memory</h3>
-        <p>Streaming tile DAG · up to 87% less RSS<br>than C pipelines on M4 workloads</p>
+        <p>Streaming tile DAG · up to 87% less RSS<br> than C pipelines on M4 workloads</p>
       </div>
       <div>
-        <svg aria-hidden="true"><use href="#layers"/></svg>
-        <strong>15</strong>
-        <h3>Pure-Blood codecs</h3>
-        <p>Zero C · zero <code>std.Unsafe</code><br> No garbage collector</p>
+        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 2 3 5v6c0 5 4 9 9 11 5-2 9-6 9-11V5zM8 12l3 3 5-6"/></svg>
+        <strong>12</strong>
+        <h3>Real-world corpora</h3>
+        <p>~3,500 files · 0 crashes<br><a href="#conformance">Test results <span aria-hidden="true">↘</span></a></p>
       </div>
     </div>
+  </section>
+
+  <section class="wrap section" id="conformance" aria-labelledby="conformance-title">
+    <div class="eyebrow">Conformance &amp; testing · v0.2.4</div>
+    <h2 id="conformance-title">Real files. <em>Hostile inputs.</em></h2>
+    <div class="proof">
+      <div><strong>669/669</strong>Release tests</div>
+      <div><strong>12</strong>Real-world corpora</div>
+      <div><strong>~3,500</strong>Files tested</div>
+      <div><strong>0</strong>Crashes</div>
+      <div><strong>540M+</strong>Fuzz inputs</div>
+      <div><strong>0</strong><code>std.Unsafe</code></div>
+    </div>
+
+    <div class="scorecard">
+      <article>
+        <h3>PngSuite <strong>175/175 <small>100%</small></strong></h3>
+        <p>All 161 valid images matched pixel for pixel (99.99 dB). Heme rejected all 14 corrupt files.</p>
+      </article>
+      <article>
+        <h3>JPEG XL <strong>40/40 <small>100%</small></strong></h3>
+        <p>Every <code>libjxl/conformance</code> case met the ISO/IEC 18181-3 floating-point peak and RMS limits within one native sample level.</p>
+      </article>
+      <article>
+        <h3>WebP <strong>131/131 <small>100%</small></strong></h3>
+        <p>Every image in <code>libwebp-test-data</code> matched the output of <code>dwebp -pam</code>.</p>
+      </article>
+      <article>
+        <h3>AVIF <strong>0 <small>mismatches</small></strong></h3>
+        <p>213 files from <code>av1-avif</code> and <code>libavif</code> matched <code>heif-dec</code> within one level. Median PSNR was 99.99 dB.</p>
+      </article>
+      <article>
+        <h3>SVG <strong>96.55% <small>rendered</small></strong></h3>
+        <p>Heme rendered 1,621/1,679 files from <code>resvg-test-suite</code>. The other 58 had cyclic references, malformed XML or external URLs blocked by SSRF protections.</p>
+      </article>
+      <article>
+        <h3>Camera RAW <strong>12/12</strong></h3>
+        <p>Heme rendered previews from CC0 files on <code>raw.pixls.us</code>. The set covered seven camera brands and included Bayer DNGs.</p>
+      </article>
+      <article>
+        <h3>ICC v2/v3/v4 <strong>10/10</strong></h3>
+        <p>All seven valid <code>lcms2</code> profiles matched LittleCMS within one level. Heme rejected all three malformed profiles.</p>
+      </article>
+      <article>
+        <h3>Brasseur gamma error <strong>188.0</strong></h3>
+        <p>Heme came within 0.5 of the ideal linear-light value of 187.5. libvips returned 128.0. <a href="#showcase" id="linear-link">Compare linear light</a></p>
+      </article>
+      <article>
+        <h3>Kodak 24 <strong>168/168</strong></h3>
+        <p>All 24 photos passed across seven codecs. Lossless WebP and JPEG XL had a maximum pixel difference of zero.</p>
+      </article>
+    </div>
+
+    <details>
+      <summary>More file tests, property checks &amp; fuzzing</summary>
+      <div class="method">
+        <div>
+          <h3>Real-world files</h3>
+          <p>Coverage included 608+ Photoshop PSDs from <code>psd-tools</code>, 38 <code>libtiff</code> files with 0 failures and 134 <code>image-rs</code> files with 0 mismatches. Heme passed 11/11 Wuffs BMP tests and matched 18/18 TGAs exactly.</p>
+          <p>The RAW files came from Canon, Nikon, Sony, Olympus, Panasonic, Blackmagic and Samsung cameras. Heme extracted embedded JPEG and MakerNote previews and demosaiced Bayer DNG data.</p>
+          <p>The AVIF tests covered 12-bit AV1, grids, clean apertures (<code>clap</code>), IntraBC and film grain. The JPEG XL suite had 0 unsupported cases and 0 failures.</p>
+        </div>
+        <div>
+          <h3>Unit &amp; property tests</h3>
+          <p>All eight packages passed their <code>--release</code> tests with 0 <code>blood lint</code> findings and 0 C sources. The 22 differential properties in <code>pkg/verify</code> checked tile seams in 1.88M+ trials. ThreadSanitizer reported no races.</p>
+          <h3>Fuzzing · 0 traps</h3>
+          <p>Heme processed 540M+ malformed PNG, JPEG, QOI, BMP and EXIF inputs. Hundreds of thousands of deterministic mutations also exercised AVIF, JXL, HEIC, WebP, GIF, TIFF, SVG, gain maps, ICC profiles, fonts and metadata.</p>
+        </div>
+      </div>
+    </details>
   </section>
 
   <section class="wrap section" id="benchmarks" aria-labelledby="bench-title">
@@ -201,7 +272,7 @@
     <div class="footprint">
       <div>
         <div class="mono-block" aria-hidden="true"><svg><use href="#box"/></svg></div>
-        <div><h3>Heme <mark>~3 MB</mark></h3><p>1 binary · 0 shared libraries</p></div>
+        <div><h3>Heme <mark>~4.8 MB</mark></h3><p>1 binary · ~2 MB compressed</p></div>
       </div>
       <div>
         <div class="dependencies" aria-hidden="true"></div>
@@ -294,27 +365,27 @@
 
   <section class="wrap section" id="features" aria-labelledby="features-title">
     <div class="eyebrow">Capabilities</div>
-    <h2 id="features-title">Everything in <em>one 3 MB binary.</em></h2>
+    <h2 id="features-title">Everything in <em>one binary.</em></h2>
     <div class="cards">
       <article>
         <svg aria-hidden="true"><use href="#layers"/></svg>
         <h3>15 built-in codecs</h3>
-        <p>Convert animated &amp; still AVIF, JPEG XL, progressive trellis JPEG, 16-bit PNG/PNG-8, animated WebP and GIF, TIFF, ICO, TGA, QOI and BMP. Read HEIC/HEIF, PSD composites, Ultra HDR gain maps (ISO 21496-1) and camera RAW previews (CR2, NEF, ARW, DNG, ORF, RW2).</p>
-        <p>Rasterize SVG 1.1/2 with <code>&lt;clipPath&gt;</code>, <code>&lt;mask&gt;</code>, <code>&lt;filter&gt;</code>, <code>&lt;pattern&gt;</code> and <code>&lt;text&gt;</code>.</p>
+        <p>Convert JPEG XL, progressive trellis JPEG, 16-bit PNG, PNG-8, TIFF, ICO, TGA, QOI and BMP. Work with still or animated AVIF, WebP and GIF. Decode AVIF grids, 12-bit AV1 stills and film grain.</p>
+        <p>Read HEIC/HEIF, PSD composites and Ultra HDR gain maps. Extract camera RAW previews from embedded JPEGs and MakerNotes, or render a preview directly from Bayer DNG data.</p>
         <button id="palette-link">Compare PNG-8 output <span>↗</span></button>
       </article>
       <article>
         <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 5h6m4 0h10M2 12h13m4 0h3M2 19h3m4 0h13"/><circle cx="10" cy="5" r="2"/><circle cx="17" cy="12" r="2"/><circle cx="7" cy="19" r="2"/></svg>
         <h3>Pipeline &amp; color</h3>
-        <p>Chain ~45 operations on a lazy streaming tile DAG. Resize in linear light, SmartCrop by attention or entropy, extract stats/ThumbHash/BlurHash, and transform color with ICC v2/v4 3D CLUTs, CMYK to sRGB, Oklab and CIELAB.</p>
-        <p>Add TrueType watermarks with BiDi, Arabic shaping and blurred shadows. Use <code>--flatten</code> for alpha and <code>--lenient</code> to recover partial images.</p>
+        <p>Chain ~45 operations in a streaming tile pipeline. Resize in linear light, crop by attention or entropy and transform color with ICC v2/v3/v4 profiles, 3D CLUTs, Oklab and CIELAB.</p>
+        <p>Rasterize SVG with lighting, turbulence, morphology, convolution and all 16 <code>feBlend</code> modes. Add TrueType watermarks with bidirectional text and Arabic shaping.</p>
         <a href="https://github.com/DuoSRX/heme#architecture">Explore the pipeline <span>↗</span></a>
       </article>
       <article>
         <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="1" y="3" width="22" height="18" rx="2"/><path d="m5 8 4 4-4 4m6 0h7"/></svg>
         <h3>Run it anywhere</h3>
         <p>Use <code>heme</code> at the command line or run <code>heme serve</code> as an imgproxy-style image CDN with a bounded LRU cache.</p>
-        <p>Embed the <code>libheme</code> C ABI with zero <code>std.Unsafe</code> via C, Node.js, Python, Rust or Go. In the browser, load <code>heme.wasm</code> at ~1.6 MB with zero host imports.</p>
+        <p>Embed <code>libheme</code> with verified bindings for C, Node.js, Python, Rust and Go. In the browser, load <code>heme.wasm</code> with zero host imports to process images locally.</p>
         <a href="https://github.com/DuoSRX/heme/tree/main/bindings">Explore bindings <span>↗</span></a>
       </article>
     </div>
@@ -354,14 +425,14 @@ BLOOD_CPU=native blood build heme.workbench.main --opt 3 -o ./heme-workbench
 </main>
 <footer>
   <div class="wrap">
-    <div class="eyebrow">Battle-tested</div>
+    <div class="eyebrow">Battle-tested · Interoperability</div>
     <div class="proof">
-      <div><strong>1.88M+</strong>Property trials</div>
-      <div><strong>540M+</strong>Fuzz inputs · 0 traps</div>
-      <div><strong>0</strong>std.Unsafe</div>
-      <div><strong>1,342/1,342</strong>AVIF interop</div>
-      <div><strong>3,000/3,000</strong>WebP interop</div>
-      <div><strong>224/224</strong>HEIC interop</div>
+      <div><strong>1,342/1,342</strong>AVIF · ±1 level</div>
+      <div><strong>3,000/3,000</strong>WebP · libwebp</div>
+      <div><strong>624/624</strong>PNG · libpng</div>
+      <div><strong>702/702</strong>JPEG shrink-on-load</div>
+      <div><strong>224/224</strong>HEIC · ±1 level</div>
+      <div><strong>5</strong>Verified bindings</div>
     </div>
     <div class="finish">
       <h2>Get <mark>Heme.</mark></h2>

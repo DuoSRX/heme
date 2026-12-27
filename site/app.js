@@ -374,4 +374,5 @@ function setupWipe() {
 }
 
 setupWipe();
+$("#linear-link").addEventListener("click", () => $("#linear").click());
 $("#palette-link").addEventListener("click", () => $("dialog").showModal());
