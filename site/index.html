@@ -8,7 +8,7 @@
 <title>Heme: streaming image processing in pure Blood</title>
 <meta name="description" content="Heme is a demand-driven streaming image processor in pure Blood: CLI, imgproxy-style HTTP server, library and WebAssembly module. No C, no FFI, no garbage collector.">
 <meta property="og:title" content="Heme: streaming image processing in pure Blood">
-<meta property="og:description" content="A streaming image engine and nine built-in codecs in pure Blood. First on 17 of 17 benchmark workloads on DSLR photography for both wall-clock time and peak memory against libvips 8.19.">
+<meta property="og:description" content="A streaming image engine and eleven built-in codecs in pure Blood. ~3 MiB single binary, zero C dependencies. First on 17 of 17 benchmark workloads on DSLR photography for both wall-clock time and peak memory against libvips 8.19.">
 <meta property="og:image" content="assets/logo.png">
 <link rel="icon" type="image/png" href="assets/favicon.png">
 <link rel="preload" href="assets/fonts/openmono-regular.woff2" as="font" type="font/woff2" crossorigin>
@@ -40,7 +40,7 @@
     <h1><img src="assets/logo-208.png" width="104" height="104" alt=""><span>Heme</span></h1>
     <p class="hero-line">Image processing, one strip at a time.</p>
     <p class="hero-lede">Heme is a demand-driven streaming image processor in pure Blood <code>0.0.23</code>. Zero <code>std.Unsafe</code>, zero C or FFI dependencies, no garbage collector. Use it as a CLI, an <code>imgproxy</code>-style HTTP server, a library or a WebAssembly module.</p>
-    <p class="hero-status"><strong>Heme is at 0.1.0.</strong> Blood itself is early pre-alpha.</p>
+    <p class="hero-status"><strong>Heme is at 0.2.0.</strong> Blood itself is early pre-alpha.</p>
   </div>
 
   <div class="hero-start" data-tabs>
@@ -58,7 +58,7 @@ curl -fsSL https://xavier-perez.com/heme/install.sh | sh
 irm https://xavier-perez.com/heme/install.ps1 | iex
 
 heme resize photo.jpg thumb.webp --width 800</code></pre></div>
-      <p class="note">Self-contained ~3&nbsp;MB binary, zero shared library dependencies. Or download archives from <a class="link" href="https://github.com/DuoSRX/heme/releases">GitHub Releases</a>.</p>
+      <p class="note">Self-contained ~3&nbsp;MB binary (~1.5&nbsp;MB compressed), zero shared library dependencies — vs 60 transitive <code>.dylib</code>s (34.3&nbsp;MB) for Homebrew <code>libvips</code>. Or download archives from <a class="link" href="https://github.com/DuoSRX/heme/releases">GitHub Releases</a>.</p>
     </div>
     <div role="tabpanel" id="qs-2" aria-labelledby="qs-t2" hidden>
       <div class="code"><pre><code data-lang="sh">heme serve --root ./public --port 8080
@@ -229,9 +229,9 @@ members: ["heme/pkg/core", "heme/pkg/ops", "heme/pkg/codecs", "app"]</code></pre
   </div>
   <div class="body">
     <dl class="figures">
-      <div><dt>Live 4000×3000 to 400×300 transforms</dt><dd>40.0 <i>req/s</i></dd><dd class="sub">p50 197&nbsp;ms</dd></div>
+      <div><dt>Warm LRU cache hits (<code>--cache-mb 64</code>)</dt><dd>18,534 <i>req/s</i></dd><dd class="sub">p50 0.38&nbsp;ms, 15.7&nbsp;MiB RSS</dd></div>
       <div><dt><code>If-None-Match</code> hits answered with a 304</dt><dd>1,061.5 <i>req/s</i></dd><dd class="sub">p50 7.50&nbsp;ms</dd></div>
-      <div><dt>Live memory across 520 requests</dt><dd>17.3 <i>MiB RSS</i></dd><dd class="sub">no response cache</dd></div>
+      <div><dt>Live 4000×3000 to 400×300 transforms</dt><dd>40.0 <i>req/s</i></dd><dd class="sub">p50 197&nbsp;ms, 17.3&nbsp;MiB RSS</dd></div>
     </dl>
   </div>
 </section>
@@ -290,7 +290,7 @@ members: ["heme/pkg/core", "heme/pkg/ops", "heme/pkg/codecs", "app"]</code></pre
 <section class="split wrap" id="examples" aria-labelledby="ex-h">
   <div class="rail">
     <h2 id="ex-h">Examples</h2>
-    <p>The CLI and HTTP commands were run against <code>heme 0.1.0</code>. The library sample compiles and runs on Blood <code>0.0.23</code>.</p>
+    <p>The CLI and HTTP commands were run against <code>heme 0.2.0</code>. The library sample compiles and runs on Blood <code>0.0.23</code>.</p>
   </div>
   <div class="body" data-tabs>
     <div class="tabs" role="tablist" aria-label="Interface">
@@ -405,8 +405,8 @@ const url = URL.createObjectURL(new Blob([bytes], { type: mime }));</code></pre>
 
 <section class="split wrap" id="codecs" aria-labelledby="codec-h">
   <div class="rail">
-    <h2 id="codec-h">Nine codecs, all Blood</h2>
-    <p>No libjpeg, libpng, libwebp, libaom or librsvg underneath.</p>
+    <h2 id="codec-h">Eleven codecs, all Blood</h2>
+    <p>No libjpeg, libpng, libwebp, libaom, libjxl, libheif or librsvg underneath.</p>
   </div>
   <div class="body">
     <div class="scroller" tabindex="0" role="region" aria-labelledby="codec-h">
@@ -426,13 +426,13 @@ const url = URL.createObjectURL(new Blob([bytes], { type: mime }));</code></pre>
   </div>
   <div class="body">
     <dl class="ledger">
-      <div><dt>389/389</dt><dd>tests pass in <code>--release</code> mode</dd></div>
+      <div><dt>465/465</dt><dd>tests pass in <code>--release</code> mode across 8 packages + C, Node, Python, Rust and Go bindings</dd></div>
       <div><dt>540M+</dt><dd>malformed PNG, JPEG, QOI, BMP and EXIF inputs fuzzed, with 0 traps</dd></div>
       <div><dt>0</dt><dd>uses of <code>std.Unsafe</code>, 0 C sources and 0 <code>blood lint</code> findings</dd></div>
       <div><dt>22</dt><dd><code>pkg/verify</code> properties check tile seams and borders, 100,480 trials a run</dd></div>
-      <div><dt>624/624</dt><dd>PNG cases byte-exact against <code>libpng</code></dd></div>
-      <div><dt>3,000/3,000</dt><dd>WebP cases byte-exact against <code>libwebp</code></dd></div>
-      <div><dt>702/702</dt><dd>JPEG cases within ±3 of <code>libjpeg-turbo</code>, including 1/2, 1/4 and 1/8 shrink-on-load</dd></div>
+      <div><dt>1,342/1,342</dt><dd>external AVIF files within ±1 against <code>heif-enc</code>, <code>libvips</code> and <code>aomenc</code></dd></div>
+      <div><dt>90/90 &amp; 224/224</dt><dd>bidirectional JXL (<code>cjxl</code>/<code>djxl</code>) and HEIC (<code>x265</code>/<code>heif-dec</code>) interop cases</dd></div>
+      <div><dt>624 &amp; 3,000</dt><dd>PNG (<code>libpng</code>) and WebP (<code>libwebp</code>) cases byte-exact; 702/702 JPEG within ±3 of <code>libjpeg-turbo</code></dd></div>
     </dl>
   </div>
 </section>
@@ -463,7 +463,7 @@ const url = URL.createObjectURL(new Blob([bytes], { type: mime }));</code></pre>
 
 <footer class="foot">
   <div class="wrap">
-    <p class="foot-brand"><img src="assets/logo-208.png" width="40" height="40" alt="">Heme 0.1.0, <a href="https://github.com/DuoSRX/heme/blob/main/LICENSE">MIT licensed</a></p>
+    <p class="foot-brand"><img src="assets/logo-208.png" width="40" height="40" alt="">Heme 0.2.0, <a href="https://github.com/DuoSRX/heme/blob/main/LICENSE">MIT licensed</a></p>
     <p class="foot-links">
       <a href="https://github.com/DuoSRX/heme">GitHub</a>
       <a href="https://github.com/DuoSRX/heme/blob/main/CHANGELOG.md">Changelog</a>

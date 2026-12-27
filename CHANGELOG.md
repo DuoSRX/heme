@@ -6,7 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-26
+
 ### Added
+- **One-line verified binary installers & `linux-arm64` release target:** SHA-256 verified installers (`install.sh`, `install.ps1`) and prebuilt `linux-arm64` release archives alongside `macos-arm64`, `linux-x86_64`, `windows-x86_64`, and `wasm32`.
 - **Pure-Blood JPEG XL (`JXL`) codec (`pkg/codecs`):** ISO/IEC 18181 bare codestream and ISOBMFF container (`JXL `/`jxlc`/`jxlp`/`Exif`/`brob`) support with Modular lossless and VarDCT lossy decode & encode, 8/16-bit RGB/RGBA/Grayscale, multi-group parallel execution, CLI (`--format jxl`), `heme info`, and `Accept: image/jxl` negotiation in `heme serve`.
 - **Full ICC v2/v4 3D CLUT engine & perceptual color spaces (`pkg/ops`):** Matrix/TRC (`curv`/`para`) and 3D/4D CLUT (`mft1`/`mft2`/`mAB`/`mBA`) execution with rendering intents, black-point compensation, and CMYK → sRGB transforms; `Oklab`/`Oklch`, `CIELAB`/`LCh`, `CIE XYZ`, `HSV`, `scRGB`, DeltaE (`ΔE76`, `CIEDE2000`, `Oklab`), and Lab-lightness sharpening (`sharpen_lab` / `shlab` in CLI and HTTP).
 - **Rich metadata module (`pkg/codecs`):** Arbitrary EXIF IFD0/ExifIFD/GPS/Interop tag reading and editing across all 12 TIFF field types, XMP (`XmpPacket`), IPTC-IIM (`IptcDocument` + Photoshop `8BIM`), PNG `tEXt`/`zTXt`/`iTXt`, and GIF Comment Extensions.

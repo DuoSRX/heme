@@ -2,11 +2,11 @@
 
 # Heme
 
-**A streaming image engine and nine built-in codecs in pure, safe Blood — zero C dependencies, zero `std.Unsafe`, no GC.**
+**A streaming image engine and eleven built-in codecs in pure, safe Blood — zero C dependencies, zero `std.Unsafe`, no GC.**
 
-Heme builds a demand-driven tile pipeline from decoder to encoder: AVIF/AV1 intra, progressive trellis JPEG, PNG/PNG-8, animated WebP and GIF, TIFF, SVG, QOI, and BMP, paired with ~40 linear-light operators including attention/entropy SmartCrop.
+Heme builds a demand-driven tile pipeline from decoder to encoder: AVIF/AV1 intra, JPEG XL, HEIC/HEVC intra, progressive trellis JPEG, PNG/PNG-8, animated WebP and GIF, TIFF, SVG, QOI, and BMP, paired with ~45 linear-light & perceptual operators including attention/entropy SmartCrop, full ICC v2/v4 3D CLUT transforms, and pure-Blood TrueType text/canvas drawing.
 
-One codebase ships as a single-binary CLI (`heme`), an `imgproxy`-style HTTP image server (`heme serve`), a browser WebAssembly module (`heme.wasm`), and a desktop/web split-wipe visual workbench.
+One codebase ships as a **~3 MiB self-contained CLI binary** (`heme`, ~1.5 MiB compressed, zero shared libraries — vs 60 transitive `.dylib`s / 34.3 MiB for Homebrew `libvips`), an `imgproxy`-style HTTP image server with bounded LRU cache (`heme serve`), a `libheme` C ABI with in-tree C, Node.js, Python, Rust, and Go bindings, a browser WebAssembly module (`heme.wasm`), and a desktop/web split-wipe visual workbench.
 
 ![Heme Workbench](assets/workbench-hero.png)
 
@@ -139,7 +139,10 @@ Measured on the 2048² Yosemite crop against Blood's first-party `pkg/image` (`i
 
 ### HTTP Server Throughput (`heme serve`)
 
-Under 8 concurrent clients (`c=8`) on Apple M4 serving the 4000×3000 Yosemite JPEG, `heme serve` sustains 40.0 req/s (`p50 = 197 ms`) on live `4000×3000 → 400×300` transforms and 1,061.5 req/s (`p50 = 7.50 ms`) on `If-None-Match` HTTP 304 ETag hits, holding 17.3 MiB live RSS across 520 requests.
+Under 8 concurrent clients (`c=8`) on Apple M4 serving the 4000×3000 Yosemite JPEG:
+- **Warm LRU response cache (`--cache-mb 64`):** **18,534 req/s** (`p50 = 0.378 ms`, **15.7 MiB** peak RSS) — **78.6×** higher throughput than cold MISS.
+- **`If-None-Match` HTTP 304 ETag hits:** **1,061.5 req/s** (`p50 = 7.50 ms`).
+- **Live uncached `4000×3000 → 400×300` transforms:** **40.0 req/s** (`p50 = 197 ms`), holding **17.3 MiB** live RSS across 520 requests.
 
 ### Reproducing Benchmarks
 
@@ -159,11 +162,12 @@ Pipelines compile into an arena-indexed lazy DAG (`heme.core.Pipeline`, includin
 
 | Package | Path | Role |
 |---|---|---|
-| `heme.core` | `pkg/core/` | `PixelFormat` (`U8`/`U16`/`F32`), `ColorSpace`, `TileRect`/`Halo`, `BorderMode`, flat-slice `TileBuffer`, arena-indexed lazy `Pipeline` DAG, parallel `par_for_chunks_mut` strip/tile scheduler |
-| `heme.ops` | `pkg/ops/` | ~40 `sharp`-parity streaming operators: linear-light separable resize (`BoxShrink`, `Lanczos3`, `Lanczos2`, `Mitchell`, `Bicubic`, `Bilinear`, `Box`, `Nearest`), attention/entropy SmartCrop, crop, extend, flip/flop, 90° and affine rotate, trim, Gaussian blur (`blur_linear`), unsharp mask, 20 Porter-Duff and photo blend modes, levels/gamma/modulate/grayscale/threshold/negate/normalize, EXIF auto-orient, ICC v2/v4 (sRGB / Display-P3 / AdobeRGB) and CMYK→sRGB, plus 22 `pkg/verify` differential seam properties |
-| `heme.codecs` | `pkg/codecs/` | 9 pure-Blood image codecs (PNG/PNG-8, JPEG, AVIF, WebP, GIF, TIFF, SVG, QOI, BMP) with streaming readers/writers |
-| `heme.cli` | `pkg/cli/` | `heme` CLI (`info`, `convert`, `resize`, `pipeline`, `bench`, `serve`), batch processing, automatic JPEG DCT shrink-on-load, and `imgproxy`-style HTTP CDN via Blood's `pkg/http` |
-| `heme.wasm` | `pkg/wasm/` | ~1.6 MiB `wasm32-unknown-unknown` `--emit cdylib` module (all 9 codecs, zero host imports), PSNR/SSIM telemetry, zero-dependency ES module bridge (`pkg/wasm/web/heme-wasm.js`) |
+| `heme.core` | `pkg/core/` | `PixelFormat` (`U8`/`U16`/`F32`), `ColorSpace`, `TileRect`/`Halo`, `BorderMode`, bounded sequential streams (`BufferedByteSource`/`BufferedByteSink`), arena-indexed lazy `Pipeline` DAG, parallel `par_for_chunks_mut` strip/tile scheduler |
+| `heme.ops` | `pkg/ops/` | ~45 `sharp`-parity streaming operators: linear-light separable resize (`BoxShrink`, `Lanczos3`, `Lanczos2`, `Mitchell`, `Bicubic`, `Bilinear`, `Box`, `Nearest`), attention/entropy SmartCrop, crop, extend, flip/flop, 90° and affine rotate, trim, Gaussian blur (`blur_linear`), unsharp mask (`sharpen` + `sharpen_lab`), 20 Porter-Duff/photo blend modes, levels/gamma/modulate/grayscale/threshold/negate/normalize, EXIF auto-orient, full ICC v2/v4 3D CLUT & perceptual color spaces (`Oklab`/`Oklch`/`CIELAB`/`LCh`/`XYZ`/`HSV`/`scRGB`/CMYK→sRGB), pure-Blood TrueType text & antialiased canvas drawing, plus 22 `pkg/verify` differential seam properties |
+| `heme.codecs` | `pkg/codecs/` | 11 pure-Blood image codecs (PNG/PNG-8, JPEG, AVIF, JPEG XL, HEIC/HEIF, WebP, GIF, TIFF, SVG, QOI, BMP) plus rich EXIF/XMP/IPTC/PNG-text metadata |
+| `heme.ffi` | `pkg/ffi/` | Pure-Blood zero-`std.Unsafe` C ABI (`libheme`, shared `cdylib` & static `staticlib`) with in-tree C, Node.js, Python, Rust, and Go bindings (`bindings/`) |
+| `heme.cli` | `pkg/cli/` | `heme` CLI (`info`, `convert`, `resize`, `pipeline`, `bench`, `serve`), batch processing, automatic JPEG DCT shrink-on-load, and `imgproxy`-style HTTP CDN with O(1) memory-capped LRU cache via Blood's `pkg/http` |
+| `heme.wasm` | `pkg/wasm/` | ~1.6 MiB `wasm32-unknown-unknown` `--emit cdylib` module (zero host imports), PSNR/SSIM telemetry, zero-dependency ES module bridge (`pkg/wasm/web/heme-wasm.js`) |
 | `heme.workbench` | `pkg/workbench/` | Split-wipe visual pipeline workbench (`pkg/ui` native desktop binary, `--headless-render`, and browser Wasm playground in `pkg/workbench/web/`) |
 | `heme.bench` | `pkg/bench/` | 5000×5000 `vips-bench` JPEG/TIFF suite, JPEG DCT shrink-on-load benchmarks, codec/operator matrices, `blood bench` microbenchmarks |
 
@@ -174,6 +178,8 @@ Pipelines compile into an arena-indexed lazy DAG (`heme.core.Pipeline`, includin
 | PNG | Streaming `Fd` reader via incremental RFC 1950/1951 zlib inflater; parallel SIMD `PngStreamWriter` / `ZlibWriter`; PNG-8 perceptual palette quantizer; Adam7, 1/2/4/8/16-bit, palette/`tRNS`, `iCCP`/`eXIf` |
 | JPEG | Streaming MCU-row reader; parallel `DRI` strip writer; ITU-T T.81 progressive `SOF2` with 2-pass optimal Huffman, Viterbi trellis quantization, overshoot deringing, and selectable 4:2:0/4:2:2/4:4:4/Gray subsampling; 1/2, 1/4, and 1/8 DCT shrink-on-load; EXIF/ICC |
 | AVIF | Built-in ISOBMFF container parser/muxer and AV1 intra codec: 8/10-bit decode, parallel 8-bit tile encode with RDO and CfL |
+| JPEG XL | ISO/IEC 18181 bare codestream & ISOBMFF container: Modular lossless and VarDCT lossy decode & encode, 8/16-bit, multi-group parallel, Brotli EXIF/ICC |
+| HEIC / HEIF | ISOBMFF `hvc1` and tiled `grid` decoder (`irot`/`imir`/`clap`, auxiliary alpha, EXIF/ICC) with 8/10-bit HEVC Intra (CABAC, 35 intra modes, DST/IDCT, deblock, SAO) |
 | WebP | VP8 lossy with 4×4 RDO; VP8L lossless (adaptive predictors, LZ77, canonical Huffman); `ALPH` chunk; animated WebP (`ANIM`/`ANMF`) |
 | GIF | Variance-weighted quantization with Lloyd refinement; O(1)-reset hash LZW; animated frames with compositing/disposal and frame-diff encoding |
 | TIFF | Streaming `pread` scanline reader and strip writer; `II`/`MM` byte order, strips/tiles, LZW/Deflate/PackBits, `Predictor=2`, 8/16-bit |
@@ -183,7 +189,7 @@ Pipelines compile into an arena-indexed lazy DAG (`heme.core.Pipeline`, includin
 ## Building and Testing
 
 ```sh
-# Fetch locked packages, typecheck, run all 389 release tests (including 100k+ pkg/verify seam trials), and lint
+# Fetch locked packages, typecheck, run all 465 release tests (including 100k+ pkg/verify seam trials), and lint
 blood pkg fetch && blood check && blood test --release && blood lint
 
 # Build and run the native Split-Wipe Workbench (or render a headless frame)
@@ -197,9 +203,9 @@ python3 -m http.server 8000
 # Open http://localhost:8000/pkg/workbench/web/
 ```
 
-All 7 workspace packages compile with zero `std.Unsafe`, zero C sources, and 0 `blood lint` findings. `389/389` tests pass in `--release` mode, including 22 `pkg/verify` differential tile-seam and boundary properties (100,480 trials per run; 1.88M trials in the release sweep; ThreadSanitizer clean).
+All 8 workspace packages compile with zero `std.Unsafe`, zero C sources, and 0 `blood lint` findings. `465/465` tests pass in `--release` mode, including 22 `pkg/verify` differential tile-seam and boundary properties (100,480 trials per run; 1.88M trials in the release sweep; ThreadSanitizer clean).
 
-Decoders have been fuzzed against 540M+ malformed inputs across PNG, JPEG, QOI, BMP, and EXIF plus 525k inputs across WebP, GIF, and TIFF with 0 traps. Codec interoperability is verified byte-exact against `libpng` (624/624), `libwebp` (3,000/3,000), `libtiff`, and Pillow, and within ±3 against `libjpeg-turbo` (702/702 across 1/2, 1/4, and 1/8 DCT shrink-on-load).
+Decoders have been fuzzed against 540M+ malformed inputs across PNG, JPEG, QOI, BMP, and EXIF plus hundreds of thousands of mutation inputs across WebP, GIF, TIFF, AVIF, JXL, HEIC, metadata, and TrueType fonts with 0 traps. Codec interoperability is verified against `libpng` (624/624), `libwebp` (3,000/3,000), `libtiff`, `libjpeg-turbo` (702/702 within ±3 across 1/2, 1/4, and 1/8 DCT shrink-on-load), `heif-enc`/`aomenc` AVIF (1,342/1,342 within ±1), `cjxl`/`djxl` JPEG XL (90/90), and `x265`/`heif-dec` HEIC (224/224 within ±1).
 
 See [ROADMAP.md](ROADMAP.md) for planned features, [CHANGELOG.md](CHANGELOG.md) for release notes, and [CONVENTIONS.md](CONVENTIONS.md) for Blood `v0.0.23` conventions and development workflow.
 

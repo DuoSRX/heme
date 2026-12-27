@@ -110,6 +110,8 @@ const CODECS = [
   ["PNG", 1, 1, 1, 0, 1, "1 to 16-bit, Adam7, PNG-8 perceptual palette, iCCP and eXIf"],
   ["JPEG", 1, 1, 0, 0, 1, "Baseline and progressive, trellis, deringing, four subsampling modes, 1/2, 1/4 and 1/8 shrink-on-load"],
   ["AVIF", 1, 1, 1, 0, 0, "AV1 intra: 8 and 10-bit decode, parallel 8-bit tile encode"],
+  ["JPEG XL", 1, 1, 1, 0, 0, "ISO/IEC 18181 bare codestream & ISOBMFF, Modular lossless & VarDCT lossy, 8/16-bit"],
+  ["HEIC / HEIF", 1, 0, 1, 0, 0, "ISOBMFF hvc1 & tiled grid, 8/10-bit HEVC Intra (CABAC, deblock, SAO), irot/imir/clap"],
   ["WebP", 1, 1, 1, 1, 0, "VP8 lossy with 4×4 RDO, VP8L lossless"],
   ["GIF", 1, 1, 1, 1, 0, "Variance-weighted palette with Lloyd refinement, frame-diff encoding"],
   ["TIFF", 1, 1, 1, 0, 1, "8 and 16-bit, strips and tiles, LZW, Deflate, PackBits. Streams when uncompressed"],
