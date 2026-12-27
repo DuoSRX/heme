@@ -61,10 +61,38 @@ export function resize(width, height, options = {}) {
   const fit = choice(options.fit ?? 'cover', fits, 'fit')
   const position = choice(options.position ?? 'centre', positions, 'position')
   const kernel = kernels[choice(options.kernel ?? 'lanczos3', Object.keys(kernels), 'kernel')]
-  if (!w || !h || fit === 'inside') return `resize:${w}x${h}:fit:${kernel}`
+  const { withoutEnlargement = false, withoutReduction = false } = options
+  if (typeof withoutEnlargement !== 'boolean') throw new TypeError('withoutEnlargement must be a boolean')
+  if (typeof withoutReduction !== 'boolean') throw new TypeError('withoutReduction must be a boolean')
+  const background = w && h && fit === 'contain' ? color(options.background) : undefined
+  const step = {
+    kind: 'resize', w, h, fit: w && h ? fit : 'inside', kernel, position, background, withoutEnlargement, withoutReduction
+  }
+  return withoutEnlargement || withoutReduction || step.fit === 'outside' ? step : planResize(step)
+}
+
+// Bounds apply to the dimensions at this point in the chain. Keep a missing
+// dimension at zero so the native resize still derives it from the aspect ratio.
+function planResize({ w, h, fit, kernel, position, background, withoutEnlargement, withoutReduction }, size) {
+  if (withoutEnlargement || withoutReduction) {
+    const limit = (target, current) => {
+      if (!target) return 0
+      if ((withoutEnlargement && target > current) || (withoutReduction && target < current)) return current
+      return target
+    }
+    w = limit(w, size.width)
+    h = limit(h, size.height)
+    if ((!w || w === size.width) && (!h || h === size.height)) return null
+  }
+  if (fit === 'outside') {
+    // Heme's 'cover' crops. Scale only the axis which meets the box last.
+    if (w * size.height >= h * size.width) h = 0
+    else w = 0
+  }
+  if (fit === 'inside' || fit === 'outside') return `resize:${w}x${h}:fit:${kernel}`
   if (fit === 'fill') return `resize:${w}x${h}:force:${kernel}`
   if (fit === 'cover') return `smartcrop:${w}x${h}:${position === 'center' ? 'centre' : position}:${kernel}`
-  return { kind: fit, w, h, kernel, background: color(options.background) }
+  return { kind: fit, w, h, kernel, background }
 }
 
 export function extend({ left = 0, top = 0, right = 0, bottom = 0, extendWith = 'background', background }) {
@@ -127,31 +155,35 @@ function pad(frame, step) {
 // Keep ordinary pipelines in one native call. Only materialize a stage when
 // ABI v1 cannot express the operation (coloured padding or explicit sRGB).
 export async function run(backend, input, steps, output, keep, needInfo) {
-  const source = output ? undefined : await backend.probe(input)
+  let source = output ? undefined : await backend.probe(input)
   const format = output?.format ?? (formats.includes(source.format) && source.format !== 'raw' ? source.format : 'png')
   const raw = format === 'raw'
   const ops = []
-  for (const step of steps) {
+  for (const queued of steps) {
+    let step = queued
+    if (step.kind === 'resize') {
+      const size = ops.length ? await backend.renderRgba(input, ops.join(',')) : source ?? await backend.probe(input)
+      step = planResize(step, size)
+      if (!step) continue
+    }
     if (typeof step === 'string') {
       ops.push(step)
-    } else if (step.kind === 'outside') {
-      // Heme's 'cover' crops. Scale only the axis which meets the box last.
-      const size = ops.length ? await backend.renderRgba(input, ops.join(',')) : await backend.probe(input)
-      const byWidth = step.w * size.height >= step.h * size.width
-      ops.push(`resize:${byWidth ? step.w : 0}x${byWidth ? 0 : step.h}:fit:${step.kernel}`)
     } else {
       if (step.kind === 'contain') ops.push(`resize:${step.w}x${step.h}:fit:${step.kernel}`)
       const spec = ops.join(',')
       let frame = await backend.renderRgba(input, spec)
       if (step.kind !== 'srgb') frame = pad(frame, step)
-      if (raw && step === steps.at(-1)) return result(frame, 'raw', 4, needInfo)
-      const metadata = keep ? (await backend.transcode(input, spec, 'png', 85, 0)).data : undefined
+      if (raw && queued === steps.at(-1)) return result(frame, 'raw', 4, needInfo)
+      // A later rotate() still needs the current EXIF orientation.
+      const metadata = (await backend.transcode(input, spec, 'png', 85, 0)).data
       input = await rgbaPng(frame, metadata)
+      source = { width: frame.width, height: frame.height }
       ops.length = 0
     }
   }
   const spec = ops.join(',')
   if (raw) return result(await backend.renderRgba(input, spec), format, 4, needInfo)
+  // libheme converts profiled pixels to sRGB before stripping metadata.
   const flags = (output?.mask ?? 0) | (keep ? 0 : 32)
   const encoded = await backend.transcode(input, spec, format, output?.quality ?? 85, flags)
   if (format === 'png' && output) encoded.data = await pngOptions(encoded.data, output)

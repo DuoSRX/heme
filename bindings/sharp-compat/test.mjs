@@ -28,6 +28,47 @@ const rgba = Buffer.from('716f696600000002000000010400ff12345600ffabcdef80000000
 const withInfo = { resolveWithObject: true }
 const dimensions = ({ width, height }) => [width, height]
 
+test('animated WebP metadata, raw pixels and encoded output use the red first frame', async () => {
+  // Lossless 2x1 red frame followed by blue.
+  const webp = Buffer.from(
+    'UklGRoQAAABXRUJQVlA4WAoAAAACAAAAAQAAAAAAQU5JTQYAAAD/////AABBTk1GKAAAAAAAAAAAAAEAAAAAAGQAAAJWUDhMDwAA' +
+    'AC8BAAAABxD9j/4HIqL/AQBBTk1GKAAAAAAAAAAAAAEAAAAAAGQAAABWUDhMDwAAAC8BAAAABxDR//4HIqL/AQA=', 'base64')
+  const red = Buffer.from('ff0000ffff0000ff', 'hex')
+  assert.deepEqual(dimensions(await sharp(webp).metadata()), [2, 1])
+  assert.deepEqual(await sharp(webp).raw().toBuffer(), red)
+  const png = await sharp(webp).png().toBuffer()
+  assert.deepEqual(await sharp(png).raw().toBuffer(), red)
+})
+
+test('default output converts Display P3 and CMYK to sRGB before stripping metadata', async () => {
+  // Two Display P3 pixels with source RGB (128, 64, 32), and two red YCCK pixels.
+  const p3 = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAjWlDQ1BQMwAAeJxjYGDUYAACFgYICHJ3UoiIjFJgQAKJycUFDLQD' +
+    'bEVAC4H0GSAWSYewH4DYSRD2FxC7KCTImYGBkQPIVkhHYichsRHubr7PwGC7/////7sRYl77GRg2mjMwcO1EiGlYMDAIcjMwnNhZ' +
+    'kFiUCBZiBmKmtDQGhk/LGRh4IxkYhC8A9UQDAGhQI6517DcRAAAADUlEQVR4nGNocFAAIgAG5wHBU4xUgwAAAABJRU5ErkJggg==', 'base64')
+  const cmyk = Buffer.from(
+    '/9j/7gAOQWRvYmUAZAAAAAAC/9sAQwABAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB' +
+    'AQEBAQEBAQEBAQEB/9sAQwEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB' +
+    'AQEBAQEB/8AAFAgAAQACBAERAAIRAQMRAQQRAP/EABUAAQEAAAAAAAAAAAAAAAAAAAkK/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/E' +
+    'ABUBAQEAAAAAAAAAAAAAAAAAAAkL/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAA4EAQACEQMRBAAAPwBmCsJ/6/h//9k=', 'base64')
+  assert.equal((await sharp(cmyk).metadata()).space, 'cmyk')
+  assert.equal((await sharp(p3).metadata()).hasProfile, true)
+  for (const [input, pixel] of [[p3, '8a3b15ff'], [cmyk, 'ff0000ff']]) {
+    const png = await sharp(input).png().toBuffer()
+    const meta = await sharp(png).metadata()
+    assert.equal(meta.space, 'srgb')
+    assert.equal(meta.hasProfile, false)
+    assert.deepEqual(await sharp(png).raw().toBuffer(), Buffer.from(pixel.repeat(2), 'hex'))
+  }
+  const retained = await sharp(p3).keepMetadata().png().toBuffer()
+  assert.equal((await sharp(retained).metadata()).hasProfile, true)
+  assert.deepEqual(await sharp(retained).raw().toBuffer(), await sharp(p3).raw().toBuffer())
+  const qoi = await sharp(p3).keepMetadata().toFormat('qoi').toBuffer()
+  assert.deepEqual(await sharp(qoi).raw().toBuffer(), await sharp(p3).raw().toBuffer())
+  const jpeg = await sharp(cmyk).resize(1).jpeg().toBuffer()
+  assert.equal((await sharp(jpeg).metadata()).space, 'srgb')
+})
+
 test('metadata describes the original bytes, including Uint8Array subviews', async () => {
   const larger = new Uint8Array(rgb.length + 3)
   larger.set(rgb, 1)
@@ -73,6 +114,26 @@ test('aspect-preserving, stretched, padded and uncropped resize modes', async ()
   assert.deepEqual(data.subarray(64, -64), await sharp(rgb).raw().toBuffer())
 })
 
+test('resize bounds use current dimensions and respect fit, single dimensions and hints', async () => {
+  const cap = { withoutEnlargement: true, fastShrinkOnLoad: false }
+  const floor = { withoutReduction: true }
+  for (const [args, expected] of [
+    [[16, cap], [8, 4]], [[null, 2, floor], [8, 4]],
+    [[{ width: 16, height: 16, ...cap }], [8, 4]], [[4, 2, floor], [8, 4]],
+    [[4, cap], [4, 2]], [[null, 8, floor], [16, 8]],
+    [[4, 8, { fit: 'fill', ...cap }], [4, 4]], [[4, 8, { fit: 'fill', ...floor }], [8, 8]],
+    [[4, 8, { fit: 'inside', ...cap }], [4, 2]], [[4, 8, { fit: 'outside', ...cap }], [8, 4]],
+    [[4, 8, { fit: 'contain', ...cap }], [4, 4]], [[4, 8, { ...cap, ...floor }], [8, 4]]
+  ]) {
+    const { info } = await sharp(rgb).resize(...args).raw().toBuffer(withInfo)
+    assert.deepEqual(dimensions(info), expected)
+  }
+  const rotated = await sharp(rgb).rotate(90).resize(6, cap).raw().toBuffer(withInfo)
+  assert.deepEqual(dimensions(rotated.info), [4, 8])
+  const padded = await sharp(rgb).extend({ left: 2 }).resize(9, floor).png().toBuffer(withInfo)
+  assert.deepEqual(dimensions(padded.info), [10, 4])
+})
+
 test('crop, flip, flop and clockwise 90 degree rotation move the expected pixels', async () => {
   const base = sharp(rgb).extract({ left: 1, top: 1, width: 2, height: 1 })
   assert.deepEqual(await base.clone().flop().flip().raw().toBuffer(), Buffer.from([...pixels[10], 255, ...pixels[9], 255]))
@@ -90,6 +151,18 @@ test('rotate() honors EXIF, and metadata flags retain, strip or normalize orient
   const auto = await image.clone().rotate().raw().toBuffer(withInfo)
   assert.deepEqual(dimensions(auto.info), [4, 8])
   assert.deepEqual(auto.data, await image.clone().rotate(90).raw().toBuffer())
+  for (const stage of [
+    image.clone().extend({ left: 2 }),
+    image.clone().resize(8, 6, { fit: 'contain' }),
+    image.clone().toColorspace('srgb')
+  ]) {
+    const rotated = await stage.clone().rotate().raw().toBuffer(withInfo)
+    assert.deepEqual(rotated, await stage.clone().rotate(90).raw().toBuffer(withInfo))
+    assert.equal((await sharp(await stage.clone().png().toBuffer()).metadata()).orientation, 1)
+    assert.equal((await sharp(await stage.clone().keepMetadata().png().toBuffer()).metadata()).orientation, 6)
+  }
+  const once = await image.clone().rotate().extend({ top: 2 }).rotate().raw().toBuffer(withInfo)
+  assert.deepEqual(dimensions(once.info), [4, 10])
   assert.equal((await sharp(await image.clone().jpeg().toBuffer()).metadata()).orientation, 1)
   for (const method of ['withMetadata', 'keepMetadata']) {
     const copy = image.clone()[method]().jpeg()
@@ -231,6 +304,8 @@ test('invalid options throw synchronously and native failures reject with diagno
   assert.throws(() => sharp(null), TypeError)
   assert.throws(() => sharp(rgb).resize(0, 2), RangeError)
   assert.throws(() => sharp(rgb).resize({ width: 1, kernel: 'bad' }), /kernel/)
+  assert.throws(() => sharp(rgb).resize(1, { withoutEnlargement: 1 }), /withoutEnlargement/)
+  assert.throws(() => sharp(rgb).resize(1, { withoutReduction: 'true' }), /withoutReduction/)
   assert.throws(() => sharp(rgb).jpeg({ quality: 101 }), RangeError)
   assert.throws(() => sharp(rgb).png({ palette: 1 }), TypeError)
   assert.throws(() => sharp(rgb).rotate('90,flip'), RangeError)

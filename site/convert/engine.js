@@ -63,8 +63,9 @@ export class Engine {
     const known = sniff(bytes);
     if (known) return known;
     try {
-      const { format, width, height, channels, orientation } = this.#heme.probe(bytes);
-      return { format, width, height, orientation, alpha: channels === 2 || channels === 4, animated: false };
+      const { format, width, height, channels, color_space, orientation } = this.#heme.probe(bytes);
+      const alpha = channels === 2 || (channels === 4 && color_space !== "ColorSpace.Cmyk");
+      return { format, width, height, orientation, alpha, animated: false };
     } catch (error) {
       if (error instanceof WebAssembly.RuntimeError) throw error;
       const pdf = bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46;
