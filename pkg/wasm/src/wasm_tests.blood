@@ -13,6 +13,40 @@ priv fn fixture() -> heme.core.RasterImage fails { heme.core.HemeError } {
     img
 }
 
+test "Wasm probe, preview and transcode use the first displayed WebP frame" {
+    // Lossless 2x1 red frame followed by blue.
+    let webp = std.enc.base64_decode_vec("UklGRoQAAABXRUJQVlA4WAoAAAACAAAAAQAAAAAAQU5JTQYAAAD/////AABBTk1GKAAAAAAAAAAAAAEAAAAAAGQAAAJWUDhMDwAAAC8BAAAABxD9j/4HIqL/AQBBTk1GKAAAAAAAAAAAAAEAAAAAAGQAAABWUDhMDwAAAC8BAAAABxDR//4HIqL/AQA=", .Standard)?
+    let info = std.json.Cursor.new(probe_image_json(webp)?)
+    assert info.field("format")?.as_str()? == "webp"
+    assert info.field("width")?.as_u64()? == 2 && info.field("height")?.as_u64()? == 1
+    let red = [255u8, 0, 0, 255, 255, 0, 0, 255]
+    assert run_pipeline_rgba(webp, "", 1)?.rgba == red
+    let png = transcode_image(webp, "orient", "png", 85, false)?
+    assert run_pipeline_rgba(png, "", 1)?.rgba == red
+}
+
+test "Wasm converts CMYK JPEG and Display P3 PNG when the encoder cannot carry the profile" {
+    // Two red YCCK pixels, and two Display P3 pixels with source RGB (128, 64, 32).
+    let cmyk = std.enc.base64_decode_vec("/9j/7gAOQWRvYmUAZAAAAAAC/9sAQwABAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB/9sAQwEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB/8AAFAgAAQACBAERAAIRAQMRAQQRAP/EABUAAQEAAAAAAAAAAAAAAAAAAAkK/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/EABUBAQEAAAAAAAAAAAAAAAAAAAkL/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAA4EAQACEQMRBAAAPwBmCsJ/6/h//9k=", .Standard)?
+    let p3 = std.enc.base64_decode_vec("iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAjWlDQ1BQMwAAeJxjYGDUYAACFgYICHJ3UoiIjFJgQAKJycUFDLQDbEVAC4H0GSAWSYewH4DYSRD2FxC7KCTImYGBkQPIVkhHYichsRHubr7PwGC7/////7sRYl77GRg2mjMwcO1EiGlYMDAIcjMwnNhZkFiUCBZiBmKmtDQGhk/LGRh4IxkYhC8A9UQDAGhQI6517DcRAAAADUlEQVR4nGNocFAAIgAG5wHBU4xUgwAAAABJRU5ErkJggg==", .Standard)?
+    let red = [255u8, 0, 0, 255, 255, 0, 0, 255]
+    let mapped = [138u8, 59, 21, 255, 138, 59, 21, 255]
+    assert run_pipeline_rgba(cmyk, "", 1)?.rgba == red
+    assert run_pipeline_rgba(p3, "", 1)?.rgba == mapped
+    for fmt in ["gif", "ico", "qoi", "bmp", "tga"] {
+        let rgb = transcode_image(cmyk, "orient", fmt, 85, false)?
+        assert run_pipeline_rgba(rgb, "", 1)?.rgba == red
+        let srgb = transcode_image(p3, "orient", fmt, 85, false)?
+        assert heme.codecs.decode_image(srgb, heme.codecs.DecodeOptions {})?.metadata.icc.is_empty()
+        assert run_pipeline_rgba(srgb, "", 1)?.rgba == mapped
+    }
+    let rgb = transcode_image(cmyk, "orient,resize:1x0", "png", 85, false)?
+    assert run_pipeline_rgba(rgb, "", 1)?.rgba == [255u8, 0, 0, 255]
+    let kept = transcode_image(p3, "", "png", 85, false)?
+    let decoded = heme.codecs.decode_png(kept, heme.codecs.DecodeOptions {})?
+    assert !decoded.metadata.icc.is_empty() && decoded.image.tile.u8_data == [128u8, 64, 32, 128, 64, 32]
+}
+
 test "probe and trace include partial final strips and exact RGB expansion" {
     let img = fixture()?
     let input = heme.codecs.encode_qoi(img)?

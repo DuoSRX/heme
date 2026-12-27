@@ -64,6 +64,10 @@ export interface ResizeOptions {
   position?: Position
   kernel?: Kernel
   background?: Colour
+  withoutEnlargement?: boolean
+  withoutReduction?: boolean
+  /** Accepted for compatibility. Heme selects JPEG shrink-on-load automatically. */
+  fastShrinkOnLoad?: boolean
 }
 export interface Region { left: number; top: number; width: number; height: number }
 export interface ExtendOptions {

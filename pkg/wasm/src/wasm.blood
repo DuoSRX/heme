@@ -23,9 +23,15 @@ priv fn format_name(fmt: heme.codecs.CodecFormat) -> str {
     if fmt == .Jpeg { "jpeg" } else { fmt.extension() }
 }
 
+// Select the first displayed frame without overriding the default ICO size.
+priv fn decode_options(input: [u8], shrink_factor: u32 = 1) -> heme.codecs.DecodeOptions {
+    let page: Option<u32> = if heme.codecs.is_animated(input) { .Some(0) } else { .None }
+    heme.codecs.DecodeOptions { page, shrink_factor }
+}
+
 /// Decode through the codec registry to include validated EXIF and channel metadata.
 pub fn probe_image_json(input: [u8]) -> str fails { heme.core.HemeError } {
-    let decoded = heme.codecs.decode_image(input, heme.codecs.DecodeOptions {})?
+    let decoded = heme.codecs.decode_image(input, decode_options(input))?
     let m = decoded.image.meta
     let fmt = format_name(decoded.format)
     let json = "{\"format\":\"$fmt\",\"width\":${m.width},\"height\":${m.height}"
@@ -41,13 +47,13 @@ priv struct Frame {
 }
 
 priv fn render(
-    input: [u8], ops_spec: str, strip_height: u32, preview: bool,
+    input: [u8], ops_spec: str, strip_height: u32, preview: bool, strip_profile: bool = false,
 ) -> Frame fails { heme.core.HemeError } {
     let steps = parse_ops(ops_spec)?
     let plan = shrink_plan(input, steps)
-    let options = heme.codecs.DecodeOptions { shrink_factor: plan.0 }
+    let options = decode_options(input, plan.0)
     let decoded = heme.codecs.decode_image(input, options)?
-    if preview && !decoded.metadata.icc.is_empty() {
+    if (preview || strip_profile || decoded.image.meta.layout == .Cmyk) && !decoded.metadata.icc.is_empty() {
         let profile = heme.ops.parse_icc_profile(decoded.metadata.icc)?
         let xform = heme.ops.build_icc_transform(profile, heme.ops.IccProfile.srgb(), heme.ops.IccTransformOptions {})?
         decoded.image = heme.ops.apply_icc_transform(decoded.image, xform)?
@@ -56,6 +62,7 @@ priv fn render(
     }
     let pipe = heme.core.Pipeline.new()
     let id = pipe.add_raster(move decoded.image)?
+    if pipe.meta_of(id)?.layout == .Cmyk { id = pipe.add_convert_color(id, .Srgb)? }
     let first = plan.1
     let original: Option<heme.core.RasterImage> = .None
     for step in steps {
@@ -173,7 +180,8 @@ pub fn transcode_image(
             (format, heme.codecs.EncodeOptions { quality, lossless })
         },
     }
-    let frame = render(input, ops_spec, 64, false)?
+    let strip_profile = fmt is .Gif | .Ico | .Qoi | .Bmp | .Tga | .Pdf
+    let frame = render(input, ops_spec, 64, false, strip_profile)?
     heme.codecs.update_exif_dimensions(mut frame.metadata.exif, frame.image.meta.width, frame.image.meta.height)
     heme.codecs.encode_image(frame.image, fmt, frame.metadata, options)?
 }

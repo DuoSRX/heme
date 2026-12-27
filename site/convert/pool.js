@@ -116,13 +116,15 @@ export class Pool {
   // A replacement only takes over if the old worker is still stuck on unwanted work.
   #install(slot) {
     const old = this.#slots.find(({ lane }) => lane === slot.lane);
-    if (old && !old.task?.stale) {
-      old.replacing = false;
+    if (old && !old.replacing) {
       slot.worker.terminate();
       return;
     }
     if (old) {
-      this.#release(old);
+      const task = this.#release(old);
+      // Only retry a live thumbnail once its worker is actually interrupted.
+      // It may have finished or been cancelled while the replacement booted.
+      if (!task.stale) this.#queue.push(task);
       old.worker.terminate();
     }
     this.#slots = this.#slots.filter(other => other !== old).concat(slot).sort((a, b) => a.lane - b.lane);
@@ -221,9 +223,13 @@ export class Pool {
         this.#timer = setTimeout(() => this.#pump(), GRACE);
         continue;
       }
-      task.stale = slot.replacing = true;
-      task.resolve(null);
-      this.#boot(lane).catch(() => {});
+      slot.replacing = true;
+      // Leave a live thumbnail pending until #install can requeue it.
+      if (task.rank !== 1) {
+        task.stale = true;
+        task.resolve(null);
+      }
+      this.#boot(lane).catch(() => { slot.replacing = false; });
     }
   }
 }

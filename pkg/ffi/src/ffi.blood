@@ -67,7 +67,7 @@ priv fn metadata(decoded: heme.codecs.DecodedImage) -> str {
 pub fn heme_probe(input: [u8]) -> HemeBuffer {
     provide { std.tasks.PoolTasks, Buffers } {
         try {
-            let decoded = heme.codecs.decode_image_parallel(input, heme.codecs.DecodeOptions {})?
+            let decoded = heme.codecs.decode_image_parallel(input, decode_options(input))?
             let m = decoded.image.meta
             result(metadata(decoded), m.width, m.height, 1)
         } catch { err => error(std.text.show(err)) }
@@ -122,7 +122,8 @@ pub fn heme_transcode(input: [u8], ops: [u8], format: [u8], quality: u8, flags: 
         if fmt == .Svg { return error("encoding to SVG is not supported") }
         try {
             let options = encode_options(quality, flags)?
-            let frame = render(input, ops, false)?
+            let strip_profile = options.strip_metadata || fmt is .Gif | .Ico | .Qoi | .Bmp | .Tga | .Pdf
+            let frame = render(input, ops, false, strip_profile)?
             let m = frame.image.meta
             heme.codecs.update_exif_dimensions(mut frame.metadata.exif, m.width, m.height)
             let bytes = heme.codecs.encode_image_parallel(frame.image, fmt, frame.metadata, options)?

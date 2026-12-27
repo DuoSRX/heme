@@ -1,5 +1,20 @@
 namespace heme.ffi
 
+test "native probe, RGBA and transcode use the first displayed WebP frame" {
+    // Lossless 2x1 red frame followed by blue.
+    let webp = std.enc.base64_decode_vec("UklGRoQAAABXRUJQVlA4WAoAAAACAAAAAQAAAAAAQU5JTQYAAAD/////AABBTk1GKAAAAAAAAAAAAAEAAAAAAGQAAAJWUDhMDwAAAC8BAAAABxD9j/4HIqL/AQBBTk1GKAAAAAAAAAAAAAEAAAAAAGQAAABWUDhMDwAAAC8BAAAABxDR//4HIqL/AQA=", .Standard)?
+    provide { Buffers, std.tasks.PoolTasks } {
+        let probe = heme_probe(webp)
+        defer heme_buffer_free(.Some(probe.data))
+        assert probe.status == 1 && probe.width == 2 && probe.height == 1
+        let frame = render(webp, b"", true)?
+        assert rgba_bytes(move frame.image) == [255u8, 0, 0, 255, 255, 0, 0, 255]
+        let png = heme_transcode(webp, b"orient", b"png", 85, 0)
+        defer heme_buffer_free(.Some(png.data))
+        assert png.status == 1 && png.width == 2 && png.height == 1
+    }
+}
+
 test "native metadata, straight alpha and RGB expansion" {
     provide { std.tasks.PoolTasks } {
         let image = heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgba_u8(1, 1)?, [17, 40, 180, 77])?
@@ -64,6 +79,9 @@ test "native RGBA converts embedded ICC before operations and preserves straight
         let preview = render(png, b"", true)?
         assert preview.metadata.icc.is_empty() && preview.image.meta.color_space == .Srgb
         assert rgba_bytes(move preview.image) == [188u8, 188, 188, 77]
+        let stripped = render(png, b"", false, true)?
+        assert stripped.metadata.icc.is_empty() && stripped.image.meta.icc == .None
+        assert stripped.image.tile.u8_data == [188u8, 188, 188, 77]
         assert !render(png, b"flatten:white", false)?.metadata.icc.is_empty()
         assert render(png, b"flatten:#ff0000", false)?.metadata.icc.is_empty()
         assert (try render(png, b"shlab:1:-1", false)).is_err()

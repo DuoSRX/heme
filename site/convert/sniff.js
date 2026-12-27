@@ -16,7 +16,17 @@ export function sniff(bytes) {
     if (text(bytes, 0, 4) === "GIF8") return gif(bytes, v, info);
     if (text(bytes, 0, 4) === "qoif") return info("qoi", v.getUint32(4), v.getUint32(8), { alpha: bytes[12] === 4 });
     if (text(bytes, 0, 4) === "8BPS") {
-      return info("psd", v.getUint32(18), v.getUint32(14), { alpha: v.getUint16(12) > 3 });
+      const channels = v.getUint16(12), mode = v.getUint16(24);
+      if (mode === 2) return null; // Indexed transparency lives in the image resources.
+      const alpha = mode === 1 && channels >= 2 || mode === 3 && channels >= 4;
+      if (alpha) {
+        // In layered files the extra channel may instead be a saved selection.
+        let at = 26;
+        at += 4 + v.getUint32(at); // color mode data
+        at += 4 + v.getUint32(at); // image resources
+        if (v.getUint32(at) || v.getUint16(4) === 2 && v.getUint32(at + 4)) return null;
+      }
+      return info("psd", v.getUint32(18), v.getUint32(14), { alpha });
     }
     if (text(bytes, 0, 2) === "BM" && v.getUint32(14, true) >= 40) {
       return info("bmp", Math.abs(v.getInt32(18, true)), Math.abs(v.getInt32(22, true)), { alpha: v.getUint16(28, true) === 32 });
@@ -30,14 +40,15 @@ export function sniff(bytes) {
 }
 
 function png(b, v, info) {
-  let alpha = b[25] === 4 || b[25] === 6, animated = false;
+  let alpha = b[25] === 4 || b[25] === 6, animated = false, orientation = 1;
   for (let at = 8; ; at += 12 + v.getUint32(at)) {
     const type = text(b, at + 4, 4);
     if (type === "IDAT") break;
     if (type === "tRNS") alpha = true;
     if (type === "acTL") animated = true;
+    if (type === "eXIf") orientation = exifOrientation(v, at + 8, at + 8 + v.getUint32(at));
   }
-  return info("png", v.getUint32(16), v.getUint32(20), { alpha, animated });
+  return info("png", v.getUint32(16), v.getUint32(20), { alpha, animated, orientation });
 }
 
 function jpeg(b, v, info) {

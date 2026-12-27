@@ -139,6 +139,7 @@ function refresh() {
     if (ready) {
       flipped ||= item.result !== ready;
       item.result = ready;
+      item.error = item.failedKey = null;
     } else if (isAuto() && item.failedKey !== key) convert(item, plan);
     paintRow(item);
   }
