@@ -54,7 +54,7 @@ jobs:
           node --test pkg/wasm/web/heme-wasm.test.mjs
 
       - name: Build release CLI binary
-        run: blood build heme.cli.main --opt 3 --lto thin -o ./heme && ./heme --version
+        run: blood build heme.cli.main --opt 2 --lto full -o ./heme && ./heme --version
 
       - name: Build libheme (shared + static) and run C, Python, Node, Rust & Go binding tests
         run: |
@@ -151,5 +151,5 @@ jobs:
           done
           blood check
           blood test --release
-          blood build heme.cli.main --opt 3 --lto thin -o heme.exe
+          blood build heme.cli.main --opt 2 --lto full -o heme.exe
           ./heme.exe --version

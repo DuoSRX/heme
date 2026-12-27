@@ -87,7 +87,7 @@ jobs:
       - name: Build release CLI binary and libheme C ABI
         shell: bash
         run: |
-          blood build heme.cli.main --opt 3 --lto thin -o "heme${{ matrix.ext }}"
+          blood build heme.cli.main --opt 2 --lto full -o "heme${{ matrix.ext }}"
           "./heme${{ matrix.ext }}" --version
           blood build heme.ffi --emit cdylib --opt 3 -o "${{ matrix.cdylib }}"
           if [ -n "${{ matrix.staticlib }}" ]; then
