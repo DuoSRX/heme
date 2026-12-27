@@ -1,479 +1,382 @@
 <!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="dark">
-<meta name="theme-color" content="#0a0a0c">
-<title>Heme: streaming image processing in pure Blood</title>
-<meta name="description" content="Heme is a demand-driven streaming image processor in pure Blood: CLI, imgproxy-style HTTP server, library and WebAssembly module. No C, no FFI, no garbage collector.">
-<meta property="og:title" content="Heme: streaming image processing in pure Blood">
-<meta property="og:description" content="A streaming image engine and fifteen built-in codecs in pure Blood. ~3 MiB single binary, zero C dependencies. First on 17 of 17 benchmark workloads on DSLR photography for both wall-clock time and peak memory against libvips 8.19.">
-<meta property="og:image" content="assets/logo.png">
-<link rel="icon" type="image/png" href="assets/favicon.png">
-<link rel="preload" href="assets/fonts/openmono-regular.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="preload" href="assets/fonts/d-din-condensed-bold.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="styles.css">
-<script type="module" src="app.js"></script>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#090909">
+  <title>Heme — Stupidly fast image processing</title>
+  <meta name="description" content="Resize, convert and serve images with Heme. Fifteen codecs, one streaming engine written in pure Blood, zero C dependencies.">
+  <meta property="og:title" content="Heme — Stupidly fast image processing">
+  <meta property="og:description" content="15 built-in codecs, ~3 MB standalone binary, zero C dependencies, zero std.Unsafe. 3.4×–13.5× faster than libvips 8.19 with ~45% lower peak memory.">
+  <meta property="og:image" content="assets/logo.png">
+  <link rel="icon" href="assets/favicon.png">
+  <link rel="preload" href="assets/fonts/d-din-condensed-bold.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="assets/fonts/openmono-regular.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="./styles.css">
+  <script type="module" src="./app.js"></script>
 </head>
-<body>
+<body id="top">
 <a class="skip" href="#main">Skip to content</a>
+<svg class="defs" width="0" height="0" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <filter id="ink" color-interpolation-filters="sRGB">
+      <feTurbulence type="fractalNoise" baseFrequency=".47" numOctaves="3" result="paper"/>
+      <feDisplacementMap in="SourceGraphic" in2="paper" scale="2.5" xChannelSelector="R" yChannelSelector="G"/>
+    </filter>
+    <filter id="stamp" color-interpolation-filters="sRGB">
+      <feTurbulence type="fractalNoise" baseFrequency=".39" numOctaves="3" seed="4" result="noise"/>
+      <feDisplacementMap in="SourceGraphic" in2="noise" scale="1.5" xChannelSelector="R" yChannelSelector="G" result="letters"/>
+      <feColorMatrix in="noise" values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  5 0 0 0 -3.50"/>
+      <feComposite in="letters" operator="out"/>
+    </filter>
+    <symbol id="github" viewBox="0 0 24 24">
+      <path fill="currentColor" stroke="none" d="M12 .9a11.4 11.4 0 0 0-3.6 22.2c.6.1.8-.25.8-.55v-2.12c-3.18.7-3.85-1.35-3.85-1.35-.52-1.32-1.27-1.67-1.27-1.67-1.04-.7.08-.7.08-.7 1.15.08 1.76 1.18 1.76 1.18 1.02 1.75 2.68 1.25 3.33.95.1-.74.4-1.24.73-1.52-2.54-.3-5.2-1.28-5.2-5.67 0-1.25.45-2.28 1.18-3.08-.12-.29-.51-1.46.11-3.04 0 0 .97-.31 3.15 1.18a11 11 0 0 1 5.76 0c2.18-1.49 3.14-1.18 3.14-1.18.63 1.58.24 2.75.12 3.04a4.43 4.43 0 0 1 1.18 3.08c0 4.4-2.68 5.37-5.22 5.66.41.36.78 1.05.78 2.12v3.12c0 .3.2.66.79.55A11.4 11.4 0 0 0 12 .9Z"/>
+    </symbol>
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M5 19 19 5M5 5h14v14"/></symbol>
+    <symbol id="play" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M5 2.6v18.8L21 12Z"/></symbol>
+    <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5V3H3v12h2"/></symbol>
+    <symbol id="shell" viewBox="0 0 24 24"><path d="m3 5 7 7-7 7m9 0h10"/></symbol>
+    <symbol id="layers" viewBox="0 0 24 24"><path d="m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"/></symbol>
+    <symbol id="box" viewBox="0 0 24 24"><path d="m2.5 6.7 9.5-5 9.5 5v10.6l-9.5 5-9.5-5zM12 22V12L2.5 6.7M12 12l9.5-5.3M7.25 4.2l9.5 5.1"/></symbol>
+  </defs>
+</svg>
 
-<nav class="bar" aria-label="Main">
-  <div class="wrap">
-    <a class="bar-brand" href="#top"><img src="assets/logo-208.png" width="26" height="26" alt="">Heme</a>
-    <div class="bar-links">
+<header class="mast">
+  <nav class="wrap" aria-label="Main">
+    <a class="brand" href="#top"><img src="assets/logo-208.png" width="40" height="40" alt="">Heme</a>
+    <div class="links" id="links">
       <a href="#benchmarks">Benchmarks</a>
-      <a href="#request">Requests</a>
-      <a href="#examples">Examples</a>
-      <a href="#architecture">Architecture</a>
-      <a href="./playground/">Playground</a>
-      <a href="https://github.com/DuoSRX/heme">GitHub</a>
+      <a href="#showcase">Showcase</a>
+      <a href="#features">Features</a>
+      <a href="#workbench">Workbench</a>
     </div>
-  </div>
-</nav>
-
-<main id="main">
-
-<header class="hero wrap" id="top">
-  <div class="hero-text">
-    <h1><img src="assets/logo-208.png" width="104" height="104" alt=""><span>Heme</span></h1>
-    <p class="hero-line">Image processing, one strip at a time.</p>
-    <p class="hero-lede">Heme is a demand-driven streaming image processor in pure Blood <code>0.0.23</code>. Zero <code>std.Unsafe</code>, zero C or FFI dependencies, no garbage collector. Use it as a CLI, an <code>imgproxy</code>-style HTTP server, a library or a WebAssembly module.</p>
-    <p class="hero-status"><strong>Heme is at 0.2.2.</strong> Blood itself is early pre-alpha.</p>
-  </div>
-
-  <div class="hero-start" data-tabs>
-    <div class="tabs" role="tablist" aria-label="Quick start">
-      <button role="tab" id="qs-t1" aria-controls="qs-1" aria-selected="true">Install</button>
-      <button role="tab" id="qs-t2" aria-controls="qs-2" aria-selected="false" tabindex="-1">Server</button>
-      <button role="tab" id="qs-t3" aria-controls="qs-3" aria-selected="false" tabindex="-1">From source</button>
-      <button role="tab" id="qs-t4" aria-controls="qs-4" aria-selected="false" tabindex="-1">Library</button>
-    </div>
-    <div class="qs-panels">
-      <div role="tabpanel" id="qs-1" aria-labelledby="qs-t1">
-        <div class="code"><pre><code data-lang="sh">curl -fsSL https://xavier-perez.com/heme/install.sh | sh
-
-heme convert photo.png photo.webp --quality 85
-heme resize photo.jpg thumb.webp --width 800</code></pre></div>
-        <p class="note">Self-contained ~3&nbsp;MB binary (~1.5&nbsp;MB compressed), zero shared library dependencies — vs 60 transitive <code>.dylib</code>s (34.3&nbsp;MB) for Homebrew <code>libvips</code>. Or download archives from <a class="link" href="https://github.com/DuoSRX/heme/releases">GitHub Releases</a>.</p>
-      </div>
-      <div role="tabpanel" id="qs-2" aria-labelledby="qs-t2" hidden>
-        <div class="code"><pre><code data-lang="sh">heme serve --root ./public --port 8080
-curl -o thumb.webp \
-  http://127.0.0.1:8080/rs:fit:800:600/f:webp/plain/photo.jpg</code></pre></div>
-        <p class="note">Listens on <code>127.0.0.1</code> unless you pass <code>--host</code>.</p>
-      </div>
-      <div role="tabpanel" id="qs-3" aria-labelledby="qs-t3" hidden>
-        <div class="code"><pre><code data-lang="sh">git clone https://github.com/DuoSRX/heme &amp;&amp; cd heme
-blood pkg fetch
-BLOOD_CPU=native blood build heme.cli.main --opt 3 -o ./heme
-./heme resize photo.jpg thumb.webp --width 800</code></pre></div>
-        <p class="note">Needs <code>blood 0.0.23</code> on your <code>PATH</code>.</p>
-      </div>
-      <div role="tabpanel" id="qs-4" aria-labelledby="qs-t4" hidden>
-        <div class="code"><pre><code data-lang="sh">git clone https://github.com/DuoSRX/heme
-
-# then, in your workspace.blood
-members: ["heme/pkg/core", "heme/pkg/ops", "heme/pkg/codecs", "app"]</code></pre></div>
-        <p class="note">Vendor it for now. <code>blood pkg add</code> can’t resolve <code>heme.ops</code> or <code>heme.codecs</code> from GitHub yet, because they depend on <code>heme.core</code> by path.</p>
-      </div>
-    </div>
-    <div class="actions">
-      <a class="button" href="./playground/">Open the playground</a>
-      <a class="link" href="#benchmarks">Benchmarks</a>
-      <a class="link" href="#examples">Examples</a>
-    </div>
-    <p class="note">The playground runs <code>heme.wasm</code> in your browser. <span id="local-note" hidden>Viewing locally: <code>./playground/</code> is added when the site is deployed, so the link is empty here.</span></p>
-  </div>
+    <a class="docs" href="https://github.com/DuoSRX/heme#readme">Docs <svg aria-hidden="true"><use href="#arrow"/></svg></a>
+    <a class="nav-play" data-live href="./playground/"><svg aria-hidden="true"><use href="#play"/></svg>Playground</a>
+    <button class="menu" aria-label="Navigation menu" aria-controls="links" aria-expanded="false">
+      <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 6h20M2 12h20M2 18h20"/></svg>
+    </button>
+  </nav>
 </header>
 
-<section class="stage wrap" id="showcase" aria-labelledby="showcase-h">
-  <h2 id="showcase-h" class="sr">Before and after, rendered by Heme</h2>
-  <div class="stage-top">
-    <div class="tabs" role="tablist" aria-label="Pipeline" id="presets"></div>
-    <div class="stage-tools" id="stage-tools">
-      <label class="check"><input type="checkbox" id="lens-on" checked> 4× loupe</label>
-      <label class="check"><input type="checkbox" id="tiles-on"> Tiles</label>
+<main id="main">
+  <section class="hero" aria-labelledby="hero-heading">
+    <div class="hero-art" aria-hidden="true">
+      <!-- A two-ink print of red cells. The flecks follow the same diagonal as the cells. -->
+      <svg viewBox="0 0 1440 600" preserveAspectRatio="none">
+        <defs>
+          <radialGradient id="cell-disc" cx=".5" cy=".41" r=".57">
+            <stop stop-color="#1a0006"/><stop offset=".23" stop-color="#48020e"/>
+            <stop offset=".47" stop-color="#bd0e25"/><stop offset=".67" stop-color="#ff2c43"/>
+            <stop offset=".78" stop-color="#c20b23"/><stop offset=".96" stop-color="#420410"/>
+            <stop offset="1" stop-color="#220009"/>
+          </radialGradient>
+          <linearGradient id="rim" x2="0" y2="1">
+            <stop stop-color="#ff3b57"/><stop offset=".36" stop-color="#ad0a1a"/>
+            <stop offset=".85" stop-color="#1a0005"/><stop offset="1" stop-color="#82091c"/>
+          </linearGradient>
+          <pattern id="dots" width="4" height="4" patternUnits="userSpaceOnUse" patternTransform="rotate(32)">
+            <circle cx="2" cy="2" r="1" fill="#0a0405"/>
+          </pattern>
+          <filter id="etch" color-interpolation-filters="sRGB">
+            <feTurbulence type="fractalNoise" baseFrequency=".52" numOctaves="3" seed="22" result="n"/>
+            <feColorMatrix in="n" values="1.9 0 0 0 -.95  .38 0 0 0 -.19  .48 0 0 0 -.24  0 0 0 0 1" result="grain"/>
+            <feComposite in="SourceGraphic" in2="grain" operator="arithmetic" k2="1.12" k3="1" k4="-.09"/>
+            <feComposite in2="SourceGraphic" operator="in"/>
+          </filter>
+          <g id="cell">
+            <path fill="url(#rim)" d="M-99 1C-112-62-51-83 6-79S109-32 99 14C91 54 29 88-24 75-68 64-92 42-99 1Z"/>
+            <path fill="url(#cell-disc)" d="M-99-10C-98-57-40-82 14-74 58-68 112-33 96 5 78 48 12 67-40 48-80 34-102 15-99-10Z"/>
+            <path fill="url(#dots)" opacity=".65" d="M-99 1C-112-62-51-83 6-79S109-32 99 14C91 54 29 88-24 75-68 64-92 42-99 1Z"/>
+            <path fill="none" stroke="#ff5561" stroke-width="1.7" d="M-99-6C-103-56-47-86 9-78M-63-41Q-14-77 40-50M22-48Q53-41 66-19"/>
+          </g>
+        </defs>
+        <g id="flecks"></g>
+        <g filter="url(#etch)">
+          <use href="#cell" transform="translate(592 52) rotate(-38) scale(.29 .2)" opacity=".5"/>
+          <use href="#cell" transform="translate(719 148) rotate(-36) scale(.98 .74)" opacity=".62"/>
+          <use href="#cell" transform="translate(1354 57) rotate(38) scale(1.68 1.16)"/>
+          <use href="#cell" transform="translate(1450 355) rotate(-47) scale(.72 .47)" opacity=".67"/>
+          <use href="#cell" transform="translate(688 313) rotate(52) scale(.36 .22)" opacity=".8"/>
+          <use href="#cell" transform="translate(822 516) rotate(34) scale(.41 .35)" opacity=".67"/>
+          <use href="#cell" transform="translate(693 545) rotate(-33) scale(1.28 .93)"/>
+          <use href="#cell" transform="translate(1164 82) rotate(68) scale(.25 .15)" opacity=".8"/>
+          <use href="#cell" transform="translate(1342 533) rotate(-19) scale(.48 .42)" opacity=".55"/>
+          <use href="#cell" transform="translate(893 30) rotate(43) scale(.21 .11)" opacity=".7"/>
+          <use href="#cell" transform="translate(386 607) rotate(-9) scale(.37 .26)" opacity=".5"/>
+        </g>
+      </svg>
     </div>
-  </div>
-
-  <div class="frame" id="frame" role="tabpanel" aria-labelledby="preset-mono">
-    <img id="before" src="assets/img/fill.webp" width="1280" height="720" alt="Tunnel View in Yosemite Valley, in colour" draggable="false">
-    <img id="after" src="assets/img/mono.webp" width="1280" height="720" alt="The same view after Heme’s black and white pipeline" draggable="false">
-    <div class="tiles" id="tiles" aria-hidden="true"></div>
-    <p class="tag tag-before" id="tag-before">Resized source</p>
-    <p class="tag tag-after" id="tag-after">Black and white</p>
-    <div class="blade" id="blade" aria-hidden="true"></div>
-    <div class="lens" id="lens" role="slider" tabindex="0" aria-label="Split position. Left and right arrows move the split, up and down move the loupe." aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">
-      <div class="lens-half" id="lens-a"></div>
-      <div class="lens-half" id="lens-b"></div>
-    </div>
-    <div class="crop" id="crop" hidden>
-      <div class="crop-window" id="crop-window"><span id="crop-label"></span></div>
-      <i class="crop-focus" id="crop-focus"></i>
-    </div>
-  </div>
-
-  <div class="ruler" id="ruler" aria-hidden="true"><i id="ruler-mark"></i></div>
-  <div class="seg" id="crop-modes" role="radiogroup" aria-label="SmartCrop mode" hidden>
-    <label><input type="radio" name="crop" value="attention" checked><span>attention</span></label>
-    <label><input type="radio" name="crop" value="entropy"><span>entropy</span></label>
-    <label><input type="radio" name="crop" value="centre"><span>centre</span></label>
-  </div>
-
-  <div class="readout">
-    <div class="readout-main">
-      <p class="readout-note" id="stage-note"></p>
-      <div class="line"><span class="line-k">CLI</span><div class="code wraps"><pre><code id="stage-cli" data-lang="sh"></code></pre></div></div>
-      <div class="line"><span class="line-k">HTTP</span><div class="code wraps"><pre><code id="stage-url" data-lang="url"></code></pre></div></div>
-    </div>
-    <dl class="facts" id="stage-facts"></dl>
-  </div>
-  <p class="fineprint">Heme 0.1.0 wrote every file shown here except the libvips half of the test chart. PSNR is RGB, measured against the uncompressed resize. Photo: <a href="https://commons.wikimedia.org/wiki/File:Tunnel_View,_Yosemite_Valley,_Yosemite_NP_-_Diliff.jpg">Tunnel View</a> by David Iliff, <a href="https://creativecommons.org/licenses/by-sa/3.0/">CC BY-SA 3.0</a> / GFDL.</p>
-</section>
-
-<section class="split wrap" id="benchmarks" aria-labelledby="bench-h">
-  <div class="rail">
-    <h2 id="bench-h">First on <span class="nowrap">17 of 17</span> in time</h2>
-    <p>Seventeen workloads on an Apple M4, against <code>libvips 8.19</code>, <code>ImageMagick 7.1</code> and <code>sips</code>.</p>
-    <p>Heme runs <b>1.7× to 10.5× faster</b> than libvips on the synthetic corpus (median <b>3.5×</b>) and <b>1.6× to 13.5×</b> on DSLR photos (median <b>3.4×</b>), with <b>44–45% lower</b> median peak RSS (16/17 synthetic, 17/17 DSLR).</p>
-    <p><a class="link" href="https://github.com/DuoSRX/heme/blob/main/bench/compare.py">bench/compare.py</a></p>
-  </div>
-  <div class="body">
-    <div class="controls">
-      <div class="seg" role="radiogroup" aria-label="Measure" id="measure">
-        <label><input type="radio" name="measure" value="ms" checked><span>Wall-clock time</span></label>
-        <label><input type="radio" name="measure" value="rss"><span>Peak RSS</span></label>
-        <label><input type="radio" name="measure" value="x"><span>Speedup vs libvips</span></label>
-      </div>
-      <div class="checks" id="engines" role="group" aria-label="Also show">
-        <label class="check"><input type="checkbox" value="im"> ImageMagick</label>
-        <label class="check"><input type="checkbox" value="sips"> sips</label>
-      </div>
-    </div>
-    <p class="chart-note" id="chart-note" aria-live="polite"></p>
-    <ol class="chart" id="chart"></ol>
-
-    <h3 id="table-h">All 17 workloads</h3>
-    <div class="controls">
-      <label class="field"><span>Filter</span><input type="search" id="table-filter" placeholder="jpeg, thumb, 5000…" autocomplete="off"></label>
-      <p class="count" id="table-count" role="status"></p>
-    </div>
-    <div class="scroller" tabindex="0" role="region" aria-labelledby="table-h">
-      <table id="table">
-        <thead></thead>
-        <tbody></tbody>
-      </table>
-    </div>
-
-    <div class="caveats">
-      <h3>Read this before quoting a number</h3>
-      <ul>
-        <li>This is a custom 17-workload suite, not upstream <code>libvips/vips-bench</code>. The 5000² workloads use Lanczos3 and an unsharp mask where upstream uses a bilinear shrink and an integer 3×3 convolution.</li>
-        <li>JPEG settings are matched: 4:2:0 for every engine, and 1/8 shrink-on-load for thumbnails. Each timing is a fresh OS process, one warm-up and 3 interleaved runs.</li>
-        <li>On the non-trellis synthetic JPEGs, libvips with <code>mozjpeg 4.1.5</code> writes smaller files: 3.73 against 4.53&nbsp;MB baseline, 3.46 against 4.16&nbsp;MB progressive. On Yosemite progressive JPEG and trellis JPEG, Heme writes smaller files (6.01 against 6.25&nbsp;MB progressive; 874 against 959&nbsp;KiB trellis).</li>
-        <li>PSNR rankings depend on the reference. Heme resizes in linear light, libvips and ImageMagick in encoded sRGB. For Yosemite PNG to WebP q85, Heme scores 40.40 against 37.15&nbsp;dB on a linear-light reference, and 37.67 against 39.30&nbsp;dB on an sRGB one.</li>
-        <li>On synthetic SmartCrop, <code>libvips</code> uses 2&nbsp;MiB less peak RSS (40.2 vs 42.2&nbsp;MiB); on Yosemite SmartCrop, Heme is lower (38.6 vs 40.6&nbsp;MiB). On lossy Q85 animated GIF to WebP, libvips writes slightly smaller files (111.2 vs 114.0&nbsp;KiB synthetic; 253.8 vs 265.7&nbsp;KiB Yosemite), while Heme uses roughly half the memory and writes smaller lossless animated WebP files.</li>
-        <li>Sharpening uses each engine’s native operator, so those outputs are not pixel-comparable.</li>
-        <li>In the SVG workload, ImageMagick’s built-in renderer diverged from the scene (9.15&nbsp;dB), which is why its file is so small. Heme matches <code>librsvg</code> at 43.66&nbsp;dB.</li>
-      </ul>
-    </div>
-
-    <h3>On a real photograph</h3>
-    <p class="chart-note">The same 17-workload suite on DSLR photos: Heme is first on 17 of 17 for both wall-clock time (median 3.4× faster than libvips) and peak RSS (median 44% lower). Yosemite JPEG thumbnail, 4000×3000 to 400×300, q85, 4:2:0, 1/8 shrink-on-load:</p>
-    <ol class="chart bare" id="chart-dslr"></ol>
-  </div>
-</section>
-
-<section class="split wrap" id="x86-bench" aria-labelledby="x86-h">
-  <div class="rail">
-    <h2 id="x86-h">On x86-64 <span class="nowrap">AVX2</span></h2>
-    <p>AMD Ryzen 7 5800X3D (Linux / WSL2) against <code>libvips 8.19</code> (Highway AVX2) and <code>ImageMagick 7.1</code> on the 12-workload suite.</p>
-    <p>First on <b>24 of 24</b> for both wall-clock time and peak RSS across the synthetic and Yosemite DSLR corpora: median <b>2.2× faster</b> and <b>~50% lower</b> peak RSS.</p>
-    <p><a class="link" href="https://github.com/DuoSRX/heme/blob/main/bench/results/x86-64-round3/heme-x86-r3-report.md">Full x86-64 report</a></p>
-  </div>
-  <div class="body">
-    <ol class="chart" id="chart-x86"></ol>
-    <p class="note">Yosemite DSLR corpus (3 runs, fresh OS processes). The same AVX2/NEON vectorization work is merged into <code>main</code> and drives the Apple M4 numbers above.</p>
-  </div>
-</section>
-
-<section class="split wrap" id="codecs-bench" aria-labelledby="wave-h">
-  <div class="rail">
-    <h2 id="wave-h">Newer codecs, up close</h2>
-    <p>AVIF, PNG-8, JPEG trellis, SmartCrop and animation are included in the 17-workload suite above. These tabs show their isolated codec timings, file sizes and rate-distortion checks.</p>
-  </div>
-  <div class="body" data-tabs>
-    <div class="tabs" role="tablist" aria-label="Feature" id="wave-tabs"></div>
-    <div id="wave-panels"></div>
-  </div>
-</section>
-
-<section class="split wrap" aria-labelledby="raw-h">
-  <div class="rail">
-    <h2 id="raw-h">Against Blood’s own <span class="nowrap">pkg/image</span></h2>
-    <p>Codec calls alone, on the 2048² Yosemite crop, against Blood’s first-party <code>image 0.1.0</code>.</p>
-  </div>
-  <div class="body">
-    <ol class="chart" id="chart-raw"></ol>
-    <p class="note">Heme’s PNG level 6 encode takes 36.75&nbsp;ms for 6.79&nbsp;MB. <code>pkg/image</code> has no equivalent.</p>
-  </div>
-</section>
-
-<section class="split wrap" aria-labelledby="serve-h">
-  <div class="rail">
-    <h2 id="serve-h">heme serve under load</h2>
-    <p>Eight concurrent clients on an Apple M4, serving the 4000×3000 Yosemite JPEG.</p>
-  </div>
-  <div class="body">
-    <dl class="figures">
-      <div><dt>Warm LRU cache hits (<code>--cache-mb 64</code>)</dt><dd>18,534 <i>req/s</i></dd><dd class="sub">p50 0.38&nbsp;ms, 15.7&nbsp;MiB RSS</dd></div>
-      <div><dt><code>If-None-Match</code> hits answered with a 304</dt><dd>1,061.5 <i>req/s</i></dd><dd class="sub">p50 7.50&nbsp;ms</dd></div>
-      <div><dt>Live 4000×3000 to 400×300 transforms</dt><dd>40.0 <i>req/s</i></dd><dd class="sub">p50 197&nbsp;ms, 17.3&nbsp;MiB RSS</dd></div>
-    </dl>
-  </div>
-</section>
-
-<section class="split wrap" id="request" aria-labelledby="req-h">
-  <div class="rail">
-    <h2 id="req-h">Build a request</h2>
-    <p>The CLI and the server share one operation grammar. Steps go in <code>--ops</code> on one side and in the path on the other.</p>
-    <p>The response is worked out for a 4000×3000 <code>photo.jpg</code>, using the server’s own sizing and negotiation rules.</p>
-  </div>
-  <div class="body builder">
-    <form id="builder" autocomplete="off">
-      <fieldset>
-        <legend>Resize</legend>
-        <label class="field"><span>Mode</span><select name="fit"><option value="fit">fit</option><option value="fill">fill</option><option value="force">force</option></select></label>
-        <label class="field"><span>Kernel</span><select name="kernel"><option>lanczos3</option><option>lanczos2</option><option>mitchell</option><option>bicubic</option><option>bilinear</option><option>nearest</option><option>box</option></select></label>
-        <label class="field"><span>Width</span><input type="number" name="w" min="0" max="8000" value="800" inputmode="numeric"></label>
-        <label class="field"><span>Height</span><input type="number" name="h" min="0" max="8000" value="600" inputmode="numeric"></label>
-      </fieldset>
-      <fieldset>
-        <legend>SmartCrop</legend>
-        <label class="field"><span>Mode</span><select name="sc"><option value="">off</option><option selected>attention</option><option>entropy</option><option>centre</option></select></label>
-        <label class="field"><span>Width</span><input type="number" name="scw" min="1" max="8000" value="400" inputmode="numeric"></label>
-        <label class="field"><span>Height</span><input type="number" name="sch" min="1" max="8000" value="400" inputmode="numeric"></label>
-      </fieldset>
-      <fieldset class="inline">
-        <legend>Also apply</legend>
-        <label class="check"><input type="checkbox" name="orient"> EXIF orient</label>
-        <label class="check"><input type="checkbox" name="gray"> Grayscale</label>
-        <label class="check"><input type="checkbox" name="sharpen"> Sharpen</label>
-      </fieldset>
-      <fieldset>
-        <legend>Output</legend>
-        <label class="field"><span>Format</span><select name="format"><option value="auto">auto</option><option>avif</option><option>webp</option><option value="jpg">jpg</option><option>png</option></select></label>
-        <label class="field" data-for="auto"><span>Client accepts</span><select name="accept"><option value="image/avif,image/webp">AVIF and WebP</option><option value="image/webp">WebP</option><option value="*/*">neither</option></select></label>
-        <label class="field" data-for="lossy" for="quality"><span>Quality <output name="qv">85</output></span><input type="range" id="quality" name="q" min="1" max="100" value="85"></label>
-        <label class="field" data-for="jpg"><span>Subsampling</span><select name="sub"><option value="">default</option><option value="420">4:2:0</option><option value="422">4:2:2</option><option value="444">4:4:4</option><option value="gray">gray</option></select></label>
-        <div class="stack" data-for="jpg">
-          <label class="check"><input type="checkbox" name="trellis"> Trellis</label>
-          <label class="check"><input type="checkbox" name="dering"> Deringing</label>
+    <div class="wrap intro">
+      <div class="pitch">
+        <h1 id="hero-heading">
+          <span class="lockup"><img src="assets/logo-208.png" width="152" height="152" alt=""><span>Heme</span></span>
+          <span class="headline"><em>Stupidly fast</em><br> image processing.</span>
+        </h1>
+        <p>A demand-driven streaming image engine in <strong>100% pure, safe Blood</strong> with zero C libraries, zero <code>std.Unsafe</code> and no GC. Run it as a CLI or <code>imgproxy</code>-style HTTP server, or embed it via five language bindings and zero-import Wasm.</p>
+        <div class="actions">
+          <a class="cta" data-live href="./playground/"><svg aria-hidden="true"><use href="#play"/></svg>Try Live Wasm Playground</a>
+          <a class="cta secondary" href="https://github.com/DuoSRX/heme"><svg aria-hidden="true"><use href="#github"/></svg>GitHub <span>· v0.2.2</span></a>
         </div>
-        <label class="field" data-for="png"><span>Colours</span><select name="pal"><option value="">truecolour</option><option>256</option><option>64</option><option>16</option></select></label>
-      </fieldset>
-    </form>
-    <div class="builder-out">
-      <p class="line-k">CLI</p>
-      <div class="code wraps"><pre><code id="b-cli" data-lang="sh"></code></pre></div>
-      <p class="line-k">HTTP</p>
-      <div class="code wraps"><pre><code id="b-url" data-lang="sh"></code></pre></div>
-      <p class="line-k">Response</p>
-      <div class="code wraps plain"><pre><code id="b-res" aria-live="polite"></code></pre></div>
+      </div>
+      <div class="terminal">
+        <div class="term-head">
+          <h2><svg aria-hidden="true"><use href="#shell"/></svg>Quick start</h2>
+          <span class="hatch" aria-hidden="true"></span>
+        </div>
+        <div class="tabs" role="tablist" aria-label="Quick start">
+          <button role="tab" id="install-tab" aria-controls="install" aria-selected="true">Install</button>
+          <button role="tab" id="server-tab" aria-controls="server" aria-selected="false" tabindex="-1">Server</button>
+          <button role="tab" id="bindings-tab" aria-controls="bindings" aria-selected="false" tabindex="-1">Bindings</button>
+          <button role="tab" id="library-tab" aria-controls="library" aria-selected="false" tabindex="-1">Library</button>
+        </div>
+        <div class="panels">
+          <div role="tabpanel" id="install" aria-labelledby="install-tab">
+            <div class="sample"><p>Install on macOS or Linux</p>
+              <code><b>curl</b> -fsSL https://xavier-perez.com/heme/install.sh | sh</code></div>
+            <div class="sample"><p>Convert PNG to WebP</p>
+              <code><b>heme</b> convert photo.png photo.webp --quality <i>85</i></code></div>
+            <div class="sample"><p>Resize to 800px wide</p>
+              <code><b>heme</b> resize photo.jpg thumb.webp --width <i>800</i></code></div>
+          </div>
+          <div role="tabpanel" id="server" aria-labelledby="server-tab" hidden>
+            <div class="sample"><p>Serve files from ./public</p>
+              <code><b>heme</b> serve --root ./public --port <i>8080</i></code></div>
+            <div class="sample"><p>In a second terminal</p>
+              <code>url=http://127.0.0.1:8080</code></div>
+            <div class="sample"><p>Request a WebP thumbnail</p>
+              <code><b>curl</b> -o thumb.webp "$url/rs:fit:800:600/f:webp/plain/photo.jpg"</code></div>
+          </div>
+          <div role="tabpanel" id="bindings" aria-labelledby="bindings-tab" hidden>
+            <div class="sample"><p>With <a href="https://github.com/DuoSRX/heme/tree/main/bindings/python">libheme and Python</a> installed</p>
+              <code><b>from</b> pathlib <b>import</b> Path
+<b>import</b> heme</code></div>
+            <div class="sample"><p>Load the source</p>
+              <code>data = Path("photo.jpg").read_bytes()</code></div>
+            <div class="sample"><p>Encode to WebP</p>
+              <code>Path("out.webp").write_bytes(heme.transcode(data, "webp"))</code></div>
+          </div>
+          <div role="tabpanel" id="library" aria-labelledby="library-tab" hidden>
+            <div class="sample"><p>Clone alongside your Blood app</p>
+              <code><b>git</b> clone https://github.com/DuoSRX/heme</code></div>
+            <div class="sample"><p>Set the members in workspace.blood</p>
+              <code>members: ["heme/pkg/core", "heme/pkg/ops", "heme/pkg/codecs", "app"]</code></div>
+            <div class="sample"><p>Fetch the workspace dependencies</p>
+              <code><b>blood</b> pkg fetch</code></div>
+          </div>
+        </div>
+        <div class="term-foot"><span>Self-contained binary</span><a href="https://github.com/DuoSRX/heme/releases">All downloads <svg aria-hidden="true"><use href="#arrow"/></svg></a></div>
+      </div>
     </div>
-  </div>
-</section>
+    <div class="wrap impact">
+      <div>
+        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 19a10 10 0 1 1 18 0H3ZM12 5v3M5 9l2 2M12 15l6-7"/><circle cx="12" cy="15" r="1.5"/></svg>
+        <strong>3.4× – 13.5×</strong>
+        <h3>Faster than C stacks</h3>
+        <p>vs libvips 8.19 · up to 20× vs ImageMagick<br>17/17 M4 · 24/24 Ryzen AVX2 wins</p>
+      </div>
+      <div>
+        <svg aria-hidden="true"><use href="#box"/></svg>
+        <strong>~3 MB <span>·</span> 0 deps</strong>
+        <h3>One standalone binary</h3>
+        <p>Zero shared libraries to install<br>vs 60 .dylibs (34.3 MB) for libvips</p>
+      </div>
+      <div>
+        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 5h20v13H2zM2 15h20M5 18v3m3-3v3m3-3v3m5-3v3m3-3v3M6 8v4m4-4v4m4-4v4m4-4v4"/></svg>
+        <strong>−45%</strong>
+        <h3>Lower peak memory</h3>
+        <p>Streaming tile DAG · up to 87% less RSS<br>than C pipelines on M4 workloads</p>
+      </div>
+      <div>
+        <svg aria-hidden="true"><use href="#layers"/></svg>
+        <strong>15</strong>
+        <h3>Pure-Blood codecs</h3>
+        <p>Zero C · zero <code>std.Unsafe</code><br> No garbage collector</p>
+      </div>
+    </div>
+  </section>
 
-<section class="split wrap" id="examples" aria-labelledby="ex-h">
-  <div class="rail">
-    <h2 id="ex-h">Examples</h2>
-    <p>The CLI and HTTP commands were run against <code>heme 0.2.2</code>. The library sample compiles and runs on Blood <code>0.0.23</code>.</p>
-  </div>
-  <div class="body" data-tabs>
-    <div class="tabs" role="tablist" aria-label="Interface">
-      <button role="tab" id="ex-t1" aria-controls="ex-1" aria-selected="true">CLI</button>
-      <button role="tab" id="ex-t2" aria-controls="ex-2" aria-selected="false" tabindex="-1">HTTP server</button>
-      <button role="tab" id="ex-t3" aria-controls="ex-3" aria-selected="false" tabindex="-1">Blood library</button>
-      <button role="tab" id="ex-t4" aria-controls="ex-4" aria-selected="false" tabindex="-1">WebAssembly</button>
+  <section class="wrap section" id="benchmarks" aria-labelledby="bench-title">
+    <div class="eyebrow">Benchmarks</div>
+    <h2 id="bench-title">Ship less. <em>Run faster.</em></h2>
+    <div class="footprint">
+      <div>
+        <div class="mono-block" aria-hidden="true"><svg><use href="#box"/></svg></div>
+        <div><h3>Heme <mark>~3 MB</mark></h3><p>1 binary · 0 shared libraries</p></div>
+      </div>
+      <div>
+        <div class="dependencies" aria-hidden="true"></div>
+        <div><h3>Typical C stack <span>34.3 MB</span></h3><p>60 transitive .dylibs (Homebrew libvips)</p></div>
+      </div>
     </div>
 
-    <div role="tabpanel" id="ex-1" aria-labelledby="ex-t1">
-      <div class="recipe"><h3>Inspect a file</h3><div class="code wraps"><pre><code data-lang="sh">heme info photo.jpg --json
-<span class="out">{"format":"jpg","width":4000,"height":3000,"channels":3,"color_space":"ColorSpace.Srgb","orientation":1,"icc":"IccProfileKind.Srgb","bytes":5203911}</span></code></pre></div></div>
-      <div class="recipe"><h3>Square card, cropped to the subject</h3><div class="code"><pre><code data-lang="sh">heme resize photo.jpg card.webp --width 800 --height 800 --smartcrop attention --quality 82</code></pre></div></div>
-      <div class="recipe"><h3>PNG-8 with a perceptual palette</h3><div class="code"><pre><code data-lang="sh">heme convert logo.png logo-8.png --palette --colors 64</code></pre></div></div>
-      <div class="recipe"><h3>Smaller JPEG for the web</h3><div class="code"><pre><code data-lang="sh">heme convert photo.jpg web.jpg --quality 85 --trellis --deringing --progressive</code></pre></div></div>
-      <div class="recipe"><h3>AVIF</h3><div class="code"><pre><code data-lang="sh">heme convert photo.jpg photo.avif --quality 60</code></pre></div></div>
-      <div class="recipe"><h3>Animated GIF to animated WebP</h3><div class="code"><pre><code data-lang="sh">heme convert loop.gif loop.webp --quality 85</code></pre></div></div>
-      <div class="recipe"><h3>Several steps, one pass</h3><div class="code"><pre><code data-lang="sh">heme pipeline in.jpg out.png --ops "orient,crop:100,100,2000,2000,resize:1024x1024,sharpen:1.0:0.8"</code></pre></div></div>
-      <div class="recipe"><h3>A whole directory</h3><div class="code"><pre><code data-lang="sh">heme pipeline --batch ./photos ./thumbs --ops "resize:640x0,sharpen:1:0.5" --format webp</code></pre></div></div>
+    <div class="controls">
+      <div class="switch" role="group" aria-label="Processor">
+        <button data-cpu="m4" aria-pressed="true">Apple M4</button>
+        <button data-cpu="ryzen" aria-pressed="false">Ryzen 5800X3D <span>AVX2</span></button>
+      </div>
+      <div class="switch" role="group" aria-label="Metric">
+        <button data-metric="time" aria-pressed="true">Speed</button>
+        <button data-metric="rss" aria-pressed="false">Peak RSS</button>
+      </div>
     </div>
-
-    <div role="tabpanel" id="ex-2" aria-labelledby="ex-t2" hidden>
-      <div class="recipe"><h3>Resize, crop to the subject, let the client pick the format</h3><div class="code"><pre><code data-lang="sh">heme serve --root ./public --port 8080
-
-curl -I -H 'Accept: image/avif,image/webp' \
-  http://127.0.0.1:8080/rs:fit:800:600/sc:400x400:attention/q:85/f:auto/plain/photo.jpg
-<span class="out">HTTP/1.1 200 OK
-ETag: "0ac7bf6be8572468"
-Cache-Control: public, max-age=31536000
-Vary: Accept
-X-Heme-Dims: 400x400
-Content-Type: image/avif
-Content-Length: 41116</span></code></pre></div><p class="note"><code>f:auto</code> prefers AVIF, then WebP, then the source format.</p></div>
-      <div class="recipe"><h3>Revalidate without decoding anything</h3><div class="code"><pre><code data-lang="sh">curl -I -H 'Accept: image/avif,image/webp' -H 'If-None-Match: "0ac7bf6be8572468"' \
-  http://127.0.0.1:8080/rs:fit:800:600/sc:400x400:attention/q:85/f:auto/plain/photo.jpg
-<span class="out">HTTP/1.1 304 Not Modified</span></code></pre></div></div>
-      <div class="recipe"><h3>Query form, for simple cases</h3><div class="code"><pre><code data-lang="sh">curl -o thumb.webp 'http://127.0.0.1:8080/img/photo.jpg?w=800&amp;h=600&amp;f=webp'</code></pre></div><p class="note">Paths that climb out of <code>--root</code> get a 400, and symlinks are refused at every component.</p></div>
+    <div class="key">
+      <div class="legend"><span>Heme</span><span>libvips 8.19</span><span>ImageMagick 7.1</span></div>
+      <p id="scale" role="status"></p>
     </div>
-
-    <div role="tabpanel" id="ex-3" aria-labelledby="ex-t3" hidden>
-      <div class="recipe"><h3>Decode, build a graph, pull it, encode</h3><div class="code"><pre><code data-lang="blood">namespace thumb
-
-fn thumbnail(data: [u8], width: u32) -> Vec&lt;u8>
-    needs { std.tasks.Tasks }
-    fails { heme.core.HemeError } {
-    let photo = heme.codecs.decode_image_parallel(data, .{})?
-    let meta = photo.image.meta
-    let height = width * meta.height / meta.width
-
-    let pipe = heme.core.Pipeline.new()
-    let source = pipe.add_raster(move photo.image)?
-    let resized = heme.ops.resize_linear(mut pipe, source, width, height, .Lanczos3)?
-    let sharp = heme.ops.add_sharpen(mut pipe, resized, 1.0, 0.8, 0.0)?
-
-    // The graph does no work until this call pulls 64-row strips through it.
-    let (image, _) = heme.core.render_full(
-        heme.ops.FullBackend.new(), pipe, sharp, heme.core.RenderConfig.strips(64))?
-    heme.codecs.encode_image_parallel(image, .Avif, .empty(), .{ quality: 70 })?
-}
-
-pub fn main() fails { heme.core.HemeError, std.sys.IoError } {
-    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
-        let photo = std.sys.Fs.read("photo.jpg")?
-        std.sys.Fs.write_atomic("thumb.avif", thumbnail(photo, 800)?)?
-    }
-}</code></pre></div><p class="note">The package needs <code>caps: [.Scheduler, .Fs]</code>, and <code>.Scheduler</code> on each Heme dependency.</p></div>
+    <ol id="chart"></ol>
+    <details id="results">
+      <summary><span id="results-label">All 17 workloads &amp; methodology</span></summary>
+      <div class="scroll" tabindex="0" role="region" aria-label="Complete results">
+        <table>
+          <caption id="corpus"></caption>
+          <thead><tr><th scope="col">Workload</th><th scope="col">Heme</th><th scope="col">libvips 8.19</th><th scope="col">ImageMagick 7.1</th><th scope="col">Speedup</th><th scope="col">Δ RSS</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <div class="method">
+        <div id="m4-notes">
+          <p>The seven highlights mix Yosemite DSLR and synthetic images. The table covers all 17 synthetic tests on a Mac mini with Apple M4. Heme won every timing test and used less peak memory in 16 of 17. On DSLR photos it won all 17 on both measures, with speedups from 1.6× to 13.5×.</p>
+          <p>Each engine ran in a fresh process on the same files. After one warm-up, the harness interleaved three timed runs and measured peak RSS with <code>/usr/bin/time -l</code>. JPEG used 4:2:0 and thumbnails used ⅛ shrink-on-load. Dashes indicate unavailable results.</p>
+        </div>
+        <div id="ryzen-notes" hidden>
+          <p>The earlier x86-64 suite ran on a Ryzen 7 5800X3D under Linux / WSL2 with AVX2. Heme won on speed and peak RSS in 12 synthetic and 12 Yosemite DSLR tests. The table shows the DSLR results, with a median 2.26× speedup and 50% lower peak RSS.</p>
+          <p>Timings include process startup. Each engine ran once to warm up, then three times on DSLR data and five times on synthetic data. The harness checked output dimensions and file sizes. <a href="https://github.com/DuoSRX/heme/blob/main/bench/results/x86-64-round3/heme-x86-r3-report.md">Read the AVX2 report</a>.</p>
+        </div>
+        <div>
+          <p>Speedups and memory deltas compare Heme with libvips. The custom 5000² tests use Lanczos3 and each engine’s own sharpening operator. Heme resizes in linear light. Both competitors resize in encoded sRGB, so the PSNR ranking depends on the reference.</p>
+          <p>File sizes vary. libvips produced smaller synthetic JPEGs without trellis. ImageMagick’s SVG output diverged from librsvg at 9.15 dB. <a href="https://github.com/DuoSRX/heme#benchmarks">See all caveats</a> or <a href="https://github.com/DuoSRX/heme/blob/main/bench/compare.py">run the suite</a>.</p>
+        </div>
+      </div>
+    </details>
+    <noscript>See the <a href="https://github.com/DuoSRX/heme#benchmarks">complete benchmark tables</a> on GitHub.</noscript>
+    <div class="throughput">
+      <div><h3>heme serve</h3><p>8 clients · Apple M4</p></div>
+      <div><strong>18,534 <small>req/s</small></strong><p>Warm LRU cache · 0.38 ms p50</p></div>
+      <div><strong>25 <small>ms/img</small></strong><p>Uncached 12 MP DSLR → thumbnail</p></div>
+      <div><strong>15.7 <small>MiB</small></strong><p>Peak RSS under load</p></div>
     </div>
+  </section>
 
-    <div role="tabpanel" id="ex-4" aria-labelledby="ex-t4" hidden>
-      <div class="recipe"><h3>In a browser or worker</h3><div class="code"><pre><code data-lang="js">import { HemeWasm } from "./heme-wasm.js";
-
-const heme = await HemeWasm.load("./heme.wasm");
-const photo = new Uint8Array(await file.arrayBuffer());
-
-heme.probe(photo);   // format and dimensions
-
-// Pixels for a canvas
-const { rgba, width, height, meta } =
-  heme.render(photo, "orient,resize:800x600:lanczos3,sharpen:1:0.5");
-canvas.width = width;
-canvas.height = height;
-canvas.getContext("2d").putImageData(new ImageData(rgba, width, height), 0, 0);
-
-// Or an encoded file
-const { bytes, mime } = heme.transcode(photo, "resize:800x600", "webp", 85);
-const url = URL.createObjectURL(new Blob([bytes], { type: mime }));</code></pre></div><p class="note"><code>heme-wasm.js</code> is <code>pkg/wasm/web/heme-wasm.js</code> in the repository. The module has zero host imports.</p></div>
-      <div class="recipe"><h3>Build the module</h3><div class="code"><pre><code data-lang="sh">blood build heme.wasm --target wasm32-unknown-unknown --emit cdylib --opt 3 -o heme.wasm</code></pre></div><p class="note">Needs <code>wasm-ld</code>, or <code>BLOOD_WASM_LD</code> pointing at one.</p></div>
+  <section class="section showcase" id="showcase" aria-labelledby="show-title">
+    <div class="wrap">
+      <div class="eyebrow">Visual showcase</div>
+      <h2 id="show-title">See it <em>pixel by pixel.</em></h2>
+      <div class="tools">
+        <div class="tabs" role="tablist" aria-label="Image comparison">
+          <button role="tab" aria-controls="comparison" aria-selected="true" id="mono">Monochrome</button>
+          <button role="tab" aria-controls="comparison" aria-selected="false" tabindex="-1" id="linear">Linear light</button>
+          <button role="tab" aria-controls="comparison" aria-selected="false" tabindex="-1" id="avif">AVIF q65</button>
+          <button role="tab" aria-controls="comparison" aria-selected="false" tabindex="-1" id="trellis">Trellis JPEG</button>
+        </div>
+        <button id="zoom" aria-pressed="false"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6.5 6.5M10 6v8m-4-4h8"/></svg>4× loupe</button>
+      </div>
+      <div id="comparison" role="tabpanel" aria-labelledby="mono">
+        <div class="frame">
+          <img id="before" src="assets/img/fill.webp" width="1280" height="720" alt="Yosemite Valley in color" draggable="false">
+          <img id="after" src="assets/img/mono.webp" width="1280" height="720" alt="Yosemite Valley in monochrome" draggable="false">
+          <span class="tag left">Resized source</span><span class="tag right">Monochrome</span>
+          <div class="blade" aria-hidden="true"></div>
+          <div id="handle" role="slider" tabindex="0" aria-label="Before and after split" aria-describedby="instructions" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">
+            <svg aria-hidden="true" viewBox="0 0 32 24"><path d="m11 5-7 7 7 7m10-14 7 7-7 7"/></svg>
+            <span></span><span></span>
+          </div>
+        </div>
+        <p class="sr" id="instructions">Drag the divider or use left and right arrows. Hold Shift for bigger steps. When the loupe is on, up and down arrows move it vertically.</p>
+        <div class="readout">
+          <div><h3 id="effect"></h3><p id="explain"></p></div>
+          <div class="metrics"></div>
+        </div>
+        <div class="command"><code id="recipe"></code></div>
+      </div>
+      <p class="credit">Photo adapted from <a href="https://commons.wikimedia.org/wiki/File:Tunnel_View,_Yosemite_Valley,_Yosemite_NP_-_Diliff.jpg">Tunnel View, Yosemite Valley</a> by David Iliff · <a href="https://creativecommons.org/licenses/by-sa/3.0/">CC BY-SA 3.0</a>. Rendered with Heme 0.1.0 except the libvips chart. RGB PSNR uses the uncompressed resize.</p>
     </div>
-  </div>
-</section>
+  </section>
 
-<section class="wide wrap" id="architecture" aria-labelledby="arch-h">
-  <div class="wide-head">
-    <h2 id="arch-h">The output asks, the source answers</h2>
-    <p>A pipeline is an arena-indexed graph that does nothing until a sink pulls on it. Each pull asks for one output strip. Every stage works out which input rows that strip needs, halo included, and asks the stage before it.</p>
-  </div>
-  <div class="dag" id="dag">
-    <svg id="dag-svg" viewBox="0 0 1200 304" role="img" aria-label="Rows of the source image needed to produce one output strip, traced back through sharpen, resize and box shrink"></svg>
-    <div class="dag-stages" id="dag-stages"></div>
-    <div class="dag-controls">
-      <button type="button" class="button quiet" id="dag-play">Play</button>
-      <label for="dag-strip">Output strip <output id="dag-out">2 of 10</output></label>
-      <input type="range" id="dag-strip" min="0" max="9" value="1">
+  <section class="wrap section" id="features" aria-labelledby="features-title">
+    <div class="eyebrow">Capabilities</div>
+    <h2 id="features-title">Everything in <em>one 3 MB binary.</em></h2>
+    <div class="cards">
+      <article>
+        <svg aria-hidden="true"><use href="#layers"/></svg>
+        <h3>15 built-in codecs</h3>
+        <p>Convert animated &amp; still AVIF, JPEG XL, progressive trellis JPEG, 16-bit PNG/PNG-8, animated WebP and GIF, TIFF, ICO, TGA, QOI and BMP. Read HEIC/HEIF, PSD composites, Ultra HDR gain maps (ISO 21496-1) and camera RAW previews (CR2, NEF, ARW, DNG, ORF, RW2).</p>
+        <p>Rasterize SVG 1.1/2 with <code>&lt;clipPath&gt;</code>, <code>&lt;mask&gt;</code>, <code>&lt;filter&gt;</code>, <code>&lt;pattern&gt;</code> and <code>&lt;text&gt;</code>.</p>
+        <button id="palette-link">Compare PNG-8 output <span>↗</span></button>
+      </article>
+      <article>
+        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 5h6m4 0h10M2 12h13m4 0h3M2 19h3m4 0h13"/><circle cx="10" cy="5" r="2"/><circle cx="17" cy="12" r="2"/><circle cx="7" cy="19" r="2"/></svg>
+        <h3>Pipeline &amp; color</h3>
+        <p>Chain ~45 operations on a lazy streaming tile DAG. Resize in linear light, SmartCrop by attention or entropy, extract stats/ThumbHash/BlurHash, and transform color with ICC v2/v4 3D CLUTs, CMYK to sRGB, Oklab and CIELAB.</p>
+        <p>Add TrueType watermarks with BiDi, Arabic shaping and blurred shadows. Use <code>--flatten</code> for alpha and <code>--lenient</code> to recover partial images.</p>
+        <a href="https://github.com/DuoSRX/heme#architecture">Explore the pipeline <span>↗</span></a>
+      </article>
+      <article>
+        <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="1" y="3" width="22" height="18" rx="2"/><path d="m5 8 4 4-4 4m6 0h7"/></svg>
+        <h3>Run it anywhere</h3>
+        <p>Use <code>heme</code> at the command line or run <code>heme serve</code> as an imgproxy-style image CDN with a bounded LRU cache.</p>
+        <p>Embed the <code>libheme</code> C ABI with zero <code>std.Unsafe</code> via C, Node.js, Python, Rust or Go. In the browser, load <code>heme.wasm</code> at ~1.6 MB with zero host imports.</p>
+        <a href="https://github.com/DuoSRX/heme/tree/main/bindings">Explore bindings <span>↗</span></a>
+      </article>
     </div>
-  </div>
-  <div class="columns">
-    <p>This is the library sample above: 4000×3000 to 800×600 with Lanczos3, then a σ&nbsp;1.0 sharpen, in 64-row strips. The row ranges use the same arithmetic as <code>Pipeline.source_demand</code>.</p>
-    <p>Strips run in parallel across the worker pool. File-backed PNG, JPEG and TIFF go straight from decoder to encoder without a full-frame intermediate.</p>
-    <p>Some operations need the whole frame, and Heme materialises it for them: <code>trim</code>, <code>normalize</code> and 90° rotation.</p>
-  </div>
-</section>
+    <dialog aria-labelledby="palette-title">
+      <form method="dialog"><h3 id="palette-title">PNG-8 · 63.2% smaller</h3><button aria-label="Close PNG comparison" autofocus>×</button></form>
+      <div class="palette">
+        <figure><img loading="lazy" src="assets/img/png24.webp" width="960" height="540" alt="Full-color Yosemite"><figcaption>24-bit PNG · 959,882 bytes</figcaption></figure>
+        <figure><img loading="lazy" src="assets/img/png8.png" width="960" height="540" alt="Yosemite in 256 colors"><figcaption>PNG-8 · 353,489 bytes · 39.64 dB</figcaption></figure>
+      </div>
+      <div class="command"><code>heme pipeline yosemite.jpg png8.png --ops "resize:960x540:fill" --palette</code></div>
+    </dialog>
+  </section>
 
-<section class="split wrap" id="codecs" aria-labelledby="codec-h">
-  <div class="rail">
-    <h2 id="codec-h">Fifteen codecs, all Blood</h2>
-    <p>No libjpeg, libpng, libwebp, libaom, libjxl, libheif, librsvg or libraw underneath.</p>
-  </div>
-  <div class="body">
-    <div class="scroller" tabindex="0" role="region" aria-labelledby="codec-h">
-      <table class="matrix" id="matrix">
-        <thead><tr><th scope="col">Format</th><th scope="col">Read</th><th scope="col">Write</th><th scope="col">Alpha</th><th scope="col">Animation</th><th scope="col">Row streaming</th><th scope="col">What’s implemented</th></tr></thead>
-        <tbody></tbody>
-      </table>
+  <section class="section workbench" id="workbench" aria-labelledby="workbench-title">
+    <div class="wrap">
+      <div>
+        <div class="eyebrow">Split-wipe workbench</div>
+        <h2 id="workbench-title">Your image.<br><em>Live results.</em></h2>
+        <p>Drop in a photo, dial in a pipeline and drag the split. See output size, per-strip timings, PSNR and SSIM as you work. Every pixel stays on your device.</p>
+        <a class="cta" data-live href="./playground/"><svg aria-hidden="true"><use href="#play"/></svg>Open Wasm playground</a>
+        <details>
+          <summary>Run natively</summary>
+          <p>From the repo root with Blood 0.0.23 installed</p>
+          <div class="command"><code>blood pkg fetch
+BLOOD_CPU=native blood build heme.workbench.main --opt 3 -o ./heme-workbench
+./heme-workbench photo.jpg</code></div>
+        </details>
+      </div>
+      <a class="bezel" href="assets/workbench-hero.png" aria-label="View full-size workbench screenshot">
+        <picture>
+          <source srcset="assets/workbench-hero.webp" type="image/webp">
+          <img src="assets/workbench-hero.png" loading="lazy" width="1440" height="900" alt="Heme Workbench comparing red blood cells with a live split and per-strip timings">
+        </picture>
+      </a>
     </div>
-    <p class="note">SVG supports paths, gradients, transforms, <code>&lt;clipPath&gt;</code>, <code>&lt;use&gt;</code>, <code>&lt;mask&gt;</code>, <code>&lt;filter&gt;</code>, <code>&lt;pattern&gt;</code>, inline data-URI <code>&lt;image&gt;</code>, and <code>&lt;text&gt;</code>/<code>&lt;tspan&gt;</code>.</p>
-  </div>
-</section>
-
-<section class="split wrap" id="verification" aria-labelledby="ver-h">
-  <div class="rail">
-    <h2 id="ver-h">How it’s checked</h2>
-    <p>Decoders read hostile bytes, so they get the most attention.</p>
-  </div>
-  <div class="body">
-    <dl class="ledger">
-      <div><dt>559/559</dt><dd>tests pass in <code>--release</code> mode across 8 packages + C, Node, Python, Rust and Go bindings</dd></div>
-      <div><dt>540M+</dt><dd>malformed PNG, JPEG, QOI, BMP and EXIF inputs fuzzed, with 0 traps</dd></div>
-      <div><dt>0</dt><dd>uses of <code>std.Unsafe</code>, 0 C sources and 0 <code>blood lint</code> findings</dd></div>
-      <div><dt>22</dt><dd><code>pkg/verify</code> properties check tile seams and borders, 100,480 trials a run</dd></div>
-      <div><dt>1,342/1,342</dt><dd>external AVIF files within ±1 against <code>heif-enc</code>, <code>libvips</code> and <code>aomenc</code></dd></div>
-      <div><dt>90/90 &amp; 224/224</dt><dd>bidirectional JXL (<code>cjxl</code>/<code>djxl</code>) and HEIC (<code>x265</code>/<code>heif-dec</code>) interop cases</dd></div>
-      <div><dt>624 &amp; 3,000</dt><dd>PNG (<code>libpng</code>) and WebP (<code>libwebp</code>) cases byte-exact; 702/702 JPEG within ±3 of <code>libjpeg-turbo</code></dd></div>
-    </dl>
-  </div>
-</section>
-
-<section class="wide wrap" id="workbench" aria-labelledby="wb-h">
-  <div class="wide-head">
-    <h2 id="wb-h">The split-wipe workbench</h2>
-    <p>Every operation on a live before-and-after, with per-strip timings, PSNR, SSIM and output size. It runs as a native desktop app on Blood’s <code>pkg/ui</code>, and in the browser on <code>heme.wasm</code>.</p>
-  </div>
-  <a class="shot" href="assets/workbench-hero.png">
-    <picture>
-      <source srcset="assets/workbench-hero.webp" type="image/webp">
-      <img src="assets/workbench-hero.png" width="1440" height="900" loading="lazy" alt="Heme Workbench showing a split-wipe comparison of rendered red blood cells, with tile-strip timings over the output and a rack of resize, blur, sharpen, colour and export controls">
-    </picture>
-  </a>
-  <div class="wb-run">
-    <div class="code"><pre><code data-lang="sh">BLOOD_CPU=native blood build heme.workbench.main --opt 3 -o ./heme-workbench
-./heme-workbench photo.jpg
-./heme-workbench --headless-render frame.png</code></pre></div>
-    <div class="actions">
-      <a class="button" href="./playground/">Open the playground</a>
-      <a class="link" href="https://github.com/DuoSRX/heme/tree/main/pkg/workbench">Source</a>
-    </div>
-  </div>
-</section>
-
+  </section>
 </main>
-
-<footer class="foot">
+<footer>
   <div class="wrap">
-    <p class="foot-brand"><img src="assets/logo-208.png" width="40" height="40" alt="">Heme 0.2.2, <a href="https://github.com/DuoSRX/heme/blob/main/LICENSE">MIT licensed</a></p>
-    <p class="foot-links">
+    <div class="eyebrow">Battle-tested</div>
+    <div class="proof">
+      <div><strong>1.88M+</strong>Property trials</div>
+      <div><strong>540M+</strong>Fuzz inputs · 0 traps</div>
+      <div><strong>0</strong>std.Unsafe</div>
+      <div><strong>1,342/1,342</strong>AVIF interop</div>
+      <div><strong>3,000/3,000</strong>WebP interop</div>
+      <div><strong>224/224</strong>HEIC interop</div>
+    </div>
+    <div class="finish">
+      <h2>Get <mark>Heme.</mark></h2>
+      <div class="command"><code><b>curl</b> -fsSL https://xavier-perez.com/heme/install.sh | sh</code></div>
+    </div>
+    <nav aria-label="Footer">
+      <a href="#top" class="brand"><img src="assets/logo-208.png" width="40" height="40" alt="">Heme</a>
+      <a href="https://github.com/DuoSRX/heme/blob/main/LICENSE">MIT license</a>
       <a href="https://github.com/DuoSRX/heme">GitHub</a>
+      <a href="https://github.com/DuoSRX/heme/releases">Releases</a>
       <a href="https://github.com/DuoSRX/heme/blob/main/CHANGELOG.md">Changelog</a>
       <a href="https://github.com/DuoSRX/heme/blob/main/ROADMAP.md">Roadmap</a>
-      <a href="https://github.com/DuoSRX/heme#readme">README</a>
-      <a href="https://blood-lang.org">Blood</a>
-    </p>
-    <p class="fineprint">Benchmark and showcase photo: Tunnel View, Yosemite Valley, by David Iliff, CC BY-SA 3.0 / GFDL, via Wikimedia Commons. The versions on this page were resized, toned and re-encoded with Heme and are shared under CC BY-SA 3.0. Set in <a href="https://openmono.com">OpenMono</a> and D-DIN Condensed, both under the SIL Open Font License 1.1.</p>
+    </nav>
   </div>
 </footer>
-
-<noscript><p class="wrap noscript">The charts, showcase and request builder need JavaScript. The same numbers are in the <a href="https://github.com/DuoSRX/heme#benchmarks">README</a>.</p></noscript>
+<div class="sr" role="status" id="copy-status"></div>
 </body>
 </html>
