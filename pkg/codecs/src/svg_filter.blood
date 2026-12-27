@@ -130,8 +130,7 @@ priv fn svg_box_blur(spec: SvgFilter, mut budget: SvgBudget, tr: SvgTransfer, si
     let stride = if vertical { 4*spec.w } else { 4u64 }
     // Even a fully opaque line rounds to zero after the first such box.
     if sigma > 256.0*length.to_f64() { return }
-    budget.samples += 6*spec.w*spec.h
-    if budget.samples > 268435456 { fail .LimitExceeded { detail: "excessive SVG filter sampling" } }
+    svg_filter_samples(mut budget, 6*spec.w*spec.h)?
     // Kovesi's three boxes. Mix adjacent odd widths to match the variance
     // of the requested Gaussian as closely as possible without a phase shift.
     let ideal2 = 4.0*sigma*sigma + 1.0
@@ -171,12 +170,13 @@ priv fn svg_gaussian(spec: SvgFilter, mut budget: SvgBudget, tr: SvgTransfer, si
         return
     }
     let radius = std.f64.ceil(3.0*sigma).to_u64()
-    if radius > 64 {
+    // Estimate both passes before spending the sample budget on the first.
+    // Check the radius first so even extreme transformed sigmas stay bounded.
+    if sigma >= 2.0 && (radius > 24 || spec.w * spec.h * (4*radius + 2) > 134217728) {
         svg_box_blur(spec, mut budget, tr, sigma, vertical, src, mut dst)?
         return
     }
-    budget.samples += spec.w * spec.h * (2*radius + 1)
-    if budget.samples > 268435456 { fail .LimitExceeded { detail: "excessive SVG filter sampling" } }
+    svg_filter_samples(mut budget, spec.w * spec.h * (2*radius + 1))?
     let kernel = Vec.with_capacity<f64>(2*radius + 1)
     let sum = 0.0f64
     for i in 0..2*radius + 1 {
@@ -1050,10 +1050,7 @@ priv fn svg_functions(doc: SvgDocument, t: SvgTag) -> Vec<SvgFunction> fails { h
         } else if kind == "hue-rotate" {
             let j = 0u64
             let a = if arg == "" { 0.0f64 } else { svg_number(arg,mut j) ?? return [] }
-            step.amount = match arg[j..].clone() {
-                "" | "deg" => a, "turn" => 360.0*a, "grad" => 0.9*a, "rad" => 180.0*a/std.f64.PI,
-                _ => return [],
-            }
+            step.amount = svg_degrees(a, arg[j..].clone().ascii_lower_str()) ?? return []
         } else {
             if kind != "opacity" && kind != "invert" && kind != "grayscale" && kind != "saturate" &&
                 kind != "sepia" && kind != "brightness" && kind != "contrast" { return [] }

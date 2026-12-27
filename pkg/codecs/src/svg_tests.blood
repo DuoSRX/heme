@@ -44,6 +44,18 @@ test "SVG viewBox alignment, style overrides, exact alpha and isolated opacity" 
     assert (svg_pixel(mixed, 0, 0) & 255) == 160
 }
 
+test "SVG a single intrinsic dimension scales the other by the viewBox aspect ratio" {
+    let xml = "<svg viewBox='0 0 200 100' height='50'><rect width='100%' height='100%' fill='red'/></svg>"
+    let tall = decode_svg(xml, DecodeOptions {})?
+    assert tall.image.meta.width == 100 && tall.image.meta.height == 50
+    assert svg_pixel(tall, 99, 49) == 0xff0000ff
+    let wide = decode_svg(xml.replace("height='50'", "width='50'"), DecodeOptions {})?
+    assert wide.image.meta.width == 50 && wide.image.meta.height == 25
+    assert svg_pixel(wide, 49, 24) == 0xff0000ff
+    let defaults = decode_svg("<svg height='50'/>", DecodeOptions {})?
+    assert defaults.image.meta.width == 300 && defaults.image.meta.height == 50
+}
+
 test "SVG winding rules, implicit segments, compact arc flags, relative and repeated commands" {
     let src = "<svg viewBox='0 0 80 40'><path d='M0 0H40V40H0Z M10 10h20v20h-20z' fill-rule='evenodd' fill='#f00'/><path d='m50 20a10,10 0 0120,0 10 10 0 01-20 0z' fill='blue'/></svg>"
     let result = decode_svg(src, DecodeOptions {})?
@@ -64,6 +76,13 @@ test "SVG forward paint references, user-space stops, focal radial and gradient 
     assert (b >> 24) < 6 && (b & 255) < 132
     assert ((svg_pixel(result, 63, 25) >> 16) & 255) > 235
     assert ((svg_pixel(result, 96, 25) >> 16) & 255) < 28
+}
+
+test "SVG zero-area lines only paint gradients in user space" {
+    let xml = "<svg width='16' height='12'><linearGradient id='g'><stop stop-color='red'/><stop offset='1' stop-color='blue'/></linearGradient><g stroke='url(#g)' stroke-width='2'><line x1='2' x2='14' y1='3' y2='3'/><line x1='8' x2='8' y1='1' y2='11'/></g></svg>"
+    assert svg_ink(decode_svg(xml, DecodeOptions {})?) == 0
+    let user = decode_svg(xml.replace("id='g'", "id='g' gradientUnits='userSpaceOnUse'"), DecodeOptions {})?
+    assert (svg_pixel(user, 3, 3) & 255) == 255 && (svg_pixel(user, 8, 9) & 255) == 255
 }
 
 test "SVG gradient templates inherit the nearest attributes and complete stop list" {
@@ -310,6 +329,35 @@ test "SVG repeating pattern tiles use viewBox, transform and stroke paint" {
     }
 }
 
+test "SVG pattern templates inherit tile geometry and use the nearest complete child list" {
+    let xml = "<svg width='16' height='12'><pattern id='copy' href='#middle' width='8' x='1'/><pattern id='middle' xlink:href='#base' y='1' patternTransform='translate(1 1)'/><pattern id='base' patternUnits='userSpaceOnUse' x='0' y='0' width='12' height='4' viewBox='0 0 2 2' preserveAspectRatio='none'><rect width='1' height='1' fill='red'/></pattern><pattern id='own' href='#copy'><rect x='1' width='1' height='2' fill='lime'/></pattern><rect width='16' height='8' fill='url(#copy)'/><rect y='8' width='16' height='4' fill='url(#own)'/></svg>"
+    let r = decode_svg(xml, DecodeOptions {})?
+    for x in 0..16u64 {
+        let left = x % 8 >= 2 && x % 8 < 6
+        for y in 0..8u64 {
+            let c = if left && y % 4 >= 2 { 0xff0000ffu32 } else { 0u32 }
+            assert svg_pixel(r, x, y) == c
+        }
+        assert svg_pixel(r, x, 10) == (if left { 0u32 } else { 0x00ff00ffu32 })
+    }
+    let relative = "<svg width='16' height='8'><pattern id='p' href='#base' fill='blue'/><pattern id='base' width='.5' height='1' patternContentUnits='objectBoundingBox' fill='red'><rect width='.25' height='1'/></pattern><rect width='16' height='8' fill='url(#p)'/></svg>"
+    let obj = decode_svg(relative, DecodeOptions {})?
+    assert svg_pixel(obj, 3, 7) == 0xff0000ff && svg_pixel(obj, 4, 7) == 0 && svg_pixel(obj, 8, 7) == 0xff0000ff
+}
+
+test "SVG pattern templates reject cycles and chains beyond sixteen links" {
+    let rect = "<rect width='1' height='1' fill='url(#p0)'/></svg>"
+    let cycle = "<svg><pattern id='p0' href='#p1'/><pattern id='p1' xlink:href='#p0'/>$rect"
+    assert (try decode_svg(cycle, DecodeOptions {})).is_err()
+    let xml = "<svg width='1' height='1'>"
+    for i in 0..16u64 { xml.push("<pattern id='p$i' href='#p${i+1}'/>") }
+    let base = "<pattern id='p16' width='1' height='1'><rect width='1' height='1' fill='red'/></pattern>"
+    assert svg_pixel(decode_svg("$xml$base$rect", DecodeOptions {})?, 0, 0) == 0xff0000ff
+    xml.push("<pattern id='p16' href='#p17'/>")
+    let deep = xml.concat(base.replace("p16", "p17")).concat(rect)
+    assert (try decode_svg(deep, DecodeOptions {})).is_err()
+}
+
 priv fn svg_filter_fixture(body: str) -> DecodedImage fails { heme.core.HemeError } {
     let xml = "<svg width='32' height='20'><filter id='f' color-interpolation-filters='sRGB' filterUnits='userSpaceOnUse' x='0' y='0' width='32' height='20'>$body</filter><g filter='url(#f)'><rect x='6' y='6' width='8' height='8' fill='red'/></g></svg>"
     decode_svg(xml, DecodeOptions {})?
@@ -344,6 +392,26 @@ test "SVG object bounding box primitives intersect the transformed user space fi
     assert svg_pixel(r, 15, 9) == 0 && svg_pixel(r, 16, 9) == 0xff0000ff
     assert svg_pixel(r, 20, 14) == 0xff0000ff && svg_pixel(r, 21, 14) == 0
     assert svg_pixel(r, 17, 8) == 0 && svg_pixel(r, 17, 15) == 0
+}
+
+test "SVG moderate Gaussian blurs fit the sampling budget on large canvases" {
+    // rsvg-convert 2.63.5 alpha values at half-sigma intervals over a rising edge.
+    for (size, sigma) in [(2048u64, 8u64), (1500u64, 20u64)] {
+        let reference: [u8; 13] = if sigma == 8 {
+            [0, 0, 4, 17, 42, 84, 134, 183, 221, 243, 252, 255, 255]
+        } else { [0, 0, 4, 17, 41, 81, 130, 178, 217, 240, 251, 255, 255] }
+        let edge = size/4
+        let mid = size/2
+        let xml = "<svg width='$size' height='$size'><filter id='f' filterUnits='userSpaceOnUse' x='0' y='0' width='100%' height='100%' color-interpolation-filters='sRGB'><feGaussianBlur stdDeviation='$sigma'/></filter><rect x='$edge' y='$edge' width='$mid' height='$mid' fill='red' filter='url(#f)'/></svg>"
+        let r = decode_svg(xml, DecodeOptions {})?
+        for j in 0..13u64 {
+            let pos = edge - 3*sigma + j*sigma/2
+            let c = svg_pixel(r, pos, mid)
+            assert c == svg_pixel(r, mid, pos)
+            assert std.f64.abs((c & 255).to_f64() - reference[j].to_f64()) <= 4.0
+            assert c == 0 || (c >> 8) == 0xff0000
+        }
+    }
 }
 
 test "SVG large Gaussian blur step profiles agree with librsvg on both axes" {
@@ -568,6 +636,56 @@ test "SVG stylesheet specificity, important, inline style, visibility and curren
     assert svg_pixel(r,8,0) == 0xffff00ff && svg_pixel(r,12,0) == 0
     let fallback = "<svg width='4' height='4'><rect width='4' height='4' fill='url(#missing) green'/></svg>"
     assert svg_pixel(decode_svg(fallback,DecodeOptions {})?,1,1) == 0x008000ff
+}
+
+test "SVG child selectors match the immediate parent and count both components for specificity" {
+    let css = "* > svg{display:none} #p > rect{fill:red} .c > rect{fill:lime} [data-p] > rect{fill:yellow} g > rect{fill:blue} rect{fill:purple} * > .any{fill:aqua} #p > #r{fill:blue}"
+    let xml = "<svg width='6' height='1'><style>$css</style><g id='p' class='c'><rect width='1' height='1'/><g><rect x='1' width='1' height='1'/></g><rect id='r' x='2' width='1' height='1' style='fill:red'/></g><g class='a c'><rect x='3' width='1' height='1'/></g><g data-p='1'><rect x='4' width='1' height='1'/></g><rect class='any' x='5' width='1' height='1'/></svg>"
+    let r = decode_svg(xml, DecodeOptions {})?
+    assert svg_pixel(r, 0, 0) == 0xff0000ff && svg_pixel(r, 1, 0) == 0x0000ffff
+    assert svg_pixel(r, 2, 0) == 0xff0000ff && svg_pixel(r, 3, 0) == 0x00ff00ff
+    assert svg_pixel(r, 4, 0) == 0xffff00ff && svg_pixel(r, 5, 0) == 0x00ffffff
+}
+
+test "SVG CSS attribute selectors see only the original node and parent attributes" {
+    let css = "rect{fill:yellow} g,rect{fill:red} [fill]{fill:blue} [fill] > rect{fill:lime}"
+    let xml = "<svg width='3' height='1'><style>$css</style><g><rect width='1' height='1'/><rect x='1' width='1' height='1' fill='purple'/></g><g fill='purple'><rect x='2' width='1' height='1'/></g></svg>"
+    let r = decode_svg(xml, DecodeOptions {})?
+    assert svg_pixel(r, 0, 0) == 0xff0000ff
+    assert svg_pixel(r, 1, 0) == 0x0000ffff && svg_pixel(r, 2, 0) == 0x00ff00ff
+}
+
+test "SVG CSS skips at-rule statements and nested blocks without leaking rules" {
+    let css = "@charset 'utf-8'; .a{fill:red} @import url('x;{}.css'); .b{fill:lime} @media print{.a{fill:blue} .b{fill:blue} @supports (color:red){.a{fill:purple}}} @keyframes k{from{fill:blue} to{fill:red}} .c{fill:blue}"
+    let xml = "<svg width='3' height='1'><style>$css</style><rect class='a' width='1' height='1'/><rect class='b' x='1' width='1' height='1'/><rect class='c' x='2' width='1' height='1'/></svg>"
+    let r = decode_svg(xml, DecodeOptions {})?
+    assert svg_pixel(r, 0, 0) == 0xff0000ff
+    assert svg_pixel(r, 1, 0) == 0x00ff00ff && svg_pixel(r, 2, 0) == 0x0000ffff
+}
+
+test "SVG CSS transforms accept pixel offsets and angles and ignore malformed declarations" {
+    let xml = "<svg width='24' height='32'><rect width='6' height='4' style='transform:translate(10px,20px) rotate(90deg)'/></svg>"
+    let r = decode_svg(xml, DecodeOptions {})?
+    assert svg_pixel(r, 6, 20) == 255 && svg_pixel(r, 9, 25) == 255 && svg_pixel(r, 10, 20) == 0
+    let axes = xml.replace("translate(10px,20px)", "translateX(10px) translateY(20px)")
+    assert decode_svg(axes, DecodeOptions {})?.image == r.image
+    for angle in ["100grad", "1.5707963267948966rad", ".25turn"] {
+        let other = xml.replace("90deg", angle).replace("translate(10px,20px)", "matrix(1 0 0 1 10px 20px)")
+        assert decode_svg(other, DecodeOptions {})?.image == r.image
+    }
+    let skew = "<svg width='12' height='12'><style>rect{transform:skewX(45deg) skewY(.125turn)}</style><rect width='3' height='3'/></svg>"
+    let expected = skew.replace("45deg", "45").replace(".125turn", "45")
+    assert decode_svg(skew, DecodeOptions {})?.image == decode_svg(expected, DecodeOptions {})?.image
+    let both = skew.replace("skewX(45deg) skewY(.125turn)", "skew(45deg,0turn)")
+    let horizontal = skew.replace("skewX(45deg) skewY(.125turn)", "skewX(45)")
+    assert decode_svg(both, DecodeOptions {})?.image == decode_svg(horizontal, DecodeOptions {})?.image
+    for invalid in ["rotate(", "scale(2px)", "translate(10deg)", "rotate(2px)", "translate(5px) bogus(1)"] {
+        let fallback = xml.replace("rotate(90deg)", "rotate(90deg);transform:$invalid")
+        assert decode_svg(fallback, DecodeOptions {})?.image == r.image
+    }
+    for excessive in ["scale(9e9) scale(9e9)", "translate(1e11px)", "rotate(1e500deg)"] {
+        assert (try decode_svg(xml.replace("rotate(90deg)", excessive), DecodeOptions {})).is_err()
+    }
 }
 
 test "SVG dashed strokes split in user space, restart at movetos and cap dots" {
