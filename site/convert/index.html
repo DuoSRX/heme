@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#090909">
+  <title>Convert images in your browser · Heme</title>
+  <meta name="description" content="Convert JPG, PNG, HEIC, AVIF, PSD and more to WebP, AVIF, JPG, PNG and nine other formats. Runs on every core of your own machine with Heme Wasm. Nothing is uploaded.">
+  <link rel="canonical" href="https://heme.cc/convert/">
+  <meta property="og:title" content="Drop images. Draw blood.">
+  <meta property="og:description" content="A multi-core image converter that never uploads a byte.">
+  <meta property="og:image" content="https://heme.cc/assets/logo.png">
+  <link rel="icon" href="../assets/favicon.png">
+  <link rel="preload" href="../assets/fonts/d-din-condensed-bold.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="../assets/fonts/openmono-regular.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="./styles.css">
+  <link rel="modulepreload" href="./pool.js">
+  <link rel="modulepreload" href="./engine.js">
+  <link rel="modulepreload" href="./formats.js">
+  <link rel="modulepreload" href="./sniff.js">
+  <link rel="modulepreload" href="./zip.js">
+  <link rel="modulepreload" href="./vein.js">
+  <link rel="modulepreload" href="./compare.js">
+  <script type="module" src="./app.js"></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to converter</a>
+<svg class="defs" width="0" height="0" aria-hidden="true">
+  <defs>
+    <filter id="ink" color-interpolation-filters="sRGB">
+      <feTurbulence type="fractalNoise" baseFrequency=".47" numOctaves="3" result="paper"/>
+      <feDisplacementMap in="SourceGraphic" in2="paper" scale="2.5" xChannelSelector="R" yChannelSelector="G"/>
+    </filter>
+    <filter id="stamp" color-interpolation-filters="sRGB">
+      <feTurbulence type="fractalNoise" baseFrequency=".39" numOctaves="3" seed="4" result="noise"/>
+      <feDisplacementMap in="SourceGraphic" in2="noise" scale="1.5" xChannelSelector="R" yChannelSelector="G" result="letters"/>
+      <feColorMatrix in="noise" values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  5 0 0 0 -3.50"/>
+      <feComposite in="letters" operator="out"/>
+    </filter>
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M5 19 19 5M5 5h14v14"/></symbol>
+    <symbol id="play" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M5 2.6v18.8L21 12Z"/></symbol>
+    <symbol id="plus" viewBox="0 0 24 24"><path d="M12 3v18M3 12h18"/></symbol>
+    <symbol id="cross" viewBox="0 0 24 24"><path d="m5 5 14 14M19 5 5 19"/></symbol>
+    <symbol id="down" viewBox="0 0 24 24"><path d="M12 3v13m-6-6 6 6 6-6M3 21h18"/></symbol>
+    <symbol id="split" viewBox="0 0 24 24"><path d="M12 2v20M8 8l-4 4 4 4m8-8 4 4-4 4"/></symbol>
+    <symbol id="drop" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M12 1.5C9 7 5 10.600 5 15.500a7 7 0 0 0 14 0C19 10.600 15 7 12 1.500Z"/></symbol>
+  </defs>
+</svg>
+
+<header class="mast">
+  <nav class="wrap" aria-label="Main">
+    <a class="brand" href="../"><img src="../assets/logo-208.png" width="40" height="40" alt="">Heme</a>
+    <div class="links">
+      <a href="../">Home</a>
+      <a href="./" aria-current="page">Convert</a>
+      <a href="https://github.com/DuoSRX/heme">GitHub</a>
+    </div>
+    <a class="nav-play" href="../playground/"><svg aria-hidden="true"><use href="#play"/></svg>Workbench</a>
+  </nav>
+</header>
+
+<main id="main" class="wrap bench">
+  <section class="intake" id="intake" aria-labelledby="title">
+    <canvas id="vein" aria-hidden="true"></canvas>
+    <i class="mark" aria-hidden="true"></i><i class="mark" aria-hidden="true"></i><i class="mark" aria-hidden="true"></i><i class="mark" aria-hidden="true"></i>
+    <p class="status" id="status" data-state="boot">Warming up</p>
+    <h1 id="title">Drop images. <em>Draw blood.</em></h1>
+    <p class="lede">Convert to WebP, AVIF, JPG, PNG and nine more. Every core on this machine does the work, and no file ever leaves it.</p>
+    <div class="pick">
+      <button class="cta" id="choose"><svg aria-hidden="true"><use href="#plus"/></svg><span>Choose images</span></button>
+      <span class="hint">or drop them anywhere, or paste</span>
+      <button class="plain" id="clear">Clear all</button>
+    </div>
+    <div class="samples" role="group" aria-label="Sample images">
+      <span>Nothing handy? Try</span>
+      <button data-sample="q85.jpg">JPG</button>
+      <button data-sample="png8.png">PNG</button>
+      <button data-sample="png24.webp">WebP</button>
+      <button data-sample="q65.avif">AVIF</button>
+      <button data-sample="q85.jpg png8.png png24.webp q65.avif">All four</button>
+    </div>
+    <p class="reads">Reads JPG, PNG, WebP, AVIF, HEIC, JXL, GIF, TIFF, SVG, PSD, camera RAW, ICO, BMP, TGA and QOI.</p>
+    <input type="file" id="picker" multiple hidden accept="image/*,.avif,.heic,.heif,.jxl,.tif,.tiff,.svg,.psd,.psb,.ico,.cur,.bmp,.tga,.qoi,.dng,.cr2,.nef,.arw,.orf,.rw2">
+  </section>
+
+  <form class="panel" id="panel" autocomplete="off" aria-label="Output settings">
+    <div class="panel-head"><h2 id="to">Convert to</h2><span class="hatch" aria-hidden="true"></span></div>
+    <div role="radiogroup" aria-labelledby="to">
+      <div class="formats" id="formats"></div>
+      <div class="more" id="more" hidden></div>
+    </div>
+
+    <div class="quality" id="quality">
+      <div class="quality-head">
+        <label for="slider">Quality</label>
+        <output id="level" for="slider">80</output>
+      </div>
+      <input type="range" id="slider" min="1" max="100" value="80">
+      <div class="switch" id="presets" role="group" aria-label="Preset">
+        <button type="button" data-preset="small">Small</button>
+        <button type="button" data-preset="balanced">Balanced</button>
+        <button type="button" data-preset="lossless">Lossless</button>
+      </div>
+      <p class="note" id="note"></p>
+    </div>
+
+    <p class="alert" id="alert" hidden><span></span> <button type="button">Change</button></p>
+
+    <details id="options">
+      <summary><span>Options</span><small id="chosen"></small></summary>
+      <div class="option">
+        <label for="cap">Max size<small>Longest side. Never enlarges.</small></label>
+        <span class="field">
+          <input type="number" id="custom" min="1" max="16383" step="1" value="1600" inputmode="numeric" aria-label="Custom max size in pixels" hidden>
+          <select id="cap">
+            <option value="0">Original</option>
+            <option value="2048">2048 px</option>
+            <option value="1920">1920 px</option>
+            <option value="1280">1280 px</option>
+            <option value="800">800 px</option>
+            <option value="custom">Custom</option>
+          </select>
+        </span>
+      </div>
+      <div class="option">
+        <label for="orient">Auto-orient<small>Turns sideways photos upright.</small></label>
+        <input type="checkbox" class="toggle" id="orient" checked>
+      </div>
+      <div class="option">
+        <label for="flatten">Flatten alpha<small>Fills transparency with a color.</small></label>
+        <span class="field">
+          <input type="color" id="background" value="#ffffff" aria-label="Fill color">
+          <input type="checkbox" class="toggle" id="flatten">
+        </span>
+      </div>
+    </details>
+
+    <div class="actions" id="actions" hidden>
+      <button type="button" class="cta" id="go" hidden></button>
+      <button type="button" class="cta" id="save" hidden><svg aria-hidden="true"><use href="#down"/></svg><span></span></button>
+    </div>
+  </form>
+
+  <section class="results" id="results" aria-label="Results" hidden>
+    <dl class="telemetry" id="telemetry">
+      <div><dt id="weights"></dt><dd id="saved">0%</dd></div>
+      <div><dt id="files-label">files</dt><dd id="files">0</dd></div>
+      <div><dt>wall time</dt><dd id="wall">0 ms</dd></div>
+      <div><dt id="cores-label">cores</dt><dd id="cores">0</dd></div>
+      <div><dt>uploaded</dt><dd>0 B</dd></div>
+    </dl>
+    <ol id="list"></ol>
+  </section>
+</main>
+
+<footer class="wrap">
+  <p>Files stay in this tab’s memory. Once the page has loaded you can go offline and keep converting.</p>
+  <p>Sample photo adapted from <a href="https://commons.wikimedia.org/wiki/File:Tunnel_View,_Yosemite_Valley,_Yosemite_NP_-_Diliff.jpg">Tunnel View, Yosemite Valley</a> by David Iliff, <a href="https://creativecommons.org/licenses/by-sa/3.0/">CC BY-SA 3.0</a>.</p>
+</footer>
+
+<div class="curtain" id="curtain" aria-hidden="true">
+  <div><strong>Let go.</strong><p></p></div>
+  <svg viewBox="0 0 1200 120" preserveAspectRatio="none"><path d="M0 0H1200V22C1180 22 1178 58 1164 58S1150 30 1130 28 1102 34 1092 34 1080 104 1066 104 1054 40 1030 34 960 20 940 24 926 70 912 70 900 36 876 32 800 38 786 38 770 88 754 88 742 34 716 28 640 20 616 24 604 116 588 116 574 40 548 34 470 24 452 28 440 62 426 62 412 32 390 30 330 36 316 36 304 96 290 96 278 38 252 32 180 20 160 26 148 74 134 74 122 36 98 32 40 28 28 28 14 50 0 50Z"/></svg>
+</div>
+
+<dialog id="compare" aria-labelledby="compare-name">
+  <div class="compare-head">
+    <h2 id="compare-name"></h2>
+    <div class="switch" id="zoom" role="group" aria-label="Zoom">
+      <button data-zoom="0" aria-pressed="true">Fit</button>
+      <button data-zoom="1" aria-pressed="false">1×</button>
+      <button data-zoom="4" aria-pressed="false">4×</button>
+    </div>
+    <button class="icon" id="close" aria-label="Close comparison"><svg aria-hidden="true"><use href="#cross"/></svg></button>
+  </div>
+  <div class="frame" id="frame">
+    <div class="layer"></div><div class="layer after"></div>
+    <p class="wait">Developing</p>
+    <div class="blade" aria-hidden="true"></div>
+    <div id="handle" role="slider" tabindex="0" aria-label="Before and after split" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">
+      <svg aria-hidden="true" viewBox="0 0 32 24"><path d="m11 5-7 7 7 7m10-14 7 7-7 7"/></svg>
+    </div>
+  </div>
+  <div class="compare-foot">
+    <p id="before-label"></p>
+    <a class="cta" id="compare-save"><svg aria-hidden="true"><use href="#down"/></svg><span>Download</span></a>
+    <p id="after-label"></p>
+  </div>
+</dialog>
+
+<template id="row">
+  <li class="file">
+    <button class="thumb"><svg class="peek" aria-hidden="true"><use href="#split"/></svg></button>
+    <div class="who"><h3></h3><p></p></div>
+    <div class="weight"><p></p><div class="drain"><i></i></div></div>
+    <strong class="delta"></strong>
+    <span class="ms"></span>
+    <a class="get"><svg aria-hidden="true"><use href="#down"/></svg><span>Download</span></a>
+    <button class="icon cut"><svg aria-hidden="true"><use href="#cross"/></svg></button>
+  </li>
+</template>
+<div class="sr" role="status" id="live"></div>
+<noscript><p class="wrap">The converter runs entirely in your browser, so it needs JavaScript and WebAssembly.</p></noscript>
+</body>
+</html>
