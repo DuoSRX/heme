@@ -8,6 +8,12 @@ pub struct WasmRenderResult {
     pub meta_json: str,
 }
 
+/// Winning encoding and the measured scores for each requested format.
+pub struct WasmOptimizeResult {
+    pub bytes: Vec<u8>,
+    pub meta_json: str,
+}
+
 namespace heme.wasm
 
 pub fn api_version() -> u32 {
@@ -34,9 +40,11 @@ pub fn probe_image_json(input: [u8]) -> str fails { heme.core.HemeError } {
     let decoded = heme.codecs.decode_image(input, decode_options(input))?
     let m = decoded.image.meta
     let fmt = format_name(decoded.format)
+    let hdr = heme.codecs.probe_gain_map_info(input)
     let json = "{\"format\":\"$fmt\",\"width\":${m.width},\"height\":${m.height}"
     json.push(",\"channels\":${m.channels()},\"color_space\":\"${m.color_space}\"")
-    json.push(",\"orientation\":${m.orientation.to_tag()},\"byte_len\":${input.len()}}")
+    json.push(",\"orientation\":${m.orientation.to_tag()},\"byte_len\":${input.len()}")
+    json.push(",\"hdr_gain_map\":${hdr.present},\"hdr_headroom\":${hdr.headroom_stops}}")
     json
 }
 
@@ -172,6 +180,64 @@ pub fn jpeg_444_options(quality: u8) -> heme.codecs.EncodeOptions {
     heme.codecs.EncodeOptions { quality, subsampling: .Some(.Yuv444) }
 }
 
+// Check the entire pipeline before decoding the secondary image. A color
+// edit or an arbitrary rotation invalidates the original gain samples.
+priv fn gain_map_compatible(steps: Vec<Step>) -> bool {
+    for step in steps {
+        match step {
+            .Orient | .Scale | .SmartCrop | .Crop | .Flip | .Flop => {},
+            .Rotate(deg) => {
+                if std.f64.rem_euclid(deg.to_f64(), 90.0) != 0.0 { return false }
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn transcode_gain_map(
+    input: [u8], steps: Vec<Step>, fmt: heme.codecs.CodecFormat, options: heme.codecs.EncodeOptions,
+) -> Vec<u8> fails { heme.core.HemeError } {
+    // Keep both source grids at full resolution until their shared resize.
+    let decode = decode_options(input)
+    let .Some(bundle) = heme.codecs.decode_with_gain_map(input, decode)? else {
+        fail .MalformedInput { detail: "missing gain map" }
+    }
+    for step in steps {
+        match step {
+            .Orient => bundle = heme.codecs.orient_gain_map_bundle(bundle)?,
+            .Crop(rect) => bundle = heme.codecs.crop_gain_map_bundle(bundle, rect)?,
+            .Rotate(deg) => {
+                let angle = std.f64.rem_euclid(deg.to_f64(), 360.0).to_u32()
+                bundle = heme.codecs.rotate_gain_map_bundle(bundle, angle)?
+            },
+            .Flip | .Flop => bundle = heme.codecs.flip_gain_map_bundle(bundle, step is .Flip)?,
+            .Scale(r) => {
+                let m = bundle.base.image.meta
+                let out = scaled(Size { w: m.width, h: m.height }, r)
+                check_pixels(out.w, out.h, decode.max_pixels)?
+                check_pixels(out.w, m.height, decode.max_pixels)?
+                bundle = heme.codecs.resize_gain_map_bundle_with_kernel(bundle, out.w, out.h, r.kernel)?
+                if r.fit == .Cover && r.width > 0 && r.height > 0 {
+                    bundle = heme.codecs.crop_gain_map_bundle(bundle, heme.core.TileRect {
+                        x: ((out.w - r.width) / 2).to_i64(), y: ((out.h - r.height) / 2).to_i64(),
+                        w: r.width, h: r.height,
+                    })?
+                }
+            },
+            .SmartCrop(w, h, mode, kernel) => {
+                check_pixels(w, h, decode.max_pixels)?
+                let rect = heme.ops.compute_smartcrop_aspect(bundle.base.image, w, h, mode)?.rect
+                check_pixels(w, rect.h, decode.max_pixels)?
+                bundle = heme.codecs.crop_gain_map_bundle(bundle, rect)?
+                bundle = heme.codecs.resize_gain_map_bundle_with_kernel(bundle, w, h, kernel)?
+            },
+            _ => fail .InvalidParameter { detail: "incompatible gain map operation" },
+        }
+    }
+    heme.codecs.encode_gain_map_bundle(bundle, fmt, options)?
+}
+
 pub fn transcode_image(
     input: [u8], ops_spec: str, out_format: str, quality: u8, lossless: bool,
 ) -> Vec<u8> fails { heme.core.HemeError } {
@@ -187,10 +253,40 @@ pub fn transcode_image(
             (format, heme.codecs.EncodeOptions { quality, lossless })
         },
     }
+    if (fmt == .Avif || (fmt == .Jpeg && !lossless)) && heme.codecs.has_gain_map(input) {
+        let steps = parse_ops(ops_spec)?
+        if gain_map_compatible(steps) { return transcode_gain_map(input, steps, fmt, options)? }
+    }
     let strip_profile = fmt is .Gif | .Ico | .Qoi | .Bmp | .Tga | .Pdf
     let frame = render(input, ops_spec, 64, false, strip_profile)?
     heme.codecs.update_exif_dimensions(mut frame.metadata.exif, frame.image.meta.width, frame.image.meta.height)
     heme.codecs.encode_image(frame.image, fmt, frame.metadata, options)?
+}
+
+priv fn candidate_fields(mut json: str, c: heme.codecs.OptimizeCandidate) {
+    json.push("\"format\":\"${format_name(c.format)}\",\"quality\":${c.quality},\"lossless\":${c.lossless}")
+    json.push(",\"palette\":${c.palette},\"bytes\":${c.bytes},\"ssim\":${c.ssim},\"psnr\":${c.psnr}")
+    json.push(",\"mean_delta_e\":${c.mean_delta_e},\"meets_target\":${c.meets_target}")
+}
+
+/// Compare encodings against the rendered pixels, before preview conversion.
+pub fn optimize_image(input: [u8], ops_spec: str, options: heme.codecs.OptimizeOptions)
+    -> heme.wasm.api.WasmOptimizeResult fails { heme.core.HemeError } {
+    let frame = render(input, ops_spec, 64, false)?
+    let m = frame.image.meta
+    heme.codecs.update_exif_dimensions(mut frame.metadata.exif, m.width, m.height)
+    let result = heme.codecs.optimize_image(frame.image, frame.metadata, options)?
+    let json = "{"
+    candidate_fields(mut json, result.best)
+    json.push(",\"width\":${m.width},\"height\":${m.height},\"candidates\":[")
+    for i in 0..result.candidates.len() {
+        if i > 0 { json.push(",") }
+        json.push("{")
+        candidate_fields(mut json, result.candidates[i])
+        json.push("}")
+    }
+    json.push("]}")
+    heme.wasm.api.WasmOptimizeResult { bytes: move result.data, meta_json: move json }
 }
 
 // ABI v1. Each slice is (pointer, length). Return primary bytes written,
@@ -218,22 +314,25 @@ pub fn heme_probe_json(input: [u8], mut out_json: [u8]) -> i32 {
     write_bytes(json, mut out_json)
 }
 
-/// The secondary output is NUL-terminated UTF-8 JSON.
+// Both dual-output exports include the trailing NUL in the required JSON size.
+priv fn write_result(bytes: [u8], json: str, mut out_bytes: [u8], mut out_meta_json: [u8]) -> i32 {
+    if bytes.len() > out_bytes.len() || json.len() >= out_meta_json.len() {
+        required(mut out_bytes, bytes.len())
+        required(mut out_meta_json, json.len() + 1)
+        return -2
+    }
+    let _ = write_bytes(json, mut out_meta_json)
+    out_meta_json[json.len()] = 0
+    write_bytes(bytes, mut out_bytes)
+}
+
 @export("heme_render_rgba")
 pub fn heme_render_rgba(
     input: [u8], ops_utf8: [u8], strip_height: u32, mut out_rgba: [u8], mut out_meta_json: [u8],
 ) -> i32 {
     let spec = std.text.from_utf8_slice(ops_utf8) ?? return -1
     let result = run_pipeline_rgba(input, spec, strip_height) ?? return -1
-    let n = result.meta_json.len()
-    if result.rgba.len() > out_rgba.len() || n >= out_meta_json.len() {
-        required(mut out_rgba, result.rgba.len())
-        required(mut out_meta_json, n + 1)
-        return -2
-    }
-    let _ = write_bytes(result.meta_json, mut out_meta_json)
-    out_meta_json[n] = 0
-    write_bytes(result.rgba, mut out_rgba)
+    write_result(result.rgba, result.meta_json, mut out_rgba, mut out_meta_json)
 }
 
 @export("heme_transcode")
@@ -244,4 +343,34 @@ pub fn heme_transcode(
     let fmt = std.text.from_utf8_slice(format_utf8) ?? return -1
     let bytes = transcode_image(input, spec, fmt, quality, lossless != 0) ?? return -1
     write_bytes(bytes, mut out_bytes)
+}
+
+/// Zero thresholds and quality bounds select the codec defaults.
+@export("heme_optimize")
+pub fn heme_optimize(
+    input: [u8], ops_utf8: [u8], formats_utf8: [u8],
+    min_ssim_x10000: u32, max_delta_e_x100: u32, max_bytes: u32,
+    min_quality: u8, max_quality: u8, strip: u8,
+    mut out_bytes: [u8], mut out_meta_json: [u8],
+) -> i32 {
+    let spec = std.text.from_utf8_slice(ops_utf8) ?? return -1
+    let formats = std.text.from_utf8_slice(formats_utf8) ?? return -1
+    let options = heme.codecs.OptimizeOptions {
+        max_delta_e: max_delta_e_x100.to_f64() / 100.0, max_bytes: max_bytes.to_u64(), strip_metadata: strip != 0,
+    }
+    if min_ssim_x10000 != 0 {
+        if min_ssim_x10000 < 5001 || min_ssim_x10000 > 10000 { return -1 }
+        options.min_ssim = min_ssim_x10000.to_f64() / 10000.0
+    }
+    if min_quality != 0 { options.min_quality = min_quality }
+    if max_quality != 0 { options.max_quality = max_quality }
+    if options.min_quality > options.max_quality || options.max_quality > 100 { return -1 }
+    if !formats.trim().is_empty() {
+        for name in formats.split(",") {
+            let .Some(fmt) = heme.codecs.format_from_name(name) else { return -1 }
+            options.formats.push(fmt)
+        }
+    }
+    let result = optimize_image(input, spec, options) ?? return -1
+    write_result(result.bytes, result.meta_json, mut out_bytes, mut out_meta_json)
 }

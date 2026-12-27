@@ -55,6 +55,8 @@ test "probe and trace include partial final strips and exact RGB expansion" {
     assert info.field("height")?.as_u64()? == 16
     assert info.field("channels")?.as_u64()? == 3
     assert info.field("byte_len")?.as_u64()? == input.len()
+    assert !info.field("hdr_gain_map")?.as_bool()?
+    assert info.field("hdr_headroom")?.as_f64()? == 0.0
     let frame = run_pipeline_rgba(input, "", 6)?
     assert frame.width == 32 && frame.height == 16 && frame.rgba.len() == 2048
     for i in 0u64..512u64 {
@@ -179,6 +181,127 @@ test "AVIF transcode, probe and RGBA render round-trip through ABI v1" {
         for c in 0u64..3u64 { assert pixels[i * 4 + c] == decoded.image.tile.u8_data[i * 3 + c] }
         assert pixels[i * 4 + 3] == 255
     }
+}
+
+priv fn ultra_hdr_jpeg() -> Vec<u8> fails { heme.core.HemeError } {
+    let map = heme.core.RasterImage.zeros(heme.core.ImageMeta.new(16, 8, .U8, .GraySrgb, .Gray)?)?
+    for i in 0..map.tile.u8_data.len() { map.tile.u8_data[i] = ((i % 16) * 17).to_u8() }
+    let md = heme.codecs.ImageMetadata.empty()
+    md.orientation = .Rotate90
+    heme.codecs.encode_ultrahdr_jpeg(fixture()?, map,
+        heme.codecs.GainMapMetadata { alternate_hdr_headroom: 2.3f32 }, md, heme.codecs.EncodeOptions { quality: 100 })?
+}
+
+test "Wasm probes Ultra HDR JPEG and preserves both rasters in lossless AVIF and resized JPEG" {
+    let jpg = ultra_hdr_jpeg()?
+    let avif = transcode_image(jpg, "orient", "avif", 100, true)?
+    let small = transcode_image(jpg, "resize:8x8:cover:nearest", "jpg", 100, false)?
+    for (data, format, w, h) in [(jpg, heme.codecs.CodecFormat.Jpeg, 32u32, 16u32),
+        (avif, .Avif, 16, 32), (small, .Jpeg, 8, 8)] {
+        let info = std.json.Cursor.new(probe_image_json(data)?)
+        assert info.field("hdr_gain_map")?.as_bool()?
+        assert std.f64.abs(info.field("hdr_headroom")?.as_f64()? - 2.3) < 0.00001
+        let .Some(b) = heme.codecs.decode_with_gain_map(data, heme.codecs.DecodeOptions {})? else {
+            assert false
+            return
+        }
+        assert b.metadata.alternate_hdr_headroom == 2.3f32
+        let m = b.base.image.meta
+        assert b.base.format == format && m.width == w && m.height == h
+        assert b.gain_map.meta.width * 2 == m.width && b.gain_map.meta.height * 2 == m.height
+        if format == .Avif {
+            assert m.orientation == .Normal
+            assert b.gain_map.tile.sample_f32(0, 0, 0) < b.gain_map.tile.sample_f32(0, 15, 0)
+        } else {
+            assert b.gain_map.tile.sample_f32(0, 0, 0) < b.gain_map.tile.sample_f32(3, 0, 0)
+        }
+    }
+}
+
+test "Wasm applies gain map geometry in order and falls back to SDR for incompatible edits and formats" {
+    let jpg = ultra_hdr_jpeg()?
+    let ops = "flip,flop,rotate:90,crop:0,8,16,16,smartcrop:4x6:centre:nearest"
+    let avif = transcode_image(jpg, ops, "avif", 95, false)?
+    let .Some(b) = heme.codecs.decode_with_gain_map(avif, heme.codecs.DecodeOptions {})? else {
+        assert false
+        return
+    }
+    assert b.base.image.meta.width == 4 && b.base.image.meta.height == 6
+    assert b.gain_map.meta.width == 2 && b.gain_map.meta.height == 3
+    assert b.gain_map.tile.sample_f32(0, 0, 0) > b.gain_map.tile.sample_f32(0, 2, 0)
+    for spec in ["resize:8x4,blur:1", "grayscale", "rotate:90.5"] {
+        assert !heme.codecs.has_gain_map(transcode_image(jpg, spec, "jpg", 80, false)?)
+    }
+    for format in ["png", "webp", "jpg"] {
+        let sdr = transcode_image(jpg, "rotate:90", format, 80, true)?
+        assert !heme.codecs.has_gain_map(sdr)
+        assert heme.codecs.decode_image(sdr, heme.codecs.DecodeOptions {})?.image.meta.width == 16
+    }
+    assert (try transcode_image(jpg, "resize:65536x65536:force", "avif", 80, false)).is_err()
+}
+
+test "Wasm optimize returns counted WebP bytes and exact NUL-terminated JSON sizes on retry" {
+    let input = heme.codecs.encode_qoi(fixture()?)?
+    let out = Vec.filled<u8>(4, 0)
+    let meta = Vec.filled<u8>(4, 0)
+    let ops = b"resize:16x8"
+    assert heme_optimize(input, ops, b"webp", 0, 0, 0, 0, 0, 0, mut out, mut meta) == -2
+    let n = out.view_of().load_u32_le(0).to_u64()
+    let size = meta.view_of().load_u32_le(0).to_u64()
+    assert n > 4 && size > 4
+    out = Vec.filled<u8>(n, 0)
+    meta = Vec.filled<u8>(size - 1, 255)
+    assert heme_optimize(input, ops, b"webp", 9850, 0, 0, 30, 95, 0, mut out, mut meta) == -2
+    assert out.view_of().load_u32_le(0).to_u64() == n && meta.view_of().load_u32_le(0).to_u64() == size
+    meta.push(255)
+    assert heme_optimize(input, ops, b"webp", 0, 0, 0, 0, 0, 0, mut out, mut meta) == n.to_i32()
+    assert meta[size - 1] == 0 && heme.codecs.sniff_format(out) == .Some(.Webp)
+    let info = std.json.Cursor.new(meta.view_of()[..size - 1])
+    assert info.field("format")?.as_str()? == "webp" && info.field("bytes")?.as_u64()? == n
+    assert info.field("width")?.as_u64()? == 16 && info.field("height")?.as_u64()? == 8
+    assert info.field("meets_target")?.as_bool()? && info.field("ssim")?.as_f64()? >= 0.985
+    assert info.field("candidates")?.index(0)?.field("bytes")?.as_u64()? == n
+}
+
+test "Wasm optimizer reports each competing format and respects quality and byte bounds" {
+    let input = heme.codecs.encode_qoi(fixture()?)?
+    let out = Vec.filled<u8>(4096, 0)
+    let meta = Vec.filled<u8>(4096, 0)
+    let n = heme_optimize(input, b"", b"webp, avif,.JPG", 9000, 0, 0, 65, 75, 1, mut out, mut meta)
+    assert n > 0
+    let end = meta.view_of().find(0, meta.len(), b"\x00")
+    let info = std.json.Cursor.new(meta.view_of()[..end])
+    let candidates = info.field("candidates")?
+    let names = ["webp", "avif", "jpeg"]
+    for i in 0u64..3u64 {
+        let c = candidates.index(i)?
+        assert c.field("format")?.as_str()? == names[i]
+        if c.field("meets_target")?.as_bool()? { assert c.field("bytes")?.as_u64()? >= n.to_u64() }
+    }
+    assert info.field("bytes")?.as_u64()? == n.to_u64()
+    assert heme.codecs.format_from_name(info.field("format")?.as_str()?) == heme.codecs.sniff_format(out.view_of()[..n.to_u64()])
+    for limit in [1u32, 4096u32] {
+        let count = heme_optimize(input, b"", b"jpeg", 5001, 0, limit, 55, 75, 0, mut out, mut meta)
+        assert count > 1
+        let stop = meta.view_of().find(0, meta.len(), b"\x00")
+        let json = std.json.Cursor.new(meta.view_of()[..stop])
+        assert json.field("quality")?.as_u64()? == (if limit == 1 { 55u64 } else { 75u64 })
+        assert json.field("meets_target")?.as_bool()? == (count.to_u32() <= limit)
+    }
+}
+
+test "Wasm optimizer rejects invalid UTF-8, formats and thresholds" {
+    let input = heme.codecs.encode_qoi(fixture()?)?
+    let out = Vec.filled<u8>(4, 0)
+    let meta = Vec.filled<u8>(4, 0)
+    assert heme_optimize(input, b"", b"\xff", 0, 0, 0, 0, 0, 0, mut out, mut meta) == -1
+    for formats in ["webp,unknown", "bmp"] {
+        assert heme_optimize(input, b"", formats, 0, 0, 0, 0, 0, 0, mut out, mut meta) == -1
+    }
+    assert heme_optimize(input, b"\xff", b"", 0, 0, 0, 0, 0, 0, mut out, mut meta) == -1
+    assert heme_optimize(input, b"", b"", 5000, 0, 0, 0, 0, 0, mut out, mut meta) == -1
+    assert heme_optimize(input, b"", b"", 10001, 0, 0, 0, 0, 0, mut out, mut meta) == -1
+    assert heme_optimize(input, b"", b"", 0, 0, 0, 96, 0, 0, mut out, mut meta) == -1
 }
 
 test "PNG-8 presets emit indexed color while PNG retains RGB" {

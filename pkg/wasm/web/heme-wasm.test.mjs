@@ -7,6 +7,7 @@ test("probe snapshots a view of Wasm memory before growing it", () => {
   const input = new Uint8Array(memory.buffer, 37, 3);
   input.set([7, 8, 9]);
   const released = [];
+  const hdr = { format: "jpeg", hdr_gain_map: true, hdr_headroom: 2.3 };
   const heme = new HemeWasm({ exports: {
     memory,
     heme_version: () => 1,
@@ -14,11 +15,81 @@ test("probe snapshots a view of Wasm memory before growing it", () => {
     blood_free: ptr => released.push(ptr),
     heme_probe_json(ptr, size, out) {
       assert.deepEqual([...new Uint8Array(memory.buffer, ptr, size)], [7, 8, 9]);
-      new Uint8Array(memory.buffer, out, 2).set([123, 125]);
-      return 2;
+      const json = new TextEncoder().encode(JSON.stringify(hdr));
+      new Uint8Array(memory.buffer, out, json.length).set(json);
+      return json.length;
     },
   } });
-  assert.deepEqual(heme.probe(input), {});
+  assert.deepEqual(heme.probe(input), hdr);
   assert.equal(input.byteLength, 0);
   assert.deepEqual(released, [131072, 65536]);
+});
+
+test("optimize packs thresholds, retries both buffers and returns owned bytes", () => {
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  const allocations = new Set();
+  const calls = [];
+  const candidate = { format: "webp", quality: 74, lossless: false, palette: false, bytes: 65537,
+    ssim: 0.9885, psnr: 41.2, mean_delta_e: 0.82, meets_target: true };
+  const meta = { ...candidate, width: 800, height: 600, candidates: [candidate] };
+  const json = new TextEncoder().encode(JSON.stringify(meta) + "\0");
+  const read = (ptr, len) => new TextDecoder().decode(new Uint8Array(memory.buffer, ptr, len));
+  const heme = new HemeWasm({ exports: {
+    memory, heme_version: () => 1,
+    blood_alloc(size) {
+      const ptr = memory.grow(Math.ceil(size / 65536)) * 65536;
+      allocations.add(ptr);
+      return ptr;
+    },
+    blood_free: ptr => assert.ok(allocations.delete(ptr)),
+    heme_optimize(input, len, ops, opsLen, fmts, fmtLen, ssim, delta, cap, lo, hi, strip,
+      out, size, metadata, capacity) {
+      assert.deepEqual([...new Uint8Array(memory.buffer, input, len)], [7, 8]);
+      calls.push([read(ops, opsLen), read(fmts, fmtLen), ssim, delta, cap, lo, hi, strip]);
+      memory.grow(1);
+      if (size < candidate.bytes) {
+        assert.deepEqual([size, capacity], [65536, 8192]);
+        const view = new DataView(memory.buffer);
+        view.setUint32(out, candidate.bytes, true);
+        view.setUint32(metadata, json.length, true);
+        return -2;
+      }
+      assert.deepEqual([size, capacity], [candidate.bytes, json.length]);
+      new Uint8Array(memory.buffer, out, size).fill(42);
+      new Uint8Array(memory.buffer, metadata, capacity).set(json);
+      return size;
+    },
+  } });
+  const input = Uint8Array.of(7, 8);
+  const result = heme.optimize(input, { ops: "orient", formats: ["webp", "jpg"],
+    minSsim: 0.9789, maxDeltaE: 1.23, maxBytes: 70000, minQuality: 45, maxQuality: 85, strip: true });
+  const args = ["orient", "webp,jpg", 9789, 123, 70000, 45, 85, 1];
+  assert.deepEqual(calls, [args, args]);
+  heme.optimize(input.buffer, { formats: "webp,avif" });
+  assert.deepEqual(calls.at(-1), ["", "webp,avif", 9850, 0, 0, 30, 95, 0]);
+  heme.optimize(input);
+  assert.deepEqual(calls.at(-1), ["", "", 9850, 0, 0, 30, 95, 0]);
+  assert.equal(allocations.size, 0);
+  const { bytes, mime, elapsed_us, ...scores } = result;
+  assert.equal(mime, "image/webp");
+  assert.ok(Number.isFinite(elapsed_us) && elapsed_us >= 0);
+  assert.deepEqual(bytes, new Uint8Array(candidate.bytes).fill(42));
+  assert.deepEqual({ ...scores, bytes: bytes.length }, meta);
+});
+
+test("optimize rejects invalid options before allocating and keeps older ABI v1 builds usable", () => {
+  const heme = new HemeWasm({ exports: { heme_version: () => 1 } });
+  const input = Uint8Array.of(1);
+  for (const options of [null, { ops: 1 }, { strip: "false" }, { formats: 1 },
+    { formats: ["webp", null] }, { formats: "jpg,,png" }, { formats: ["bmp"] }]) {
+    assert.throws(() => heme.optimize(input, options), TypeError);
+  }
+  for (const options of [{ minSsim: 0.5 }, { minSsim: NaN }, { minSsim: 1.01 },
+    { maxDeltaE: -1 }, { maxDeltaE: Infinity }, { maxDeltaE: 0.001 }, { maxDeltaE: 1e9 },
+    { maxBytes: 2 ** 32 }, { maxBytes: 1.5 }, { minQuality: 0 }, { maxQuality: 101 },
+    { minQuality: 75, maxQuality: 60 }]) {
+    assert.throws(() => heme.optimize(input, options), RangeError);
+  }
+  assert.equal(heme.version(), 1);
+  assert.throws(() => heme.optimize(input), /does not support optimize/);
 });

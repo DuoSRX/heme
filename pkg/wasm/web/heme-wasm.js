@@ -10,6 +10,12 @@ function asBytes(input) {
   throw new TypeError("Expected an ArrayBuffer or typed array");
 }
 
+function readMetadata(json) {
+  const end = json.indexOf(0);
+  if (end < 0) throw new Error("Unterminated Heme metadata");
+  return { meta: JSON.parse(decoder.decode(json.subarray(0, end))), end };
+}
+
 export class HemeWasm {
   #e;
   // Remember sizes, never views, to avoid re-rendering large previews on every edit.
@@ -95,9 +101,7 @@ export class HemeWasm {
     }
     return this.#call(this.#e.heme_render_rgba, [asBytes(input), String(ops), stripHeight],
       this.#previewSizes, ([pixels, json], elapsed) => {
-        const end = json.indexOf(0);
-        if (end < 0) throw new Error("Unterminated Heme metadata");
-        const meta = JSON.parse(decoder.decode(json.subarray(0, end)));
+        const { meta, end } = readMetadata(json);
         // The freestanding runtime may have no monotonic clock.
         if (meta.elapsed_us === 0) meta.elapsed_us = elapsed;
         const { width, height } = meta;
@@ -120,6 +124,48 @@ export class HemeWasm {
     const data = asBytes(input);
     return this.#call(this.#e.heme_transcode, [data, String(ops), name, quality, lossless ? 1 : 0],
       [Math.max(65536, data.length)], ([out]) => ({ bytes: out.slice(), mime: `image/${container}` }));
+  }
+
+  // With no formats specified, the optimizer chooses candidates based on transparency.
+  optimize(input, options = {}) {
+    if (!options || typeof options !== "object" || Array.isArray(options)) {
+      throw new TypeError("Expected optimizer options");
+    }
+    const { ops = "", formats = [], minSsim = 0.985, maxDeltaE = 0, maxBytes = 0,
+      minQuality = 30, maxQuality = 95, strip = false } = options;
+    if (typeof ops !== "string" || typeof strip !== "boolean") {
+      throw new TypeError("Expected a string for ops and a boolean for strip");
+    }
+    const names = typeof formats === "string" ? (formats.trim() ? formats.split(",") : []) : formats;
+    if (!Array.isArray(names)) throw new TypeError("Expected an array or comma-separated formats");
+    for (const name of names) {
+      if (typeof name !== "string" || !/^\.?(jpe?g|jpe|webp|avif|jxl|png|gif|qoi)$/i.test(name.trim())) {
+        throw new TypeError("Invalid optimization format");
+      }
+    }
+    if (!Number.isFinite(minSsim) || minSsim < 0.5001 || minSsim > 1) {
+      throw new RangeError("minSsim must be between 0.5001 and 1");
+    }
+    if (!Number.isFinite(maxDeltaE) || maxDeltaE < 0 || maxDeltaE > 0xffffffff / 100 ||
+        (maxDeltaE > 0 && Math.round(maxDeltaE * 100) === 0)) {
+      throw new RangeError("maxDeltaE must be zero or representable in hundredths");
+    }
+    if (!Number.isInteger(maxBytes) || maxBytes < 0 || maxBytes > 0xffffffff) {
+      throw new RangeError("maxBytes must be an unsigned 32-bit integer");
+    }
+    if (!Number.isInteger(minQuality) || !Number.isInteger(maxQuality) ||
+        minQuality < 1 || minQuality > maxQuality || maxQuality > 100) {
+      throw new RangeError("Expected integer qualities with 1 <= minQuality <= maxQuality <= 100");
+    }
+    if (!this.#e.heme_optimize) throw new Error("This Heme Wasm build does not support optimize");
+    const data = asBytes(input);
+    return this.#call(this.#e.heme_optimize, [data, ops, names.join(","),
+      Math.round(minSsim * 10000), Math.round(maxDeltaE * 100), maxBytes,
+      minQuality, maxQuality, strip ? 1 : 0], [Math.max(65536, data.length), 8192],
+      ([out, json], elapsed) => {
+        const { meta } = readMetadata(json);
+        return { ...meta, bytes: out.slice(), mime: `image/${meta.format}`, elapsed_us: elapsed };
+      });
   }
 }
 
