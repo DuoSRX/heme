@@ -19,16 +19,21 @@ export const FORMATS = {
 export const SOURCE_LABELS = { jpeg: "JPG", webp: "WebP" };
 export const sourceLabel = format => SOURCE_LABELS[format] ?? format.toUpperCase();
 
+/** Only these outputs can carry an Ultra HDR gain map. */
+export const HDR_FORMATS = new Set(["jpg-trellis", "avif"]);
+
 /**
  * Resolve the panel's settings for one encoder.
+ * The Auto preset sets `minSsim` and lets Heme search for the quality.
  * `preset` is null once the slider moves, and `flatten` is "auto" until someone picks.
  */
-export function planFor(format, { preset, quality, cap, orient, flatten, background }) {
+export function planFor(format, { preset, quality, minSsim, cap, orient, flatten, background }) {
   const spec = FORMATS[format];
   const fill = flatten === "auto" ? !!spec.opaque : flatten;
-  const plan = { format, quality: 85, lossless: false, cap, orient, flatten: fill, background: fill ? background : "" };
+  const plan = { format, quality: 85, lossless: false, cap, orient, flatten: fill, background: fill ? background : "", minSsim: 0 };
   if (spec.quality !== false) {
     if (!preset) plan.quality = quality;
+    else if (preset === "auto") Object.assign(plan, { quality: spec.balanced, minSsim });
     else if (preset !== "lossless") plan.quality = spec[preset];
     else if (spec.lossless) plan.lossless = true;
     else plan.quality = spec.max;

@@ -10,7 +10,7 @@ const AUTO_LIMIT = 5; // up to this many files convert by themselves
 const GUESS_PIXELS = { avif: 4e6, other: 13e6 }; // how much work is polite to do unasked
 const THUMB = 176;
 
-const settings = { format: "webp", preset: "balanced", quality: 80, cap: 0, orient: true, flatten: "auto", background: "#ffffff" };
+const settings = { format: "webp", preset: "balanced", quality: 80, minSsim: .985, cap: 0, orient: true, flatten: "auto", background: "#ffffff" };
 let items = [], serial = 0, batch = null, wall = 0;
 const busy = new Set();
 
@@ -39,6 +39,13 @@ function change(before, after) {
   if (Math.abs(percent) < .5) return "0%";
   return (percent < 0 ? "−" : "+") + number.format(Math.abs(Math.round(percent))) + "%";
 }
+const ssim = value => (Math.floor(value * 1000 + 1e-6) / 1000).toFixed(3); // never rounds up to the target
+/** What Auto settled on. Empty for results made at a chosen quality. */
+function scoreOf({ plan, auto, exact, quality, ssim: measured, onTarget }) {
+  if (!plan.minSsim) return "";
+  if (!auto) return `q${quality} · SSIM not measured`;
+  return `${exact ? "Lossless" : `q${quality}`} · SSIM ${ssim(measured)}${onTarget === false ? " · below target" : ""}`;
+}
 const outputName = (item, format) => `${item.name.replace(/\.[^.]+$/, "") || item.name}.${FORMATS[format].ext}`;
 
 const weigh = done => [done.reduce((sum, item) => sum + item.size, 0), done.reduce((sum, item) => sum + item.result.size, 0)];
@@ -46,6 +53,8 @@ const weigh = done => [done.reduce((sum, item) => sum + item.size, 0), done.redu
 /* Jobs */
 
 const planNow = (format = settings.format) => planFor(format, settings);
+// Searching for a quality is too much work to do unasked, so Auto is estimated at Balanced.
+const planGuess = format => planFor(format, settings.preset === "auto" ? { ...settings, preset: "balanced" } : settings);
 const keyOf = plan => Object.values(plan).join("|");
 const isAuto = () => items.length <= AUTO_LIMIT;
 const running = () => items.filter(item => item.want);
@@ -176,8 +185,8 @@ async function guess() {
   for (const item of items) {
     if (!item.result) continue;
     cheapestFirst.forEach((format, i) => {
-      const plan = planNow(format);
-      if (item.cache.has(keyOf(plan))) return;
+      const plan = planGuess(format);
+      if (item.cache.has(keyOf(plan)) || item.cache.has(keyOf(planNow(format)))) return;
       pool.run({ type: "convert", id: item.id, file: item.file, source: item.source, plan },
         { key: `g${item.id}:${format}`, rank: GUESS, weight: -i })
         .then(output => {
@@ -211,7 +220,7 @@ function add(files) {
 // which a small queue is already doing.
 async function identify(item) {
   const head = await item.file.slice(0, 256 * 1024).arrayBuffer().catch(() => null);
-  item.source ??= head && sniff(new Uint8Array(head));
+  item.source ??= head && sniff(new Uint8Array(head), head.byteLength === item.size);
   if (!item.source && !item.want && !item.dead && !item.gone) {
     try {
       const found = await pool.run({ type: "probe", id: item.id, file: item.file }, { key: `p${item.id}` });
@@ -281,7 +290,7 @@ function makeRow(item) {
   const find = selector => row.querySelector(selector);
   item.row = row;
   item.view = {
-    thumb: find(".thumb"), meta: find(".who p"), weight: find(".weight p"), drain: find(".drain i"),
+    thumb: find(".thumb"), meta: find(".who p"), score: find(".score"), weight: find(".weight p"), drain: find(".drain i"),
     delta: find(".delta"), ms: find(".ms"), get: find(".get"),
   };
   find("h3").textContent = find("h3").title = item.name;
@@ -316,6 +325,14 @@ async function draw(file, id, side, key) {
   return canvas;
 }
 
+function pill(kind, label, title) {
+  const tag = document.createElement("span");
+  tag.className = `pill ${kind}`;
+  tag.textContent = label;
+  tag.title = title;
+  return tag;
+}
+
 function paintRow(item) {
   const { result, view, source } = item;
   const failed = !!item.error && !item.want;
@@ -323,7 +340,18 @@ function paintRow(item) {
   item.row.className = "file" + (item.want ? " running" : "") + (failed ? " failed" : "") + (stale ? " stale" : "") + (result && !failed ? " done" : "");
 
   const target = FORMATS[item.want ? settings.format : result?.format ?? settings.format];
-  const parts = [`${source ? sourceLabel(source.format) + " " : ""}→ ${target.label}${result?.exact && !item.want ? " lossless" : ""}`];
+  const settled = !!result && !item.want;
+  const route = [`→ ${target.label}${result?.exact && settled ? " lossless" : ""}`];
+  if (source) route.unshift(sourceLabel(source.format) + " ");
+  if (source?.hdr) {
+    const stops = source.headroom >= .05 ? ` +${source.headroom.toFixed(1)} stops` : "";
+    route.splice(1, 0, pill("hdr", `HDR${stops}`, "This photo has an Ultra HDR gain map"), " ");
+    if (settled) {
+      route.push(" ", result.hdr ? pill("kept", "HDR preserved", "The gain map was written to the new file")
+        : pill("sdr", "SDR", "The gain map isn’t in the new file"));
+    }
+  }
+  const parts = [];
   if (source) {
     const from = displaySize(source, settings.orient);
     const size = `${from.width}×${from.height}`;
@@ -332,7 +360,9 @@ function paintRow(item) {
     if (source.animated) parts.push("first frame only");
     if (result?.flattened) parts.push("alpha filled");
   }
-  view.meta.textContent = failed ? item.error : parts.join(" · ");
+  view.meta.replaceChildren(...failed ? [item.error] : [...route, ...parts.map((part, i) => (i || !(source?.hdr && settled) ? " · " : " ") + part)]);
+  view.score.textContent = settled && !failed ? scoreOf(result) : "";
+  view.score.title = result?.hdr && result.auto ? "Measured on the standard-range image" : "";
 
   view.weight.innerHTML = "";
   view.weight.append(bytes(item.size));
@@ -359,8 +389,8 @@ function openCompare(item) {
   const { result, source } = item;
   if (!result) return;
   const { label } = FORMATS[result.format];
-  const { quality, lossless } = result.plan;
-  const how = FORMATS[result.format].quality === false ? "" : lossless ? " lossless" : ` q${quality}`;
+  const how = FORMATS[result.format].quality === false ? "" : scoreOf(result) ? ` ${scoreOf(result)}`
+    : result.plan.lossless || result.exact ? " lossless" : ` q${result.quality}`;
   const id = `out${++serial}`;
   compare(
     { name: item.name, download: outputName(item, result.format), width: result.width, height: result.height },
@@ -487,15 +517,18 @@ function paintPanel() {
   $("#presets").hidden = fixed && !png;
   for (const button of $("#presets").children) {
     button.setAttribute("aria-pressed", button.dataset.preset === pressed);
-    button.disabled = png && button.dataset.preset === "balanced";
+    button.disabled = png && ["balanced", "auto"].includes(button.dataset.preset);
     if (button.dataset.preset === "lossless") button.textContent = spec.max ? "Max" : "Lossless";
   }
   const slider = $("#slider");
   slider.hidden = fixed;
-  if (!fixed) slider.value = plan.lossless ? 100 : plan.quality;
-  slider.style.setProperty("--fill", slider.value + "%");
-  $("#level").textContent = png && format === "png8" ? "256 colors" : fixed ? format === "gif" ? "256 colors" : "Lossless" : plan.lossless ? "Lossless" : plan.quality;
-  $("#note").textContent = spec.note ?? (plan.lossless ? "Every pixel kept exactly." : "");
+  const auto = plan.minSsim > 0;
+  $("#measure").textContent = auto ? "Target SSIM" : "Quality";
+  Object.assign(slider, auto ? { min: .95, max: .995, step: .005 } : { min: 1, max: 100, step: 1 });
+  if (!fixed) slider.value = auto ? plan.minSsim : plan.lossless ? 100 : plan.quality;
+  slider.style.setProperty("--fill", (auto ? (plan.minSsim - .95) / .045 * 100 : slider.value) + "%");
+  $("#level").textContent = png && format === "png8" ? "256 colors" : fixed ? format === "gif" ? "256 colors" : "Lossless" : plan.lossless ? "Lossless" : auto ? plan.minSsim.toFixed(3) : plan.quality;
+  $("#note").textContent = auto ? "Smallest at this score. Takes longer." : spec.note ?? (plan.lossless ? "Every pixel kept exactly." : "");
 
   $("#flatten").checked = settings.flatten === "auto" ? !!spec.opaque : settings.flatten;
   $("#background").disabled = !$("#flatten").checked;
@@ -508,18 +541,20 @@ function paintPanel() {
 
 /** Once a format has been tried on every file, its button shows the total. */
 function paintPills() {
-  const totals = new Map();
+  const totals = new Map(), rough = new Set();
   for (const [format, { primary }] of entries) {
     if (!primary || !items.length) continue;
-    const key = keyOf(planNow(format));
-    const sizes = items.filter(item => !item.dead).map(item => item.cache.get(key)?.size);
-    if (sizes.length && sizes.every(Boolean)) totals.set(format, sizes.reduce((a, b) => a + b));
+    const key = keyOf(planNow(format)), guessKey = keyOf(planGuess(format));
+    const made = items.filter(item => !item.dead).map(item => item.cache.get(key) ?? (format === settings.format ? null : item.cache.get(guessKey)));
+    if (!made.length || !made.every(Boolean)) continue;
+    totals.set(format, made.reduce((sum, { size }) => sum + size, 0));
+    if (made.some(result => result.key !== key)) rough.add(format);
   }
   const least = totals.size > 1 ? Math.min(...totals.values()) : 0;
   for (const input of document.querySelectorAll("#formats input")) {
     const total = totals.get(input.value);
     const small = input.parentElement.querySelector("small");
-    small.textContent = total ? bytes(total) : FORMATS[input.value].blurb;
+    small.textContent = total ? (rough.has(input.value) ? "~" : "") + bytes(total) : FORMATS[input.value].blurb;
     input.parentElement.classList.toggle("least", total === least);
     if (total === least) small.insertAdjacentHTML("afterbegin", '<svg aria-hidden="true"><use href="#drop"/></svg><span class="sr">Smallest, </span>');
   }
@@ -531,11 +566,11 @@ function set(patch) {
 }
 
 let settleSlider;
-function setSoon(patch) {
+function setSoon(patch, wait = 140) {
   Object.assign(settings, patch);
   paintPanel();
   clearTimeout(settleSlider);
-  settleSlider = setTimeout(refresh, 140);
+  settleSlider = setTimeout(refresh, wait);
 }
 
 $("#panel").addEventListener("submit", event => event.preventDefault());
@@ -550,7 +585,11 @@ $("#panel").addEventListener("change", ({ target }) => {
     set({ cap: $("#cap").value === "custom" ? custom : Number($("#cap").value) });
   }
 });
-$("#slider").addEventListener("input", event => setSoon({ quality: Number(event.target.value), preset: null }));
+$("#slider").addEventListener("input", ({ target }) => {
+  // Each Auto step is a whole search, so wait for the drag to settle.
+  if (planNow().minSsim) setSoon({ minSsim: Number(target.value) }, 350);
+  else setSoon({ quality: Number(target.value), preset: null });
+});
 $("#background").addEventListener("input", event => setSoon({ background: event.target.value }));
 $("#presets").addEventListener("click", ({ target }) => {
   const { preset } = target.dataset;
@@ -632,10 +671,10 @@ for (const button of document.querySelectorAll("[data-sample]")) {
     button.disabled = true;
     try {
       add(await Promise.all(button.dataset.sample.split(" ").map(async name => {
-        const response = await fetch(`../assets/img/${name}`);
+        const response = await fetch(`../assets/samples/${name}`);
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const blob = await response.blob();
-        return new File([blob], `yosemite-${name}`, { type: blob.type });
+        return new File([blob], name, { type: blob.type });
       })));
     } catch (error) {
       $("#live").textContent = `Failed to load sample: ${error.message}`;

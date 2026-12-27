@@ -1,17 +1,25 @@
 // Read format, size, alpha and orientation from the file header alone.
 // heme.probe() decodes every pixel, which costs as much as half a conversion,
-// so it only runs for the formats this returns null for (SVG, RAW, JXL, TIFF…).
+// so it only runs for the formats this returns null for (SVG, RAW, JXL, TIFF…)
+// and for files that look like they carry an HDR gain map, which only it can confirm.
 
 const text = (b, at, n) => String.fromCharCode(...b.subarray(at, at + n));
 
-/** @returns {{format, width, height, orientation, alpha, animated} | null} */
-export function sniff(bytes) {
+const latin = new TextDecoder("latin1");
+const GAIN_MAP = /hdrgm:|hdr-gain-map|21496:-1|hdrgainmap/i;
+const mentionsGainMap = bytes => GAIN_MAP.test(latin.decode(bytes));
+
+/**
+ * @param {boolean} whole False when `bytes` is only the head of the file.
+ * @returns {{format, width, height, orientation, alpha, animated} | null}
+ */
+export function sniff(bytes, whole = true) {
   const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const info = (format, width, height, extra) =>
     width > 0 && height > 0 ? { format, width, height, orientation: 1, alpha: false, animated: false, ...extra } : null;
   try {
     if (v.getUint32(0) === 0x89504e47) return png(bytes, v, info);
-    if (v.getUint16(0) === 0xffd8) return jpeg(bytes, v, info);
+    if (v.getUint16(0) === 0xffd8) return jpeg(bytes, v, info, whole);
     if (text(bytes, 0, 4) === "RIFF" && text(bytes, 8, 4) === "WEBP") return webp(bytes, v, info);
     if (text(bytes, 0, 4) === "GIF8") return gif(bytes, v, info);
     if (text(bytes, 0, 4) === "qoif") return info("qoi", v.getUint32(4), v.getUint32(8), { alpha: bytes[12] === 4 });
@@ -51,8 +59,8 @@ function png(b, v, info) {
   return info("png", v.getUint32(16), v.getUint32(20), { alpha, animated, orientation });
 }
 
-function jpeg(b, v, info) {
-  let orientation = 1, exif = false;
+function jpeg(b, v, info, whole) {
+  let orientation = 1, exif = false, multi = false;
   for (let at = 2; ;) {
     if (v.getUint8(at) !== 0xff) return null;
     while (v.getUint8(at) === 0xff) at++;
@@ -62,6 +70,13 @@ function jpeg(b, v, info) {
       exif = true;
       orientation = exifOrientation(v, at + 8, at + v.getUint16(at));
     }
+    if (tag === 0xe1 || tag === 0xe2) {
+      const segment = b.subarray(at + 2, at + v.getUint16(at));
+      if (mentionsGainMap(segment)) return null;
+      multi ||= text(segment, 0, 4) === "MPF\0";
+    }
+    // Multi-picture files also hold plain previews. The label may only be on the second image.
+    if (tag >= 0xc0 && multi && (!whole || mentionsGainMap(b))) return null;
     if (tag >= 0xc0 && tag <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(tag)) {
       return info("jpeg", v.getUint16(at + 5), v.getUint16(at + 3), { orientation });
     }
@@ -131,7 +146,7 @@ function heif(b, v, info) {
   const brands = text(b, 8, Math.min(v.getUint32(0), 64) - 8);
   const format = /avi[fs]/.test(brands) ? "avif" : /hei|hev|mif1|msf1/.test(brands) ? "heic" : null;
   if (!format) return null;
-  let width = 0, height = 0, alpha = false, done = false;
+  let width = 0, height = 0, alpha = false, gainMap = false, done = false;
   const walk = (at, end) => {
     while (at + 8 <= end) {
       const size = v.getUint32(at) || end - at;
@@ -141,7 +156,12 @@ function heif(b, v, info) {
       if (type === "iprp" || type === "ipco") walk(at + 8, at + size);
       // Rotation, mirroring and cropping change the visible size. Let the decoder settle those.
       if (type === "irot" && b[at + 8] & 3 || type === "clap") width = NaN;
-      if (type === "auxC" && /alpha/.test(text(b, at + 12, size - 12))) alpha = true;
+      if (type === "iinf" && text(b, at + 8, size - 8).includes("tmap")) gainMap = true;
+      if (type === "auxC") {
+        const kind = text(b, at + 12, size - 12);
+        if (kind.includes("alpha")) alpha = true;
+        if (kind.includes("hdrgainmap")) gainMap = true;
+      }
       if (type === "ispe" && v.getUint32(at + 12) * v.getUint32(at + 16) > width * height) {
         width = v.getUint32(at + 12);
         height = v.getUint32(at + 16);
@@ -150,5 +170,5 @@ function heif(b, v, info) {
     }
   };
   walk(0, b.length);
-  return done ? info(format, width, height, { alpha, animated: /avis|msf1|hevc/.test(brands.slice(0, 4)) }) : null;
+  return done && !gainMap ? info(format, width, height, { alpha, animated: /avis|msf1|hevc/.test(brands.slice(0, 4)) }) : null;
 }
