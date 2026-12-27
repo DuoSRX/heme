@@ -208,9 +208,9 @@ jobs:
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-          SHA_MAC="$(awk "/heme-${TAG}-macos-arm64\\.tar\\.gz/{print \$1}" SHA256SUMS.txt)"
-          SHA_LX64="$(awk "/heme-${TAG}-linux-x86_64\\.tar\\.gz/{print \$1}" SHA256SUMS.txt)"
-          SHA_LARM="$(awk "/heme-${TAG}-linux-arm64\\.tar\\.gz/{print \$1}" SHA256SUMS.txt)"
+          SHA_MAC="$(awk -v f="heme-${TAG}-macos-arm64.tar.gz" '$2==f {print $1; exit}' SHA256SUMS.txt)"
+          SHA_LX64="$(awk -v f="heme-${TAG}-linux-x86_64.tar.gz" '$2==f {print $1; exit}' SHA256SUMS.txt)"
+          SHA_LARM="$(awk -v f="heme-${TAG}-linux-arm64.tar.gz" '$2==f {print $1; exit}' SHA256SUMS.txt)"
           python3 - "$VER" "$TAG" "$SHA_MAC" "$SHA_LX64" "$SHA_LARM" <<'PY'
           import sys
           ver, tag, mac, lx64, larm = sys.argv[1:6]

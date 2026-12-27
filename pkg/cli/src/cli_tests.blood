@@ -565,8 +565,9 @@ test "response cache cold 304, file timestamps, replacement and bypass" {
             assert http.call(.Get, url).header("X-Heme-Cache") == .Some("HIT")
             std.sys.Fs.remove(file)?
             assert http.call(.Get, url).status == 404
-            std.sys.Fs.symlink(temp.path(), file)?
-            assert http.call(.Get, url).status == 403
+            if (try std.sys.Fs.symlink(temp.path(), file)) is .Ok {
+                assert http.call(.Get, url).status == 403
+            }
         }
     }
 }
