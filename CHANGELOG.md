@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-26
+
+### Added & Fixed (12-Corpus Conformance Upgrade — 0 Crashes Across 3,500+ Real-World Files)
+- **JPEG XL ISO/IEC 18181-3 (`40/40`, 100% conformance):** Added JXL YCbCr decoding, 2×/4×/8× upsampling, patches, splines, noise synthesis, layered frame blending, non-alpha extra channels, premultiplied alpha association, custom transfer curves/ICC metadata, and grayscale XYB accuracy (`4/40 → 40/40` passing all ISO floating-point peak and RMS thresholds within 1 native sample level).
+- **AVIF & HEIC (`+93` files matching `heif-dec` within ±1; `0` mismatches on `av1-avif` + `libavif`):** Added AVIF `grid` tiled primary & auxiliary alpha decoding, `clap` clean apertures, 12-bit Professional profile stills, AV1 Intra Block Copy (`av1_intrabc.blood`), key-frame film grain synthesis (`av1_grain.blood`), independent color/alpha transforms, container color-range signaling, monochrome preservation, and Netflix deblocking fixes (`213/213` matched at `99.99 dB` median PSNR).
+- **SVG (`resvg-test-suite`: `1,621/1,679` rendered, `96.55%`, MAE halved `5.89 → 2.98`):** Added CSS length units (`pt`, `pc`, `mm`, `cm`, `in`, `em`, `ex`, `rem`), `<style>` stylesheet rules, dashed strokes, text coordinate lists, `FillPaint`/`StrokePaint`/graceful `BackgroundImage` filter inputs, `feComponentTransfer`, `feMorphology`, `feConvolveMatrix`, `feTile`, `feImage`, lighting, turbulence, and all 16 W3C `feBlend` modes while keeping the 2048² benchmark byte-identical (`40.8 ms`).
+- **BMP, TIFF, PSD, TGA, WebP & Real Camera RAWs:**
+  - **BMP (`+38` files, `11/11` Wuffs BMPs):** Added OS/2 `BITMAPCOREHEADER`, 1/4/8-bit paletted, 16/32-bit `BI_BITFIELDS`/`BI_ALPHABITFIELDS`, and `BI_RLE4`/`BI_RLE8`.
+  - **TIFF (`+9` files, `0` failures):** Added legacy non-early-change LZW, padded deflate strips, palette (`Photometric=3`), planar (`PlanarConfiguration=2`), and sub-byte packing.
+  - **Camera RAWs (`12/12` real CC0 `raw.pixls.us` files across Canon/Nikon/Sony/Olympus/Panasonic/Blackmagic/Samsung):** Added Nikon & Olympus MakerNote preview extraction, rendered TIFF SubIFD previews, and packed/tiled Bayer DNG preview demosaicing.
+  - **WebP (`131/131` vs `dwebp -pam`), PSD (`gray0` GrayAlpha fix), TGA (`18/18` exact), and ICC v3.4 (`10/10` on `lcms2` testbed).**
+
 ## [0.2.3] - 2026-12-26
 
 ### Security & Reliability
