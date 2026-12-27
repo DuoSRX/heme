@@ -47,17 +47,40 @@ priv fn render(
     let plan = shrink_plan(input, steps)
     let options = heme.codecs.DecodeOptions { shrink_factor: plan.0 }
     let decoded = heme.codecs.decode_image(input, options)?
+    if preview && !decoded.metadata.icc.is_empty() {
+        let profile = heme.ops.parse_icc_profile(decoded.metadata.icc)?
+        let xform = heme.ops.build_icc_transform(profile, heme.ops.IccProfile.srgb(), heme.ops.IccTransformOptions {})?
+        decoded.image = heme.ops.apply_icc_transform(decoded.image, xform)?
+        decoded.image.meta.icc = .None
+        decoded.metadata.icc.clear()
+    }
     let pipe = heme.core.Pipeline.new()
     let id = pipe.add_raster(move decoded.image)?
     let first = plan.1
+    let original: Option<heme.core.RasterImage> = .None
     for step in steps {
-        id = apply_step(mut pipe, id, step, first, options.max_pixels)?
-        if step is .Scale { first = .None }
-        if step is .Orient && decoded.metadata.orientation != .Normal {
-            decoded.metadata.orientation = .Normal
-            decoded.metadata.exif.clear()
+        // Score and crop the same raster. Keep only the first source for
+        // preview metrics and release earlier stages on repeated crops.
+        if step is .SmartCrop && !(pipe.get_node(id)?.op is .Source) {
+            let stage = render_stage(pipe, id)?
+            if preview && original is .None {
+                let .Raster(img) = pipe.sources.swap_remove(0) ?? fail .InvalidSource { id: 0 } else {
+                    fail .InvalidSource { id: 0 }
+                }
+                original = .Some(move img)
+            }
+            pipe = heme.core.Pipeline.new()
+            id = pipe.add_raster(move stage)?
         }
+        let gray = pipe.meta_of(id)?.layout is .Gray | .GrayAlpha
+        id = apply_step(mut pipe, id, step, first, options.max_pixels)?
         let m = pipe.meta_of(id)?
+        if gray != (m.layout is .Gray | .GrayAlpha) {
+            decoded.metadata.icc.clear()
+            pipe.nodes[id.id.to_u64()].meta.icc = .None
+        }
+        if step is .Scale { first = .None }
+        if step is .Orient { normalize_orientation(mut decoded.metadata) }
         check_pixels(m.width, m.height, options.max_pixels)?
     }
     if preview {
@@ -71,8 +94,12 @@ priv fn render(
     let image = heme.core.RasterImage { meta, tile: move tile }
     let meta_json = ""
     if preview {
-        let .Raster(reference) = pipe.sources[0] else { fail .InvalidSource { id: 0 } }
-        let quality = compute_psnr_ssim(reference, image)
+        let quality = if original is .Some(reference) {
+            compute_psnr_ssim(reference, image)
+        } else {
+            let .Raster(reference) = pipe.sources[0] else { fail .InvalidSource { id: 0 } }
+            compute_psnr_ssim(reference, image)
+        }
         meta_json = telemetry(meta, stats, quality, decoded.format, plan.0)
     }
     Frame { image: move image, metadata: move decoded.metadata, meta_json: move meta_json }
@@ -147,6 +174,7 @@ pub fn transcode_image(
         },
     }
     let frame = render(input, ops_spec, 64, false)?
+    heme.codecs.update_exif_dimensions(mut frame.metadata.exif, frame.image.meta.width, frame.image.meta.height)
     heme.codecs.encode_image(frame.image, fmt, frame.metadata, options)?
 }
 

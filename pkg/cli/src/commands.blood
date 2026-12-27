@@ -274,8 +274,10 @@ priv fn write_image(input: str, output: str, job: Job) needs { std.sys.Fs, std.t
     if format == .Png && !job.encode.progressive && !job.encode.palette {
         return write_png_file(mut graph, fd, output, job)?
     }
+    let root_meta = graph.pipe.meta_of(graph.root)?
     if format == .Jpeg && !job.encode.trellis && !job.encode.overshoot_deringing && job.encode.subsampling is .None
-        && graph.pipe.meta_of(graph.root)?.total_bytes() >= 4194304u64
+        && root_meta.format == .U8 && (root_meta.layout is .Gray | .Rgb | .Rgba)
+        && root_meta.total_bytes() >= 4194304u64
     {
         return write_jpeg_file(mut graph, fd, output, job)?
     }

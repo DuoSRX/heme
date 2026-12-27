@@ -53,7 +53,8 @@ export class HemeWasm {
     try {
       const params = args.flatMap(arg => {
         if (typeof arg === "number") return [arg];
-        const bytes = typeof arg === "string" ? utf8.encode(arg) : asBytes(arg);
+        let bytes = typeof arg === "string" ? utf8.encode(arg) : asBytes(arg);
+        if (bytes.buffer === e.memory.buffer) bytes = bytes.slice();
         const slice = alloc(bytes.length);
         new Uint8Array(e.memory.buffer, ...slice).set(bytes);
         return slice;

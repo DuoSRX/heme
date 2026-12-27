@@ -333,10 +333,7 @@ priv fn write_stamp(input: str, output: str, o: StampOptions) -> str needs { std
             o.x, o.y, o.blend, o.opacity)?
     }
     if o.flatten is .Some(c) {
-        let rgb = pipe.meta_of(id)?.with_layout(.Rgb)
-        let bg = pipe.add_solid(rgb, [c.r.to_f32() / 255.0f32, c.g.to_f32() / 255.0f32,
-            c.b.to_f32() / 255.0f32, 1.0f32])?
-        id = pipe.add_blend(bg, id, .Over, 0, 0, 1.0f32)?
+        id = heme.ops.add_flatten(mut pipe, id, [c.r, c.g, c.b])?
     }
     let result = heme.core.render_full(heme.ops.FullBackend.new(), pipe, id, heme.core.RenderConfig.tiles(256, 64))?
     heme.codecs.update_exif_dimensions(mut metadata.exif, result.0.meta.width, result.0.meta.height)

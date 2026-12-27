@@ -44,9 +44,10 @@ priv fn scaled(src: Size, spec: Resize) -> Size {
 
 // Scan length-delimited JPEG segments through SOS. The decoder remains the
 // authority on malformed input. APP1 may follow SOF.
-priv fn jpeg_header(data: [u8]) -> (Size, bool) {
+priv fn jpeg_header(data: [u8]) -> (Size, bool, u64) {
     let size = Size { w: 0, h: 0 }
     let swap = false
+    let found_exif = false
     let i = 2u64
     while i < data.len() && data[i] == 255 {
         while i < data.len() && data[i] == 255 { i += 1 }
@@ -60,12 +61,13 @@ priv fn jpeg_header(data: [u8]) -> (Size, bool) {
             size.h = data.load_u16_be(i + 3).to_u32()
             size.w = data.load_u16_be(i + 5).to_u32()
         }
-        if tag == 0xe1 && len >= 8 && data[(i + 2)..(i + len)].starts_with(b"Exif\x00\x00") {
+        if !found_exif && tag == 0xe1 && len >= 8 && data[(i + 2)..(i + len)].starts_with(b"Exif\x00\x00") {
+            found_exif = true
             swap = heme.codecs.parse_exif_orientation(data[(i + 2)..(i + len)]).swaps_axes()
         }
         i += len
     }
-    (size, swap)
+    (size, swap, if found_exif { data.len() } else { i })
 }
 
 // Preserve the target computed before IDCT rounds source dimensions up.
@@ -76,9 +78,16 @@ priv fn shrink_plan(data: [u8], steps: Vec<Step>) -> (u32, Option<Size>) {
     let src = header.0
     if src.w == 0 || src.h == 0 { return (1, .None) }
     let swap = header.1
+    let scan = header.2
     for step in steps {
         match step {
             .Orient => {
+                // The decoder uses the first EXIF block, even after SOS. If
+                // APP1 may still change the axes, size from the full decode.
+                if scan < data.len() && data.find(scan, data.len(), b"\xff\xe1") < data.len() {
+                    return (1, .None)
+                }
+                scan = data.len()
                 if swap { src = Size { w: src.h, h: src.w } }
                 swap = false
             },
@@ -102,6 +111,30 @@ priv fn shrink_plan(data: [u8], steps: Vec<Step>) -> (u32, Option<Size>) {
         }
     }
     (1, .None)
+}
+
+// parse_exif_orientation validates IFD0 and its extent. Only patch the
+// inline SHORT so maker notes, unknown tags and their offsets stay intact.
+priv fn normalize_orientation(mut metadata: heme.codecs.ImageMetadata) {
+    metadata.orientation = .Normal
+    let d = metadata.exif.view_of()
+    if heme.codecs.parse_exif_orientation(d) == .Normal { return }
+    let start = if d.starts_with(b"Exif\x00\x00") { 6u64 } else { 0u64 }
+    let little = d[start..].starts_with(b"II")
+    let offset = if little { d.load_u32_le(start + 4) } else { d.load_u32_be(start + 4) }
+    let pos = start + offset.to_u64()
+    let count = if little { d.load_u16_le(pos) } else { d.load_u16_be(pos) }
+    for i in 0..count.to_u64() {
+        let p = pos + 2 + i * 12
+        if little && d[p..].starts_with(b"\x12\x01\x03\x00\x01\x00\x00\x00") {
+            metadata.exif.put_u16_le(p + 8, 1)
+            return
+        }
+        if !little && d[p..].starts_with(b"\x01\x12\x00\x03\x00\x00\x00\x01") {
+            metadata.exif.put_u16_be(p + 8, 1)
+            return
+        }
+    }
 }
 
 priv fn check_pixels(w: u32, h: u32, limit: u64) fails { heme.core.HemeError } {
@@ -316,7 +349,15 @@ priv fn transform_animated(move data: Vec<u8>, format: heme.codecs.CodecFormat, 
     -> Product needs { std.tasks.Tasks } fails { heme.core.HemeError } {
     let options = decode_options(job)
     let src_fmt = heme.codecs.sniff_format(data)
-    if src_fmt == .Some(.Avif) || format == .Avif {
+    // The streaming callback has no container metadata. Build a single
+    // transform for all profiled WebP frames, including AVIF destinations.
+    let grayscale = false
+    for step in job.steps {
+        if step is .Grayscale { grayscale = true }
+    }
+    let manage_profile = src_fmt == .Some(.Webp) && (job.to_srgb || (grayscale && format == .Webp))
+        && data.view_of().find(0, data.len(), b"ICCP") < data.len()
+    if src_fmt == .Some(.Avif) || format == .Avif || manage_profile {
         let anim = if src_fmt == .Some(.Avif) {
             let info = heme.codecs.probe_avif_animated(data)?
             let frames = heme.codecs.decode_avif_animated_parallel(data, options)?
@@ -328,32 +369,22 @@ priv fn transform_animated(move data: Vec<u8>, format: heme.codecs.CodecFormat, 
         } else {
             heme.codecs.decode_animated(data, options)?
         }
-        let out = heme.codecs.map_animated_frames(anim, { frame =>
-            render_animated_frame(frame.clone(), job)?
-        })?
-        let bytes = if format == .Avif {
-            heme.codecs.encode_avif_animated_parallel(out.frames, job.encode)?
-        } else {
-            heme.codecs.encode_animated(out, format, job.encode)?
-        }
-        return Product { bytes, format, width: out.width, height: out.height }
-    }
-    // The streaming animation callback has no container metadata. For
-    // profiled WebP, build one transform and retire its ICC after mapping.
-    if job.to_srgb && src_fmt == .Some(.Webp) {
-        let anim = heme.codecs.decode_animated(data, options)?
-        let profile: Option<heme.ops.IccTransform> = if anim.metadata.icc.is_empty() { .None }
+        let profile: Option<heme.ops.IccTransform> = if !job.to_srgb || anim.metadata.icc.is_empty() { .None }
             else { .Some(srgb_transform(anim.metadata.icc)?) }
         let out = heme.codecs.map_animated_frames(anim, { frame =>
             let image = match profile {
                 .Some(x) => heme.ops.apply_icc_transform_parallel(frame, x)?,
                 .None => frame.clone(),
             }
-            image.meta.icc = .None
+            if profile is .Some { image.meta.icc = .None }
             render_animated_frame(move image, job)?
         })?
-        out.metadata.icc.clear()
-        let bytes = heme.codecs.encode_animated(out, format, job.encode)?
+        if profile is .Some || grayscale { out.metadata.icc.clear() }
+        let bytes = if format == .Avif {
+            heme.codecs.encode_avif_animated_parallel(out.frames, job.encode)?
+        } else {
+            heme.codecs.encode_animated(out, format, job.encode)?
+        }
         return Product { bytes, format, width: out.width, height: out.height }
     }
     let (bytes, w, h) = heme.codecs.transcode_animated(data, options, format, job.encode, { move frame =>
@@ -384,16 +415,15 @@ priv fn append_step(
     mut pipe: heme.core.Pipeline, input: heme.core.NodeId, step: Step, mut first: Option<Size>,
     mut metadata: heme.codecs.ImageMetadata, limit: u64,
 ) -> heme.core.NodeId fails { heme.core.HemeError } {
+    let gray = pipe.meta_of(input)?.layout is .Gray | .GrayAlpha
     let id = apply_step(mut pipe, input, step, first, limit)?
-    if step is .Flatten && pipe.meta_of(input)?.layout == .GrayAlpha && pipe.meta_of(id)?.layout == .Rgb {
+    let m = pipe.meta_of(id)?
+    if gray != (m.layout is .Gray | .GrayAlpha) {
         metadata.icc.clear()
+        pipe.nodes[id.id.to_u64()].meta.icc = .None
     }
     if step is .Scale { first = .None }
-    if step is .Orient && metadata.orientation != .Normal {
-        metadata.orientation = .Normal
-        metadata.exif.clear()
-    }
-    let m = pipe.meta_of(id)?
+    if step is .Orient { normalize_orientation(mut metadata) }
     check_pixels(m.width, m.height, limit)?
     id
 }
@@ -411,6 +441,9 @@ priv fn render_config(job: Job) -> heme.core.RenderConfig {
 priv fn can_stream_jpeg_steps(steps: Vec<Step>) -> bool {
     for step in steps {
         match step {
+            .Extend(pad, border) => {
+                if (border is .Mirror | .Wrap) && (pad.top > 0 || pad.bottom > 0) { return false }
+            },
             .Flip | .Rotate(_) | .Orient | .Trim(_) | .Normalize | .SmartCrop(_, _, _, _) | .SharpenLab(_, _, _) => return false,
             _ => {},
         }
@@ -614,18 +647,40 @@ priv fn write_tiff_file(
     std.sys.Fs.rename_os(temp, std.path.OsPath.from_str(output))?
 }
 
+// JPEG must commit APP1 before the first strip. Walk only PNG chunk
+// headers, skipping IDAT payloads. finish_sources still validates all CRCs
+// and IEND before the staged JPEG can replace the destination.
+priv fn peek_png_exif(fd: std.os.Fd, size: u64) -> Vec<u8>
+    needs { std.sys.Fs } fails { std.sys.IoError, heme.core.HemeError } {
+    let pos = 8u64
+    let chunk = std.bytes.Bytes.with_capacity(8)
+    while pos + 12 <= size {
+        chunk.clear()
+        if std.sys.Fs.read_at(fd, pos, 8, mut chunk)? != 8 { break }
+        let n = chunk.view_of().load_u32_be(0).to_u64()
+        if pos + 12 + n > size { break }
+        let kind = chunk.view_of().load_u32_be(4)
+        if kind == 0x49454e44 { return [] } // IEND
+        if kind == 0x65584966 { // eXIf
+            if n > 65533 { fail .LimitExceeded { detail: "JPEG APP1 too large" } }
+            chunk.clear()
+            if std.sys.Fs.read_at(fd, pos + 8, n, mut chunk)? != n { break }
+            return std.bytes.Bytes.into_vec(move chunk)
+        }
+        pos += n + 12
+    }
+    fail .MalformedInput { detail: "truncated PNG chunk" }
+}
+
 priv fn write_jpeg_file(
     mut g: FileGraph, input: std.os.Fd, output: str, job: Job,
 ) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, heme.core.HemeError } {
     let meta = g.pipe.meta_of(g.root)?
-    let config = match job.strips {
-        .Some(h) => heme.core.RenderConfig.strips(h),
-        .None => {
-            let c = heme.core.RenderConfig.tiles(192u32, 48u32)
-            c.max_concurrency = std.num.max(std.tasks.Tasks.width(), 1u64)
-            c
-        },
+    if !job.encode.strip_metadata && g.metadata.exif.is_empty() && g.png is .Some(png) {
+        g.metadata.exif = peek_png_exif(input, png.file_size())?
+        g.metadata.orientation = heme.codecs.parse_exif_orientation(g.metadata.exif)
     }
+    let config = stream_config(g, job)?
     let stream = heme.core.StripStream.new(g.pipe, g.root, config)?
     let staged = std.sys.AtomicFile.create(output, 0o644)?
     let (temp, fd) = std.sys.AtomicFile.into_parts(move staged)

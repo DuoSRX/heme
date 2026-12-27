@@ -157,7 +157,11 @@ priv fn parse_step(s: str) -> Step fails { heme.core.HemeError } {
         if (name == "sharpen_lab" || name == "shlab") && n <= 4 {
             let amount = if n > 2 { real(p[2])? } else { 1.0f32 }
             let threshold = if n > 3 { real(p[3])? } else { 0.0f32 }
-            return .SharpenLab(real(p[1])?, amount, threshold)
+            let sigma = real(p[1])?
+            if sigma <= 0.0f32 || sigma > heme.core.MAX_GAUSSIAN_SIGMA || amount < 0.0f32 || threshold < 0.0f32 {
+                fail .InvalidParameter { detail: "invalid Lab sharpening sigma, amount or threshold" }
+            }
+            return .SharpenLab(sigma, amount, threshold)
         }
         let a = p[1].split(",")
         if name == "extend" && a.len() == 4 && n <= 3 {

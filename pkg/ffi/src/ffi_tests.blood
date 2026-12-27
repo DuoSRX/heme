@@ -39,3 +39,59 @@ test "native flags map to codec options" {
     assert (try encode_options(101, 0)).is_err()
     assert (try encode_options(85, 64)).is_err()
 }
+
+// A gray profile with an identity TRC. Linear code 128 encodes as sRGB 188.
+priv fn linear_gray_png() -> Vec<u8> fails { heme.core.HemeError } {
+    let icc = Vec.filled<u8>(156, 0)
+    icc.put_u32_be(0, 156)
+    icc[8] = 4
+    icc.put_u32_be(16, 0x47524159)
+    icc.put_u32_be(20, 0x58595a20)
+    icc.put_u32_be(36, 0x61637370)
+    icc.put_u32_be(128, 1)
+    icc.put_u32_be(132, 0x6b545243)
+    icc.put_u32_be(136, 144)
+    icc.put_u32_be(140, 12)
+    icc.put_u32_be(144, 0x63757276)
+    let meta = heme.core.ImageMeta.new(1, 1, .U8, .GraySrgb, .GrayAlpha)?
+    let img = heme.core.RasterImage.from_u8(meta, [128u8, 77])?
+    heme.codecs.encode_png(img, heme.codecs.ImageMetadata { exif: [], icc }, heme.codecs.EncodeOptions {})?
+}
+
+test "native RGBA converts embedded ICC before operations and preserves straight alpha" {
+    provide { std.tasks.PoolTasks } {
+        let png = linear_gray_png()?
+        let preview = render(png, b"", true)?
+        assert preview.metadata.icc.is_empty() && preview.image.meta.color_space == .Srgb
+        assert rgba_bytes(move preview.image) == [188u8, 188, 188, 77]
+        assert !render(png, b"flatten:white", false)?.metadata.icc.is_empty()
+        assert render(png, b"flatten:#ff0000", false)?.metadata.icc.is_empty()
+        assert (try render(png, b"shlab:1:-1", false)).is_err()
+    }
+}
+
+test "native honors late EXIF, preserves camera tags and retires RGB ICC on grayscale" {
+    provide { std.tasks.PoolTasks } {
+        let doc = heme.codecs.ExifDocument { little_endian: false }
+        doc.set_make("Camera")
+        doc.set_iso(400)
+        doc.set_orientation(.Rotate90)
+        doc.set_tag(.Ifd0, 0x0100, .Long([101u32]))
+        doc.set_tag(.ExifIFD, 0xa003, .Long([61u32]))
+        let exif = heme.codecs.serialize_exif(doc, true)?
+        let meta = heme.core.ImageMeta.rgb_u8(101, 61)?
+        let image = heme.core.RasterImage.zeros(meta)?
+        let md = heme.codecs.ImageMetadata { exif: [], icc: [1u8, 2, 3] }
+        let jpg = heme.codecs.encode_jpeg(image, md, heme.codecs.EncodeOptions {})?
+        jpg.truncate(jpg.len() - 2)
+        jpg.push_u16_be(0xffe1)
+        jpg.push_u16_be((exif.len() + 2).to_u16())
+        jpg.append_copy(exif)
+        jpg.push_u16_be(0xffd9)
+        let frame = render(jpg, b"orient,resize:10x20,grayscale", false)?
+        assert frame.image.meta.width == 10 && frame.image.meta.height == 17
+        assert frame.metadata.icc.is_empty() && frame.image.meta.layout == .Gray
+        let got = heme.codecs.parse_exif(frame.metadata.exif)?
+        assert got.orientation() == .Normal && got.camera_make() == .Some("Camera") && got.iso() == .Some(400)
+    }
+}

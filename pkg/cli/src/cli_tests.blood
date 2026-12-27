@@ -75,7 +75,7 @@ test "CLI HTTP health, image representations, caching and path confinement" {
         std.sys.Fs.write("$root/bad.jpg", b"invalid")?
         std.sys.Fs.symlink(temp.path(), "$root/outside")?
         let config = Server { root, pixels: 10000, age: 600 }
-        provide { Images(move config) } {
+        provide { Images(move config), http.WorkerLane.None, ImageRoutes(2) } {
             let health = http.call(.Get, "/health")
             assert health.status == 200 && health.content_type == "application/json"
             let path = "/rs:fit:32:24/blur:1.0/q:85/f:png/plain/sample.jpg"
@@ -110,7 +110,7 @@ test "CLI HTTP health, image representations, caching and path confinement" {
             let auto = "/img/sample.jpg?w=16&h=12&q=85&f=auto"
             let webp = http.call(.Get, auto, "Accept: image/webp")
             assert webp.content_type == "image/webp" && webp.header("X-Heme-Dims") == .Some("12x12")
-            let jpeg = http.call(.Get, auto, "Accept: image/webp;q=0")
+            let jpeg = http.call(.Get, auto, "Accept: image/webp;q=0, */*")
             assert jpeg.content_type == "image/jpeg"
             assert jpeg.header("ETag") != webp.header("ETag")
             assert http.call(.Get, auto, "Accept: image/webp").header("X-Heme-Cache") == .Some("HIT")
@@ -430,7 +430,7 @@ test "CLI and server Wave 1 features (AVIF, SmartCrop, PNG-8 palette, JPEG trell
 
         // 6. HTTP server Accept: image/avif negotiation and sc: smartcrop route.
         let config = Server { root, pixels: 100000, age: 600 }
-        provide { Images(move config) } {
+        provide { Images(move config), http.WorkerLane.None, ImageRoutes(2) } {
             let avif_resp = http.call(.Get, "/sc:48x48:attention/f:auto/plain/scene.png", "Accept: image/avif,image/webp")
             assert avif_resp.status == 200 && avif_resp.content_type == "image/avif"
             assert avif_resp.header("X-Heme-Dims") == .Some("48x48")
@@ -519,7 +519,7 @@ test "response cache cold 304, file timestamps, replacement and bypass" {
         let tag = ""
         for budget in [0u64, 4096u64] {
             let config = Server { root: root.clone(), cache_bytes: budget }
-            provide { Images(move config) } {
+            provide { Images(move config), http.WorkerLane.None, ImageRoutes(2) } {
                 for _ in 0..2 {
                     let r = http.call(.Get, url)
                     assert r.status == 200 && r.header("X-Heme-Cache") == .Some("BYPASS")
@@ -529,7 +529,7 @@ test "response cache cold 304, file timestamps, replacement and bypass" {
             }
         }
         let config = Server { root }
-        provide { Images(move config) } {
+        provide { Images(move config), http.WorkerLane.None, ImageRoutes(2) } {
             let cold = http.call(.Get, url, "If-None-Match: $tag")
             assert cold.status == 304 && cold.body is .Empty
             assert cold.header("X-Heme-Cache") == .Some("MISS")
@@ -599,7 +599,8 @@ test "jxl convert info sharpen_lab pipeline and http negotiation" {
         let lab_dec = heme.codecs.decode_image(std.sys.Fs.read(out_lab)?, heme.codecs.DecodeOptions {})?
         assert lab_dec.image.meta.width == 32 && lab_dec.image.meta.height == 32
         let root = std.sys.Fs.resolve(temp.path())?
-        provide { Images(Server { root, cache_bytes: 4194304 }) } {
+        let config = Server { root, cache_bytes: 4194304 }
+        provide { Images(move config), http.WorkerLane.None, ImageRoutes(2) } {
             let url = "/rs:fit:24:24/q:85/f:auto/plain/in.png"
             let res = http.call(.Get, url, "Accept: image/jxl,image/webp")
             assert res.status == 200 && res.content_type == "image/jxl"
@@ -904,5 +905,253 @@ test "CLI to-srgb converts untagged CMYK and page selects a streamed TIFF direct
         data.put_u32_le(data.len() - 4, first.to_u32())
         std.sys.Fs.write(path, data)?
         assert execute(["convert", path, out, "--page", "2"]) != 0
+    }
+}
+
+test "HTTP filters have individual and cumulative budgets and auto negotiates the actual source" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let root = std.sys.Fs.resolve(temp.path())?
+        std.sys.Fs.write("$root/mislabeled.png", sample_jpeg()?)?
+        let config = Server { root }
+        provide { Images(move config), http.WorkerLane.None, ImageRoutes(2) } {
+            for op in ["blur:51", "sh:50.1", "sharpen_lab:99", "blur:50/sharpen:35/shlab:0.34"] {
+                assert http.call(.Get, "/$op/plain/mislabeled.png").status == 422
+            }
+            check_server_steps(parse_ops("blur:50,sharpen:35,shlab:0.3")?)?
+            assert http.call(.Get, "/shlab:0/plain/mislabeled.png").status == 400
+            let url = "/img/mislabeled.png?f=auto"
+            let src = http.call(.Get, url, "Accept: image/*")
+            assert src.status == 200 && src.content_type == "image/jpeg"
+            let png = http.call(.Get, url, "Accept: image/jpeg;q=0, image/*")
+            assert png.status == 200 && png.content_type == "image/png"
+            assert png.header("ETag") != src.header("ETag")
+            assert http.call(.Get, url, "Accept: image/avif;q=0.2, image/png;q=1").content_type == "image/png"
+            assert http.call(.Get, url, "Accept: image/*;q=0, IMAGE/JPEG").content_type == "image/jpeg"
+            assert http.call(.Get, url, "Accept: */*\r\nAccept: image/jpeg;q=0").content_type == "image/png"
+            for accept in ["*/*;q=0", "image/*;q=0, */*", "text/html", "image/jpeg;q=0, image/png;q=0"] {
+                let res = http.call(.Get, url, "Accept: $accept")
+                assert res.status == 406 && res.header("Vary") == .Some("Accept")
+            }
+            assert http.call(.Get, "/f:auto/plain/mislabeled.png", "Accept: image/png").content_type == "image/png"
+        }
+    }
+}
+
+test "HTTP saturated worker gate still serves health, hits and conditional responses" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let root = std.sys.Fs.resolve(temp.path())?
+        std.sys.Fs.write("$root/a.jpg", sample_jpeg()?)?
+        let config = Server { root }
+        provide { Images(move config), http.WorkerLane.None, ImageRoutes(0), http.Exchange.FromAppGated } {
+            // http.call populates the cache through App. The exchange then
+            // exercises the same head gate as a full pool on the wire.
+            let url = "/img/a.jpg?w=16"
+            let first = http.call(.Get, url)
+            assert first.status == 200
+            let tag = first.header("ETag") ?? ""
+            let server = http.TestServer.new()?
+            assert server.get("/health").status == 200
+            assert server.get(url).header("X-Heme-Cache") == .Some("HIT")
+            assert server.call(http.TestReq.get(url).header("If-None-Match", tag)).status == 304
+            assert server.get("/img/a.jpg?w=17").status == 503
+        }
+    }
+}
+
+test "CLI Lab sharpening validates sigma, amount and threshold before rendering" {
+    for bad in ["sharpen_lab:0", "sharpen_lab:1001", "shlab:-1", "shlab:1:-0.5", "shlab:1:1:-1"] {
+        let parsed = try parse_step(bad)
+        assert parsed is .Err(heme.core.HemeError.InvalidParameter { .. })
+    }
+    assert parse_step("shlab:1000:0:0")? is .SharpenLab
+}
+
+test "CLI large U16 and GrayAlpha PNG inputs take the whole-image JPEG encoder" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let input = temp.join("input.png")?
+        let output = temp.join("output.jpg")?
+        let options = heme.codecs.EncodeOptions { compression_level: 0 }
+        let md = heme.codecs.ImageMetadata.empty()
+        for meta in [heme.core.ImageMeta.new(1024, 704, .U16, .Srgb, .Rgb)?,
+            heme.core.ImageMeta.new(2048, 1024, .U8, .GraySrgb, .GrayAlpha)?] {
+            assert meta.total_bytes() >= 4194304
+            let img = heme.core.RasterImage.zeros(meta)?
+            if meta.format == .U16 { img.tile.u16_data[0] = 50001 }
+            else { img.tile.u8_data[0] = 99 }
+            std.sys.Fs.write(input, heme.codecs.encode_png(img, md, options)?)?
+            write_image(input, output, Job { steps: [], format: .Some(.Jpeg) })?
+            let got = std.sys.Fs.read(output)?
+            assert got == heme.codecs.encode_jpeg_parallel(img, md, options)?
+            let decoded = heme.codecs.decode_jpeg(got, heme.codecs.DecodeOptions {})?
+            assert decoded.image.meta.width == meta.width && decoded.image.meta.height == meta.height
+        }
+    }
+}
+
+test "CLI streaming JPEG keeps post-IDAT PNG EXIF and bounds the source window" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let input = temp.join("late.png")?
+        let output = temp.join("out.jpg")?
+        let md = heme.codecs.ImageMetadata.empty()
+        let job = Job { steps: [], format: .Some(.Jpeg) }
+        let wide = heme.core.ImageMeta.rgb_u8(64000, 1024)?
+        let g = windowed_graph(heme.core.Pipeline.new(), wide, md.clone(), job)?
+        let stream = heme.core.StripStream.new(g.pipe, g.root, stream_config(g, job)?)?
+        let win = stream.window() ?? fail heme.core.HemeError.InvalidSource { id: 0 }
+        assert win.h.to_u64() * wide.row_bytes() <= 8388608
+        let img = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(1400, 1024)?)?
+        let png = heme.codecs.encode_png(img, md, heme.codecs.EncodeOptions {})?
+        let end = png.slice(png.len() - 12, png.len())
+        png.truncate(png.len() - 12)
+        let doc = heme.codecs.ExifDocument.empty()
+        doc.set_orientation(.Rotate90)
+        doc.set_make("Late camera")
+        doc.set_tag(.Ifd0, 0x0100, .Long([1u32]))
+        let exif = heme.codecs.serialize_exif(doc, false)?
+        png.push_u32_be(exif.len().to_u32())
+        let at = png.len()
+        png.push_bytes(b"eXIf")
+        png.append_copy(exif)
+        let crc = std.hash.crc32(png.view_of()[at..])
+        png.push_u32_be(crc)
+        png.append_copy(end)
+        std.sys.Fs.write(input, png)?
+        write_image(input, output, job)?
+        let jpeg = heme.codecs.decode_jpeg(std.sys.Fs.read(output)?, heme.codecs.DecodeOptions {})?
+        let got = heme.codecs.parse_exif(jpeg.metadata.exif)?
+        assert got.orientation() == .Rotate90 && got.camera_make() == .Some("Late camera")
+        assert got.get_tag(.Ifd0, 0x0100) == .Some(.Long([1400u32]))
+        job.encode.strip_metadata = true
+        write_image(input, output, job)?
+        assert heme.codecs.decode_jpeg(std.sys.Fs.read(output)?, heme.codecs.DecodeOptions {})?.metadata.exif.is_empty()
+    }
+}
+
+test "CLI mirror and wrap read vertical padding correctly on PNG and large JPEG" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let input = temp.join("in")?
+        let output = temp.join("out.png")?
+        let source = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(1400, 1024)?)?
+        for y in 0..1024u64 {
+            for x in 0..64u64 { source.tile.u8_data[y * 4200 + 3 * x] = y.to_u8() }
+        }
+        let md = heme.codecs.ImageMetadata.empty()
+        for fmt in [heme.codecs.CodecFormat.Jpeg, .Png] {
+            let bytes = heme.codecs.encode_image(source, fmt, md, heme.codecs.EncodeOptions {})?
+            std.sys.Fs.write(input, bytes)?
+            for border in ["mirror", "wrap"] {
+                let steps = parse_ops("extend:0,39,0,42:$border,crop:0,0,32,1105")?
+                assert !can_stream_jpeg_steps(steps)
+                let job = Job { steps, strips: .Some(3), format: .Some(.Png) }
+                write_image(input, output, job)?
+                let expected = transform(bytes.clone(), job)?
+                let got = heme.codecs.decode_png(std.sys.Fs.read(output)?, heme.codecs.DecodeOptions {})?
+                assert got.image == heme.codecs.decode_png(expected.bytes, heme.codecs.DecodeOptions {})?.image
+            }
+        }
+        assert can_stream_jpeg_steps(parse_ops("extend:1,0,1,0:wrap")?)
+    }
+}
+
+test "CLI grayscale retires RGB ICC on JPEG and TIFF output" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let input = temp.join("p3.png")?
+        let output = temp.join("gray")?
+        let md = heme.codecs.ImageMetadata { icc: cli_p3_profile(), exif: [] }
+        std.sys.Fs.write(input, heme.codecs.encode_png(pattern(48)?, md, heme.codecs.EncodeOptions {})?)?
+        for fmt in [heme.codecs.CodecFormat.Jpeg, .Tiff] {
+            write_image(input, output, Job { steps: [.Grayscale], format: .Some(fmt) })?
+            let got = heme.codecs.decode_image(std.sys.Fs.read(output)?, heme.codecs.DecodeOptions {})?
+            assert got.image.meta.layout == .Gray && got.metadata.icc.is_empty()
+        }
+    }
+}
+
+test "CLI orient honors late JPEG APP1, preserves camera data and updates dimensions" {
+    provide { std.tasks.PoolTasks } {
+        for little in [true, false] {
+            let doc = heme.codecs.ExifDocument { little_endian: little }
+            doc.set_make("Heme camera")
+            doc.set_date_time_original("2020:03:04 05:06:07")
+            doc.set_orientation(.Rotate90)
+            doc.set_tag(.Ifd0, 0x0100, .Long([101u32]))
+            doc.set_tag(.ExifIFD, 0xa003, .Short([61u16]))
+            let exif = heme.codecs.serialize_exif(doc, true)?
+            let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(101, 61)?)?
+            let jpeg = heme.codecs.encode_jpeg(image, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
+            jpeg.truncate(jpeg.len() - 2)
+            jpeg.push_u16_be(0xffe1)
+            jpeg.push_u16_be((exif.len() + 2).to_u16())
+            jpeg.append_copy(exif)
+            jpeg.push_u16_be(0xffd9)
+            let job = Job { steps: parse_ops("orient,resize:10x20")? }
+            let result = transform(move jpeg, job)?
+            assert result.width == 10 && result.height == 17
+            let decoded = heme.codecs.decode_jpeg(result.bytes, heme.codecs.DecodeOptions {})?
+            let got = heme.codecs.parse_exif(decoded.metadata.exif)?
+            assert got.orientation() == .Normal && got.little_endian == little
+            assert got.camera_make() == doc.camera_make() && got.date_time_original() == doc.date_time_original()
+            assert got.get_tag(.Ifd0, 0x0100) == .Some(.Long([10u32]))
+            assert got.get_tag(.ExifIFD, 0xa003) == .Some(.Short([17u16]))
+        }
+    }
+}
+
+test "CLI animated WebP converts Display P3 before AVIF encoding" {
+    provide { std.tasks.PoolTasks } {
+        let anim = cli_animation()?
+        anim.metadata.icc = cli_p3_profile()
+        for i in 0..256u64 {
+            anim.frames[0].image.tile.u8_data[4 * i] = 128
+            anim.frames[0].image.tile.u8_data[4 * i + 1] = 64
+            anim.frames[0].image.tile.u8_data[4 * i + 2] = 32
+        }
+        let options = heme.codecs.EncodeOptions { lossless: true }
+        let webp = heme.codecs.encode_animated(anim, .Webp, options)?
+        let job = Job { steps: [], to_srgb: true, format: .Some(.Avif), encode: options }
+        let gray = transform(webp.clone(), Job { steps: [.Grayscale], format: .Some(.Webp), encode: options })?
+        assert heme.codecs.decode_animated(gray.bytes, heme.codecs.DecodeOptions {})?.metadata.icc.is_empty()
+        let avif = transform(move webp, job)?
+        let frames = heme.codecs.decode_avif_animated(avif.bytes, heme.codecs.DecodeOptions {})?
+        assert frames.len() == 2 && frames[0].delay_ms == 90
+        let converted = heme.ops.apply_icc_transform(anim.frames[0].image, srgb_transform(anim.metadata.icc)?)?
+        assert converted.tile.u8_data[0] != 128
+        assert frames[0].image.tile.u8_data == converted.tile.u8_data
+    }
+}
+
+test "CLI watermark and composite flatten match a separate convert in sRGB" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let base = temp.join("base.png")?
+        let logo = temp.join("logo.png")?
+        let stamp = temp.join("stamp.png")?
+        let expected = temp.join("expected.png")?
+        let got = temp.join("got.png")?
+        stamp_png(base, 8, 8, STAMP_EMPTY)?
+        stamp_png(logo, 8, 8, STAMP_RED)?
+        let _ = run(["watermark", base.clone(), stamp.clone(), "--image", logo.clone(), "--margin", "0"])?
+        let _ = run(["convert", stamp, expected.clone(), "--flatten", "#ffffff"])?
+        let reference = stamp_read(expected)?
+        assert stamp_pixel(reference, 0, 0) == [255u8, 127, 127, 255]
+        let _ = run(["watermark", base.clone(), got.clone(), "--image", logo.clone(), "--margin", "0",
+            "--flatten", "#ffffff"])?
+        assert stamp_read(got)? == reference
+        let _ = run(["composite", base, logo, got.clone(), "--opacity", "0.5", "--flatten", "#ffffff"])?
+        assert stamp_read(got)? == reference
     }
 }

@@ -40,12 +40,28 @@ priv fn serve(args: Vec<str>) needs {
     if config.root == "" { fail .InvalidParameter { detail: "expected --root DIR" } }
     config.root = std.sys.Fs.resolve(config.root)?
     if std.sys.Fs.stat(config.root)?.kind != .Dir { fail .InvalidParameter { detail: "expected directory" } }
-    provide { Images(move config) } {
-        try {
-            http.serve_with(port, http.ServeOptions { addr }, { _ => .Continue })?
-        } catch {
-            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
-            err => fail .InvalidParameter { detail: std.text.show(err) },
+    // serve_with handles requests synchronously. Give each admitted
+    // transform its own worker, with no waiting queue behind the workers.
+    let limit = std.num.min(2u64, http.WorkerPool.max_workers())
+    let pool = http.WorkerPool.new(http.WorkerConfig {
+        workers: limit, offload: http.OffloadOptions { max_in_flight: limit },
+        max_response_bytes: 536870912,
+    }) ?? fail .InvalidParameter { detail: "HTTP worker limit exceeded" }
+    defer pool.release()
+    provide {
+        http.SseHub.None, http.Ticker.None, http.PipeLane.None, http.WorkerLane.FromPool(pool),
+        Images(move config), ImageWorkers, ImageRoutes(limit), http.Exchange.FromAppGated,
+    } {
+        scope {
+            let workers = fork { pool.run() }
+            defer std.tasks.Task.join_ok(move workers)
+            defer pool.close()
+            try {
+                http.serve_exchange(port, http.ServeOptions { addr })?
+            } catch {
+                std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+                err => fail .InvalidParameter { detail: std.text.show(err) },
+            }
         }
     }
 }
@@ -54,12 +70,38 @@ priv fn server_cache(config: Server) -> ResponseCache {
     cache_new(config.cache_bytes)
 }
 
-priv layer Images(move config: Server): http.App needs { std.sys.Fs, std.tasks.Tasks } {
+priv shareable service ImageService {
+    fn get(req: http.Request, allow_transform: bool) -> http.Response
+}
+
+priv layer Images(move config: Server): ImageService needs { std.sys.Fs, std.tasks.Tasks } {
     let cache: ResponseCache = server_cache(config)
     defer close_cache(move cache)
 
+    fn get(req: http.Request, allow_transform: bool) -> http.Response {
+        image_response(config, cache, req, allow_transform)
+    }
+}
+
+priv layer ImageWorkers: http.WorkerHandler needs { ImageService } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(ImageService.get(req, true))
+    }
+}
+
+priv layer ImageRoutes(limit: u64): http.App, http.HeadGate needs { ImageService, http.WorkerLane } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/health", 1)?
+        b.add_with_plan(.Get, "/*path", 2, .Worker { max_bytes: .Some(0) })?
+    }
+
+    // A full pool would shed even a cache hit. Resolve those and conditional
+    // requests here, stopping before the input read on an uncached request.
+    fn check_head(req: http.Request) -> http.HeadVerdict {
+        if req.route_id() == 2 && http.WorkerLane.in_flight() >= limit {
+            return .Reply(ImageService.get(req, false))
+        }
+        .Proceed
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -67,15 +109,15 @@ priv layer Images(move config: Server): http.App needs { std.sys.Fs, std.tasks.T
         if req.route_id() == 1 {
             return http.Response.text(200, "{\"status\":\"ok\",\"engine\":\"heme\",\"version\":\"$VERSION\"}").with_content_type("application/json")
         }
-        image_response(config, cache, req)
+        if req.route_id() != 2 { return http.Response.status_json(400) }
+        ImageService.get(req, !http.WorkerLane.is_active())
     }
 }
 
-// App.handle also receives unmatched routes. Parse the variable-length prefix
-// here and keep everything after the first /plain/ delimiter as the filename.
-priv fn image_response(config: Server, cache: ResponseCache, req: http.Request) -> http.Response needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn image_response(config: Server, cache: ResponseCache, req: http.Request, allow_transform: bool)
+    -> http.Response needs { std.sys.Fs, std.tasks.Tasks } {
     try {
-        respond(config, cache, req)?
+        respond(config, cache, req, allow_transform)?
     } catch {
         std.sys.IoError { kind, .. } => {
             match kind {
@@ -91,24 +133,87 @@ priv fn image_response(config: Server, cache: ResponseCache, req: http.Request) 
     }
 }
 
-priv fn accepts_mime(req: http.Request, mime: str) -> bool {
-    let .Some(accept) = req.header("Accept") else { return false }
-    for item in accept.ascii_lower_str().split(",") {
-        let params = item.split(";")
-        if params[0].trim() != mime { continue }
-        for i in 1..params.len() {
-            let param = params[i].trim()
-            if param.starts_with("q=") {
-                let q = std.num.parse_f32(param[2..]) ?? 0.0f32
-                return q > 0.0f32 && q <= 1.0f32
-            }
-        }
-        return true
+// Accept can span several field lines. A later exclusion must still
+// override a wildcard from an earlier line.
+priv fn accept_header(req: http.Request) -> str {
+    let rx = req.rx.view_of()
+    let lines = req.head.headers
+    let end = lines.off.to_u64() + lines.len.to_u64()
+    let value = ""
+    let found = false
+    while lines.len != 0 {
+        let span = http.header_in(rx, lines, "Accept") ?? break
+        let start = span.off.to_u64()
+        let limit = start + span.len.to_u64()
+        if found { value.push(",") }
+        found = true
+        value.push(std.text.from_utf8_slice(rx[start..limit]) ?? "")
+        let next = rx.find(limit, end, b"\r\n") + 2
+        if next >= end { break }
+        lines = std.bytes.Span { off: next.to_u32(), len: (end - next).to_u32() }
     }
-    false
+    if found { value } else { "*/*" }
 }
 
-priv fn url_options(mut job: Job, prefix: str, query: str, req: http.Request) fails { heme.core.HemeError } {
+// A specific range, including q=0, overrides a wildcard. Keep all tied
+// formats until the source can be sniffed without reading it on cache hits.
+priv fn accepted_formats(accept: str) -> Vec<heme.codecs.CodecFormat> {
+    let ranges = Map.new<str, f32>()
+    for item in accept.ascii_lower_str().split(",") {
+        let params = item.split(";")
+        let q = 1.0f32
+        for i in 1..params.len() {
+            let param = params[i].split_once("=") ?? continue
+            if param.before.trim() == "q" {
+                q = std.num.parse_f32(param.after.trim()) ?? 0.0f32
+                if !(q > 0.0f32 && q <= 1.0f32) { q = 0.0f32 }
+                break
+            }
+        }
+        ranges.insert(params[0].trim(), q)
+    }
+    let wildcard = ranges.lookup("image/*") ?? ranges.lookup("*/*") ?? 0.0f32
+    let formats: Vec<heme.codecs.CodecFormat> = []
+    let best = 0.0f32
+    let explicit = false
+    for fmt in [heme.codecs.CodecFormat.Png, .Jpeg, .Webp, .Avif, .Jxl, .Gif, .Tiff, .Qoi, .Bmp, .Ico, .Tga] {
+        let exact = ranges.lookup(fmt.mime_type())
+        let q = exact ?? wildcard
+        if q <= 0.0f32 || q < best { continue }
+        if q > best || (!explicit && exact is .Some) {
+            formats.clear()
+            best = q
+            explicit = exact is .Some
+        }
+        if !explicit || exact is .Some { formats.push(fmt) }
+    }
+    if explicit {
+        for preferred in [heme.codecs.CodecFormat.Avif, .Jxl, .Webp] {
+            if formats.contains(preferred) { return [preferred] }
+        }
+    }
+    formats
+}
+
+priv const MAX_SERVER_SIGMA: f32 = 50.0f32
+priv const MAX_SERVER_HALO: u32 = 256
+
+priv fn check_server_steps(steps: Vec<Step>) fails { heme.core.HemeError } {
+    if steps.len() > 32 { fail .LimitExceeded { detail: "too many operations" } }
+    let radius = 0u32
+    for step in steps {
+        let sigma = match step {
+            .Blur(s) | .Sharpen(s, _, _) | .SharpenLab(s, _, _) => s,
+            _ => continue,
+        }
+        if sigma > MAX_SERVER_SIGMA { fail .LimitExceeded { detail: "filter sigma exceeds 50" } }
+        if sigma <= 0.0f32 { fail .InvalidParameter { detail: "filter sigma must be positive" } }
+        radius += std.f64.ceil(sigma.to_f64() * 3.0f64).to_u32()
+        if radius > MAX_SERVER_HALO { fail .LimitExceeded { detail: "combined filter radius exceeds 256 pixels" } }
+    }
+}
+
+priv fn url_options(mut job: Job, prefix: str, query: str) -> bool fails { heme.core.HemeError } {
     let format = "source"
     if prefix != "" {
         for token in prefix.split("/") {
@@ -140,12 +245,9 @@ priv fn url_options(mut job: Job, prefix: str, query: str, req: http.Request) fa
         }
     }
     if w > 0 || h > 0 { job.steps.push(.Scale(resize_spec(w, h, "fit", "lanczos3")?)) }
-    if format == "auto" {
-        if accepts_mime(req, "image/avif") { job.format = .Some(.Avif) }
-        else if accepts_mime(req, "image/jxl") { job.format = .Some(.Jxl) }
-        else if accepts_mime(req, "image/webp") { job.format = .Some(.Webp) }
-    } else if format != "source" { job.format = .Some(format_name(format)?) }
-    if job.steps.len() > 32 { fail .LimitExceeded { detail: "too many operations" } }
+    if format != "auto" && format != "source" { job.format = .Some(format_name(format)?) }
+    check_server_steps(job.steps)?
+    format == "auto"
 }
 
 priv fn url_decode(raw: [u8]) -> str fails { heme.core.HemeError } {
@@ -177,13 +279,15 @@ priv fn source_path(root: str, rel: str) -> str needs { std.sys.Fs }
 
 // Include both identity and nanosecond timestamps so replacement and edits
 // invalidate the entry. Length framing keeps delimiters in URLs unambiguous.
-priv fn response_key(stat: std.sys.Stat, rel: str, prefix: str, query: str, job: Job) -> CacheKey {
+priv fn response_key(stat: std.sys.Stat, rel: str, prefix: str, query: str, job: Job,
+    choices: Vec<heme.codecs.CodecFormat>) -> CacheKey {
     let fmt = match job.format {
         .Some(f) => f.extension(),
         .None => "src",
     }
     let key = "$VERSION|${stat.dev}|${stat.inode_hi}|${stat.inode}|${stat.modified.ns}|${stat.changed.ns}|${stat.len}|"
     key.push("$fmt|${job.encode.quality}|${rel.len()}:$rel${prefix.len()}:$prefix${query.len()}:$query")
+    for choice in choices { key.push("|${choice.extension()}") }
     CacheKey { digest: std.hash.blake3(key) }
 }
 
@@ -202,7 +306,8 @@ priv fn product_response(move product: Product) -> http.Response {
         .with_header("X-Heme-Dims", "${product.width}x${product.height}")
 }
 
-priv fn respond(config: Server, cache: ResponseCache, req: http.Request) -> http.Response needs { std.sys.Fs, std.tasks.Tasks }
+priv fn respond(config: Server, cache: ResponseCache, req: http.Request, allow_transform: bool)
+    -> http.Response needs { std.sys.Fs, std.tasks.Tasks }
     fails { std.sys.IoError, heme.core.HemeError } {
     let start = std.perf.now_ns()
     let url = url_decode(req.path())?
@@ -220,7 +325,15 @@ priv fn respond(config: Server, cache: ResponseCache, req: http.Request) -> http
         }
         rel = parts.after
     }
-    url_options(mut job, prefix, query, req)?
+    let auto = try { url_options(mut job, prefix, query)? } catch {
+        heme.core.HemeError.LimitExceeded { detail } => return http.Response.error_json(422, "limit_exceeded", detail),
+        _ => ?,
+    }
+    let choices: Vec<heme.codecs.CodecFormat> = []
+    if auto {
+        choices = accepted_formats(accept_header(req))
+        if choices.is_empty() { return http.Response.status_json(406).with_header("Vary", "Accept") }
+    }
     let path = source_path(config.root, rel)?
     let expected = std.sys.Fs.stat(path)?
     if expected.kind != .File { fail std.sys.io(.NotFound, path) }
@@ -232,7 +345,7 @@ priv fn respond(config: Server, cache: ResponseCache, req: http.Request) -> http
     }
     let cap = 536870912u64
     if actual.len > cap { fail .LimitExceeded { detail: "input file exceeds 512 MiB" } }
-    let key = response_key(actual, rel, prefix, query, job)
+    let key = response_key(actual, rel, prefix, query, job, choices)
     let tag = "\""
     std.enc.push_hex(mut tag, key.digest, 32)
     tag.push("\"")
@@ -253,12 +366,19 @@ priv fn respond(config: Server, cache: ResponseCache, req: http.Request) -> http
     if condition is .NotModified {
         return response_headers(http.Response.empty(304), config, tag, status, start)
     }
+    if !allow_transform { return http.Response.status_json(503).with_header("Retry-After", "1") }
     let data = std.sys.Fs.read_regular_bounded_fd(fd, cap)?
     // An in-place writer may race the bounded read. Never publish mixed
     // content under an earlier validator.
     let after = std.sys.Fs.stat_fd(fd)?
     if after.len != actual.len || after.modified != actual.modified || after.changed != actual.changed {
         return http.Response.status_json(503)
+    }
+    if auto {
+        job.format = .Some(choices[0])
+        if heme.codecs.sniff_format(data.view_of()) is .Some(source) && choices.contains(source) {
+            job.format = .Some(source)
+        }
     }
     let product = transform(std.bytes.Bytes.into_vec(move data), job)?
     if !cache_insert(cache, key, product) { status = "BYPASS" }

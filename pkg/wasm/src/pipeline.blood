@@ -28,6 +28,7 @@ priv enum Step {
     Gamma(f32),
     Modulate(f32, f32, f32),
     Grayscale,
+    Flatten([u8; 3]),
     Negate,
     Threshold(f32),
     Normalize,
@@ -181,6 +182,7 @@ priv fn parse_step(s: str) -> Step fails { heme.core.HemeError } {
                 "levels" => {
                     if a.len() == 2 { return .Levels(real(a[0])?, real(a[1])?) }
                 },
+                "flatten" => return .Flatten(heme.ops.parse_hex_color(p[1])?),
                 "rotate" => return .Rotate(real(p[1])?),
                 "blur" => return .Blur(real(p[1])?),
                 "gamma" => return .Gamma(real(p[1])?),
@@ -235,9 +237,10 @@ priv fn scaled(src: Size, spec: Resize) -> Size {
 
 // Scan length-delimited JPEG segments through SOS. The decoder remains the
 // authority on malformed input. APP1 may follow SOF.
-priv fn jpeg_header(data: [u8]) -> (Size, bool) {
+priv fn jpeg_header(data: [u8]) -> (Size, bool, u64) {
     let size = Size { w: 0, h: 0 }
     let swap = false
+    let found_exif = false
     let i = 2u64
     while i < data.len() && data[i] == 255 {
         while i < data.len() && data[i] == 255 { i += 1 }
@@ -251,12 +254,13 @@ priv fn jpeg_header(data: [u8]) -> (Size, bool) {
             size.h = data.load_u16_be(i + 3).to_u32()
             size.w = data.load_u16_be(i + 5).to_u32()
         }
-        if tag == 0xe1 && len >= 8 && data.load_u32_be(i + 2) == 0x45786966 {
+        if !found_exif && tag == 0xe1 && len >= 8 && data[(i + 2)..(i + len)].starts_with(b"Exif\x00\x00") {
+            found_exif = true
             swap = heme.codecs.parse_exif_orientation(data[(i + 2)..(i + len)]).swaps_axes()
         }
         i += len
     }
-    (size, swap)
+    (size, swap, if found_exif { data.len() } else { i })
 }
 
 // Preserve the target computed before IDCT rounds source dimensions up.
@@ -267,9 +271,16 @@ priv fn shrink_plan(data: [u8], steps: Vec<Step>) -> (u32, Option<Size>) {
     let src = header.0
     if src.w == 0 || src.h == 0 { return (1, .None) }
     let swap = header.1
+    let scan = header.2
     for step in steps {
         match step {
             .Orient => {
+                // The decoder uses the first EXIF block, even after SOS. If
+                // APP1 may still change the axes, size from the full decode.
+                if scan < data.len() && data.find(scan, data.len(), b"\xff\xe1") < data.len() {
+                    return (1, .None)
+                }
+                scan = data.len()
                 if swap { src = Size { w: src.h, h: src.w } }
                 swap = false
             },
@@ -295,6 +306,30 @@ priv fn shrink_plan(data: [u8], steps: Vec<Step>) -> (u32, Option<Size>) {
     (1, .None)
 }
 
+// parse_exif_orientation validates IFD0 and its extent. Only patch the
+// inline SHORT so maker notes, unknown tags and their offsets stay intact.
+priv fn normalize_orientation(mut metadata: heme.codecs.ImageMetadata) {
+    metadata.orientation = .Normal
+    let d = metadata.exif.view_of()
+    if heme.codecs.parse_exif_orientation(d) == .Normal { return }
+    let start = if d.starts_with(b"Exif\x00\x00") { 6u64 } else { 0u64 }
+    let little = d[start..].starts_with(b"II")
+    let offset = if little { d.load_u32_le(start + 4) } else { d.load_u32_be(start + 4) }
+    let pos = start + offset.to_u64()
+    let count = if little { d.load_u16_le(pos) } else { d.load_u16_be(pos) }
+    for i in 0..count.to_u64() {
+        let p = pos + 2 + i * 12
+        if little && d[p..].starts_with(b"\x12\x01\x03\x00\x01\x00\x00\x00") {
+            metadata.exif.put_u16_le(p + 8, 1)
+            return
+        }
+        if !little && d[p..].starts_with(b"\x01\x12\x00\x03\x00\x00\x00\x01") {
+            metadata.exif.put_u16_be(p + 8, 1)
+            return
+        }
+    }
+}
+
 priv fn check_pixels(w: u32, h: u32, limit: u64) fails { heme.core.HemeError } {
     if w.to_u64() * h.to_u64() > limit { fail .LimitExceeded { detail: "pixel budget exceeded" } }
 }
@@ -310,10 +345,14 @@ pub fn smartcrop_rect(
             return heme.ops.compute_smartcrop_aspect(img, w, h, mode)?.rect
         }
     }
-    let meta = node.meta
+    heme.ops.compute_smartcrop_aspect(render_stage(pipe, input)?, w, h, mode)?.rect
+}
+
+priv fn render_stage(pipe: heme.core.Pipeline, input: heme.core.NodeId)
+    -> heme.core.RasterImage fails { heme.core.HemeError } {
+    let meta = pipe.meta_of(input)?
     let (tile, _) = heme.core.render_sequential(heme.ops.FullBackend.new(), pipe, input, meta.bounds(), heme.core.RenderConfig.strips(64))?
-    let img = heme.core.RasterImage { meta, tile: move tile }
-    heme.ops.compute_smartcrop_aspect(img, w, h, mode)?.rect
+    heme.core.RasterImage { meta, tile: move tile }
 }
 
 priv fn apply_step(
@@ -351,10 +390,11 @@ priv fn apply_step(
         .Flop => pipe.add_flop(input)?,
         .Orient => heme.ops.add_auto_orient(mut pipe, input)?,
         .Extend(pad, border) => pipe.add_extend(input, pad, border, bg)?,
-        .Blur(sigma) => pipe.add_gaussian_blur(input, sigma, .ClampEdge)?,
+        .Blur(sigma) => heme.ops.blur_linear(mut pipe, input, sigma, .ClampEdge)?,
         .Sharpen(sigma, amount, threshold) => heme.ops.add_sharpen(mut pipe, input, sigma, amount, threshold)?,
         .Gamma(g) => heme.ops.add_gamma(mut pipe, input, g)?,
         .Modulate(b, s, h) => heme.ops.add_modulate(mut pipe, input, b, s, h)?,
+        .Flatten(rgb) => heme.ops.add_flatten(mut pipe, input, rgb)?,
         .Grayscale => heme.ops.add_grayscale(mut pipe, input)?,
         .Negate => heme.ops.add_negate(mut pipe, input, false)?,
         .Threshold(t) => heme.ops.add_threshold(mut pipe, input, t, false)?,
