@@ -1,0 +1,642 @@
+namespace heme.ops
+
+// Keep combining marks attached to their base through both ligature formation
+// and direction changes. Indices refer to the original logical scalar array.
+@derive(Copy, Eq)
+priv enum Direction { Left, Right, Number, Neutral }
+
+@derive(Copy)
+priv struct TextCluster {
+    code: u32,
+    first: u64,
+    end: u64,
+    dir: Direction,
+    level: u8 = 0,
+}
+
+priv fn text_mark(c: u32) -> bool {
+    (c >= 0x0300 && c <= 0x036f) || (c >= 0x0591 && c <= 0x05bd)
+        || c == 0x05bf || c == 0x05c1 || c == 0x05c2 || c == 0x05c4 || c == 0x05c5 || c == 0x05c7
+        || (c >= 0x0610 && c <= 0x061a) || (c >= 0x064b && c <= 0x065f) || c == 0x0670
+        || (c >= 0x06d6 && c <= 0x06dc) || (c >= 0x06df && c <= 0x06e4)
+        || (c >= 0x06e7 && c <= 0x06e8) || (c >= 0x06ea && c <= 0x06ed)
+}
+
+priv fn text_direction(c: u32) -> Direction {
+    if (c >= 48 && c <= 57) || (c >= 0x660 && c <= 0x669) || (c >= 0x6f0 && c <= 0x6f9) {
+        return .Number
+    }
+    if c == 0x200f || c == 0x061c { return .Right }
+    if c == 0x200e { return .Left }
+    if c < 0x110000 && (c < 0xd800 || c > 0xdfff) && !text_mark(c) && std.text.is_alphabetic(std.text.Char(c)) {
+        if (c >= 0x0590 && c <= 0x06ff) || (c >= 0xfb1d && c <= 0xfdfd)
+            || (c >= 0xfe70 && c <= 0xfefc) { return .Right }
+        return .Left
+    }
+    .Neutral
+}
+
+priv fn lam_alef(c: u32) -> u32 {
+    match c {
+        0x0622 => 0xfef5, 0x0623 => 0xfef7, 0x0625 => 0xfef9, 0x0627 => 0xfefb,
+        _ => 0,
+    }
+}
+
+priv fn text_clusters(codes: [std.text.Char], ligatures: bool) -> Vec<TextCluster> {
+    let out = Vec.with_capacity<TextCluster>(codes.len())
+    let i = 0u64
+    while i < codes.len() {
+        let first = i
+        let code: u32 = codes[i]
+        i += 1
+        while i < codes.len() && text_mark(codes[i]) { i += 1 }
+        if ligatures && code == 0x0644 && i < codes.len() && lam_alef(codes[i]) != 0 {
+            code = lam_alef(codes[i])
+            i += 1
+            while i < codes.len() && text_mark(codes[i]) { i += 1 }
+        }
+        out.push(TextCluster { code, first, end: i, dir: text_direction(code) })
+    }
+    move out
+}
+
+// Each entry gives the isolated form and the number of contextual forms.
+// Two forms join only to the preceding letter, four join on both sides.
+// Tatweel and letters without presentation forms can still join neighbors.
+priv fn arabic_forms(c: u32) -> (u32, u32) {
+    if c >= 0x0621 && c <= 0x064a {
+        let forms = [
+            0xfe80u32,0xfe81,0xfe83,0xfe85,0xfe87,0xfe89,0xfe8d,0xfe8f,
+            0xfe93,0xfe95,0xfe99,0xfe9d,0xfea1,0xfea5,0xfea9,0xfeab,
+            0xfead,0xfeaf,0xfeb1,0xfeb5,0xfeb9,0xfebd,0xfec1,0xfec5,
+            0xfec9,0xfecd,0,0,0,0,0,0,
+            0xfed1,0xfed5,0xfed9,0xfedd,0xfee1,0xfee5,0xfee9,0xfeed,0xfeef,0xfef1,
+        ]
+        let count = match c {
+            0x0621 => 1u32,
+            0x0622 | 0x0623 | 0x0624 | 0x0625 | 0x0627 | 0x0629
+                | 0x062f | 0x0630 | 0x0631 | 0x0632 | 0x0648 => 2u32,
+            _ => 4u32,
+        }
+        return (forms[c.to_u64() - 0x0621], count)
+    }
+    match c {
+        0x067e => (0xfb56, 4), 0x0686 => (0xfb7a, 4), 0x0698 => (0xfb8a, 2),
+        0x06a9 => (0xfb8e, 4), 0x06af => (0xfb92, 4), 0x06cc => (0xfbfc, 4),
+        0xfef5 | 0xfef7 | 0xfef9 | 0xfefb => (c, 2),
+        0x200d => (0, 4),
+        _ => (0, 0),
+    }
+}
+
+priv fn joined_code(line: [TextCluster], i: u64) -> u32 {
+    let c = line[i].code
+    let (base, count) = arabic_forms(c)
+    if base == 0 { return c }
+    let prev = count >= 2 && i > 0 && arabic_forms(line[i - 1].code).1 == 4
+    let next = count == 4 && i + 1 < line.len() && arabic_forms(line[i + 1].code).1 >= 2
+    let form = if prev { 1u32 } else { 0u32 }
+    if c == 0x0649 && next { return 0xfbe8 + form }
+    base + form + (if next { 2u32 } else { 0u32 })
+}
+
+priv fn cluster_string(codes: [std.text.Char], line: [TextCluster], shape: bool) -> str {
+    let out = ""
+    for i in 0..line.len() {
+        let g = line[i]
+        out.push_scalar(if shape { joined_code(line, i) } else { g.code })
+        for j in g.first + 1..g.end {
+            if text_mark(codes[j]) { out.push_scalar(codes[j]) }
+        }
+    }
+    out
+}
+
+/// Contextual presentation forms in logical order, including marked Lam-Alef.
+pub fn shape_arabic(text: str) -> str {
+    let codes: Vec<std.text.Char> = []
+    for c in text.chars() { codes.push(c) }
+    cluster_string(codes, text_clusters(codes, true), true)
+}
+
+priv fn paragraph_dir(line: [TextCluster]) -> Direction {
+    for g in line {
+        if g.dir is .Left | .Right { return g.dir }
+    }
+    .Left
+}
+
+priv fn mirror_bracket(c: u32) -> u32 {
+    match c {
+        40 => 41, 41 => 40, 91 => 93, 93 => 91,
+        123 => 125, 125 => 123, 60 => 62, 62 => 60,
+        _ => c,
+    }
+}
+
+priv fn neutral_context(dir: Direction) -> Direction {
+    if dir is .Number { .Right } else { dir }
+}
+
+// Resolve paired brackets together so an embedded run cannot carry one
+// bracket away from its partner. Bound nesting as in the Unicode algorithm.
+priv fn resolve_brackets(mut line: [TextCluster], base: Direction) {
+    let stack: Vec<u64> = []
+    for i in 0..line.len() {
+        let c = line[i].code
+        let mate = mirror_bracket(c)
+        if mate == c { continue }
+        if mate > c {
+            if stack.len() >= 63 { break }
+            stack.push(i)
+            continue
+        }
+        let n = stack.len()
+        while n > 0 && line[stack[n - 1]].code != mate { n -= 1 }
+        if n == 0 { continue }
+        let open = stack[n - 1]
+        stack.truncate(n - 1)
+        let inner = Direction.Neutral
+        for j in open + 1..i {
+            let dir = neutral_context(line[j].dir)
+            if dir is .Neutral { continue }
+            inner = dir
+            if dir == base { break }
+        }
+        if inner is .Neutral { continue }
+        if inner != base {
+            let j = open
+            while j > 0 && line[j - 1].dir is .Neutral { j -= 1 }
+            if j == 0 || neutral_context(line[j - 1].dir) == base { inner = base }
+        }
+        line[open].dir = inner
+        line[i].dir = inner
+    }
+}
+
+// Implicit levels for ordinary mixed-direction paragraphs (no explicit
+// embedding stack). Resolve numbers and neutrals before reversing by level.
+priv fn visual_order(mut line: [TextCluster], base: Direction) {
+    let strong = base
+    for i in 0..line.len() {
+        let c = line[i].code
+        if (c == 44 || c == 46 || c == 58 || c == 0x066b || c == 0x066c)
+            && i > 0 && i + 1 < line.len() && text_direction(line[i - 1].code) is .Number
+            && line[i + 1].dir is .Number { line[i].dir = .Number }
+        if line[i].dir is .Right | .Left { strong = line[i].dir }
+        else if line[i].dir is .Number && strong is .Left && c < 128 { line[i].dir = .Left }
+    }
+    resolve_brackets(mut line, base)
+    let prev = base
+    let i = 0u64
+    while i < line.len() {
+        if !(line[i].dir is .Neutral) {
+            prev = neutral_context(line[i].dir)
+            i += 1
+            continue
+        }
+        let start = i
+        while i < line.len() && line[i].dir is .Neutral { i += 1 }
+        let next = if i < line.len() { neutral_context(line[i].dir) } else { base }
+        for j in start..i { line[j].dir = if prev == next { prev } else { base } }
+    }
+    for g in mut line {
+        if g.dir is .Right {
+            g.level = 1
+            g.code = mirror_bracket(g.code)
+        } else if base is .Right || g.dir is .Number { g.level = 2 }
+    }
+    for level in [2u8, 1] {
+        let start = 0u64
+        while start < line.len() {
+            if line[start].level < level {
+                start += 1
+                continue
+            }
+            let stop = start + 1
+            while stop < line.len() && line[stop].level >= level { stop += 1 }
+            for j in 0..(stop - start) / 2 {
+                let tmp = line[start + j]
+                line[start + j] = line[stop - 1 - j]
+                line[stop - 1 - j] = tmp
+            }
+            start = stop
+        }
+    }
+}
+
+/// Reorder one logical line for left-to-right rasterization. Numbers and
+/// embedded Latin text keep their internal order, as do combining marks.
+pub fn reorder_bidi_line(text: str) -> str {
+    let codes: Vec<std.text.Char> = []
+    for c in text.chars() { codes.push(c) }
+    let line = text_clusters(codes, false)
+    let base = paragraph_dir(line)
+    visual_order(mut line.view_of_mut(), base)
+    cluster_string(codes, line, false)
+}
+
+/// The first font defines the common baseline and native line spacing.
+/// Each glyph uses its own font's units per em, including fallback glyphs.
+pub struct FontChain { priv fonts: Vec<Font> }
+
+pub fn FontChain.from_fonts(move fonts: Vec<Font>) -> FontChain {
+    FontChain { fonts: move fonts }
+}
+
+priv fn FontChain.lookup(chain: FontChain, cp: u32) -> (u64, u16) {
+    for i in 0..chain.fonts.len() {
+        let id = chain.fonts[i].glyph_index(cp)
+        if id != 0 { return (i, id) }
+    }
+    (0, 0)
+}
+
+/// Index of the first covering font, or zero for the primary missing glyph.
+pub fn FontChain.font_index(chain: FontChain, cp: u32) -> u64 {
+    chain.lookup(cp).0
+}
+
+@derive(Copy)
+priv struct ChainGlyph { face: u64, id: u16, scale: f64, advance: f64 }
+
+priv fn FontChain.resolve(chain: FontChain, cp: u32, size: f32) -> ChainGlyph {
+    let code = if cp == 9 { 32u32 } else { cp }
+    let (face, id) = chain.lookup(code)
+    let font = chain.fonts[face]
+    let scale = size.to_f64() / font.units.to_f64()
+    let advance = font.advance[id.to_u64()].to_f64() * scale
+    ChainGlyph { face, id, scale, advance: if cp == 9 { 4.0 * advance } else { advance } }
+}
+
+priv fn FontChain.space_between(chain: FontChain, left: ChainGlyph, right: ChainGlyph, style: TextStyle) -> f64 {
+    let space = style.letter_spacing.to_f64()
+    if left.face == right.face {
+        space += left.scale * chain.fonts[left.face].kerning(left.id, right.id).to_f64()
+    }
+    space
+}
+
+priv fn wrap_space(c: u32) -> bool { c == 32 || c == 9 || c == 0x3000 }
+
+priv fn text_control(c: u32) -> bool {
+    (c >= 0x200c && c <= 0x200f) || c == 0x061c
+}
+
+// Choose a break in logical order. The two returned indices exclude only
+// space consumed by the wrap. An overlong word always advances one cluster.
+priv fn FontChain.line_break(chain: FontChain, line: [TextCluster], style: TextStyle) -> (u64, u64) {
+    let .Some(limit) = style.max_width else { return (line.len(), line.len()) }
+    let pen = 0.0f64
+    let word = 0u64
+    let last: Option<ChainGlyph> = .None
+    for i in 0..line.len() {
+        if text_control(line[i].code) { continue }
+        if i > 0 && wrap_space(line[i].code) && !wrap_space(line[i - 1].code) { word = i }
+        let g = chain.resolve(joined_code(line, i), style.size_px)
+        if last is .Some(prev) {
+            pen += if line[i].dir is .Right { chain.space_between(g, prev, style) }
+                else { chain.space_between(prev, g, style) }
+        }
+        pen += g.advance
+        if pen > limit.to_f64() && last is .Some {
+            let end = if word > 0 { word } else { i }
+            let next = end
+            while next < line.len() && wrap_space(line[next].code) { next += 1 }
+            return (end, next)
+        }
+        last = .Some(g)
+    }
+    (line.len(), line.len())
+}
+
+priv struct FontRun {
+    face: u64,
+    text: str,
+    x: f64,
+    y: f64 = 0.0,
+    mark: bool,
+}
+
+priv struct ChainBuilder {
+    runs: Vec<FontRun>,
+    lines: Vec<TextLine>,
+    metrics: TextMetrics,
+    box_width: f64 = 0.0,
+    advances_only: bool,
+}
+
+// Contiguous spans are rasterized together by the existing TrueType engine,
+// preserving its glyph cache, kerning, stroke and subpixel coverage.
+priv fn ChainBuilder.place(mut b: ChainBuilder, first: u64, g: ChainGlyph, cp: u32, x: f64, mark: bool)
+    fails { heme.core.HemeError } {
+    if b.advances_only { return }
+    let n = b.runs.len()
+    if n > first && !mark && !b.runs[n - 1].mark && b.runs[n - 1].face == g.face {
+        b.runs[n - 1].text.push_scalar(cp)
+    } else {
+        if n >= 65536 { fail .LimitExceeded { detail: "too many text runs" } }
+        b.runs.push(FontRun { face: g.face, text: std.text.from_scalar(cp), x, mark })
+    }
+}
+
+priv fn shape_line(mut line: [TextCluster], base: Direction) {
+    // Delay replacing each scalar until the next letter has consulted it.
+    let pending = 0u32
+    for i in 0..line.len() {
+        let code = joined_code(line, i)
+        if i > 0 { line[i - 1].code = pending }
+        pending = code
+    }
+    if !line.is_empty() { line[line.len() - 1].code = pending }
+    visual_order(mut line, base)
+}
+
+priv fn ChainBuilder.paragraph(mut b: ChainBuilder, chain: FontChain, codes: [std.text.Char], style: TextStyle)
+    fails { heme.core.HemeError } {
+    let clusters = text_clusters(codes, true)
+    let base = paragraph_dir(clusters)
+    let start = 0u64
+    loop {
+        let (count, next) = chain.line_break(clusters.view_of()[start..], style)
+        shape_line(mut clusters.slice_mut(start, start + count), base)
+        let line = clusters.view_of()[start..start + count]
+        let first = b.runs.len()
+        let pen = 0.0f64
+        let last: Option<ChainGlyph> = .None
+        for c in line {
+            if text_control(c.code) { continue }
+            let g = chain.resolve(c.code, style.size_px)
+            if last is .Some(prev) { pen += chain.space_between(prev, g, style) }
+            b.place(first, g, c.code, pen, false)?
+            // Position marks at their base without advancing the pen.
+            if !b.advances_only {
+                for j in c.first + 1..c.end {
+                    if text_mark(codes[j]) { b.place(first, chain.resolve(codes[j], style.size_px), codes[j], pen, true)? }
+                }
+            }
+            pen += g.advance
+            last = .Some(g)
+        }
+        b.lines.push(TextLine { first, end: b.runs.len(), width: pen })
+        b.box_width = std.f64.max(b.box_width, pen)
+        start += next
+        if start >= clusters.len() { break }
+    }
+}
+
+priv fn chain_layout(chain: FontChain, text: str, style: TextStyle, advances_only: bool)
+    -> ChainBuilder fails { heme.core.HemeError } {
+    check_text(style)?
+    if chain.fonts.is_empty() { fail .InvalidParameter { detail: "empty font chain" } }
+    let b = ChainBuilder { runs: [], lines: [], metrics: TextMetrics {}, advances_only }
+    let line: Vec<std.text.Char> = []
+    let cr = false
+    let count = 0u64
+    for c in text.chars() {
+        count += 1
+        if count > 262144 { fail .LimitExceeded { detail: "too many text glyphs" } }
+        if c == 13 || (c == 10 && !cr) {
+            b.paragraph(chain, line, style)?
+            line.clear()
+        } else if c != 10 { line.push(c) }
+        cr = c == 13
+    }
+    b.paragraph(chain, line, style)?
+    b.metrics.width = b.box_width.to_f32()
+    if style.max_width is .Some(w) { b.box_width = std.f64.max(b.box_width, w.to_f64()) }
+    let font = chain.fonts[0]
+    let scale = style.size_px.to_f64() / font.units.to_f64()
+    let ascent = font.ascender.to_f64() * scale
+    let descent = -font.descender.to_f64() * scale
+    let step = if style.line_height > 0.0f32 { style.line_height.to_f64() }
+        else { std.f64.max(scale, ascent + descent + font.gap.to_f64() * scale) }
+    b.metrics.ascent = ascent.to_f32()
+    b.metrics.descent = descent.to_f32()
+    b.metrics.line_count = b.lines.len().to_u32()
+    b.metrics.height = (ascent + descent + (b.lines.len() - 1).to_f64() * step).to_f32()
+    if advances_only { return move b }
+    let run_style = TextStyle { max_width: .None, align: .Left, ..style }
+    let ink = false
+    let points = 0u64
+    for i in 0..b.lines.len() {
+        let row = b.lines[i]
+        let space = b.box_width - row.width
+        let x = match style.align { .Left => 0.0, .Center => space * 0.5, .Right => space }
+        let y = ascent + step * i.to_f64()
+        for j in row.first..row.end {
+            let face = chain.fonts[b.runs[j].face]
+            let span = text_layout(face, b.runs[j].text, run_style)?
+            for glyph in span.glyphs { points += span.shapes[glyph.index].points.len() }
+            if points > 2097152 { fail .LimitExceeded { detail: "text path too complex" } }
+            b.runs[j].x += x
+            b.runs[j].y = y - face.ascender.to_f64() * style.size_px.to_f64() / face.units.to_f64()
+            if span.ink.empty { continue }
+            let left = (b.runs[j].x + span.ink.left).to_f32()
+            let right = (b.runs[j].x + span.ink.right).to_f32()
+            let top = (b.runs[j].y + span.ink.top).to_f32()
+            let bottom = (b.runs[j].y + span.ink.bottom).to_f32()
+            if !ink || left < b.metrics.x_min { b.metrics.x_min = left }
+            if !ink || right > b.metrics.x_max { b.metrics.x_max = right }
+            if !ink || top < b.metrics.y_min { b.metrics.y_min = top }
+            if !ink || bottom > b.metrics.y_max { b.metrics.y_max = bottom }
+            ink = true
+        }
+    }
+    move b
+}
+
+priv fn ChainBuilder.paint(b: ChainBuilder, mut image: heme.core.RasterImage, chain: FontChain,
+    x: f32, y: f32, style: TextStyle) fails { heme.core.HemeError } {
+    let single = TextStyle { max_width: .None, align: .Left, ..style }
+    for run in b.runs {
+        draw_text(mut image, chain.fonts[run.face], run.text, x + run.x.to_f32(), y + run.y.to_f32(), single)?
+    }
+}
+
+/// Like measure_text, return zero lines for invalid styles or font data.
+pub fn measure_text_chain(chain: FontChain, text: str, style: TextStyle) -> TextMetrics {
+    let layout = chain_layout(chain, text, style, false) ?? return TextMetrics {}
+    layout.metrics
+}
+
+/// Largest whole-pixel size whose line advances and typographic height fit.
+/// Probes skip outline decoding so even a very large upper bound is cheap.
+pub fn fit_font_size(chain: FontChain, text: str, style: TextStyle, box_w: u32, box_h: u32,
+    min_px: u32, max_px: u32) -> u32 fails { heme.core.HemeError } {
+    if box_w == 0 || box_h == 0 || min_px == 0 || min_px > max_px || max_px > heme.core.MAX_DIMENSION {
+        fail .InvalidParameter { detail: "invalid text box or font size range" }
+    }
+    let low = min_px
+    let high = max_px + 1
+    while low < high {
+        let mid = low + (high - low) / 2
+        let probe = TextStyle { size_px: mid.to_f32(), ..style }
+        let metrics = chain_layout(chain, text, probe, true)?.metrics
+        if metrics.width <= box_w.to_f32() && metrics.height <= box_h.to_f32() { low = mid + 1 }
+        else { high = mid }
+    }
+    if low == min_px { fail .InvalidParameter { detail: "text does not fit at minimum font size" } }
+    low - 1
+}
+
+pub fn draw_text_chain(mut image: heme.core.RasterImage, chain: FontChain, text: str, x: f32, y: f32,
+    style: TextStyle) fails { heme.core.HemeError } {
+    check_canvas(image)?
+    let _ = check_point(DrawPoint { x, y })?
+    let layout = chain_layout(chain, text, style, false)?
+    layout.paint(mut image, chain, x, y, style)?
+}
+
+/// Pixel offsets and Gaussian standard deviation. A zero sigma casts a
+/// hard shadow. Set the color alpha to zero to supersample just the fill.
+@derive(Copy, Show)
+pub struct ShadowStyle {
+    pub dx: i32 = 2,
+    pub dy: i32 = 2,
+    pub sigma: f32 = 0.0f32,
+    pub color: RgbaColor = RgbaColor { r: 0, g: 0, b: 0, a: 170 },
+    pub supersample: bool = false,
+}
+
+@derive(Copy)
+priv enum TextFilter { Blur(f32), Downsample }
+
+priv fn text_filter(move image: heme.core.RasterImage, filter: TextFilter) -> heme.core.RasterImage
+    fails { heme.core.HemeError } {
+    let pipe = heme.core.Pipeline.new()
+    let src = pipe.add_raster(move image)?
+    let size = pipe.meta_of(src)?
+    let id = match filter {
+        .Blur(sigma) => blur_linear(mut pipe, src, sigma, .Constant)?,
+        .Downsample => resize_linear(mut pipe, src, size.width / 2, size.height / 2, .Lanczos3)?,
+    }
+    let meta = pipe.meta_of(id)?
+    let result = heme.core.render_sequential(FullBackend.new(), pipe, id, meta.bounds(), heme.core.RenderConfig.tiles(256, 128))?
+    heme.core.RasterImage { meta, tile: move result.0 }
+}
+
+priv fn double_style(style: TextStyle) -> TextStyle {
+    let s = style
+    s.size_px *= 2.0f32
+    s.line_height *= 2.0f32
+    s.letter_spacing *= 2.0f32
+    if style.max_width is .Some(w) { s.max_width = .Some(2.0f32 * w) }
+    if style.stroke is .Some(p) { s.stroke = .Some(StrokeStyle { width: p.width * 2.0f32, ..p }) }
+    if style.shadow is .Some(p) { s.shadow = .Some(TextShadow { dx: p.dx * 2.0f32, dy: p.dy * 2.0f32, ..p }) }
+    s
+}
+
+// Return the padded bitmap and the location of its layout origin. Keeping
+// that offset lets direct drawing share exactly the same shadow as rendering.
+priv fn text_bitmap(chain: FontChain, text: str, style: TextStyle, shadow: ShadowStyle, fx: f64, fy: f64)
+    -> (heme.core.RasterImage, i64, i64) fails { heme.core.HemeError } {
+    let scale = if shadow.supersample { 2.0f64 } else { 1.0f64 }
+    let sigma = shadow.sigma * scale.to_f32()
+    if !std.f32.is_finite(sigma) || sigma < 0.0f32 || sigma > heme.core.MAX_GAUSSIAN_SIGMA {
+        fail .InvalidParameter { detail: "invalid shadow blur sigma" }
+    }
+    let s = if shadow.supersample { double_style(style) } else { style }
+    let b = chain_layout(chain, text, s, false)?
+    let m = b.metrics
+    let dx = shadow.dx.to_f64() * scale
+    let dy = shadow.dy.to_f64() * scale
+    let radius = std.f64.ceil(3.0 * sigma.to_f64())
+    let cast = shadow.color.a > 0 && m.x_max > m.x_min && m.y_max > m.y_min
+    let left = m.x_min.to_f64()
+    let top = m.y_min.to_f64()
+    let right = m.x_max.to_f64()
+    let bottom = m.y_max.to_f64()
+    if cast {
+        left += std.f64.min(0.0, dx - radius)
+        top += std.f64.min(0.0, dy - radius)
+        right += std.f64.max(0.0, dx + radius)
+        bottom += std.f64.max(0.0, dy + radius)
+    }
+    let ox = -std.f64.floor(std.f64.min(0.0, left / scale + fx))
+    let oy = -std.f64.floor(std.f64.min(0.0, top / scale + fy))
+    let w = std.f64.ceil(std.f64.max(b.box_width, right) / scale + fx + ox)
+    let h = std.f64.ceil(std.f64.max(m.height.to_f64(), bottom) / scale + fy + oy)
+    let width = (std.f64.max(1.0, w) * scale).to_u32()
+    let height = (std.f64.max(1.0, h) * scale).to_u32()
+    let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgba_u8(width, height)?)?
+    let x = (ox + fx) * scale
+    let y = (oy + fy) * scale
+    if cast {
+        let mask = TextStyle { color: shadow.color, stroke: .None, shadow: .None, ..s }
+        b.paint(mut image, chain, (x + dx).to_f32(), (y + dy).to_f32(), mask)?
+        if sigma > 0.0f32 { image = text_filter(move image, .Blur(sigma))? }
+    }
+    b.paint(mut image, chain, x.to_f32(), y.to_f32(), s)?
+    if shadow.supersample { image = text_filter(move image, .Downsample)? }
+    (move image, ox.to_i64(), oy.to_i64())
+}
+
+pub fn render_text_chain(chain: FontChain, text: str, style: TextStyle) -> heme.core.RasterImage
+    fails { heme.core.HemeError } {
+    let off = ShadowStyle { color: RgbaColor { r: 0, g: 0, b: 0, a: 0 } }
+    render_text_with_shadow(chain, text, style, off)?
+}
+
+pub fn render_text_with_shadow(chain: FontChain, text: str, style: TextStyle, shadow: ShadowStyle)
+    -> heme.core.RasterImage fails { heme.core.HemeError } {
+    let bitmap = text_bitmap(chain, text, style, shadow, 0.0, 0.0)?
+    move bitmap.0
+}
+
+pub fn draw_text_with_shadow(mut image: heme.core.RasterImage, chain: FontChain, text: str,
+    x: f32, y: f32, style: TextStyle, shadow: ShadowStyle) fails { heme.core.HemeError } {
+    check_canvas(image)?
+    let p = check_point(DrawPoint { x, y })?
+    let ix = std.f64.floor(p.x)
+    let iy = std.f64.floor(p.y)
+    let (src, ox, oy) = text_bitmap(chain, text, style, shadow, p.x - ix, p.y - iy)?
+    let dx = std.i64.saturating_sub(ix.to_i64(), ox)
+    let dy = std.i64.saturating_sub(iy.to_i64(), oy)
+    let rect = heme.core.TileRect { x: dx, y: dy, w: src.meta.width, h: src.meta.height }.intersect(image.meta.bounds())
+    let space = image.meta.color_space.to_linear()
+    for v in rect.y..rect.bottom() {
+        for u in rect.x..rect.right() {
+            let s = read_pixel(src.tile, src.meta, u - dx, v - dy)
+            if s[3] == 0.0f32 { continue }
+            let dst = read_pixel(image.tile, image.meta, u, v)
+            let out = composite(.Over, convert(s, src.meta.color_space, space),
+                convert(dst, image.meta.color_space, space), 1.0f32)
+            write_pixel(mut image.tile.writer(), image.meta, u, v, convert(out, space, image.meta.color_space))
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Gravity { NorthWest, North, NorthEast, West, Center, East, SouthWest, South, SouthEast }
+
+/// Insets apply to anchored edges only. Positive offsets always move right
+/// and down. Centering floors odd differences, including negative ones.
+pub fn gravity_position(base: heme.core.ImageMeta, overlay: heme.core.ImageMeta, gravity: Gravity,
+    margin_x: u32, margin_y: u32, offset_x: i32, offset_y: i32) -> (i64, i64) {
+    let w = base.width.to_i64() - overlay.width.to_i64()
+    let h = base.height.to_i64() - overlay.height.to_i64()
+    let x = match gravity {
+        .NorthWest | .West | .SouthWest => margin_x.to_i64(),
+        .NorthEast | .East | .SouthEast => w - margin_x.to_i64(),
+        _ => std.i64.div_floor(w, 2),
+    }
+    let y = match gravity {
+        .NorthWest | .North | .NorthEast => margin_y.to_i64(),
+        .SouthWest | .South | .SouthEast => h - margin_y.to_i64(),
+        _ => std.i64.div_floor(h, 2),
+    }
+    (x + offset_x.to_i64(), y + offset_y.to_i64())
+}
+
+pub fn composite_with_gravity(mut pipe: heme.core.Pipeline, base: heme.core.NodeId, overlay: heme.core.NodeId,
+    gravity: Gravity, margin_x: u32, margin_y: u32, offset_x: i32, offset_y: i32,
+    mode: heme.core.BlendMode, opacity: f32) -> heme.core.NodeId fails { heme.core.HemeError } {
+    if !std.f32.is_finite(opacity) || opacity < 0.0f32 || opacity > 1.0f32 {
+        fail .InvalidParameter { detail: "opacity must be in [0, 1]" }
+    }
+    let (x, y) = gravity_position(pipe.meta_of(base)?, pipe.meta_of(overlay)?, gravity,
+        margin_x, margin_y, offset_x, offset_y)
+    pipe.add_blend(base, overlay, mode, x, y, opacity)?
+}

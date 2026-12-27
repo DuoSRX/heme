@@ -1,0 +1,365 @@
+namespace heme.cli
+
+priv struct StampOptions {
+    job: Job,
+    gravity: heme.ops.Gravity = .NorthWest,
+    margin: u32 = 0,
+    x: i32 = 0,
+    y: i32 = 0,
+    blend: heme.core.BlendMode = .Over,
+    opacity: f32 = 1.0f32,
+    tile: bool = false,
+    spacing: u32 = 0,
+    rotate: f32 = 0.0f32,
+    flatten: Option<heme.ops.RgbaColor> = .None,
+    image: str = "",
+    scale: f32 = 0.0f32,
+    width: u32 = 0,
+    height: u32 = 0,
+    text: str = "",
+    fonts: Vec<str>,
+    size: f32 = 0.0f32,
+    fit_width: u32 = 0,
+    fit_height: u32 = 0,
+    color: heme.ops.RgbaColor = heme.ops.RgbaColor { r: 255, g: 255, b: 255 },
+    shadow: heme.ops.ShadowStyle = heme.ops.ShadowStyle {},
+    cast_shadow: bool = false,
+}
+
+priv fn stamp_gravity(s: str) -> heme.ops.Gravity fails { heme.core.HemeError } {
+    match s.ascii_lower_str() {
+        "nw" | "northwest" => .NorthWest,
+        "n" | "north" => .North,
+        "ne" | "northeast" => .NorthEast,
+        "w" | "west" => .West,
+        "center" | "centre" => .Center,
+        "e" | "east" => .East,
+        "sw" | "southwest" => .SouthWest,
+        "s" | "south" => .South,
+        "se" | "southeast" => .SouthEast,
+        _ => fail .InvalidParameter { detail: "unknown --gravity '$s' (expected nw|n|ne|w|center|e|sw|s|se)" },
+    }
+}
+
+priv fn stamp_blend(s: str) -> heme.core.BlendMode fails { heme.core.HemeError } {
+    match s.ascii_lower_str() {
+        "clear" => .Clear,
+        "source" => .Source,
+        "over" => .Over,
+        "in" => .In,
+        "out" => .Out,
+        "atop" => .Atop,
+        "dest" => .Dest,
+        "dest-over" | "destover" | "dest_over" => .DestOver,
+        "dest-in" | "destin" | "dest_in" => .DestIn,
+        "dest-out" | "destout" | "dest_out" => .DestOut,
+        "dest-atop" | "destatop" | "dest_atop" => .DestAtop,
+        "xor" => .Xor,
+        "add" => .Add,
+        "saturate" => .Saturate,
+        "multiply" => .Multiply,
+        "screen" => .Screen,
+        "overlay" => .Overlay,
+        "darken" => .Darken,
+        "lighten" => .Lighten,
+        "difference" => .Difference,
+        _ => fail .InvalidParameter { detail: "unknown --blend '$s'" },
+    }
+}
+
+priv fn stamp_color(s: str) -> heme.ops.RgbaColor fails { heme.core.HemeError } {
+    if !s.starts_with("#") || (s.len() != 7 && s.len() != 9) {
+        fail .InvalidParameter { detail: "expected #RRGGBB or #RRGGBBAA, got '$s'" }
+    }
+    let hex = s.strip_prefix("#") ?? fail .InvalidParameter { detail: "expected leading # in '$s'" }
+    let b = std.enc.hex_decode_vec(hex) ?? fail .InvalidParameter { detail: "invalid hex color '$s'" }
+    heme.ops.RgbaColor { r: b[0], g: b[1], b: b[2], a: if b.len() == 4 { b[3] } else { 255 } }
+}
+
+priv fn stamp_offset(s: str) -> i32 fails { heme.core.HemeError } {
+    std.num.parse_i32(s) ?? fail .InvalidParameter { detail: "expected signed pixel offset, got '$s'" }
+}
+
+priv fn stamp_dimension(s: str) -> u32 fails { heme.core.HemeError } {
+    number(s, 1, heme.core.MAX_DIMENSION.to_u64())?.to_u32()
+}
+
+priv fn StampOptions.text_flag(mut o: StampOptions, flag: str, value: str) fails { heme.core.HemeError } {
+    match flag {
+        "--font" => {
+            for path in value.split(",") {
+                if path.trim() == "" { fail .InvalidParameter { detail: "expected a path after --font" } }
+                o.fonts.push(path.trim())
+            }
+        },
+        "--size" => {
+            o.size = real(value)?
+            if o.size <= 0.0f32 || o.size > heme.core.MAX_DIMENSION.to_f32() {
+                fail .InvalidParameter { detail: "invalid --size '$value'" }
+            }
+        },
+        "--fit-width" => o.fit_width = stamp_dimension(value)?,
+        "--fit-height" => o.fit_height = stamp_dimension(value)?,
+        "--color" => o.color = stamp_color(value)?,
+        "--shadow-blur" => {
+            o.shadow.sigma = real(value)?
+            if o.shadow.sigma < 0.0f32 || o.shadow.sigma > heme.core.MAX_GAUSSIAN_SIGMA {
+                fail .InvalidParameter { detail: "invalid --shadow-blur '$value'" }
+            }
+        },
+        "--shadow-color" => {
+            o.cast_shadow = true
+            o.shadow.color = stamp_color(value)?
+        },
+        "--shadow-offset" => {
+            let pair = value.split(",")
+            if pair.len() != 2 { fail .InvalidParameter { detail: "expected --shadow-offset DX,DY" } }
+            o.cast_shadow = true
+            o.shadow.dx = stamp_offset(pair[0])?
+            o.shadow.dy = stamp_offset(pair[1])?
+        },
+        _ => fail .InvalidParameter { detail: "invalid watermark option '$flag'" },
+    }
+}
+
+priv fn stamp_options(args: Vec<str>, watermark: bool, output: str) -> StampOptions fails { heme.core.HemeError } {
+    let o = StampOptions { job: Job { steps: [] }, fonts: [] }
+    let i = 4u64
+    if watermark {
+        i = 3
+        o.gravity = .SouthEast
+        o.margin = 16
+        o.opacity = 0.5f32
+    } else { o.image = args[2].clone() }
+    let for_text = false
+    let for_image = false
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        match flag {
+            "--format" => o.job.format = .Some(format_name(argument(args, mut i)?)?),
+            "--quality" => o.job.encode.quality = quality(argument(args, mut i)?)?,
+            "--compression" => o.job.encode.compression_level = number(argument(args, mut i)?, 0, 9)?.to_u8(),
+            "--strip" => o.job.encode.strip_metadata = true,
+            "--lossless" => o.job.encode.lossless = true,
+            "--progressive" => o.job.encode.progressive = true,
+            "--palette" => o.job.encode.palette = true,
+            "--colors" => {
+                o.job.encode.palette = true
+                o.job.encode.palette_colors = number(argument(args, mut i)?, 2, 256)?.to_u16()
+            },
+            "--flatten" => {
+                let color = stamp_color(argument(args, mut i)?)?
+                if color.a != 255 { fail .InvalidParameter { detail: "--flatten needs an opaque color" } }
+                o.flatten = .Some(color)
+            },
+            "--gravity" => o.gravity = stamp_gravity(argument(args, mut i)?)?,
+            "--x" => o.x = stamp_offset(argument(args, mut i)?)?,
+            "--y" => o.y = stamp_offset(argument(args, mut i)?)?,
+            "--blend" => o.blend = stamp_blend(argument(args, mut i)?)?,
+            "--opacity" => {
+                o.opacity = real(argument(args, mut i)?)?
+                if o.opacity < 0.0f32 || o.opacity > 1.0f32 {
+                    fail .InvalidParameter { detail: "--opacity must be in [0, 1]" }
+                }
+            },
+            "--tile" => o.tile = true,
+            _ => {
+                if !watermark { fail .InvalidParameter { detail: "invalid composite option '$flag'" } }
+                let value = argument(args, mut i)?
+                match flag {
+                    "--text" | "--image" => {
+                        if o.text != "" || o.image != "" || value == "" {
+                            fail .InvalidParameter { detail: "expected exactly one non-empty --text or --image" }
+                        }
+                        if flag == "--text" { o.text = value } else { o.image = value }
+                    },
+                    "--margin" => o.margin = dimension(value)?,
+                    "--rotate" => o.rotate = real(value)?,
+                    "--spacing" => o.spacing = dimension(value)?,
+                    "--scale" | "--width" | "--height" => {
+                        for_image = true
+                        if flag == "--width" { o.width = stamp_dimension(value)? }
+                        else if flag == "--height" { o.height = stamp_dimension(value)? }
+                        else {
+                            o.scale = real(value)?
+                            if o.scale <= 0.0f32 { fail .InvalidParameter { detail: "--scale must be positive" } }
+                        }
+                    },
+                    _ => {
+                        for_text = true
+                        o.text_flag(flag, value)?
+                    },
+                }
+            },
+        }
+    }
+    if o.text == "" && o.image == "" {
+        fail .InvalidParameter { detail: "expected --text TEXT or --image LOGO" }
+    }
+    if (for_text && o.text == "") || (for_image && o.image == "") {
+        fail .InvalidParameter { detail: "cannot mix image and text watermark options" }
+    }
+    if o.size > 0.0f32 && (o.fit_width > 0 || o.fit_height > 0) {
+        fail .InvalidParameter { detail: "choose --size or --fit-width/--fit-height" }
+    }
+    if o.scale > 0.0f32 && (o.width > 0 || o.height > 0) {
+        fail .InvalidParameter { detail: "choose --scale or --width/--height" }
+    }
+    if o.spacing > 0 && !o.tile { fail .InvalidParameter { detail: "--spacing requires --tile" } }
+    if o.job.format is .None {
+        o.job.format = heme.codecs.format_from_path(output)
+        if o.job.format is .None { fail .InvalidParameter { detail: "unknown output extension, use --format" } }
+    }
+    move o
+}
+
+priv fn stamp_fonts(paths: Vec<str>) -> heme.ops.FontChain needs { std.sys.Fs }
+    fails { heme.core.HemeError, std.sys.IoError } {
+    let fonts: Vec<heme.ops.Font> = []
+    if paths.is_empty() {
+        for path in [
+            "/System/Library/Fonts/Supplemental/Arial.ttf", "/Library/Fonts/Arial.ttf",
+            "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        ] {
+            let data = std.sys.Fs.read(path) ?? continue
+            let font = heme.ops.Font.parse(data) ?? continue
+            fonts.push(move font)
+            break
+        }
+        if fonts.is_empty() {
+            fail .InvalidParameter { detail: "no system TrueType font found, specify --font PATH" }
+        }
+    } else {
+        for path in paths {
+            let font = heme.ops.Font.parse(std.sys.Fs.read(path)?)?
+            fonts.push(move font)
+        }
+    }
+    heme.ops.FontChain.from_fonts(move fonts)
+}
+
+priv fn stamp_text(o: StampOptions, base: heme.core.ImageMeta) -> heme.core.RasterImage
+    needs { std.sys.Fs } fails { heme.core.HemeError, std.sys.IoError } {
+    let chain = stamp_fonts(o.fonts)?
+    let style = heme.ops.TextStyle { color: o.color, size_px: o.size }
+    if o.size == 0.0f32 {
+        let w = if o.fit_width > 0 { o.fit_width } else if o.fit_height > 0 { base.width }
+            else { std.num.max(1u32, base.width * 4 / 5) }
+        let h = if o.fit_height > 0 { o.fit_height } else { base.height }
+        style.size_px = heme.ops.fit_font_size(chain, o.text, style, w, h, 1, heme.core.MAX_DIMENSION)?.to_f32()
+    }
+    if o.cast_shadow || o.shadow.sigma > 0.0f32 {
+        return heme.ops.render_text_with_shadow(chain, o.text, style, o.shadow)?
+    }
+    heme.ops.render_text_chain(chain, o.text, style)?
+}
+
+// Give gray images a color canvas and opaque logos a transparent border
+// before arbitrary rotation. Retain the original bit depth and RGB gamut.
+priv fn stamp_canvas(mut pipe: heme.core.Pipeline, input: heme.core.NodeId, alpha: bool)
+    -> heme.core.NodeId fails { heme.core.HemeError } {
+    let id = input
+    if !(pipe.meta_of(id)?.layout is .Rgb | .Rgba) { id = pipe.add_convert_color(id, .Srgb)? }
+    let meta = pipe.meta_of(id)?
+    if alpha && !meta.layout.has_alpha() {
+        id = pipe.add_custom_op(meta.with_layout(.Rgba), .ConvertColor { input: id, target: meta.color_space })?
+    }
+    id
+}
+
+priv fn stamp_overlay(mut pipe: heme.core.Pipeline, base: heme.core.NodeId, o: StampOptions)
+    -> heme.core.NodeId needs { std.sys.Fs, std.tasks.Tasks } fails { heme.core.HemeError, std.sys.IoError } {
+    let image = if o.text != "" { stamp_text(o, pipe.meta_of(base)?)? } else {
+        let decoded = decode_owned(std.sys.Fs.read(o.image)?, o.job)?
+        move decoded.0.image
+    }
+    let src = pipe.add_raster(move image)?
+    let id = stamp_canvas(mut pipe, src, o.rotate != 0.0f32 || o.spacing > 0)?
+    if o.width > 0 || o.height > 0 || o.scale > 0.0f32 {
+        let w = o.width
+        let h = o.height
+        if o.scale > 0.0f32 {
+            let meta = pipe.meta_of(id)?
+            w = std.num.max(1u32, (meta.width.to_f64() * o.scale.to_f64() + 0.5).to_u32())
+            h = std.num.max(1u32, (meta.height.to_f64() * o.scale.to_f64() + 0.5).to_u32())
+        }
+        let resize = Resize { width: w, height: h, fit: .Force, kernel: .Lanczos3 }
+        id = apply_step(mut pipe, id, .Scale(resize), .None, o.job.max_pixels)?
+    }
+    if o.rotate != 0.0f32 {
+        id = apply_step(mut pipe, id, .Rotate(o.rotate), .None, o.job.max_pixels)?
+        let meta = pipe.meta_of(id)?
+        check_pixels(meta.width, meta.height, o.job.max_pixels)?
+    }
+    id
+}
+
+// Extend a single cell on demand. This also gives Porter-Duff modes such
+// as Source and DestIn a single source over the entire destination.
+priv fn stamp_tiled(mut pipe: heme.core.Pipeline, base: heme.core.NodeId, overlay: heme.core.NodeId, o: StampOptions)
+    -> heme.core.NodeId fails { heme.core.HemeError } {
+    let canvas = pipe.meta_of(base)?
+    let (x, y) = heme.ops.gravity_position(canvas, pipe.meta_of(overlay)?, o.gravity, o.margin, o.margin, o.x, o.y)
+    let transparent = [0.0f32; 4]
+    let gap = heme.core.Halo { left: 0, top: 0, right: o.spacing, bottom: o.spacing }
+    let cell = pipe.add_extend(overlay, gap, .Constant, transparent)?
+    let m = pipe.meta_of(cell)?
+    let left = std.i64.rem_floor(x, m.width.to_i64()).to_u32()
+    let top = std.i64.rem_floor(y, m.height.to_i64()).to_u32()
+    let pad = heme.core.Halo { left, top,
+        right: std.u32.saturating_sub(canvas.width, left + m.width),
+        bottom: std.u32.saturating_sub(canvas.height, top + m.height) }
+    let tiled = pipe.add_extend(cell, pad, .Wrap, transparent)?
+    pipe.add_blend(base, tiled, o.blend, 0, 0, o.opacity)?
+}
+
+priv fn write_stamp(input: str, output: str, o: StampOptions) -> str needs { std.sys.Fs, std.tasks.Tasks }
+    fails { heme.core.HemeError, std.sys.IoError } {
+    let format = o.job.format ?? fail .InvalidParameter { detail: "missing output format" }
+    let decoded = decode_owned(std.sys.Fs.read(input)?, o.job)?
+    let metadata = move decoded.0.metadata
+    let pipe = heme.core.Pipeline.new()
+    let src = pipe.add_raster(move decoded.0.image)?
+    let alpha = o.blend is .Clear | .Source | .In | .Out | .DestIn | .DestOut | .DestAtop | .Xor
+    let base = stamp_canvas(mut pipe, src, alpha)?
+    if pipe.meta_of(src)?.color_space != pipe.meta_of(base)?.color_space { metadata.icc.clear() }
+    let overlay = stamp_overlay(mut pipe, base, o)?
+    let id = if o.tile { stamp_tiled(mut pipe, base, overlay, o)? } else {
+        heme.ops.composite_with_gravity(mut pipe, base, overlay, o.gravity, o.margin, o.margin,
+            o.x, o.y, o.blend, o.opacity)?
+    }
+    if o.flatten is .Some(c) {
+        let rgb = pipe.meta_of(id)?.with_layout(.Rgb)
+        let bg = pipe.add_solid(rgb, [c.r.to_f32() / 255.0f32, c.g.to_f32() / 255.0f32,
+            c.b.to_f32() / 255.0f32, 1.0f32])?
+        id = pipe.add_blend(bg, id, .Over, 0, 0, 1.0f32)?
+    }
+    let result = heme.core.render_full(heme.ops.FullBackend.new(), pipe, id, heme.core.RenderConfig.tiles(256, 64))?
+    heme.codecs.update_exif_dimensions(mut metadata.exif, result.0.meta.width, result.0.meta.height)
+    let bytes = heme.codecs.encode_image_parallel(result.0, format, metadata, o.job.encode)?
+    std.sys.Fs.write_atomic(output, bytes)?
+    ""
+}
+
+/// Args include the command name, as in run().
+pub fn composite_command(args: Vec<str>) -> str needs { std.sys.Fs, std.tasks.Tasks }
+    fails { heme.core.HemeError, std.sys.IoError } {
+    if args.len() < 4 || args[1] == "" || args[2] == "" || args[3] == ""
+        || args[1].starts_with("--") || args[2].starts_with("--") || args[3].starts_with("--") {
+        fail .InvalidParameter { detail: "expected composite BASE OVERLAY OUTPUT [options]" }
+    }
+    write_stamp(args[1], args[3], stamp_options(args, false, args[3])?)?
+}
+
+pub fn watermark_command(args: Vec<str>) -> str needs { std.sys.Fs, std.tasks.Tasks }
+    fails { heme.core.HemeError, std.sys.IoError } {
+    if args.len() < 3 || args[1] == "" || args[2] == ""
+        || args[1].starts_with("--") || args[2].starts_with("--") {
+        fail .InvalidParameter { detail: "expected watermark INPUT OUTPUT (--text TEXT | --image LOGO) [options]" }
+    }
+    write_stamp(args[1], args[2], stamp_options(args, true, args[2])?)?
+}

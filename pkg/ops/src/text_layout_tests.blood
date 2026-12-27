@@ -1,0 +1,117 @@
+namespace heme.ops
+
+test "text layout Arabic contextual joining, ligatures, tatweel and transparent marks" {
+    assert shape_arabic("ب") == "ﺏ"
+    assert shape_arabic("ببب") == "ﺑﺒﺐ"
+    assert shape_arabic("باب") == "ﺑﺎﺏ"
+    assert shape_arabic("بءب") == "ﺏﺀﺏ"
+    assert shape_arabic("بـب") == "ﺑـﺐ"
+    assert shape_arabic("بَِبٰب") == "ﺑَِﺒٰﺐ"
+    assert shape_arabic("لا لأ لإ لآ") == "ﻻ ﻷ ﻹ ﻵ"
+    assert shape_arabic("بلا بلأ بلإ بلآ") == "ﺑﻼ ﺑﻸ ﺑﻺ ﺑﻶ"
+    assert shape_arabic("لَا") == "ﻻَ"
+    assert shape_arabic("پچژگکی") == "ﭘﭽﮋﮔﮑﯽ"
+}
+
+test "text layout visual order preserves Latin runs, marks, decimal numbers and mirrored brackets" {
+    assert reorder_bidi_line("Hello (2026)!") == "Hello (2026)!"
+    assert reorder_bidi_line("שלום") == "םולש"
+    assert reorder_bidi_line("عَرَبي") == "يبرَعَ"
+    assert reorder_bidi_line("abc אבג 123.45") == "abc 123.45 גבא"
+    assert reorder_bidi_line("אבג (abc 23) דה") == "הד (abc 23) גבא"
+    assert reorder_bidi_line("123 אבג [١٢٣]") == "[١٢٣] גבא 123"
+    assert reorder_bidi_line("אב<גד>{הו}") == "{וה}<דג>בא"
+    assert reorder_bidi_line("X (אבג) Y") == "X (גבא) Y"
+    assert reorder_bidi_line(shape_arabic("بَلا")) == "ﻼﺑَ"
+}
+
+priv fn sample_chain() -> FontChain fails { heme.core.HemeError } {
+    let primary = fixture_ttf(false)
+    let fallback = Font.parse(primary)?
+    // Remove V from the primary format 4 map. Its glyph still exists in
+    // the kerning table, so AV also catches kerning across font boundaries.
+    let cmap = sf32(primary, 20 + 16)
+    std.bytes.store_u16_be_slice(mut primary.view_of_mut(), cmap + 28 + 16 + 4*6 + 4, (-86i32).to_u16())
+    FontChain.from_fonts([Font.parse(primary)?, move fallback])
+}
+
+test "text layout fallback selection, primary notdef and exact size fitting" {
+    let chain = sample_chain()?
+    let style = TextStyle { size_px: 20.0f32 }
+    assert chain.font_index(65) == 0 && chain.font_index(86) == 1 && chain.font_index(0x2602) == 0
+    assert measure_text_chain(chain, "AV☂", style).width == 38.0f32
+    assert measure_text_chain(chain, "AV", style).width == 24.0f32
+    assert fit_font_size(chain, "AV", style, 60, 200, 1, 100)? == 50
+    assert fit_font_size(chain, "AV", style, 60, 12, 1, 100)? == 12
+    assert fit_font_size(chain, "AV", style, 60, 200, 1, 27)? == 27
+    assert (try fit_font_size(chain, "AV", style, 1, 12, 8, 30)).is_err()
+    assert (try fit_font_size(chain, "", style, 60, 10, 9, 8)).is_err()
+    assert measure_text_chain(FontChain.from_fonts([]), "A", style).line_count == 0
+    style.max_width = .Some(32.0f32)
+    let m = measure_text_chain(chain, "AV  AV\r\nAV\n", style)
+    assert m.width == 24.0f32 && m.height == 86.0f32 && m.line_count == 4
+    let single = FontChain.from_fonts([Font.parse(fixture_ttf(true))?])
+    assert measure_text_chain(single, "AV", style).width == 22.0f32
+    assert measure_text_chain(single, "AAAA", style).line_count == 2
+}
+
+test "text layout fallback glyph pixels, common baseline and automatic shaping" {
+    let chain = sample_chain()?
+    let style = TextStyle { size_px: 20.0f32, color: CANVAS_RED }
+    let dst = render_text_chain(chain, "AV", style)?
+    assert dst.meta.width == 24 && dst.meta.height == 20
+    assert canvas_alpha(dst, 5, 11) == 255 && canvas_alpha(dst, 13, 2) > 0
+    let direct = heme.core.RasterImage.zeros(dst.meta)?
+    draw_text_chain(mut direct, chain, "AV", 0.0f32, 0.0f32, style)?
+    assert direct == dst
+    // Map the final Lam-Alef to the accent via a second format 12 group.
+    let bytes = fixture_ttf(true)
+    let group = sf32(bytes, 20 + 16) + 94 + 28
+    std.bytes.store_u32_be_slice(mut bytes.view_of_mut(), group, 0xfefc)
+    std.bytes.store_u32_be_slice(mut bytes.view_of_mut(), group + 4, 0xfefc)
+    let arabic = FontChain.from_fonts([Font.parse(bytes)?])
+    assert render_text_chain(arabic, "بلا", style)? == render_text_chain(chain, "🙂☂", style)?
+    assert render_text_chain(chain, "A\nV", style)? == render_text(Font.parse(fixture_ttf(false))?, "A\nV", style)?
+}
+
+test "text layout Gaussian shadow has a colored halo, sharp fill and stable padded origin" {
+    let chain = sample_chain()?
+    let style = TextStyle { size_px: 20.0f32, color: CANVAS_RED }
+    let shadow = ShadowStyle { dx: -3, dy: 2, sigma: 2.0f32, color: CANVAS_BLUE }
+    let image = render_text_with_shadow(chain, "☂", style, shadow)?
+    assert image.meta.width == 23 && image.meta.height == 26
+    let halo = canvas_alpha(image, 4, 10)
+    assert halo > 0 && halo < 128 && image.tile.u8_data[(10*23 + 4)*4 + 2] == 255
+    assert canvas_alpha(image, 9, 5) == 255 && image.tile.u8_data[(5*23 + 9)*4] == 255
+    let direct = heme.core.RasterImage.zeros(image.meta)?
+    draw_text_with_shadow(mut direct, chain, "☂", 9.0f32, 2.0f32, style, shadow)?
+    // A blurred sample that rounds to zero alpha may retain an unassociated color.
+    for i in 0..image.tile.u8_data.len() {
+        if i % 4 == 3 || image.tile.u8_data[i / 4 * 4 + 3] != 0 {
+            assert direct.tile.u8_data[i] == image.tile.u8_data[i]
+        }
+    }
+    shadow.supersample = true
+    let smooth = render_text_with_shadow(chain, "☂", style, shadow)?
+    assert smooth.meta == image.meta && canvas_alpha(smooth, 4, 10) > 0
+    shadow.sigma = -1.0f32
+    assert (try render_text_with_shadow(chain, "A", style, shadow)).is_err()
+}
+
+test "text layout gravity anchors, asymmetric margins, signed offsets and fractional opacity" {
+    let anchors = [Gravity.NorthWest, .North, .NorthEast, .West, .Center, .East, .SouthWest, .South, .SouthEast]
+    let xs = [3u64, 10, 17]
+    let ys = [2u64, 6, 10]
+    for i in 0..9u64 {
+        let pipe = heme.core.Pipeline.new()
+        let m = heme.core.ImageMeta.rgba_u8(22, 17)?
+        let base = pipe.add_solid(m, [0.0f32; 4])?
+        let src = pipe.add_solid(heme.core.ImageMeta.rgba_u8(4, 3)?, [1.0f32; 4])?
+        let id = composite_with_gravity(mut pipe, base, src, anchors[i], 2, 3, 1, -1, .Over, 0.5f32)?
+        let tile = heme.core.pull_tile(FullBackend.new(), pipe, id, m.bounds())?
+        let image = heme.core.RasterImage { meta: m, tile: move tile }
+        assert coverage_counts(image) == (0u64, 12u64)
+        assert canvas_alpha(image, xs[i % 3], ys[i / 3]) == 128
+        assert canvas_alpha(image, xs[i % 3] + 3, ys[i / 3] + 2) == 128
+    }
+}

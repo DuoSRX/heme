@@ -1,0 +1,263 @@
+namespace heme.cli
+
+priv fn stamp_png(path: str, w: u32, h: u32, color: heme.ops.RgbaColor)
+    needs { std.sys.Fs } fails { std.sys.IoError, heme.core.HemeError } {
+    let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgba_u8(w, h)?)?
+    heme.ops.draw_rect(mut image, 0.0f32, 0.0f32, w.to_f32(), h.to_f32(),
+        .Some(color), .None, heme.ops.DrawOptions {})?
+    let bytes = heme.codecs.encode_png(image, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
+    std.sys.Fs.write(path, bytes)?
+}
+
+priv fn stamp_read(path: str) -> heme.core.RasterImage needs { std.sys.Fs }
+    fails { std.sys.IoError, heme.core.HemeError } {
+    let decoded = heme.codecs.decode_image(std.sys.Fs.read(path)?, heme.codecs.DecodeOptions {})?
+    move decoded.image
+}
+
+priv fn stamp_pixel(image: heme.core.RasterImage, x: u64, y: u64) -> [u8; 4] {
+    let p = [0u8, 0, 0, 255]
+    let n = image.meta.channels().to_u64()
+    for i in 0..n { p[i] = image.tile.u8_data[y * image.tile.stride_elems + x * n + i] }
+    p
+}
+
+priv const STAMP_EMPTY: heme.ops.RgbaColor = heme.ops.RgbaColor { r: 0, g: 0, b: 0, a: 0 }
+priv const STAMP_RED: heme.ops.RgbaColor = heme.ops.RgbaColor { r: 255, g: 0, b: 0 }
+
+test "CLI composite anchored PNG, clipped offsets, tiled source, palette and JPEG" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let base = temp.join("base.png")?
+        let logo = temp.join("logo.png")?
+        let out = temp.join("out.png")?
+        let jpg = temp.join("photo.jpg")?
+        stamp_png(base, 71, 53, STAMP_EMPTY)?
+        stamp_png(logo, 12, 8, STAMP_RED)?
+        assert composite_command(["composite", base.clone(), logo.clone(), out.clone(),
+            "--gravity", "se", "--x", "-2", "--y", "-3", "--opacity", "0.5", "--compression", "1"])? == ""
+        let placed = stamp_read(out)?
+        assert placed.meta.width == 71 && placed.meta.height == 53
+        assert stamp_pixel(placed, 57, 42) == [255u8, 0, 0, 128]
+        assert stamp_pixel(placed, 56, 42)[3] == 0 && stamp_pixel(placed, 57, 41)[3] == 0
+        assert stamp_pixel(placed, 68, 49)[3] == 128 && stamp_pixel(placed, 69, 49)[3] == 0
+        let _ = composite_command(["composite", base.clone(), logo.clone(), out.clone(),
+            "--x", "-5", "--y", "-5", "--palette", "--colors", "4"])?
+        let cropped = stamp_read(out)?
+        assert stamp_pixel(cropped, 6, 2)[0] == 255 && stamp_pixel(cropped, 7, 2)[3] == 0
+        let _ = composite_command(["composite", base.clone(), logo.clone(), out.clone(),
+            "--tile", "--x", "-8", "--y", "9", "--blend", "source"])?
+        let tiled = stamp_read(out)?
+        for y in 0..53u64 {
+            for x in 0..71u64 { assert stamp_pixel(tiled, x, y) == [255u8, 0, 0, 255] }
+        }
+        std.sys.Fs.write(jpg, sample_jpeg()?)?
+        let _ = composite_command(["composite", jpg, logo, out.clone(), "--format", "jpeg",
+            "--quality", "94", "--progressive", "--strip", "--gravity", "ne"])?
+        let result = heme.codecs.decode_jpeg(std.sys.Fs.read(out)?, heme.codecs.DecodeOptions {})?
+        assert result.image.meta.width == 96 && result.image.meta.height == 96
+        assert stamp_pixel(result.image, 91, 3)[0] > 220 && stamp_pixel(result.image, 91, 3)[1] < 40
+    }
+}
+
+test "CLI watermark logo Lanczos scaling, rotation, transparency, tile spacing and flatten" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let base = temp.join("base.png")?
+        let logo = temp.join("logo.png")?
+        let out = temp.join("out.png")?
+        stamp_png(base, 96, 64, STAMP_EMPTY)?
+        stamp_png(logo, 8, 4, STAMP_RED)?
+        let _ = watermark_command(["watermark", base.clone(), out.clone(), "--image", logo.clone(), "--scale", "2"])?
+        let se = stamp_read(out)?
+        assert se.meta.width == 96 && se.meta.height == 64
+        assert stamp_pixel(se, 64, 40) == [255u8, 0, 0, 128]
+        assert stamp_pixel(se, 63, 40)[3] == 0 && stamp_pixel(se, 64, 39)[3] == 0
+        assert stamp_pixel(se, 79, 47)[3] == 128 && stamp_pixel(se, 80, 48)[3] == 0
+        let _ = watermark_command(["watermark", base.clone(), out.clone(), "--image", logo.clone(),
+            "--width", "16", "--rotate", "-90", "--gravity", "center", "--opacity", "1"])?
+        let rotated = stamp_read(out)?
+        assert stamp_pixel(rotated, 44, 24)[3] == 255 && stamp_pixel(rotated, 51, 39)[3] == 255
+        assert stamp_pixel(rotated, 43, 24)[3] == 0 && stamp_pixel(rotated, 44, 23)[3] == 0
+        let _ = watermark_command(["watermark", base, out.clone(), "--image", logo,
+            "--tile", "--spacing", "3", "--height", "5", "--gravity", "nw", "--margin", "0",
+            "--flatten", "#ffffff", "--opacity", "1", "--blend", "over"])?
+        let tiled = stamp_read(out)?
+        assert tiled.meta.channels() == 3
+        for y in 0..64u64 {
+            for x in 0..96u64 {
+                let green = if x % 13 < 10 && y % 8 < 5 { 0u8 } else { 255u8 }
+                assert stamp_pixel(tiled, x, y) == [255u8, green, green, 255]
+            }
+        }
+    }
+}
+
+// Minimal self-contained TrueType fixture. The only mapped glyph is a
+// 500 x 700 rectangle with a 600-unit advance, in a 1000-unit em.
+priv fn stamp_ttf(code: u64) -> Vec<u8> {
+    let d = std.bytes.Bytes.new()
+    d.resize(276 + 274, 0)
+    d.put_u32_be(0, 65536)
+    d.put_u16_be(4, 7)
+    let names = ["head", "hhea", "hmtx", "maxp", "loca", "glyf", "cmap"]
+    let offsets = [128u64,184,220,228,236,244,276,550]
+    for i in 0..7u64 {
+        let p = 12 + 16*i
+        d.put_u32_be(p, std.bytes.load_u32_be(std.bytes.of_str(names[i]), 0))
+        d.put_u32_be(p + 8, offsets[i].to_u32())
+        d.put_u32_be(p + 12, (offsets[i + 1] - offsets[i]).to_u32())
+    }
+    d.put_u32_be(128 + 12, 0x5f0f3cf5)
+    d.put_u16_be(128 + 18, 1000)
+    d.put_u16_be(184 + 4, 800)
+    d.put_u16_be(184 + 6, (-200i32).to_u16())
+    d.put_u16_be(184 + 34, 2)
+    d.put_u16_be(220, 300)
+    d.put_u16_be(224, 600)
+    d.put_u16_be(228 + 4, 2)
+    d.put_u16_be(236 + 4, 12)
+    // Simple glyph with four on-curve points and signed x/y deltas.
+    let words = [1i32,0,0,500,700,3,0,0x3111,0x2111,500,700,-700]
+    for i in 0..words.len() { d.put_u16_be(244 + 2*i, words[i].to_u16()) }
+    d.put_u16_be(276 + 2, 1)
+    d.put_u32_be(276 + 8, 12)
+    d.put_u16_be(276 + 14, 262)
+    d.put_u16_be(276 + 18 + code - 1, 1)
+    std.bytes.Bytes.into_vec(move d)
+}
+
+test "CLI watermark text font chains, fit, colored blur halo, rotation and default sizing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let base = temp.join("base.png")?
+        let a = temp.join("A.ttf")?
+        let b = temp.join("B.ttf")?
+        let out = temp.join("out.png")?
+        std.sys.Fs.write(a, stamp_ttf(65))?
+        std.sys.Fs.write(b, stamp_ttf(66))?
+        stamp_png(base, 120, 96, STAMP_EMPTY)?
+        let _ = watermark_command(["watermark", base.clone(), out.clone(), "--text", "AB",
+            "--font", a.clone(), "--font", b.clone(), "--fit-width", "24", "--fit-height", "60",
+            "--gravity", "nw", "--margin", "0", "--opacity", "1", "--color", "#ff0080cc"])?
+        let plain = stamp_read(out)?
+        assert plain.meta.width == 120 && plain.meta.height == 96
+        assert stamp_pixel(plain, 0, 2) == [255u8, 0, 128, 204]
+        assert stamp_pixel(plain, 9, 15)[3] == 204 && stamp_pixel(plain, 10, 15)[3] == 0
+        assert stamp_pixel(plain, 12, 15)[3] == 204 && stamp_pixel(plain, 22, 15)[3] == 0
+        let _ = watermark_command(["watermark", base.clone(), out.clone(), "--text", "AB",
+            "--font", "$a,$b", "--size", "20", "--gravity", "nw", "--margin", "0",
+            "--opacity", "1", "--shadow-blur", "2", "--shadow-color", "#0000ff", "--shadow-offset", "8,6"])?
+        let shadow = stamp_read(out)?
+        assert stamp_pixel(shadow, 12, 8) == [255u8; 4]
+        let halo = stamp_pixel(shadow, 32, 20)
+        assert halo[2] == 255 && halo[3] > 0 && halo[3] < 128
+        assert stamp_pixel(plain, 32, 20)[3] == 0
+        let _ = watermark_command(["watermark", base.clone(), out.clone(), "--text", "AA",
+            "--font", a.clone(), "--gravity", "center"])?
+        let auto = stamp_read(out)?
+        // 80% of 120px gives a 96px advance, i.e. 80px type.
+        assert stamp_pixel(auto, 12, 16)[3] == 128 && stamp_pixel(auto, 11, 16)[3] == 0
+        assert stamp_pixel(auto, 99, 71)[3] == 128 && stamp_pixel(auto, 100, 71)[3] == 0
+        let _ = watermark_command(["watermark", base, out.clone(), "--text", "A", "--font", a,
+            "--fit-height", "20", "--rotate", "-45", "--gravity", "center", "--tile", "--spacing", "5"])?
+        let tilted = stamp_read(out)?
+        assert stamp_pixel(tilted, 60, 48)[3] > 0 && stamp_pixel(tilted, 32, 20)[3] > 0
+    }
+}
+
+test "CLI watermark font discovery uses a system TTF or gives --font guidance" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let base = temp.join("base.png")?
+        let out = temp.join("text.jpg")?
+        stamp_png(base, 144, 80, STAMP_RED)?
+        try {
+            let _ = watermark_command(["watermark", base, out.clone(), "--text", "Heme", "--size", "24",
+                "--gravity", "center", "--flatten", "#ffffff", "--quality", "95"])?
+            let image = stamp_read(out)?
+            assert image.meta.width == 144 && image.meta.height == 80
+            let peak = 0u8
+            for i in 0..image.tile.u8_data.len() / 3 { peak = std.num.max(peak, image.tile.u8_data[3*i + 1]) }
+            assert peak > 100
+        } catch {
+            heme.core.HemeError.InvalidParameter { detail } => {
+                assert detail.contains("--font")
+                assert !std.sys.Fs.exists("/System/Library/Fonts/Supplemental/Arial.ttf")?
+                assert !std.sys.Fs.exists("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")?
+            },
+            _ => ?,
+        }
+    }
+}
+
+priv fn rejected_stamp(args: Vec<str>) -> bool needs { std.sys.Fs, std.tasks.Tasks }
+    fails { heme.core.HemeError, std.sys.IoError } {
+    try {
+        let _ = if args[0] == "watermark" { watermark_command(args)? } else { composite_command(args)? }
+        false
+    } catch {
+        heme.core.HemeError.InvalidParameter { .. } => true,
+        _ => ?,
+    }
+}
+
+test "CLI watermark and composite validate options before I/O and accept every blend name" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let names = ["clear", "source", "over", "in", "out", "atop", "dest", "dest-over", "dest-in",
+            "dest-out", "dest-atop", "xor", "add", "saturate", "multiply", "screen", "overlay",
+            "darken", "lighten", "difference"]
+        let modes = [heme.core.BlendMode.Clear, .Source, .Over, .In, .Out, .Atop, .Dest, .DestOver, .DestIn,
+            .DestOut, .DestAtop, .Xor, .Add, .Saturate, .Multiply, .Screen, .Overlay, .Darken, .Lighten, .Difference]
+        for i in 0..names.len() { assert stamp_blend(names[i])? == modes[i] }
+        for flags in ["--text A --image B", "--image A --scale 1 --width 3", "--text A --color #rrggbb",
+            "--text A --size 0", "--text A --size 8 --fit-width 40", "--text A --shadow-offset 1",
+            "--text A --shadow-blur -1", "--image A --scale nan", "--image A --font foo", "--text A --font a,,b",
+            "--text A --spacing 2", "--text A --rotate inf", "--text A --width 2", "--text A --opacity 2",
+            "--text A --flatten #00000080", "--text A --unknown", "--margin 1"] {
+            let args = "watermark missing.png dest.png $flags".split(" ")
+            assert rejected_stamp(args)?
+        }
+        for flags in ["--opacity -1", "--x 999999999999", "--blend bogus", "--gravity xxx",
+            "--colors 1", "--quality 102", "--compression 10", "--format no", "--tile --other"] {
+            let args = "composite missing.png logo.png dest.png $flags".split(" ")
+            assert rejected_stamp(args)?
+        }
+        assert rejected_stamp(["composite"])?
+        assert rejected_stamp(["watermark"])?
+    }
+}
+
+test "CLI watermark repeats an opaque logo across render tiles, including clipped cells and transparent gaps" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let base = temp.join("base.png")?
+        let logo = temp.join("opaque.jpg")?
+        let out = temp.join("out.png")?
+        stamp_png(base, 537, 139, STAMP_EMPTY)?
+        std.sys.Fs.write(logo, sample_jpeg()?)?
+        let _ = watermark_command(["watermark", base.clone(), out.clone(), "--image", logo.clone(),
+            "--gravity", "nw", "--margin", "0", "--x", "-4", "--y", "7", "--tile", "--spacing", "5",
+            "--width", "19", "--height", "12", "--opacity", "1"])?
+        let tiled = stamp_read(out)?
+        for y in 0..139u64 {
+            for x in 0..537u64 {
+                let inside = (x + 4) % 24 < 19 && (y + 10) % 17 < 12
+                assert stamp_pixel(tiled, x, y)[3] == (if inside { 255u8 } else { 0u8 })
+            }
+        }
+        let _ = watermark_command(["watermark", base.clone(), out.clone(), "--image", logo.clone(),
+            "--rotate", "-45", "--gravity", "center", "--opacity", "1"])?
+        let rotated = stamp_read(out)?
+        assert stamp_pixel(rotated, 268, 69)[3] == 255 && stamp_pixel(rotated, 204, 8)[3] == 0
+        // A failing font parse must leave the last complete output intact.
+        let prior = std.sys.Fs.read(out)?
+        let result: Option<str> = try watermark_command(["watermark", base, out.clone(), "--text", "A", "--font", logo])
+        assert result is .None && std.sys.Fs.read(out)? == prior
+    }
+}

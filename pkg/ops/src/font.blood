@@ -197,7 +197,8 @@ priv fn Font.read_kern(mut font: Font, d: [u8]) fails { heme.core.HemeError } {
     }
 }
 
-priv fn Font.kerning(font: Font, left: u16, right: u16) -> i32 {
+/// Horizontal pair adjustment in font units, or zero if no pair is defined.
+pub fn Font.kerning(font: Font, left: u16, right: u16) -> i32 {
     let key = left.to_u64() * 65536 + right.to_u64()
     let value = 0i32
     for table in font.pairs {
