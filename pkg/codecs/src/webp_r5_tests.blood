@@ -49,6 +49,60 @@ test "VP8L flat and gradient samples retain transparent RGB and gray" {
     }
 }
 
+// No metadata, so the ten-byte VP8X payload is followed directly by ALPH.
+priv fn check_still_alpha(image: heme.core.RasterImage, file: [u8], method: u8) -> u64 fails { heme.core.HemeError } {
+    assert file.load_u32_le(4).to_u64() + 8 == file.len() && file.len() % 2 == 0
+    assert file[12..16] == b"VP8X" && file[20] == 16
+    assert file[30..34] == b"ALPH" && file[38] & 3 == method
+    let size = file.load_u32_le(34).to_u64()
+    if size % 2 != 0 { assert file[38 + size] == 0 }
+    let next = 38 + size + size % 2
+    assert file[next..next + 4] == b"VP8 "
+    let decoded = decode_webp(file, DecodeOptions {})?.image
+    assert decoded.meta == image.meta
+    for i in 0..image.meta.total_samples() / 4 {
+        assert decoded.tile.u8_data[4 * i + 3] == image.tile.u8_data[4 * i + 3]
+    }
+    size
+}
+
+test "VP8 compresses sparse UI alpha through both encoding entry points" {
+    let meta = heme.core.ImageMeta.rgba_u8(512, 512)?
+    let raw = Vec.with_capacity<u8>(meta.total_samples())
+    for y in 0..512u64 {
+        for x in 0..512u64 {
+            let a = if x % 128 >= 20 && x % 128 < 108 && y % 128 >= 24 && y % 128 < 80 { 255u32 }
+                else if x % 128 >= 20 && x % 128 < 68 && y % 128 >= 84 && y % 128 < 92 { 96u32 }
+                else { 0u32 }
+            raw.push_u32_be(0x2f6acb00 | a)
+        }
+    }
+    let image = heme.core.RasterImage.from_u8(meta, move raw)?
+    let options = EncodeOptions { quality: 85 }
+    let bytes = encode_webp(image, ImageMetadata.empty(), options)?
+    assert check_still_alpha(image, bytes, 1)? < 512 * 512 / 100
+    provide { std.tasks.PoolTasks } {
+        assert encode_image_parallel(image, .Webp, ImageMetadata.empty(), options)? == bytes
+    }
+}
+
+test "VP8 odd dimensions preserve gradient, solid, textured and raw alpha with RIFF padding" {
+    let image = webp_pattern(129, 97, 4)?
+    let rng = std.rand.seeded(781)
+    for kind in ["gradient", "solid", "textured", "noise"] {
+        if kind != "gradient" {
+            for i in 0..129u64 * 97 {
+                image.tile.u8_data[4 * i + 3] = if kind == "solid" { 91u8 }
+                    else if kind == "textured" { (rng.next() & 31).to_u8() } else { rng.next().to_u8() }
+            }
+        }
+        let bytes = encode_webp(image, ImageMetadata.empty(), EncodeOptions { quality: 85 })?
+        let size = check_still_alpha(image, bytes, if kind == "noise" { 0u8 } else { 1u8 })?
+        if kind == "solid" { assert size % 2 == 1 }
+        if kind == "noise" { assert size == 129 * 97 + 1 }
+    }
+}
+
 test "VP8 lookup intervals consume the same bits as the scalar reader" {
     let probs = Vec.with_capacity<u8>(1056)
     for i in 0..1056u64 { probs.push((i * 37 + 17).to_u8()) }
