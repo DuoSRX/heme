@@ -68,7 +68,7 @@ Full 17-workload tables, PSNR/SSIM breakdowns, methodology caveats, and reproduc
 
 ## <a id="conformance"></a>Conformance & Testing
 
-**`721/721` `--release` tests · `0` `std.Unsafe` · `0` C sources · `0` lint findings · `22` `pkg/verify` differential seam proofs (`1.88M+` trials, TSan clean) · `540M+` fuzz inputs (`0` traps) · `0` crashes across ~3,500+ real-world & hostile conformance files.**
+**`723/723` `--release` tests · `0` `std.Unsafe` · `0` C sources · `0` lint findings · `22` `pkg/verify` differential seam proofs (`1.88M+` trials, TSan clean) · `540M+` fuzz inputs (`0` traps) · `0` crashes across ~3,500+ real-world & hostile conformance files.**
 
 | Corpus | Scorecard | Verification & Edge Cases Covered |
 |---|---|---|
