@@ -19,7 +19,10 @@ priv fn usage() -> str {
     s.push("Routes\n")
     s.push("  GET /health\n")
     s.push("  GET /[SIG]/rs:fit:800:600/lut3d:warm_film:0.8/q:85/f:auto/plain/photo.jpg\n")
-    s.push("  GET /img/photo.jpg?w=800&h=600&q=85&f=auto")
+    s.push("  GET /img/photo.jpg?w=800&h=600&q=auto&f=auto\n")
+    s.push("  q:auto or q=auto selects quality by SSIM (single frame up to 4 MP).\n")
+    s.push("  ssim:0.985 or min_ssim=0.985 sets the target (0.85..0.995).\n")
+    s.push("  sgm:1 or strip_gain_map=1 drops HDR gain maps on JPEG/AVIF output.")
     s
 }
 

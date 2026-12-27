@@ -413,3 +413,132 @@ test "HTTP animation budget charges all resized frames" {
         }
     }
 }
+
+test "HTTP HDR preserves a resized gain map, separates opt-outs and supports measured JPEG quality" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+    } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let root = std.sys.Fs.resolve(temp.path())?
+        let image = heme.cli.pattern(96)?
+        let gain = heme.core.RasterImage.zeros(heme.core.ImageMeta.new(48, 48, .U8, .GraySrgb, .Gray)?)?
+        for v in mut gain.tile.u8_data { v = 180 }
+        let hdr = heme.codecs.encode_ultrahdr_jpeg(image, gain,
+            heme.codecs.GainMapMetadata { alternate_hdr_headroom: 2.0f32 },
+            heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
+        std.sys.Fs.write("$root/hdr.jpg", hdr)?
+        let config = Server { root }
+        provide { Images(move config), http.WorkerLane.None, ImageRoutes(2, MAX_IN_FLIGHT) } {
+            let url = "/img/hdr.jpg?w=64&f=avif"
+            let res = http.call(.Get, url)
+            assert res.status == 200 && res.content_type == "image/avif" && res.header("X-Heme-Dims") == .Some("64x64")
+            assert res.header("X-Heme-Cache") == .Some("MISS")
+            if res.body is .Bytes(bytes) {
+                let info = heme.codecs.probe_gain_map_info(bytes)
+                assert info.present && info.headroom_stops == 2.0f32 && info.gain_map_width == 32 && info.gain_map_height == 32
+                assert heme.codecs.decode_with_gain_map(bytes, heme.codecs.DecodeOptions {})? is .Some
+            } else { assert false }
+            for path in ["$url&strip_gain_map=1", "/sgm:1/rs:fit:64:64/f:avif/plain/hdr.jpg"] {
+                let sdr = http.call(.Get, path)
+                assert sdr.status == 200 && sdr.header("X-Heme-Cache") == .Some("MISS")
+                assert sdr.header("ETag") != res.header("ETag")
+                assert sdr.body is .Bytes(b) && !heme.codecs.has_gain_map(b)
+            }
+            let hit = http.call(.Get, url)
+            assert hit.header("X-Heme-Cache") == .Some("HIT") && hit.body is .Bytes(b) && heme.codecs.has_gain_map(b)
+            let optimized = http.call(.Get, "/img/hdr.jpg?w=24&f=jpg&q=auto")
+            assert optimized.header("X-Heme-SSIM") is .Some && optimized.header("X-Heme-Quality") is .Some
+            assert optimized.body is .Bytes(bytes) && heme.codecs.probe_gain_map_info(bytes).gain_map_width == 12
+        }
+    }
+}
+
+test "HTTP auto quality optimizes the rendered image and caches its measured headers" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+    } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let root = std.sys.Fs.resolve(temp.path())?
+        let src = heme.codecs.encode_qoi(heme.cli.pattern(40)?)?
+        std.sys.Fs.write("$root/source.qoi", src)?
+        let job = heme.cli.Job { steps: heme.cli.parse_ops("resize:20x20")?, format: .Some(.Qoi) }
+        let resized = heme.cli.transform(move src, job)?
+        let target = heme.codecs.decode_qoi(resized.bytes, heme.codecs.DecodeOptions {})?
+        let expected = heme.codecs.optimize_image_parallel(target.image, target.metadata,
+            heme.codecs.OptimizeOptions { formats: [.Webp] })?
+        let config = Server { root }
+        provide { Images(move config), http.WorkerLane.None, ImageRoutes(2, MAX_IN_FLIGHT) } {
+            let url = "/img/source.qoi?w=20&f=auto&q=auto"
+            let accept = "Accept: image/webp"
+            let res = http.call(.Get, url, accept)
+            assert res.status == 200 && res.content_type == "image/webp" && res.header("X-Heme-Dims") == .Some("20x20")
+            assert res.header("X-Heme-Quality") == .Some("${expected.best.quality}")
+            assert res.header("X-Heme-SSIM") == .Some(std.text.fmt_f64_fixed(expected.best.ssim, 6))
+            assert res.body is .Bytes(bytes) && bytes == expected.data
+            assert res.header("X-Heme-Cache") == .Some("MISS")
+            let hit = http.call(.Get, url, accept)
+            assert hit.header("X-Heme-Cache") == .Some("HIT") && hit.body is .Bytes(b) && b == expected.data
+            for name in ["X-Heme-SSIM", "X-Heme-Quality", "ETag"] { assert hit.header(name) == res.header(name) }
+            let fixed = http.call(.Get, "/img/source.qoi?w=20&f=auto&q=85", accept)
+            assert fixed.header("X-Heme-Quality") is .None && fixed.header("ETag") != res.header("ETag")
+            let lower = http.call(.Get, "$url&min_ssim=0.85", accept)
+            assert lower.header("X-Heme-Cache") == .Some("MISS") && lower.header("ETag") != res.header("ETag")
+            assert lower.header("X-Heme-SSIM") is .Some
+            for route in ["/q:auto/f:jpg/plain/source.qoi", "/ssim:0.995/f:png/plain/source.qoi",
+                "/img/source.qoi?min_ssim=0.98&f=jxl", "/img/source.qoi?min_ssim=0.96&q=auto&f=avif"] {
+                let reply = http.call(.Get, route)
+                assert reply.status == 200 && reply.header("X-Heme-Quality") is .Some && reply.header("X-Heme-SSIM") is .Some
+            }
+            assert http.call(.Get, url, "Accept: image/gif").status == 406
+            assert http.call(.Get, url, "Accept: image/gif,image/webp;q=0.8").content_type == "image/webp"
+        }
+    }
+}
+
+test "HTTP auto quality enforces finite SSIM, frame, input and output pixel limits" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+    } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let root = std.sys.Fs.resolve(temp.path())?
+        std.sys.Fs.write("$root/small.jpg", sample_jpeg()?)?
+        let frame = heme.codecs.AnimatedFrame { image: heme.cli.pattern(8)?, delay_ms: 100, offset_x: 0, offset_y: 0 }
+        std.sys.Fs.write("$root/two.gif", heme.codecs.encode_gif_animated([frame.clone(), move frame], 0)?)?
+        let pages = heme.codecs.encode_tiff(heme.cli.pattern(8)?, heme.codecs.ImageMetadata.empty(),
+            heme.codecs.EncodeOptions { compression_level: 0 })?
+        assert !multiple_frames(pages, .Tiff)
+        let copy = pages.slice(pages.view_of().load_u32_le(4).to_u64(), pages.len())
+        pages.put_u32_le(pages.len() - 4, pages.len().to_u32())
+        pages.append_copy(copy)
+        std.sys.Fs.write("$root/two.tif", pages)?
+        let oversized = heme.codecs.encode_qoi(heme.cli.pattern(4)?)?
+        oversized.put_u32_be(4, 2001)
+        oversized.put_u32_be(8, 2000)
+        std.sys.Fs.write("$root/big.qoi", oversized)?
+        let config = Server { root }
+        provide { Images(move config), http.WorkerLane.None, ImageRoutes(2, MAX_IN_FLIGHT) } {
+            for value in ["0.84999", "0.99501", "1", "nan", "inf", "bad"] {
+                assert http.call(.Get, "/img/small.jpg?min_ssim=$value").status == 400
+                assert http.call(.Get, "/ssim:$value/plain/small.jpg").status == 400
+            }
+            for query in ["q=auto&f=gif", "strip_gain_map=2", "q=unknown"] {
+                assert http.call(.Get, "/img/small.jpg?$query").status == 400
+            }
+            assert http.call(.Get, "/img/two.gif?f=jpg&q=auto").status == 400
+            assert http.call(.Get, "/img/two.tif?f=png&q=auto").status == 400
+            assert http.call(.Get, "/img/small.jpg?q=auto&w=2001").status == 413
+            assert http.call(.Get, "/img/big.qoi?min_ssim=0.9&w=10&f=webp").status == 413
+        }
+        let job = heme.cli.Job { steps: [], max_pixels: 50 }
+        assert !url_options(mut job, "ssim:0.95/q:auto", "")? && job.max_pixels == 50 && job.min_ssim == .Some(0.95)
+    }
+}

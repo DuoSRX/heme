@@ -37,6 +37,30 @@ pub fn argument(args: Vec<str>, mut i: u64) -> str fails { heme.core.HemeError }
     args[i - 1].clone()
 }
 
+// Keep frame selection, color management and input limits identical across commands.
+priv fn decode_option(flag: str, args: Vec<str>, mut i: u64, mut job: Job) -> bool fails { heme.core.HemeError } {
+    match flag {
+        "--first-frame" | "--page" => {
+            let page = if flag == "--first-frame" { 0u32 }
+                else { number(argument(args, mut i)?, 0, std.u32.MAX.to_u64())?.to_u32() }
+            if job.page is .Some(prior) && prior != page {
+                fail .InvalidParameter { detail: "conflicting frame or page selections" }
+            }
+            job.page = .Some(page)
+        },
+        "--max-pixels" => {
+            job.max_pixels = number(argument(args, mut i)?, 1, std.u64.MAX)?
+            // A one-row image can be as wide as the entire pixel budget.
+            job.max_dimension = std.num.min(job.max_pixels, heme.core.MAX_DIMENSION.to_u64()).to_u32()
+        },
+        "--to-srgb" => job.to_srgb = true,
+        "--lenient" => job.lenient = true,
+        "--strip" => job.encode.strip_metadata = true,
+        _ => return false,
+    }
+    true
+}
+
 priv fn run(args: Vec<str>) -> str needs {
     std.sys.Stdio, std.sys.Fs, std.tasks.Tasks,
 } fails { heme.core.HemeError, std.sys.IoError } {
@@ -47,6 +71,7 @@ priv fn run(args: Vec<str>) -> str needs {
     if cmd == "serve" || cmd == "sign-url" {
         fail .InvalidParameter { detail: "HTTP CDN moved to the standalone 'heme-server' binary (run 'heme-server --help')" }
     }
+    if cmd == "optimize" { return optimize_command(args)? }
     if cmd == "bench" { return bench_command(args)? }
     if cmd == "composite" { return composite_command(args)? }
     if cmd == "watermark" { return watermark_command(args)? }
@@ -83,23 +108,17 @@ priv fn run(args: Vec<str>) -> str needs {
     while i < args.len() {
         let flag = args[i]
         i += 1
+        if decode_option(flag, args, mut i, mut job)? { continue }
         match flag {
             "--flatten" => flatten = .Some(heme.ops.parse_hex_color(argument(args, mut i)?)?),
-            "--first-frame" | "--page" => {
-                let page = if flag == "--first-frame" { 0u32 }
-                    else { number(argument(args, mut i)?, 0, std.u32.MAX.to_u64())?.to_u32() }
-                if job.page is .Some(prior) && prior != page {
-                    fail .InvalidParameter { detail: "conflicting frame or page selections" }
-                }
-                job.page = .Some(page)
+            "--strip-gain-map" => job.strip_gain_map = true,
+            "--hdr-tonemap" => {
+                let exposure = if i < args.len() && !args[i].starts_with("--") {
+                    real(argument(args, mut i)?)?
+                } else { 1.0f32 }
+                if exposure < 0.0f32 { fail .InvalidParameter { detail: "expected nonnegative HDR exposure" } }
+                job.hdr_tonemap = .Some(exposure)
             },
-            "--max-pixels" => {
-                job.max_pixels = number(argument(args, mut i)?, 1, std.u64.MAX)?
-                // A one-row image can be as wide as the entire pixel budget.
-                job.max_dimension = std.num.min(job.max_pixels, heme.core.MAX_DIMENSION.to_u64()).to_u32()
-            },
-            "--to-srgb" => job.to_srgb = true,
-            "--lenient" => job.lenient = true,
             "--lut3d" => {
                 let lut_path = argument(args, mut i)?
                 job.lut = .Some(heme.ops.CubeLut.parse(std.sys.Fs.read(lut_path)?)?)
@@ -115,7 +134,6 @@ priv fn run(args: Vec<str>) -> str needs {
             "--density" => job.encode.density_x100 = density_x100(argument(args, mut i)?)?,
             "--quality" => job.encode.quality = quality(argument(args, mut i)?)?,
             "--compression" => job.encode.compression_level = number(argument(args, mut i)?, 0, 9)?.to_u8(),
-            "--strip" => job.encode.strip_metadata = true,
             "--lossless" => job.encode.lossless = true,
             "--progressive" => job.encode.progressive = true,
             "--palette" => job.encode.palette = true,
@@ -127,7 +145,7 @@ priv fn run(args: Vec<str>) -> str needs {
             "--deringing" => job.encode.overshoot_deringing = true,
             "--subsampling" => job.encode.subsampling = .Some(subsampling_name(argument(args, mut i)?)?),
             _ => {
-                if cmd == "pipeline" && flag == "--batch" {
+                if flag == "--batch" && input == "" {
                     batch = true
                     input = argument(args, mut i)?
                     output = argument(args, mut i)?
@@ -217,16 +235,21 @@ priv fn write_image(input: str, output: str, job: Job) needs { std.sys.Fs, std.t
                     let data = read_input(fd)?
                     let detected = heme.codecs.sniff_format(data)
                     let destination = if job.format is .Some { job.format } else { detected }
-                    if keep_animation(data, detected, destination, job) {
-                        let product = transform(move data, job)?
-                        return std.sys.Fs.write_atomic(output, product.bytes)?
-                    }
                     let custom_jpeg = job.encode.trellis || job.encode.overshoot_deringing || job.encode.subsampling is .Some
                     let stream_dest = !has_smartcrop(job.steps) && job.lut is .None && (
                         (destination == .Some(.Jpeg) && !custom_jpeg)
                         || destination == .Some(.Tiff)
                         || (destination == .Some(.Png) && !job.encode.progressive && !job.encode.palette)
                     )
+                    if !stream_dest || keep_animation(data, detected, destination, job) {
+                        let product = transform(move data, job)?
+                        return std.sys.Fs.write_atomic(output, product.bytes)?
+                    }
+                    // A streamed primary alone would discard the secondary JPEG
+                    // (or skip tone mapping when the destination is PNG/TIFF).
+                    if gain_map_product(data, destination, job)? is .Some(product) {
+                        return std.sys.Fs.write_atomic(output, product.bytes)?
+                    }
                     let plan = if detected == .Some(.Jpeg) { shrink_plan(data, job.steps) } else { (1u32, Option<Size>.None) }
                     let est_bytes = if detected == .Some(.Jpeg) {
                         let s = jpeg_header(data).0
@@ -234,7 +257,7 @@ priv fn write_image(input: str, output: str, job: Job) needs { std.sys.Fs, std.t
                         let sh = ((s.h + plan.0 - 1u32) / plan.0).to_u64()
                         sw * sh * 3u64
                     } else { 0u64 }
-                    let want_stream_jpeg = detected == .Some(.Jpeg) && stream_dest && (job.page ?? 0u32) == 0
+                    let want_stream_jpeg = detected == .Some(.Jpeg) && (job.page ?? 0u32) == 0
                         && est_bytes >= 4194304u64 && can_stream_jpeg_steps(job.steps)
                     if want_stream_jpeg {
                         let opened = heme.codecs.JpegStreamReader.open(move data, decode_options(job, plan.0))?
@@ -262,10 +285,6 @@ priv fn write_image(input: str, output: str, job: Job) needs { std.sys.Fs, std.t
                                 }
                             },
                             .Err(fallback_data) => {
-                                if !stream_dest {
-                                    let product = transform(move fallback_data, job)?
-                                    return std.sys.Fs.write_atomic(output, product.bytes)?
-                                }
                                 let decoded = decode_owned(move fallback_data, job)?
                                 target = decoded.1
                                 if job.format is .None { format = decoded.0.format }
@@ -277,10 +296,6 @@ priv fn write_image(input: str, output: str, job: Job) needs { std.sys.Fs, std.t
                             },
                         }
                     } else {
-                        if !stream_dest {
-                            let product = transform(move data, job)?
-                            return std.sys.Fs.write_atomic(output, product.bytes)?
-                        }
                         let decoded = decode_owned(move data, job)?
                         target = decoded.1
                         if job.format is .None { format = decoded.0.format }
@@ -367,28 +382,34 @@ priv fn process_batch(input: str, output: str, job: Job) -> str needs { std.sys.
 @derive(std.Json)
 priv struct Info {
     format: str, width: u32, height: u32, channels: u8, color_space: str,
-    orientation: u16, icc: str, bytes: u64,
+    orientation: u16, icc: str, bytes: u64, gain_map: bool, hdr_headroom: f32,
 }
 
 priv fn info(path: str, json: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError, heme.core.HemeError } {
     let fd = std.sys.Fs.open(path, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
     let options = heme.codecs.DecodeOptions {}
-    let (m, format, size) = match heme.codecs.probe_uncompressed_tiff_fd(fd, options)? {
-        .Some(tiff) => (tiff.layout.meta(), heme.codecs.CodecFormat.Tiff, tiff.file_size),
+    let (m, format, size, gain) = match heme.codecs.probe_uncompressed_tiff_fd(fd, options)? {
+        .Some(tiff) => (tiff.layout.meta(), heme.codecs.CodecFormat.Tiff, tiff.file_size, heme.codecs.GainMapInfo {}),
         .None => {
             let bytes = read_input(fd)?
             let d = heme.codecs.decode_image(bytes, options)?
-            (d.image.meta, d.format, bytes.len())
+            (d.image.meta, d.format, bytes.len(), heme.codecs.probe_gain_map_info(bytes))
         },
     }
+    info_report(m, format, size, gain, json)
+}
+
+priv fn info_report(m: heme.core.ImageMeta, format: heme.codecs.CodecFormat, size: u64,
+    gain: heme.codecs.GainMapInfo, json: bool) -> str {
     let report = Info {
         format: format.extension(), width: m.width, height: m.height, channels: m.channels(),
         color_space: std.text.show(m.color_space), orientation: m.orientation.to_tag(),
-        icc: std.text.show(m.icc), bytes: size,
+        icc: std.text.show(m.icc), bytes: size, gain_map: gain.present, hdr_headroom: gain.headroom_stops,
     }
     if json { return std.json.encode(report) }
     let s = "${report.format}  ${m.width}x${m.height}  ${report.channels} channels  ${report.color_space}\n"
+    if gain.present { s.push("HDR (+${std.text.fmt_f64_fixed(gain.headroom_stops.to_f64(), 1)} stops)  ") }
     s.push("EXIF orientation ${report.orientation}  ICC ${report.icc}  ${report.bytes} bytes")
     s
 }

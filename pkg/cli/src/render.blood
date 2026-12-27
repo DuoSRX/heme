@@ -10,6 +10,10 @@ pub struct Job {
     pub page: Option<u32> = .None,
     pub lenient: bool = false,
     pub to_srgb: bool = false,
+    pub strip_gain_map: bool = false,
+    pub hdr_tonemap: Option<f32> = .None,
+    /// Search the negotiated format after rendering a single frame.
+    pub min_ssim: Option<f64> = .None,
     pub lut: Option<heme.ops.CubeLut> = .None,
     pub lut_intensity: f32 = 1.0f32,
     pub flatten_after_lut: Option<[u8; 3]> = .None,
@@ -27,6 +31,8 @@ pub struct Product {
     pub format: heme.codecs.CodecFormat,
     pub width: u32,
     pub height: u32,
+    /// Selected quality and measured SSIM of the primary image.
+    pub measured: Option<(u8, f64)> = .None,
 }
 
 @derive(Copy)
@@ -144,26 +150,34 @@ priv fn check_pixels(w: u32, h: u32, limit: u64) fails { heme.core.HemeError } {
     if w.to_u64() * h.to_u64() > limit { fail .LimitExceeded { detail: "pixel budget exceeded" } }
 }
 
+// Both raster and gain-map rendering must limit the horizontal pass and
+// use the same rounding and centered crop for cover resizes.
+priv fn scale_plan(m: heme.core.ImageMeta, r: Resize, first: Option<Size>, limit: u64)
+    -> (Size, Option<heme.core.TileRect>) fails { heme.core.HemeError } {
+    let out = match first {
+        .Some(size) => size,
+        .None => scaled(Size { w: m.width, h: m.height }, r),
+    }
+    check_pixels(out.w, out.h, limit)?
+    check_pixels(out.w, m.height, limit)?
+    if r.fit == .Cover && r.width > 0 && r.height > 0 {
+        return (out, .Some(heme.core.TileRect {
+            x: ((out.w - r.width) / 2).to_i64(), y: ((out.h - r.height) / 2).to_i64(),
+            w: r.width, h: r.height,
+        }))
+    }
+    (out, .None)
+}
+
 priv fn apply_step(
     mut pipe: heme.core.Pipeline, input: heme.core.NodeId, step: Step, first: Option<Size>, limit: u64,
 ) -> heme.core.NodeId fails { heme.core.HemeError } {
     let bg = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
     match step {
         .Scale(r) => {
-            let m = pipe.meta_of(input)?
-            let out = match first {
-                .Some(size) => size,
-                .None => scaled(Size { w: m.width, h: m.height }, r),
-            }
-            check_pixels(out.w, out.h, limit)?
-            check_pixels(out.w, m.height, limit)?
+            let (out, crop) = scale_plan(pipe.meta_of(input)?, r, first, limit)?
             let id = heme.ops.resize_linear(mut pipe, input, out.w, out.h, r.kernel)?
-            if r.fit == .Cover && r.width > 0 && r.height > 0 {
-                return pipe.add_crop(id, heme.core.TileRect {
-                    x: ((out.w - r.width) / 2).to_i64(), y: ((out.h - r.height) / 2).to_i64(),
-                    w: r.width, h: r.height,
-                })?
-            }
+            if crop is .Some(rect) { return pipe.add_crop(id, rect)? }
             id
         },
         .Crop(rect) => pipe.add_crop(input, rect)?,
@@ -503,6 +517,96 @@ priv fn transform_animated(move data: Vec<u8>, format: heme.codecs.CodecFormat, 
     Product { bytes, format, width: w, height: h }
 }
 
+priv fn preserve_gain_map(format: heme.codecs.CodecFormat, job: Job) -> bool {
+    if !(format is .Jpeg | .Avif) || job.strip_gain_map || job.encode.strip_metadata || job.lut is .Some {
+        return false
+    }
+    for step in job.steps {
+        match step {
+            .Orient | .Scale | .SmartCrop | .Crop | .Flip | .Flop => {},
+            .Rotate(deg) => {
+                if deg != 0.0f32 && deg != 90.0f32 && deg != 180.0f32 && deg != 270.0f32 { return false }
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn edit_gain_map(move bundle: heme.codecs.GainMapBundle, job: Job)
+    -> heme.codecs.GainMapBundle fails { heme.core.HemeError } {
+    for step in job.steps {
+        bundle = match step {
+            .Orient => heme.codecs.orient_gain_map_bundle(bundle)?,
+            .Crop(rect) => heme.codecs.crop_gain_map_bundle(bundle, rect)?,
+            .Rotate(deg) => heme.codecs.rotate_gain_map_bundle(bundle, deg.to_u32())?,
+            .Flip | .Flop => heme.codecs.flip_gain_map_bundle(bundle, step is .Flip)?,
+            .Scale(r) => {
+                let (out, crop) = scale_plan(bundle.base.image.meta, r, .None, job.max_pixels)?
+                let resized = heme.codecs.resize_gain_map_bundle_with_kernel(bundle, out.w, out.h, r.kernel)?
+                if crop is .Some(rect) { heme.codecs.crop_gain_map_bundle(resized, rect)? } else { move resized }
+            },
+            .SmartCrop(w, h, mode, kernel) => {
+                check_pixels(w, h, job.max_pixels)?
+                let sc = heme.ops.compute_smartcrop_aspect(bundle.base.image, w, h, mode)?
+                check_pixels(w, sc.rect.h, job.max_pixels)?
+                let cropped = heme.codecs.crop_gain_map_bundle(bundle, sc.rect)?
+                heme.codecs.resize_gain_map_bundle_with_kernel(cropped, w, h, kernel)?
+            },
+            _ => fail .InvalidParameter { detail: "unsupported gain map operation" },
+        }
+    }
+    move bundle
+}
+
+priv fn gain_map_product(data: [u8], target: Option<heme.codecs.CodecFormat>, job: Job)
+    -> Option<Product> needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let .Some(format) = target else { return .None }
+    if job.hdr_tonemap is .None && !preserve_gain_map(format, job) { return .None }
+    if (job.page ?? 0u32) != 0 || !heme.codecs.has_gain_map(data) || heme.codecs.is_animated(data) { return .None }
+    let .Some(bundle) = heme.codecs.decode_with_gain_map_parallel(data, decode_options(job))? else { return .None }
+    bundle.base.image = prepare_image(move bundle.base.image, mut bundle.base.metadata, job)?
+    if job.hdr_tonemap is .Some(exposure) {
+        let hdr = heme.codecs.apply_gain_map(bundle.base.image, bundle.gain_map, bundle.metadata,
+            bundle.metadata.alternate_hdr_headroom)?
+        bundle.base.image = heme.codecs.tonemap_hdr_to_srgb(hdr, exposure)?
+        bundle.base.metadata.icc.clear()
+        return .Some(render_still(move bundle.base, .None, format, job)?)
+    }
+    let edited = edit_gain_map(move bundle, job)?
+    let m = edited.base.image.meta
+    let encode = job.encode
+    let measured: Option<(u8, f64)> = .None
+    if job.min_ssim is .Some(min_ssim) {
+        // The optimizer returns a standalone primary. Repeat its winning
+        // encode inside the bundle writer so the second image is retained.
+        let best = heme.codecs.optimize_image_parallel(edited.base.image, edited.base.metadata,
+            heme.codecs.OptimizeOptions { formats: [format], min_ssim })?.best
+        let jpeg = format == .Jpeg
+        encode = heme.codecs.EncodeOptions { quality: best.quality, lossless: best.lossless,
+            progressive: jpeg, trellis: jpeg, overshoot_deringing: jpeg }
+        measured = .Some((best.quality, best.ssim))
+    }
+    let bytes = heme.codecs.encode_gain_map_bundle_parallel(edited, format, encode)?
+    .Some(Product { bytes, format, width: m.width, height: m.height, measured })
+}
+
+priv fn render_still(move decoded: heme.codecs.DecodedImage, target: Option<Size>, format: heme.codecs.CodecFormat, job: Job)
+    -> Product needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let metadata = move decoded.metadata
+    let image = render_image(move decoded.image, mut metadata, target, job)?
+    let meta = image.meta
+    heme.codecs.update_exif_dimensions(mut metadata.exif, meta.width, meta.height)
+    if job.min_ssim is .Some(min_ssim) {
+        let result = heme.codecs.optimize_image_parallel(image, metadata,
+            heme.codecs.OptimizeOptions { formats: [format], min_ssim, strip_metadata: job.encode.strip_metadata })?
+        return Product { bytes: move result.data, format, width: meta.width, height: meta.height,
+            measured: .Some((result.best.quality, result.best.ssim)) }
+    }
+    let bytes = heme.codecs.encode_image_parallel(image, format, metadata, job.encode)?
+    Product { bytes, format, width: meta.width, height: meta.height }
+}
+
 pub fn transform(move data: Vec<u8>, job: Job) -> Product needs { std.tasks.Tasks } fails { heme.core.HemeError } {
     let detected = heme.codecs.sniff_format(data)
     let target_fmt: Option<heme.codecs.CodecFormat> = match job.format { .Some(f) => .Some(f), .None => detected }
@@ -511,14 +615,10 @@ pub fn transform(move data: Vec<u8>, job: Job) -> Product needs { std.tasks.Task
             return transform_animated(move data, fmt, job)?
         }
     }
-    let decoded = decode_owned(move data, job)?
-    let format = match job.format { .Some(f) => f, .None => decoded.0.format }
-    let metadata = move decoded.0.metadata
-    let image = render_image(move decoded.0.image, mut metadata, decoded.1, job)?
-    let meta = image.meta
-    heme.codecs.update_exif_dimensions(mut metadata.exif, meta.width, meta.height)
-    let bytes = heme.codecs.encode_image_parallel(image, format, metadata, job.encode)?
-    Product { bytes, format, width: meta.width, height: meta.height }
+    if gain_map_product(data, target_fmt, job)? is .Some(product) { return move product }
+    let (decoded, target) = decode_owned(move data, job)?
+    let format = job.format ?? decoded.format
+    render_still(move decoded, target, format, job)?
 }
 
 priv fn append_step(
