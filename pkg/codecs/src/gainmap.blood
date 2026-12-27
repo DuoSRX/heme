@@ -21,8 +21,18 @@ pub struct GainMapBundle {
     pub base: DecodedImage,
     pub gain_map: heme.core.RasterImage,
     pub metadata: GainMapMetadata,
-    /// Original secondary JPEG or BMFF item payload. Empty after resampling.
+    /// Original secondary JPEG or BMFF item payload. Empty after a spatial edit.
     pub gain_map_bytes: Vec<u8>,
+}
+
+/// Container metadata and visible gain image dimensions, before EXIF orientation.
+@derive(Copy, Eq, Show)
+pub struct GainMapInfo {
+    pub present: bool = false,
+    pub headroom_stops: f32 = 0.0f32,
+    pub is_multichannel: bool = false,
+    pub gain_map_width: u32 = 0,
+    pub gain_map_height: u32 = 0,
 }
 
 priv const GM_ISO: str = "urn:iso:std:iso:ts:21496:-1\x00"
@@ -508,55 +518,163 @@ pub fn tonemap_hdr_to_srgb(hdr_linear: heme.core.RasterImage, exposure: f32)
     out
 }
 
-priv fn gm_resize(img: heme.core.RasterImage, width: u32, height: u32, color: bool)
-    -> heme.core.RasterImage fails { heme.core.HemeError } {
-    let desc = img.meta
-    desc.width = width
-    desc.height = height
-    let out = heme.core.RasterImage.zeros(desc)?
-    let colors = if desc.channels() < 3 { 1u64 } else { 3u64 }
-    for y in 0..height {
-        let sy = gm_axis(y, img.meta.height, height)
-        for x in 0..width {
-            let v = gm_bilinear(img, gm_axis(x, img.meta.width, width), sy, color)
-            for c in 0..colors {
-                let s = v[c]
-                if color && !desc.color_space.is_linear() {
-                    s = if desc.color_space == .AdobeRgb { std.f32.pow(s, 256.0f32 / 563.0f32) } else { gm_srgb(s) }
-                }
-                if desc.alpha == .Premultiplied { s *= v[3] }
-                out.tile.set_f32(x.to_i64(), y.to_i64(), c.to_u8(), s)
-            }
-            if desc.layout.has_alpha() { out.tile.set_f32(x.to_i64(), y.to_i64(), colors.to_u8(), v[3]) }
+priv fn gm_check_bundle(bundle: GainMapBundle) fails { heme.core.HemeError } {
+    check_raster(bundle.base.image)?
+    gm_check_map(bundle.gain_map)?
+}
+
+// Every spatial edit invalidates the original compressed secondary image.
+priv fn gm_edited(bundle: GainMapBundle, move image: heme.core.RasterImage, move map: heme.core.RasterImage) -> GainMapBundle {
+    let metadata = bundle.base.metadata.clone()
+    update_exif_dimensions(mut metadata.exif, image.meta.width, image.meta.height)
+    let base = DecodedImage { image: move image, metadata: move metadata, format: bundle.base.format }
+    GainMapBundle { base: move base, gain_map: move map, metadata: bundle.metadata.clone(), gain_map_bytes: [] }
+}
+
+// Permute native samples directly, including padded input rows. The same
+// orientation acts in each raster's own coordinate system.
+priv fn gm_permute<T: std.Copy>(src: [T], mut dst: [T], tile: heme.core.TileBuffer, tag: heme.core.ExifOrientation) {
+    let w = tile.rect.w.to_u64()
+    let h = tile.rect.h.to_u64()
+    let ch = tile.channels.to_u64()
+    let swap = tag.swaps_axes()
+    let reverse_x = tag is .FlipH | .Rotate180 | .Transverse | .Rotate270
+    let reverse_y = tag is .FlipV | .Rotate180 | .Transverse | .Rotate90
+    let pos = 0u64
+    for y in 0..(if swap { w } else { h }) {
+        for x in 0..(if swap { h } else { w }) {
+            let sx = if swap { y } else { x }
+            let sy = if swap { x } else { y }
+            if reverse_x { sx = w - 1 - sx }
+            if reverse_y { sy = h - 1 - sy }
+            let p = sy * tile.stride_elems + sx * ch
+            for c in 0..ch { dst[pos + c] = src[p + c] }
+            pos += ch
         }
+    }
+}
+
+priv fn gm_turn_image(img: heme.core.RasterImage, tag: heme.core.ExifOrientation)
+    -> heme.core.RasterImage fails { heme.core.HemeError } {
+    let meta = img.meta
+    if tag.swaps_axes() { meta = meta.with_size(meta.height, meta.width)? }
+    let out = heme.core.RasterImage.zeros(meta)?
+    match meta.format {
+        .U8 => gm_permute(img.tile.u8_data, mut out.tile.u8_data.view_of_mut(), img.tile, tag),
+        .U16 => gm_permute(img.tile.u16_data, mut out.tile.u16_data.view_of_mut(), img.tile, tag),
+        .F32 => gm_permute(img.tile.f32_data, mut out.tile.f32_data.view_of_mut(), img.tile, tag),
     }
     out
 }
 
-priv fn gm_scale(size: u32, src: u32, dst: u32) -> u32 fails { heme.core.HemeError } {
+priv fn gm_turn(bundle: GainMapBundle, tag: heme.core.ExifOrientation) -> GainMapBundle fails { heme.core.HemeError } {
+    gm_check_bundle(bundle)?
+    if tag == .Normal { return bundle.clone() }
+    gm_edited(bundle, gm_turn_image(bundle.base.image, tag)?, gm_turn_image(bundle.gain_map, tag)?)
+}
+
+/// Consume the base EXIF orientation exactly once, even for a smaller or
+/// untagged secondary image. An already oriented HEIF raster can retain raw EXIF.
+pub fn orient_gain_map_bundle(bundle: GainMapBundle) -> GainMapBundle fails { heme.core.HemeError } {
+    let out = gm_turn(bundle, bundle.base.image.meta.orientation)?
+    out.base.image.meta.orientation = .Normal
+    out.gain_map.meta.orientation = .Normal
+    anim_update_orientation(mut out.base.metadata, .Normal)
+    out
+}
+
+/// Rotate both rasters clockwise in their current pixel coordinates.
+pub fn rotate_gain_map_bundle(bundle: GainMapBundle, degrees: u32) -> GainMapBundle fails { heme.core.HemeError } {
+    let tag: heme.core.ExifOrientation = match degrees {
+        0 => .Normal,
+        90 => .Rotate90,
+        180 => .Rotate180,
+        270 => .Rotate270,
+        _ => fail .InvalidParameter { detail: "gain map rotation must be 0, 90, 180 or 270 degrees" },
+    }
+    gm_turn(bundle, tag)?
+}
+
+/// Flip top to bottom when vertical, or flop left to right otherwise.
+pub fn flip_gain_map_bundle(bundle: GainMapBundle, vertical: bool) -> GainMapBundle fails { heme.core.HemeError } {
+    gm_turn(bundle, if vertical { .FlipV } else { .FlipH })?
+}
+
+priv fn gm_crop(img: heme.core.RasterImage, rect: heme.core.TileRect)
+    -> heme.core.RasterImage fails { heme.core.HemeError } {
+    let meta = img.meta.with_size(rect.w, rect.h)?
+    let tile = heme.core.TileBuffer.zeros(rect, meta.format, meta.channels())?
+    tile.blit_from(img.tile, rect)?
+    tile.rect = meta.bounds()
+    heme.core.RasterImage { meta, tile: move tile }
+}
+
+// Round an extent to the nearest map pixel. Origins always round down.
+priv fn gm_scale(size: u32, src: u32, dst: u32) -> u32 {
     let n = (size.to_u64() * dst.to_u64() + src.to_u64() / 2) / src.to_u64()
-    if n > heme.core.MAX_DIMENSION.to_u64() { fail .LimitExceeded { detail: "resized gain map dimension" } }
     std.num.max(n, 1u64).to_u32()
+}
+
+/// Crop in base pixel coordinates, retaining at least one gain sample per axis.
+pub fn crop_gain_map_bundle(bundle: GainMapBundle, rect: heme.core.TileRect) -> GainMapBundle fails { heme.core.HemeError } {
+    gm_check_bundle(bundle)?
+    let a = bundle.base.image.meta
+    let g = bundle.gain_map.meta
+    if rect.is_empty() || !a.bounds().contains_rect(rect) {
+        fail .InvalidRect { x: rect.x, y: rect.y, w: rect.w, h: rect.h }
+    }
+    if rect == a.bounds() { return bundle.clone() }
+    let x = (rect.x.to_u64() * g.width.to_u64() / a.width.to_u64()).to_u32()
+    let y = (rect.y.to_u64() * g.height.to_u64() / a.height.to_u64()).to_u32()
+    let mapped = heme.core.TileRect { x: x.to_i64(), y: y.to_i64(),
+        w: std.num.min(gm_scale(rect.w, a.width, g.width), g.width - x),
+        h: std.num.min(gm_scale(rect.h, a.height, g.height), g.height - y) }
+    gm_edited(bundle, gm_crop(bundle.base.image, rect)?, gm_crop(bundle.gain_map, mapped)?)
+}
+
+priv fn gm_resize(img: heme.core.RasterImage, width: u32, height: u32, kernel: heme.core.ResizeKernel, color: bool)
+    -> heme.core.RasterImage fails { heme.core.HemeError } {
+    let meta = img.meta.with_size(width, height)?
+    if meta == img.meta { return img.clone() }
+    let pipe = heme.core.Pipeline.new()
+    let src = pipe.add_raster(img.clone())?
+    let id = if kernel == .Nearest {
+        pipe.add_resize(src, width, height, kernel)?
+    } else if color {
+        heme.ops.resize_linear(mut pipe, src, width, height, kernel)?
+    } else {
+        // Filter encoded gains without applying a color transfer function.
+        let fp = pipe.add_cast(src, .F32)?
+        let resized = pipe.add_resize(fp, width, height, kernel)?
+        pipe.add_cast(resized, meta.format)?
+    }
+    let (tile, _) = heme.core.render_sequential(heme.ops.FullBackend.new(), pipe, id,
+        meta.bounds(), heme.core.RenderConfig.strips(64))?
+    heme.core.RasterImage { meta, tile: move tile }
+}
+
+/// Keep the gain map's relative sampling density, up to one sample per base pixel.
+pub fn resize_gain_map_bundle_with_kernel(bundle: GainMapBundle, target_w: u32, target_h: u32, kernel: heme.core.ResizeKernel)
+    -> GainMapBundle fails { heme.core.HemeError } {
+    gm_check_bundle(bundle)?
+    let a = bundle.base.image.meta
+    let g = bundle.gain_map.meta
+    let w = gm_scale(std.num.min(g.width, a.width), a.width, target_w)
+    let h = gm_scale(std.num.min(g.height, a.height), a.height, target_h)
+    gm_edited(bundle, gm_resize(bundle.base.image, target_w, target_h, kernel, true)?,
+        gm_resize(bundle.gain_map, w, h, kernel, false)?)
 }
 
 pub fn resize_gain_map_bundle(bundle: GainMapBundle, target_w: u32, target_h: u32)
     -> GainMapBundle fails { heme.core.HemeError } {
-    check_raster(bundle.base.image)?
-    gm_check_map(bundle.gain_map)?
-    let a = bundle.base.image.meta
-    let w = gm_scale(bundle.gain_map.meta.width, a.width, target_w)?
-    let h = gm_scale(bundle.gain_map.meta.height, a.height, target_h)?
-    let base = DecodedImage { image: gm_resize(bundle.base.image, target_w, target_h, true)?,
-        metadata: bundle.base.metadata.clone(), format: bundle.base.format }
-    update_exif_dimensions(mut base.metadata.exif, target_w, target_h)
-    GainMapBundle { base: move base, gain_map: gm_resize(bundle.gain_map, w, h, false)?,
-        metadata: bundle.metadata.clone(), gain_map_bytes: [] }
+    resize_gain_map_bundle_with_kernel(bundle, target_w, target_h, .Bilinear)?
 }
 
 // JPEG marker spans are relative to the SOI of the image being scanned.
 // MP offsets, in contrast, are relative to the TIFF byte-order field.
 priv struct GmJpeg {
     end: u64 = 0,
+    frame: AvBox = AvBox {},
     mpf: AvBox = AvBox {},
     xmp: AvBox = AvBox {},
     iso: AvBox = AvBox {},
@@ -566,6 +684,7 @@ priv struct GmJpeg {
 priv fn gm_jpeg(d: [u8]) -> GmJpeg fails { heme.core.HemeError } {
     if !d.starts_with(b"\xff\xd8") { fail .MalformedInput { detail: "gain map JPEG SOI" } }
     let hdr = GmJpeg {}
+    let frame = AvBox {}
     let p = 2u64
     let scan = false
     while p < d.len() {
@@ -588,7 +707,13 @@ priv fn gm_jpeg(d: [u8]) -> GmJpeg fails { heme.core.HemeError } {
         if n < 2 || n > d.len() - p { fail .MalformedInput { detail: "gain map JPEG segment" } }
         let b = AvBox { p: p + 2, end: p + n }
         let v = d[b.p..b.end]
-        if marker == 0xe2 && v.starts_with(b"MPF\x00") {
+        if marker >= 0xc0 && marker <= 0xc2 {
+            if frame.end != 0 { fail .MalformedInput { detail: "duplicate JPEG frame" } }
+            frame = AvBox { tag: marker.to_u64(), ..b }
+        } else if marker == 0xda {
+            // A SOF followed directly by EOI carries no image.
+            hdr.frame = frame
+        } else if marker == 0xe2 && v.starts_with(b"MPF\x00") {
             if hdr.mpf.end != 0 { fail .MalformedInput { detail: "duplicate MP index" } }
             hdr.mpf = AvBox { p: b.p + 4, end: b.end }
         } else if marker == 0xe2 && v.starts_with(GM_ISO) { hdr.iso = b }
@@ -696,6 +821,8 @@ priv fn gm_directory(data: [u8], hdr: GmJpeg) -> Vec<AvBox> fails { heme.core.He
 
 priv struct GmSource {
     metadata: GainMapMetadata,
+    width: u32,
+    height: u32,
     primary: u64 = 0,
     jpeg: AvBox = AvBox {},
     apple: bool = false,
@@ -755,14 +882,26 @@ priv fn gm_apple_xmp(data: [u8], exif: [u8]) -> Option<GainMapMetadata> fails { 
     .Some(gm_apple_meta(stops))
 }
 
+// Validate the SOF using the decoder's windowed path. No image planes are
+// allocated here, so leave raster limits to the caller's DecodeOptions.
+priv fn gm_jpeg_size(d: [u8], b: AvBox) -> (u32, u32) fails { heme.core.HemeError } {
+    let frame = JpegFrame { planes: [] }
+    jpeg_frame(mut frame, d[b.p..b.end], b.tag.to_u8(), DecodeOptions { max_pixels: std.u64.MAX }, true)?
+    (frame.w.to_u32(), frame.h.to_u32())
+}
+
 priv fn gm_jpeg_source(data: [u8]) -> Option<GmSource> fails { heme.core.HemeError } {
     let hdr = gm_jpeg(data)?
     let spans = if hdr.mpf.end != 0 { gm_mpf(data, hdr)? } else { gm_directory(data, hdr)? }
+    if spans.is_empty() { return .None }
+    let _ = gm_jpeg_size(data, hdr.frame)?
     for span in spans.view_of() {
         let d = data[span.p..span.end]
         let map = gm_jpeg(d)?
         if map.end != d.len() { fail .MalformedInput { detail: "gain map JPEG extent mismatch" } }
-        let source = GmSource { primary: hdr.end, jpeg: span, metadata: GainMapMetadata {} }
+        if map.iso.end == 0 && map.xmp.end == 0 { continue }
+        let (width, height) = gm_jpeg_size(d, map.frame)?
+        let source = GmSource { primary: hdr.end, jpeg: span, width, height, metadata: GainMapMetadata {} }
         if map.iso.end != 0 {
             let iso = d[map.iso.p..map.iso.end]
             if (try parse_iso21496_metadata(iso)) is .Ok(m) {
@@ -831,19 +970,53 @@ priv fn gm_insert_at(d: [u8]) -> u64 {
     p
 }
 
+// JPEG decoding and AV1 item coding already expose execution layers. Route
+// the remaining codec entry points through the same serial/parallel split.
+priv service GmExecution {
+    fn write_jpeg(image: heme.core.RasterImage, metadata: ImageMetadata, options: EncodeOptions)
+        -> Vec<u8> fails { heme.core.HemeError }
+    fn read_primary(data: [u8], options: DecodeOptions) -> DecodedImage fails { heme.core.HemeError }
+}
+
+priv layer GmSerial: GmExecution {
+    fn write_jpeg(image: heme.core.RasterImage, metadata: ImageMetadata, options: EncodeOptions)
+        -> Vec<u8> fails { heme.core.HemeError } {
+        encode_jpeg(image, metadata, options)?
+    }
+    fn read_primary(data: [u8], options: DecodeOptions) -> DecodedImage fails { heme.core.HemeError } {
+        decode_image(data, options)?
+    }
+}
+
+priv layer GmParallel: GmExecution needs { std.tasks.Tasks } {
+    fn write_jpeg(image: heme.core.RasterImage, metadata: ImageMetadata, options: EncodeOptions)
+        -> Vec<u8> fails { heme.core.HemeError } {
+        encode_jpeg_parallel(image, metadata, options)?
+    }
+    fn read_primary(data: [u8], options: DecodeOptions) -> DecodedImage fails { heme.core.HemeError } {
+        decode_image_parallel(data, options)?
+    }
+}
+
 pub fn encode_ultrahdr_jpeg(base: heme.core.RasterImage, gain_map: heme.core.RasterImage,
     gm_meta: GainMapMetadata, img_meta: ImageMetadata, options: EncodeOptions) -> Vec<u8> fails { heme.core.HemeError } {
+    provide { GmSerial } { gm_encode_jpeg(base, gain_map, gm_meta, img_meta, options)? }
+}
+
+priv fn gm_encode_jpeg(base: heme.core.RasterImage, gain_map: heme.core.RasterImage,
+    gm_meta: GainMapMetadata, img_meta: ImageMetadata, options: EncodeOptions)
+    -> Vec<u8> needs { GmExecution } fails { heme.core.HemeError } {
     gm_check_map(gain_map)?
     let iso = serialize_iso21496_metadata(gm_meta, .App2)?
     let opts = options
     opts.subsampling = .Some(if gain_map.meta.layout == .Gray { .Gray } else { .Yuv444 })
-    let map = encode_jpeg(gain_map, ImageMetadata.empty(), opts)?
+    let map = GmExecution.write_jpeg(gain_map, ImageMetadata.empty(), opts)?
     let q = gm_insert_at(map)
     let extra: Vec<u8> = []
     gm_app1(mut extra, build_uhdr_gainmap_xmp(gm_meta)?)
     jpeg_segment(mut extra, 0xe2, iso)
     let length = map.len() + extra.len()
-    let main = encode_jpeg(base, img_meta, options)?
+    let main = GmExecution.write_jpeg(base, img_meta, options)?
     let p = gm_insert_at(main)
     let out = Vec.with_capacity<u8>(main.len() + length + 1024)
     out.push_bytes(main.view_of()[..p])
@@ -972,7 +1145,9 @@ priv fn gm_bmff_source(d: [u8]) -> Option<GmSource> fails { heme.core.HemeError 
         (avif && !hc_is(item.config, b"av1C")) || (pv == 0 && (item.id > 65535 || items[base].id > 65535)) {
         fail .MalformedInput { detail: "invalid gain map item" }
     }
-    .Some(GmSource { metadata: m, primary: main, apple, item: item.clone(), pitm: field,
+    let _ = hc_view(d, items[base], std.u64.MAX)?
+    let (w, h) = hc_dimensions(hc_view(d, item, std.u64.MAX)?)
+    .Some(GmSource { metadata: m, width: w.to_u32(), height: h.to_u32(), primary: main, apple, item: item.clone(), pitm: field,
         base_id: items[base].id, map_avif: avif })
 }
 
@@ -984,23 +1159,33 @@ priv fn gm_source(data: [u8]) -> Option<GmSource> fails { heme.core.HemeError } 
 
 /// Check the container, references and gain metadata without decoding pixels.
 pub fn has_gain_map(data: [u8]) -> bool {
-    (gm_source(data) ?? return false) is .Some(_)
+    probe_gain_map_info(data).present
+}
+
+/// Share has_gain_map's single container walk. The JPEG SOF and HEIF item
+/// properties (including clean aperture and rotation) need no pixel buffers.
+pub fn probe_gain_map_info(data: [u8]) -> GainMapInfo {
+    let .Some(source) = gm_source(data) ?? .None else { return GainMapInfo {} }
+    let meta = source.metadata
+    GainMapInfo { present: true, is_multichannel: meta.is_multichannel,
+        headroom_stops: std.f32.max(meta.base_hdr_headroom, meta.alternate_hdr_headroom),
+        gain_map_width: source.width, gain_map_height: source.height }
 }
 
 // Re-select the primary on a private copy only when the decoder needs the
 // original HEIF graph (in particular an HEVC grid, clap or tile references).
 priv fn gm_decode_primary(data: [u8], source: GmSource, id: u64, options: DecodeOptions)
-    -> DecodedImage fails { heme.core.HemeError } {
-    if id == source.primary { return decode_image(data, options)? }
+    -> DecodedImage needs { GmExecution } fails { heme.core.HemeError } {
+    if id == source.primary { return GmExecution.read_primary(data, options)? }
     let d = std.slice.to_vec(data)
     let p = source.pitm.p
     if source.pitm.end - p == 2 { exif_put_u16(mut d.view_of_mut(), p, false, id.to_u16()) }
     else { d.put_u32_be(p, id.to_u32()) }
-    decode_image(d, options)?
+    GmExecution.read_primary(d, options)?
 }
 
 priv fn gm_avif_image(data: [u8], bytes: [u8], move item: HcItem, options: DecodeOptions)
-    -> heme.core.RasterImage fails { heme.core.HemeError } {
+    -> heme.core.RasterImage needs { AvExecution } fails { heme.core.HemeError } {
     let items: Vec<HcItem> = [move item]
     let plan = AvPlan { config: AvItems { main: [], alpha: [], metadata: ImageMetadata.empty() } }
     av_layer(data, items, mut plan, 0, false, options)?
@@ -1008,7 +1193,7 @@ priv fn gm_avif_image(data: [u8], bytes: [u8], move item: HcItem, options: Decod
     validate_decode_dims(desc.width, desc.height, options, "AVIF gain map")?
     let image = heme.core.RasterImage.zeros(desc)?
     let job = plan.jobs[0]
-    let pic = provide { AvSerial } { av_decode_frame(bytes, job)? }
+    let pic = av_decode_frame(bytes, job)?
     av_render(pic.tile.planes.view_of(), pic.frame, job, mut image)?
     image
 }
@@ -1029,15 +1214,25 @@ priv fn gm_normalize_apple(mut img: heme.core.RasterImage, stops: f32) {
 /// Return None for an ordinary image. Invalid offsets, extents, or coded
 /// images propagate a typed codec error. Both rasters obey the decode limits.
 pub fn decode_with_gain_map(data: [u8], options: DecodeOptions) -> Option<GainMapBundle> fails { heme.core.HemeError } {
+    provide { GmSerial, SerialJpeg, AvSerial } { gm_decode(data, options)? }
+}
+
+pub fn decode_with_gain_map_parallel(data: [u8], options: DecodeOptions)
+    -> Option<GainMapBundle> needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    provide { GmParallel, ParallelJpeg, AvParallel } { gm_decode(data, options)? }
+}
+
+priv fn gm_decode(data: [u8], options: DecodeOptions)
+    -> Option<GainMapBundle> needs { GmExecution, JpegExecution, AvExecution } fails { heme.core.HemeError } {
     let .Some(source) = gm_source(data)? else { return .None }
     let jpeg = source.jpeg.end != 0
-    let base = if jpeg { decode_jpeg(data[..source.primary], options)? }
+    let base = if jpeg { jpeg_decode(data[..source.primary], options)? }
         else { gm_decode_primary(data, source, source.base_id, options)? }
     let bytes = if jpeg { std.slice.to_vec(data[source.jpeg.p..source.jpeg.end]) }
         else { hc_payload(data, source.item, data.len())? }
     let opts = options
     opts.preserve_metadata = false
-    let map = if jpeg { decode_jpeg(bytes, opts)?.image }
+    let map = if jpeg { jpeg_decode(bytes, opts)?.image }
         else if source.map_avif { gm_avif_image(data, bytes, move source.item, opts)? }
         else { gm_decode_primary(data, source, source.item.id, opts)?.image }
     gm_check_map(map)?
@@ -1222,10 +1417,43 @@ priv fn gm_avif_mux(base: [u8], map: [u8], tone: [u8], mono: bool, hdr: bool)
 /// tone-mapped alternative whose dimg inputs are ordered base then gain.
 pub fn encode_avif_with_gain_map(base: heme.core.RasterImage, gain_map: heme.core.RasterImage,
     gm_meta: GainMapMetadata, img_meta: ImageMetadata, options: EncodeOptions) -> Vec<u8> fails { heme.core.HemeError } {
+    provide { AvSerial } { gm_encode_avif(base, gain_map, gm_meta, img_meta, options)? }
+}
+
+priv fn gm_encode_avif(base: heme.core.RasterImage, gain_map: heme.core.RasterImage,
+    gm_meta: GainMapMetadata, img_meta: ImageMetadata, options: EncodeOptions)
+    -> Vec<u8> needs { AvExecution } fails { heme.core.HemeError } {
     gm_check_map(gain_map)?
     let tone = serialize_iso21496_metadata(gm_meta, .Tmap)?
-    let main = encode_avif(base, img_meta, options)?
-    let secondary = encode_avif(gain_map, ImageMetadata.empty(), options)?
+    let main = av_encode(base, img_meta, options)?
+    let secondary = av_encode(gain_map, ImageMetadata.empty(), options)?
     let mono = base.meta.channels() < 3 && gain_map.meta.layout == .Gray && !gm_meta.is_multichannel
     gm_avif_mux(main, secondary, tone, mono, gm_meta.alternate_hdr_headroom > gm_meta.base_hdr_headroom)?
+}
+
+priv fn gm_encode(bundle: GainMapBundle, format: CodecFormat, options: EncodeOptions)
+    -> Vec<u8> needs { GmExecution, AvExecution } fails { heme.core.HemeError } {
+    if format != .Jpeg && format != .Avif {
+        fail .UnsupportedFormat { detail: "gain map output requires JPEG or AVIF" }
+    }
+    let base = bundle.base.image
+    let metadata = if options.strip_metadata { ImageMetadata.empty() } else { bundle.base.metadata.clone() }
+    if metadata.exif.is_empty() && metadata.orientation != .Normal {
+        metadata.exif = build_exif_orientation(metadata.orientation)
+    }
+    update_exif_dimensions(mut metadata.exif, base.meta.width, base.meta.height)
+    if format == .Jpeg { return gm_encode_jpeg(base, bundle.gain_map, bundle.metadata, metadata, options)? }
+    gm_encode_avif(base, bundle.gain_map, bundle.metadata, metadata, options)?
+}
+
+/// Encode both rasters and their gain metadata as Ultra HDR JPEG or ISO AVIF.
+pub fn encode_gain_map_bundle(bundle: GainMapBundle, format: CodecFormat, options: EncodeOptions)
+    -> Vec<u8> fails { heme.core.HemeError } {
+    provide { GmSerial, AvSerial } { gm_encode(bundle, format, options)? }
+}
+
+/// Use the codec's worker pool for both the primary and the gain image.
+pub fn encode_gain_map_bundle_parallel(bundle: GainMapBundle, format: CodecFormat, options: EncodeOptions)
+    -> Vec<u8> needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    provide { GmParallel, AvParallel } { gm_encode(bundle, format, options)? }
 }

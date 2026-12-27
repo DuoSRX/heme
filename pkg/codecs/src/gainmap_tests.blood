@@ -81,6 +81,8 @@ test "gainmap Ultra HDR progressive JPEG MPF, GContainer and ISO preference" {
     let img = ImageMetadata { exif: build_exif_orientation(.Rotate90), icc: [255, 217, 255, 216] }
     let d = encode_ultrahdr_jpeg(a, map, m, img, EncodeOptions { quality: 100, progressive: true })?
     assert has_gain_map(d)
+    let expected_info = GainMapInfo { present: true, headroom_stops: 2.0f32, gain_map_width: 8, gain_map_height: 6 }
+    assert probe_gain_map_info(d) == expected_info
     let sdr = decode_jpeg(d, DecodeOptions {})?
     assert sdr.metadata.orientation == .Rotate90 && sdr.metadata.icc == img.icc
     let .Some(full) = decode_with_gain_map(d, DecodeOptions {})? else { assert false
@@ -109,21 +111,31 @@ test "gainmap Ultra HDR progressive JPEG MPF, GContainer and ISO preference" {
     no_mpf[p - 4] = 0
     let aux = gm_jpeg(full.gain_map_bytes)?
     no_mpf[hdr.end + aux.iso.p] = 0
+    assert probe_gain_map_info(no_mpf) == expected_info
     let .Some(fallback) = extract_gain_map(no_mpf)? else { assert false
         return
     }
     assert fallback.metadata == m && fallback.gain_map == map
+    // Valid metadata cannot compensate for invalid dimensions on either SOF.
+    let bad_primary = d.clone()
+    bad_primary.put_u16_be(hdr.frame.p + 1, 0)
+    assert probe_gain_map_info(bad_primary) == GainMapInfo {}
+    no_mpf.put_u16_be(hdr.end + aux.frame.p + 3, 0)
+    assert probe_gain_map_info(no_mpf) == GainMapInfo {}
     d[hdr.end + aux.xmp.p + XMP_JPEG_HEADER.len()] = 0
     assert has_gain_map(d)
     d.put_u32_be(p + 74, 0xffffffff)
     assert !has_gain_map(d)
+    assert probe_gain_map_info(d) == GainMapInfo {}
     assert (try decode_with_gain_map(d, DecodeOptions {})).is_err()
     let plain = encode_jpeg(a, img, EncodeOptions {})?
     assert !has_gain_map(plain) && decode_with_gain_map(plain, DecodeOptions {})? is .None
+    assert probe_gain_map_info(plain) == GainMapInfo {}
+    assert probe_gain_map_info(encode_png(a, img, EncodeOptions {})?) == GainMapInfo {}
 }
 
-// Replace the alpha URN in the existing x265 fixture and relocate its
-// three iloc base offsets by the change in the auxC box size.
+// Replace the alpha URN in the x265 fixtures and relocate their iloc base
+// offsets by the change in the auxC box size.
 priv fn gm_test_apple(mut d: Vec<u8>) {
     let old = "urn:mpeg:hevc:2015:auxid:1"
     let pos = d.view_of().find(0, d.len(), old)
@@ -133,7 +145,7 @@ priv fn gm_test_apple(mut d: Vec<u8>) {
         d.put_u32_be(p, d.view_of().load_u32_be(p) + delta)
     }
     let loc = d.view_of().find(0, d.len(), b"iloc")
-    for i in 0..3u64 {
+    for i in 0..d.view_of().load_u16_be(loc + 10).to_u64() {
         let p = loc + 16 + i * 18
         d.put_u32_be(p, d.view_of().load_u32_be(p) + delta)
     }
@@ -148,6 +160,8 @@ test "gainmap HEIC Apple auxC resolves a real HEVC auxiliary through auxl and cl
     assert !has_gain_map(d)
     gm_test_apple(mut d)
     assert has_gain_map(d)
+    assert probe_gain_map_info(d) == GainMapInfo { present: true, headroom_stops: 1.0f32,
+        gain_map_width: 16, gain_map_height: 16 }
     let .Some(result) = decode_with_gain_map(d, DecodeOptions {})? else { assert false
         return
     }
@@ -169,6 +183,9 @@ test "gainmap AVIF tmap preserves both AV1 items, alpha, Exif, and per-channel p
     let img = ImageMetadata { exif: build_exif_orientation(.Rotate90), icc: [] }
     let d = encode_avif_with_gain_map(a, g, m, img, EncodeOptions { lossless: true })?
     assert sniff_avif(d) && has_gain_map(d)
+    let expected_info = GainMapInfo { present: true, headroom_stops: 2.3f32, is_multichannel: true,
+        gain_map_width: 8, gain_map_height: 5 }
+    assert probe_gain_map_info(d) == expected_info
     let sdr = decode_avif(d, DecodeOptions {})?
     assert sdr.image.tile == a.tile && sdr.image.meta.orientation == .Rotate90 && sdr.metadata.orientation == .Rotate90
     let .Some(result) = decode_with_gain_map(d, DecodeOptions {})? else { assert false
@@ -183,12 +200,14 @@ test "gainmap AVIF tmap preserves both AV1 items, alpha, Exif, and per-channel p
     assert d.view_of().load_u16_be(ref + 6) == 2 && d.view_of().load_u16_be(ref + 8) == 1
     // Exercise files which choose the derived image itself as primary.
     exif_put_u16(mut d.view_of_mut(), primary.p + 4, false, 4)
+    assert probe_gain_map_info(d) == expected_info
     let .Some(derived) = extract_gain_map(d)? else { assert false
         return
     }
     assert derived.base == sdr && derived.gain_map == g
     exif_put_u16(mut d.view_of_mut(), ref + 10, false, 1)
     assert !has_gain_map(d)
+    assert probe_gain_map_info(d) == GainMapInfo {}
 }
 
 test "gainmap AVIF monochrome map can be smaller than the primary" {
@@ -209,10 +228,16 @@ test "gainmap AVIF monochrome map can be smaller than the primary" {
 
 priv fn gm_test_probe(data: [u8]) -> bool {
     let detected = has_gain_map(data)
+    let info = probe_gain_map_info(data)
+    if info.present != detected { return false }
     let opts = DecodeOptions { max_width: 64, max_height: 64, max_pixels: 4096 }
     let result = decode_with_gain_map(data, opts) ?? return true
     if result is .Some(bundle) {
-        return detected && bundle.base.image.meta.width <= 64 && bundle.base.image.meta.height <= 64 &&
+        let m = bundle.metadata
+        return info.present && info.is_multichannel == m.is_multichannel &&
+            info.headroom_stops == std.f32.max(m.base_hdr_headroom, m.alternate_hdr_headroom) &&
+            info.gain_map_width == bundle.gain_map.meta.width && info.gain_map_height == bundle.gain_map.meta.height &&
+            bundle.base.image.meta.width <= 64 && bundle.base.image.meta.height <= 64 &&
             bundle.gain_map.meta.width <= 64 && bundle.gain_map.meta.height <= 64 && !bundle.gain_map_bytes.is_empty()
     }
     !detected
@@ -233,7 +258,10 @@ test "gainmap hostile MPF XMP ISO and tmap truncations and bounded mutations" (s
     gm_test_apple(mut apple)
     let files = [move jpg, move xml, move avif, move apple]
     for file in files {
-        for n in 0..file.len() { assert !has_gain_map(file.view_of()[..n]) }
+        for n in 0..file.len() {
+            assert !has_gain_map(file.view_of()[..n])
+            assert probe_gain_map_info(file.view_of()[..n]) == GainMapInfo {}
+        }
     }
     let binary = serialize_iso21496_metadata(gm_test_meta())?
     let xmp = build_uhdr_gainmap_xmp(gm_test_meta())?
@@ -335,4 +363,276 @@ test "gainmap GContainer padding and hostile lengths are bounded by the scanned 
     let bad = GmJpeg { end: hostile.len(), xmp: AvBox { end: hostile.len() } }
     assert (try gm_directory(hostile, bad)).is_err()
     assert (try parse_hdrgm_xmp("<rdf:Description hdrgm:Version='1.0' hdrgm:GainMapMax='1' hdrgm:HDRCapacityMax='2' hdrgm:Gamma='0'/>")).is_err()
+}
+
+// A single white pixel on a dark base. The gain maximum covers that pixel,
+// including when there is only one gain sample per 2x2 block.
+priv fn gm_test_spot(scale: u32) -> GainMapBundle fails { heme.core.HemeError } {
+    let image = gm_test_raster(8, 6, false, 32)?
+    for c in 0..3u8 { image.tile.set_f32(5, 1, c, 1.0f32) }
+    let map = gm_test_raster(8 / scale, 6 / scale, true, 0)?
+    map.tile.set_f32(5 / scale.to_i64(), 1 / scale.to_i64(), 0, 1.0f32)
+    let doc = ExifDocument.empty()
+    doc.set_make("Heme")
+    doc.set_orientation(.Normal)
+    doc.set_tag(.Ifd0, 0x0100, .Short([8]))
+    doc.set_tag(.Ifd0, 0x0101, .Short([6]))
+    doc.set_tag(.ExifIFD, 0xa002, .Long([8]))
+    doc.set_tag(.ExifIFD, 0xa003, .Long([6]))
+    let metadata = ImageMetadata { exif: serialize_exif(doc, true)?, icc: b"Display P3" }
+    let base = DecodedImage { image: move image, metadata: move metadata, format: .Jpeg }
+    GainMapBundle { base: move base, gain_map: move map, gain_map_bytes: [1, 2, 3],
+        metadata: GainMapMetadata { alternate_hdr_headroom: 2.0f32, gain_map_max: [2.0f32; 3],
+            base_offset: [0.0f32; 3], alternate_offset: [0.0f32; 3] } }
+}
+
+priv fn gm_test_peak(b: GainMapBundle, x: i64, y: i64, minimum: f32 = 2.0f32) fails { heme.core.HemeError } {
+    let hdr = apply_gain_map(b.base.image, b.gain_map, b.metadata, b.metadata.alternate_hdr_headroom)?
+    assert hdr.meta.bounds().contains_point(x, y)
+    let peak = hdr.tile.sample_f32(x, y, 0)
+    assert peak >= minimum
+    for v in hdr.tile.f32_data.view_of() { assert v <= peak + 0.00001f32 }
+}
+
+priv fn gm_test_dimensions(b: GainMapBundle) fails { heme.core.HemeError } {
+    let doc = parse_exif(b.base.metadata.exif)?
+    let m = b.base.image.meta
+    assert doc.camera_make() == .Some("Heme") && b.base.metadata.icc == b"Display P3"
+    assert doc.get_tag(.Ifd0, 0x0100) == .Some(.Short([m.width.to_u16()]))
+    assert doc.get_tag(.Ifd0, 0x0101) == .Some(.Short([m.height.to_u16()]))
+    assert doc.get_tag(.ExifIFD, 0xa002) == .Some(.Long([m.width]))
+    assert doc.get_tag(.ExifIFD, 0xa003) == .Some(.Long([m.height]))
+}
+
+test "gainmap all EXIF orientations consume the base tag on both rasters exactly once" {
+    let xs = [5i64, 2, 2, 5, 1, 4, 4, 1]
+    let ys = [1i64, 1, 4, 4, 5, 5, 2, 2]
+    let b = gm_test_spot(2)?
+    for i in 0..8u64 {
+        let tag = heme.core.ExifOrientation.from_tag((i + 1).to_u16())
+        let doc = parse_exif(b.base.metadata.exif)?
+        doc.little_endian = i % 2 == 0
+        doc.set_orientation(tag)
+        b.base.metadata.exif = serialize_exif(doc, i < 4)?
+        b.base.image.meta.orientation = tag
+        b.base.metadata.orientation = tag
+        b.gain_map.meta.orientation = .FlipV
+        let out = orient_gain_map_bundle(b)?
+        assert out.base.image.meta.orientation == .Normal && out.gain_map.meta.orientation == .Normal
+        assert out.base.metadata.orientation == .Normal
+        assert parse_exif(out.base.metadata.exif)?.get_tag(.Ifd0, 0x0112) == .Some(.Short([1]))
+        assert out.gain_map_bytes.is_empty() == (i != 0)
+        assert out.gain_map.meta.width == if i < 4 { 4u32 } else { 3u32 }
+        assert out.gain_map.meta.height == if i < 4 { 3u32 } else { 4u32 }
+        assert out.base.image.meta.width == 2 * out.gain_map.meta.width
+        assert out.base.image.meta.height == 2 * out.gain_map.meta.height
+        gm_test_dimensions(out)?
+        gm_test_peak(out, xs[i], ys[i])?
+        let again = orient_gain_map_bundle(out)?
+        assert again.base == out.base && again.gain_map == out.gain_map
+    }
+}
+
+test "gainmap rotations and flips keep the HDR peak registered at both resolutions" {
+    for scale in [1u32, 2] {
+        let b = gm_test_spot(scale)?
+        let zero = rotate_gain_map_bundle(b, 0)?
+        assert zero.base == b.base && zero.gain_map == b.gain_map && zero.gain_map_bytes == b.gain_map_bytes
+        assert (try rotate_gain_map_bundle(b, 45)) is .Err(.InvalidParameter { .. })
+        let cw = rotate_gain_map_bundle(b, 90)?
+        assert cw.gain_map_bytes.is_empty() && cw.metadata == b.metadata
+        gm_test_peak(cw, 4, 5)?
+        gm_test_dimensions(cw)?
+        gm_test_peak(rotate_gain_map_bundle(b, 180)?, 2, 4)?
+        gm_test_peak(rotate_gain_map_bundle(b, 270)?, 1, 2)?
+        gm_test_peak(flip_gain_map_bundle(b, true)?, 5, 4)?
+        gm_test_peak(flip_gain_map_bundle(b, false)?, 2, 1)?
+        let back = rotate_gain_map_bundle(cw, 270)?
+        assert back.base == b.base && back.gain_map == b.gain_map
+        let both = flip_gain_map_bundle(flip_gain_map_bundle(cw, true)?, false)?
+        gm_test_peak(both, 1, 2)?
+    }
+}
+
+test "gainmap crop floors origins, rounds extents and bounds even one-pixel corners" {
+    for scale in [1u32, 2] {
+        let b = gm_test_spot(scale)?
+        let crop = crop_gain_map_bundle(b, heme.core.TileRect { x: 3, y: 1, w: 5, h: 3 })?
+        assert crop.base.image.meta.width == 5 && crop.base.image.meta.height == 3
+        assert crop.gain_map.meta.width == if scale == 1 { 5u32 } else { 3u32 }
+        assert crop.gain_map.meta.height == if scale == 1 { 3u32 } else { 2u32 }
+        assert crop.gain_map.tile.u8_data[2 / scale.to_u64()] == 255
+        assert crop.gain_map_bytes.is_empty() && crop.metadata == b.metadata
+        gm_test_peak(crop, 2, 0, 4.0f32)?
+        gm_test_dimensions(crop)?
+        let corner = crop_gain_map_bundle(b, heme.core.TileRect { x: 7, y: 5, w: 1, h: 1 })?
+        assert corner.gain_map.meta.width == 1 && corner.gain_map.meta.height == 1
+        let tiny = crop_gain_map_bundle(b, heme.core.TileRect { x: 5, y: 1, w: 1, h: 1 })?
+        gm_test_peak(tiny, 0, 0, 4.0f32)?
+        for rect in [heme.core.TileRect.empty(), heme.core.TileRect { x: -1, y: 0, w: 2, h: 2 },
+            heme.core.TileRect { x: 0, y: 5, w: 4, h: 2 }, heme.core.TileRect { x: std.i64.MAX, y: 0, w: 2, h: 1 }] {
+            assert (try crop_gain_map_bundle(b, rect)) is .Err(.InvalidRect { .. })
+        }
+    }
+}
+
+test "gainmap kernel resize preserves sampling density and distinguishes nearest from linear" {
+    let full = gm_test_spot(1)?
+    let sampled = resize_gain_map_bundle_with_kernel(full, 4, 3, .Nearest)?
+    gm_test_peak(sampled, 2, 0, 4.0f32)?
+    assert sampled.gain_map.tile.u8_data[2] == 255
+    let filtered = resize_gain_map_bundle_with_kernel(full, 4, 3, .Bilinear)?
+    assert filtered.gain_map.tile.u8_data[2] > 0 && filtered.gain_map.tile.u8_data[2] < 255
+    assert filtered.base.image.tile.u8_data[6] < 255
+    let half = gm_test_spot(2)?
+    let enlarged = resize_gain_map_bundle_with_kernel(half, 16, 12, .Nearest)?
+    assert enlarged.gain_map.meta.width == 8 && enlarged.gain_map.meta.height == 6
+    gm_test_peak(enlarged, 10, 2, 4.0f32)?
+    gm_test_dimensions(enlarged)?
+    let cropped = crop_gain_map_bundle(half, heme.core.TileRect { x: 2, y: 0, w: 6, h: 4 })?
+    let turned = rotate_gain_map_bundle(cropped, 90)?
+    let small = resize_gain_map_bundle_with_kernel(turned, 1, 1, .Lanczos3)?
+    assert small.gain_map.meta.width == 1 && small.gain_map.meta.height == 1
+    let flipped = flip_gain_map_bundle(turned, true)?
+    gm_test_peak(resize_gain_map_bundle_with_kernel(flipped, 8, 12, .Nearest)?, 5, 5, 4.0f32)?
+    let large_map = gm_test_spot(1)?
+    large_map.gain_map = gm_test_raster(16, 12, true, 0)?
+    let clamped = resize_gain_map_bundle(large_map, 5, 4)?
+    assert clamped.gain_map.meta.width == 5 && clamped.gain_map.meta.height == 4
+}
+
+priv fn gm_test_read(data: [u8]) -> GainMapBundle needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let .Some(b) = decode_with_gain_map(data, DecodeOptions {})? else {
+        fail .MalformedInput { detail: "missing gain map in test output" }
+    }
+    let meta = b.metadata
+    assert probe_gain_map_info(data) == GainMapInfo { present: true,
+        headroom_stops: std.f32.max(meta.base_hdr_headroom, meta.alternate_hdr_headroom),
+        is_multichannel: meta.is_multichannel, gain_map_width: b.gain_map.meta.width, gain_map_height: b.gain_map.meta.height }
+    let .Some(other) = decode_with_gain_map_parallel(data, DecodeOptions {})? else {
+        fail .MalformedInput { detail: "parallel decode missed gain map" }
+    }
+    assert other.base == b.base && other.gain_map == b.gain_map
+    assert other.metadata == meta && other.gain_map_bytes == b.gain_map_bytes
+    b
+}
+
+test "gainmap JPEG to AVIF to JPEG preserves HDR alignment, ICC, EXIF and exact headroom" {
+    let src = gm_test_spot(2)?
+    let b = crop_gain_map_bundle(src, heme.core.TileRect { x: 2, y: 0, w: 6, h: 4 })?
+    let opts = EncodeOptions { quality: 100, progressive: true, lossless: true }
+    for format in [CodecFormat.Jpeg, .Avif, .Jpeg] {
+        // Simulate stale metadata supplied by an external pixel editor.
+        b.base.metadata.exif = src.base.metadata.exif.clone()
+        let data = encode_gain_map_bundle(b, format, opts)?
+        let next = provide { std.tasks.PoolTasks } { gm_test_read(data)? }
+        assert next.base.format == format && next.metadata == src.metadata
+        assert next.gain_map.meta.width == 3 && next.gain_map.meta.height == 2
+        gm_test_peak(next, 3, 1)?
+        gm_test_dimensions(next)?
+        provide { std.tasks.PoolTasks } {
+            let other = gm_test_read(encode_gain_map_bundle_parallel(b, format, opts)?)?
+            assert other.base == next.base && other.gain_map == next.gain_map && other.metadata == next.metadata
+        }
+        b = move next
+    }
+    assert (try encode_gain_map_bundle(b, .Png, opts)) is .Err(.UnsupportedFormat { .. })
+    provide { std.tasks.PoolTasks } {
+        assert (try encode_gain_map_bundle_parallel(b, .Heic, opts)) is .Err(.UnsupportedFormat { .. })
+        assert decode_with_gain_map_parallel(b"SDR", DecodeOptions {})? is .None
+        assert (try decode_with_gain_map_parallel(encode_gain_map_bundle(b, .Jpeg, opts)?,
+            DecodeOptions { max_width: 5 })) is .Err(.LimitExceeded { .. })
+    }
+}
+
+test "gainmap Apple HEIC gradient with clap irot and imir keeps spatial gains in JPEG and AVIF" {
+    let data = std.enc.base64_decode_vec(HC_TURN, .Standard)?
+    gm_test_apple(mut data)
+    assert probe_gain_map_info(data) == GainMapInfo { present: true, headroom_stops: 1.0f32,
+        gain_map_width: 19, gain_map_height: 17 }
+    let b = provide { std.tasks.PoolTasks } { gm_test_read(data)? }
+    let hdr = apply_gain_map(b.base.image, b.gain_map, b.metadata, 1.0f32)?
+    let lo = 255u8
+    let hi = 0u8
+    for v in b.gain_map.tile.u8_data.view_of() {
+        lo = std.num.min(lo, v)
+        hi = std.num.max(hi, v)
+    }
+    assert hi.to_i64() - lo.to_i64() > 100
+    for format in [CodecFormat.Jpeg, .Avif] {
+        let opts = EncodeOptions { quality: 100, lossless: true }
+        let encoded = provide { std.tasks.PoolTasks } { encode_gain_map_bundle_parallel(b, format, opts)? }
+        let out = provide { std.tasks.PoolTasks } { gm_test_read(encoded)? }
+        assert out.metadata == b.metadata && out.base.format == format
+        assert out.base.image.meta.bounds() == b.base.image.meta.bounds()
+        assert out.gain_map.meta.bounds() == b.gain_map.meta.bounds()
+        let restored = apply_gain_map(out.base.image, out.gain_map, out.metadata, 1.0f32)?
+        for i in 0..out.gain_map.tile.u8_data.len() {
+            assert std.i64.abs(out.gain_map.tile.u8_data[i].to_i64() - b.gain_map.tile.u8_data[i].to_i64()) <= 2
+        }
+        for i in 0..hdr.tile.f32_data.len() {
+            assert std.f32.abs(hdr.tile.f32_data[i] - restored.tile.f32_data[i]) < 0.06f32
+        }
+    }
+}
+
+test "gainmap reverse headroom uses the higher rendition even when stripping camera metadata" {
+    let b = gm_test_spot(1)?
+    b.metadata.base_hdr_headroom = 3.25f32
+    b.metadata.alternate_hdr_headroom = 0.5f32
+    for format in [CodecFormat.Jpeg, .Avif] {
+        let data = encode_gain_map_bundle(b, format, EncodeOptions { strip_metadata: true })?
+        assert probe_gain_map_info(data).headroom_stops == 3.25f32
+        let out = provide { std.tasks.PoolTasks } { gm_test_read(data)? }
+        assert out.base.metadata == ImageMetadata.empty() && out.metadata == b.metadata
+    }
+}
+
+test "gainmap AVIF auxiliary item is selected by its type and auxl reference" {
+    let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgba_u8(10, 6)?)?
+    let data = encode_avif(image, ImageMetadata.empty(), EncodeOptions { lossless: true })?
+    assert probe_gain_map_info(data) == GainMapInfo {}
+    let alpha = "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha"
+    let p = data.view_of().find(0, data.len(), alpha)
+    assert p < data.len() && GM_APPLE.len() < alpha.len()
+    for i in 0..alpha.len() { data[p + i] = if i < GM_APPLE.len() { GM_APPLE.byte(i) } else { 0u8 } }
+    assert probe_gain_map_info(data) == GainMapInfo { present: true, headroom_stops: 1.0f32,
+        gain_map_width: 10, gain_map_height: 6 }
+    let b = provide { std.tasks.PoolTasks } { gm_test_read(data)? }
+    assert b.base.image.meta.layout == .Rgb && b.gain_map.meta.layout == .Gray
+}
+
+test "gainmap HEIC Apple MakerNote headroom survives orientation and both output formats" {
+    let data = std.enc.base64_decode_vec(HC_LOSSLESS, .Standard)?
+    gm_test_apple(mut data)
+    // The fixture's final item is Exif. Supply Apple tag 33 = 1 as a
+    // signed rational, selecting a three-stop peak instead of the fallback.
+    let note: Vec<u8> = b"Apple iOS\x00\x00\x01MM"
+    note.push_u16_be(1)
+    note.push_u16_be(33)
+    note.push_u16_be(10)
+    for value in [1u32, 32, 0, 1, 1] { note.push_u32_be(value) }
+    let doc = ExifDocument.empty()
+    doc.set_orientation(.Rotate90)
+    doc.set_tag(.ExifIFD, 0x927c, .Undefined(note.clone()))
+    let exif = serialize_exif(doc, false)?
+    let loc = data.view_of().find(0, data.len(), b"iloc") + 16 + 2 * 18
+    let mdat = data.view_of().find(0, data.len(), b"mdat") - 4
+    let start = data.view_of().load_u32_be(loc).to_u64()
+    assert start + data.view_of().load_u32_be(loc + 10).to_u64() == data.len()
+    data.truncate(start)
+    data.push_u32_be(0)
+    data.append_copy(exif)
+    data.put_u32_be(loc + 10, (data.len() - start).to_u32())
+    data.put_u32_be(mdat, (data.len() - mdat).to_u32())
+    assert probe_gain_map_info(data).headroom_stops == 3.0f32
+    let src = provide { std.tasks.PoolTasks } { gm_test_read(data)? }
+    let b = orient_gain_map_bundle(src)?
+    assert b.metadata == gm_apple_meta(3.0f32)
+    for format in [CodecFormat.Jpeg, .Avif] {
+        let d = encode_gain_map_bundle(b, format, EncodeOptions { quality: 100, lossless: true })?
+        let out = provide { std.tasks.PoolTasks } { gm_test_read(d)? }
+        assert out.metadata == b.metadata && out.base.image.meta.orientation == .Normal
+        assert parse_exif(out.base.metadata.exif)?.get_tag(.ExifIFD, 0x927c) == .Some(.Undefined(note.clone()))
+    }
 }
