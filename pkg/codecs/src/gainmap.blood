@@ -1,0 +1,1231 @@
+namespace heme.codecs
+
+/// ISO 21496-1 headrooms and gains are in log2 stops. A single set of
+/// parameters applies to every color component when is_multichannel is false.
+@derive(Eq, Show)
+pub struct GainMapMetadata {
+    pub is_multichannel: bool = false,
+    pub use_base_color_space: bool = true,
+    pub base_hdr_headroom: f32 = 0.0f32,
+    pub alternate_hdr_headroom: f32 = 1.0f32,
+    pub gain_map_min: [f32; 3] = [0.0f32; 3],
+    pub gain_map_max: [f32; 3] = [1.0f32; 3],
+    pub gamma: [f32; 3] = [1.0f32; 3],
+    pub base_offset: [f32; 3] = [0.015625f32; 3],
+    pub alternate_offset: [f32; 3] = [0.015625f32; 3],
+}
+
+pub fn GainMapMetadata.default() -> GainMapMetadata { GainMapMetadata {} }
+
+pub struct GainMapBundle {
+    pub base: DecodedImage,
+    pub gain_map: heme.core.RasterImage,
+    pub metadata: GainMapMetadata,
+    /// Original secondary JPEG or BMFF item payload. Empty after resampling.
+    pub gain_map_bytes: Vec<u8>,
+}
+
+priv const GM_ISO: str = "urn:iso:std:iso:ts:21496:-1\x00"
+priv const GM_APPLE: str = "urn:com:apple:photo:2020:aux:hdrgainmap"
+priv const GM_ADOBE: str = "http://ns.adobe.com/hdr-gain-map/1.0/"
+
+priv fn gm_channels(m: GainMapMetadata) -> u64 { if m.is_multichannel { 3u64 } else { 1u64 } }
+
+priv fn gm_validate(m: GainMapMetadata) fails { heme.core.HemeError } {
+    if !std.f32.is_finite(m.base_hdr_headroom) || !std.f32.is_finite(m.alternate_hdr_headroom) ||
+        m.base_hdr_headroom < 0.0f32 || m.alternate_hdr_headroom < 0.0f32 || m.base_hdr_headroom == m.alternate_hdr_headroom {
+        fail .InvalidParameter { detail: "gain map headroom" }
+    }
+    for c in 0..gm_channels(m) {
+        if !std.f32.is_finite(m.gain_map_min[c]) || !std.f32.is_finite(m.gain_map_max[c]) ||
+            !std.f32.is_finite(m.gamma[c]) || !std.f32.is_finite(m.base_offset[c]) ||
+            !std.f32.is_finite(m.alternate_offset[c]) || m.gamma[c] <= 0.0f32 || m.gain_map_min[c] > m.gain_map_max[c] {
+            fail .InvalidParameter { detail: "gain map channel parameters" }
+        }
+    }
+}
+
+// Continued fractions give small, exact pairs for common values such as
+// 1/64. Stop at the first convergent that round-trips through the f32 API.
+priv fn gm_put_fraction(mut d: Vec<u8>, v: f32, signed: bool) fails { heme.core.HemeError } {
+    let x = std.f32.abs(v).to_f64()
+    let limit = if !signed { 4294967295u64 } else if v < 0.0f32 { 2147483648u64 } else { 2147483647u64 }
+    let a = 0u64
+    let b = 1u64
+    let n = 1u64
+    let den = 0u64
+    loop {
+        let k = std.f64.floor(x)
+        if k > 4294967295.0 { break }
+        let next = a + k.to_u64() * n
+        let scale = b + k.to_u64() * den
+        if next > limit || scale > 4294967295 { break }
+        a = n
+        b = den
+        n = next
+        den = scale
+        if (n.to_f64() / den.to_f64()).to_f32() == std.f32.abs(v) || x == k { break }
+        x = 1.0 / (x - k)
+    }
+    if den == 0 || (n == 0 && v != 0.0f32) {
+        fail .InvalidParameter { detail: "gain map fraction out of range" }
+    }
+    d.push_u32_be(if v < 0.0f32 { (-n.to_i64()).to_u32() } else { n.to_u32() })
+    d.push_u32_be(den.to_u32())
+}
+
+@derive(Copy, Eq, Show)
+pub enum GainMapFraming { Raw, App2, Tmap }
+
+/// Return the ISO metadata block, optionally framed as a complete APP2
+/// payload (without marker/length) or as a version-zero tmap item.
+pub fn serialize_iso21496_metadata(meta: GainMapMetadata, framing: GainMapFraming = .Raw)
+    -> Vec<u8> fails { heme.core.HemeError } {
+    gm_validate(meta)?
+    let d: Vec<u8> = []
+    if framing == .App2 { d.push_str(GM_ISO) }
+    if framing == .Tmap { d.push(0) }
+    d.push_u32_be(0)
+    d.push((128 * av_flag(meta.is_multichannel) + 64 * av_flag(meta.use_base_color_space)).to_u8())
+    gm_put_fraction(mut d, meta.base_hdr_headroom, false)?
+    gm_put_fraction(mut d, meta.alternate_hdr_headroom, false)?
+    for c in 0..gm_channels(meta) {
+        gm_put_fraction(mut d, meta.gain_map_min[c], true)?
+        gm_put_fraction(mut d, meta.gain_map_max[c], true)?
+        gm_put_fraction(mut d, meta.gamma[c], false)?
+        gm_put_fraction(mut d, meta.base_offset[c], true)?
+        gm_put_fraction(mut d, meta.alternate_offset[c], true)?
+    }
+    d
+}
+
+priv fn gm_fraction(d: [u8], mut b: AvBox, signed: bool, common: u64) -> f32 fails { heme.core.HemeError } {
+    let n = hc_take(mut b, d, 4)?
+    let den = if common != 0 { common } else { hc_take(mut b, d, 4)? }
+    if den == 0 { fail .MalformedInput { detail: "zero gain map denominator" } }
+    let num = if signed { n.to_i32().to_f64() } else { n.to_f64() }
+    (num / den.to_f64()).to_f32()
+}
+
+/// Read an ISO block or an APP2 payload. Set tmap for the BMFF item version byte.
+pub fn parse_iso21496_metadata(data: [u8], tmap: bool = false) -> GainMapMetadata fails { heme.core.HemeError } {
+    let b = AvBox { end: data.len() }
+    if tmap {
+        if hc_take(mut b, data, 1)? != 0 { fail .UnsupportedFormat { detail: "tmap version" } }
+    } else if data.starts_with(GM_ISO) { b.p = GM_ISO.len() }
+    if hc_take(mut b, data, 2)? != 0 { fail .UnsupportedFormat { detail: "gain map minimum version" } }
+    let writer = hc_take(mut b, data, 2)?
+    let flags = hc_take(mut b, data, 1)?
+    let m = GainMapMetadata { is_multichannel: flags & 128 != 0, use_base_color_space: flags & 64 != 0 }
+    // Earlier Ultra HDR writers used bit 3 for a shared denominator.
+    let common = 0u64
+    if flags & 8 != 0 {
+        common = hc_take(mut b, data, 4)?
+        if common == 0 { fail .MalformedInput { detail: "zero common gain map denominator" } }
+    }
+    m.base_hdr_headroom = gm_fraction(data, mut b, false, common)?
+    m.alternate_hdr_headroom = gm_fraction(data, mut b, false, common)?
+    for c in 0..gm_channels(m) {
+        m.gain_map_min[c] = gm_fraction(data, mut b, true, common)?
+        m.gain_map_max[c] = gm_fraction(data, mut b, true, common)?
+        m.gamma[c] = gm_fraction(data, mut b, false, common)?
+        m.base_offset[c] = gm_fraction(data, mut b, true, common)?
+        m.alternate_offset[c] = gm_fraction(data, mut b, true, common)?
+    }
+    if writer == 0 && b.p != b.end { fail .MalformedInput { detail: "extra gain map metadata" } }
+    if !m.is_multichannel {
+        m.gain_map_min = [m.gain_map_min[0]; 3]
+        m.gain_map_max = [m.gain_map_max[0]; 3]
+        m.gamma = [m.gamma[0]; 3]
+        m.base_offset = [m.base_offset[0]; 3]
+        m.alternate_offset = [m.alternate_offset[0]; 3]
+    }
+    gm_validate(m)?
+    m
+}
+
+// Reuse the bounded XML index for attributes, element values and rdf:Seq.
+priv fn gm_text(d: [u8], node: XmpNode) -> str fails { heme.core.HemeError } {
+    if node.content >= node.close || node.close - node.content > 256 {
+        fail .MalformedInput { detail: "invalid gain map XMP value" }
+    }
+    xmp_unescape(d[node.content..node.close])?.trim()
+}
+
+priv fn gm_number(d: [u8], node: XmpNode) -> f32 fails { heme.core.HemeError } {
+    let v = std.num.parse_f32(gm_text(d, node)?) ?? fail .MalformedInput { detail: "gain map XMP number" }
+    if !std.f32.is_finite(v) { fail .MalformedInput { detail: "non-finite gain map number" } }
+    v
+}
+
+priv fn gm_values(d: [u8], nodes: [XmpNode], key: str, fallback: f32, mut multi: bool)
+    -> [f32; 3] fails { heme.core.HemeError } {
+    let .Some(i) = xmp_property(nodes, key) else {
+        if std.f32.is_nan(fallback) { fail .MalformedInput { detail: "missing $key" } }
+        return [fallback; 3]
+    }
+    let ids = xmp_value_nodes(d, nodes, i)
+    if ids.len() == 1 { return [gm_number(d, nodes[ids[0]])?; 3] }
+    if ids.len() != 3 { fail .MalformedInput { detail: "gain map XMP array size" } }
+    multi = true
+    let values = [0.0f32; 3]
+    for c in 0..3u64 { values[c] = gm_number(d, nodes[ids[c]])? }
+    values
+}
+
+priv fn gm_xml(data: [u8]) -> [u8] {
+    let start = if data.starts_with(XMP_JPEG_HEADER) { XMP_JPEG_HEADER.len() } else { 0u64 }
+    let end = data.len()
+    while end > start && data[end - 1] == 0 { end -= 1 }
+    data[start..end]
+}
+
+pub fn parse_hdrgm_xmp(data: [u8]) -> GainMapMetadata fails { heme.core.HemeError } {
+    let d = gm_xml(data)
+    let nodes = xmp_index(d)?
+    // XMP namespace prefixes are arbitrary (recent iOS uses HDRToneMap).
+    let prefix = ""
+    for node in nodes.view_of() {
+        if node.attribute && node.name.starts_with("xmlns:") && node.close - node.content == GM_ADOBE.len() &&
+            d[node.content..node.close].starts_with(GM_ADOBE) {
+            prefix = node.name[6..].clone()
+            prefix.push(":")
+            break
+        }
+    }
+    if prefix != "" && prefix != "hdrgm:" {
+        for node in mut nodes {
+            if node.name.starts_with(prefix) { node.name = "hdrgm:${node.name[prefix.len()..]}" }
+        }
+    }
+    let .Some(version) = xmp_property(nodes, "hdrgm:Version") else {
+        fail .MalformedInput { detail: "missing hdrgm version" }
+    }
+    let v = gm_text(d, nodes[version])?
+    if v != "1.0" && v != "1" { fail .UnsupportedFormat { detail: "hdrgm version" } }
+    let hdr = false
+    if xmp_property(nodes, "hdrgm:BaseRenditionIsHDR") is .Some(i) {
+        hdr = match gm_text(d, nodes[i])? {
+            "True" | "true" | "1" => true,
+            "False" | "false" | "0" => false,
+            _ => fail .MalformedInput { detail: "invalid HDR rendition flag" },
+        }
+    }
+    let lo = 0.0f32
+    if xmp_property(nodes, "hdrgm:HDRCapacityMin") is .Some(i) { lo = gm_number(d, nodes[i])? }
+    let hi = 0.0f32
+    if xmp_property(nodes, "hdrgm:HDRCapacityMax") is .Some(maximum) {
+        hi = gm_number(d, nodes[maximum])?
+    } else {
+        let .Some(base) = xmp_property(nodes, "hdrgm:BaseHeadroom") else {
+            fail .MalformedInput { detail: "missing HDR capacity" }
+        }
+        let .Some(alt) = xmp_property(nodes, "hdrgm:AlternateHeadroom") else {
+            fail .MalformedInput { detail: "missing alternate headroom" }
+        }
+        let a = gm_number(d, nodes[base])?
+        let b = gm_number(d, nodes[alt])?
+        lo = std.f32.min(a, b)
+        hi = std.f32.max(a, b)
+        hdr = a > b
+    }
+    if lo >= hi { fail .MalformedInput { detail: "invalid XMP HDR capacity" } }
+    let multi = false
+    let m = GainMapMetadata {}
+    m.gain_map_min = gm_values(d, nodes, "hdrgm:GainMapMin", 0.0f32, mut multi)?
+    m.gain_map_max = gm_values(d, nodes, "hdrgm:GainMapMax", std.f32.NAN, mut multi)?
+    m.gamma = gm_values(d, nodes, "hdrgm:Gamma", 1.0f32, mut multi)?
+    let sdr_offset = gm_values(d, nodes, "hdrgm:OffsetSDR", 0.015625f32, mut multi)?
+    let hdr_offset = gm_values(d, nodes, "hdrgm:OffsetHDR", 0.015625f32, mut multi)?
+    m.is_multichannel = multi
+    m.base_hdr_headroom = if hdr { hi } else { lo }
+    m.alternate_hdr_headroom = if hdr { lo } else { hi }
+    m.base_offset = if hdr { hdr_offset } else { sdr_offset }
+    m.alternate_offset = if hdr { sdr_offset } else { hdr_offset }
+    gm_validate(m)?
+    m
+}
+
+priv fn gm_xmp_start() -> str {
+    let xml = "<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>"
+    xml.push("<rdf:Description rdf:about='' xmlns:hdrgm='$GM_ADOBE' hdrgm:Version='1.0'")
+    xml
+}
+
+priv const GM_XMP_END: str = "</rdf:Description></rdf:RDF></x:xmpmeta>"
+
+/// UTF-8 XMP without the JPEG APP1 identifier.
+pub fn build_uhdr_primary_xmp(gain_map_length: u64) -> Vec<u8> {
+    let xml = gm_xmp_start()
+    xml.push(" xmlns:Container='http://ns.google.com/photos/1.0/container/' xmlns:Item='http://ns.google.com/photos/1.0/container/item/'>")
+    xml.push("<Container:Directory><rdf:Seq><rdf:li rdf:parseType='Resource'>")
+    xml.push("<Container:Item Item:Semantic='Primary' Item:Mime='image/jpeg'/></rdf:li>")
+    xml.push("<rdf:li rdf:parseType='Resource'><Container:Item Item:Semantic='GainMap' Item:Mime='image/jpeg' Item:Length='$gain_map_length'/></rdf:li>")
+    xml.push("</rdf:Seq></Container:Directory>$GM_XMP_END")
+    std.bytes.of_str(xml)
+}
+
+priv fn gm_write_xmp_value(mut xml: str, key: str, v: [f32; 3], multi: bool) {
+    if !multi {
+        xml.push(" hdrgm:$key='${v[0]}'")
+        return
+    }
+    xml.push("<hdrgm:$key><rdf:Seq>")
+    for value in v { xml.push("<rdf:li>$value</rdf:li>") }
+    xml.push("</rdf:Seq></hdrgm:$key>")
+}
+
+pub fn build_uhdr_gainmap_xmp(meta: GainMapMetadata) -> Vec<u8> fails { heme.core.HemeError } {
+    gm_validate(meta)?
+    let xml = gm_xmp_start()
+    let hdr = meta.base_hdr_headroom > meta.alternate_hdr_headroom
+    let lo = std.f32.min(meta.base_hdr_headroom, meta.alternate_hdr_headroom)
+    let hi = std.f32.max(meta.base_hdr_headroom, meta.alternate_hdr_headroom)
+    xml.push(if hdr { " hdrgm:BaseRenditionIsHDR='True'" } else { " hdrgm:BaseRenditionIsHDR='False'" })
+    xml.push(" hdrgm:HDRCapacityMin='$lo' hdrgm:HDRCapacityMax='$hi'")
+    let multi = meta.is_multichannel
+    if multi { xml.push(">") }
+    gm_write_xmp_value(mut xml, "GainMapMin", meta.gain_map_min, multi)
+    gm_write_xmp_value(mut xml, "GainMapMax", meta.gain_map_max, multi)
+    gm_write_xmp_value(mut xml, "Gamma", meta.gamma, multi)
+    gm_write_xmp_value(mut xml, "OffsetSDR", if hdr { meta.alternate_offset } else { meta.base_offset }, multi)
+    gm_write_xmp_value(mut xml, "OffsetHDR", if hdr { meta.base_offset } else { meta.alternate_offset }, multi)
+    if !multi { xml.push(">") }
+    xml.push(GM_XMP_END)
+    std.bytes.of_str(xml)
+}
+
+// Raster math. Color channels are straight linear light here, while gain
+// samples always remain in the encoded map domain until after interpolation.
+priv fn gm_linear(v: f32) -> f32 {
+    if v <= 0.04045f32 { v / 12.92f32 } else { std.f32.pow((v + 0.055f32) / 1.055f32, 2.4f32) }
+}
+
+priv fn gm_srgb(v: f32) -> f32 {
+    if v <= 0.0031308f32 { v * 12.92f32 } else { 1.055f32 * std.f32.pow(v, 1.0f32 / 2.4f32) - 0.055f32 }
+}
+
+priv fn gm_pixel(img: heme.core.RasterImage, x: i64, y: i64, color: bool) -> [f32; 4] {
+    let ch = img.meta.channels()
+    let v = [1.0f32; 4]
+    if img.meta.layout.has_alpha() { v[3] = img.tile.sample_f32(x, y, ch - 1) }
+    for c in 0..(if ch < 3 { 1u64 } else { 3u64 }) {
+        let s = img.tile.sample_f32(x, y, c.to_u8())
+        if img.meta.alpha == .Premultiplied {
+            s = if v[3] > 0.0f32 { s / v[3] } else { 0.0f32 }
+        }
+        if color && !img.meta.color_space.is_linear() {
+            s = if img.meta.color_space == .AdobeRgb { std.f32.pow(s, 563.0f32 / 256.0f32) } else { gm_linear(s) }
+        }
+        v[c] = s
+    }
+    if ch < 3 {
+        v[1] = v[0]
+        v[2] = v[0]
+    }
+    v
+}
+
+// Convert supported wide-gamut linear inputs to the working primaries of
+// the sRGB base or output. All three spaces share a D65 white point.
+priv fn gm_linear_srgb(img: heme.core.RasterImage, x: u32, y: u32) -> [f32; 4] {
+    let p = gm_pixel(img, x.to_i64(), y.to_i64(), true)
+    match img.meta.color_space {
+        .LinearDisplayP3 => [
+            1.2249402f32 * p[0] - 0.2249402f32 * p[1],
+            1.042057f32 * p[1] - 0.042057f32 * p[0],
+            1.0982736f32 * p[2] - 0.0196376f32 * p[0] - 0.078636f32 * p[1], p[3],
+        ],
+        .LinearAdobeRgb => [
+            1.3983557f32 * p[0] - 0.3983557f32 * p[1], p[1],
+            1.0429289f32 * p[2] - 0.0429289f32 * p[1], p[3],
+        ],
+        _ => p,
+    }
+}
+
+@derive(Copy)
+priv struct GmAxis { a: i64, b: i64, t: f32 }
+
+priv fn gm_axis(i: u32, src: u32, dst: u32) -> GmAxis {
+    let last = src.to_i64() - 1
+    let p = std.f64.clamp((i.to_f64() + 0.5) * src.to_f64() / dst.to_f64() - 0.5, 0.0, last.to_f64())
+    let a = p.to_i64()
+    GmAxis { a, b: std.num.min(a + 1, last), t: (p - a.to_f64()).to_f32() }
+}
+
+priv fn gm_bilinear(img: heme.core.RasterImage, x: GmAxis, y: GmAxis, color: bool) -> [f32; 4] {
+    if x.t == 0.0f32 && y.t == 0.0f32 { return gm_pixel(img, x.a, y.a, color) }
+    let a = gm_pixel(img, x.a, y.a, color)
+    let b = gm_pixel(img, x.b, y.a, color)
+    let c = gm_pixel(img, x.a, y.b, color)
+    let d = gm_pixel(img, x.b, y.b, color)
+    let out = [0.0f32; 4]
+    out[3] = std.f32.lerp(std.f32.lerp(a[3], b[3], x.t), std.f32.lerp(c[3], d[3], x.t), y.t)
+    if out[3] > 0.0f32 {
+        for k in 0..3u64 {
+            let top = std.f32.lerp(a[k] * a[3], b[k] * b[3], x.t)
+            let bottom = std.f32.lerp(c[k] * c[3], d[k] * d[3], x.t)
+            out[k] = std.f32.lerp(top, bottom, y.t) / out[3]
+        }
+    }
+    out
+}
+
+priv fn gm_check_map(map: heme.core.RasterImage) fails { heme.core.HemeError } {
+    check_raster(map)?
+    if map.meta.layout != .Gray && map.meta.layout != .Rgb {
+        fail .InvalidParameter { detail: "expected Gray or RGB gain map" }
+    }
+}
+
+priv fn gm_log_gain(s: f32, h: f32) -> f32 {
+    std.f32.log2((std.f32.max(h, 0.0f32) + 0.015625f32) / (s + 0.015625f32))
+}
+
+/// Compute tight per-channel ranges in a first pass, avoiding a full-frame
+/// floating point scratch image. Headroom controls display adaptation only.
+pub fn compute_gain_map(sdr: heme.core.RasterImage, hdr_linear: heme.core.RasterImage, max_headroom: f32)
+    -> (heme.core.RasterImage, GainMapMetadata) fails { heme.core.HemeError } {
+    check_raster(sdr)?
+    check_raster(hdr_linear)?
+    let a = sdr.meta
+    let b = hdr_linear.meta
+    if a.width != b.width || a.height != b.height || a.format != .U8 || b.format != .F32 ||
+        (a.color_space != .Srgb && a.color_space != .GraySrgb) || !b.color_space.is_linear() ||
+        !std.f32.is_finite(max_headroom) || max_headroom <= 0.0f32 {
+        fail .InvalidParameter { detail: "expected matching U8 sRGB and F32 linear images and positive headroom" }
+    }
+    let m = GainMapMetadata { alternate_hdr_headroom: max_headroom,
+        gain_map_min: [std.f32.INFINITY; 3], gain_map_max: [std.f32.NEG_INFINITY; 3] }
+    for y in 0..a.height {
+        for x in 0..a.width {
+            let s = gm_pixel(sdr, x.to_i64(), y.to_i64(), true)
+            let h = gm_linear_srgb(hdr_linear, x, y)
+            let first = gm_log_gain(s[0], h[0])
+            for c in 0..3u64 {
+                let g = if c == 0 { first } else { gm_log_gain(s[c], h[c]) }
+                if !std.f32.is_finite(h[c]) || !std.f32.is_finite(g) {
+                    fail .InvalidParameter { detail: "non-finite HDR sample or gain" }
+                }
+                if g != first { m.is_multichannel = true }
+                m.gain_map_min[c] = std.f32.min(m.gain_map_min[c], g)
+                m.gain_map_max[c] = std.f32.max(m.gain_map_max[c], g)
+            }
+        }
+    }
+    let desc = heme.core.ImageMeta.new(a.width, a.height, .U8,
+        if m.is_multichannel { .Srgb } else { .GraySrgb }, if m.is_multichannel { .Rgb } else { .Gray })?
+    let map = heme.core.RasterImage.zeros(desc)?
+    let ch = gm_channels(m)
+    for y in 0..a.height {
+        for x in 0..a.width {
+            let s = gm_pixel(sdr, x.to_i64(), y.to_i64(), true)
+            let h = gm_linear_srgb(hdr_linear, x, y)
+            for c in 0..ch {
+                let range = m.gain_map_max[c] - m.gain_map_min[c]
+                if range > 0.0f32 {
+                    let v = (gm_log_gain(s[c], h[c]) - m.gain_map_min[c]) / range
+                    map.tile.set_f32(x.to_i64(), y.to_i64(), c.to_u8(), v)
+                }
+            }
+        }
+    }
+    (move map, m)
+}
+
+/// Apply the ISO reconstruction in the working primaries of the supplied
+/// rasters. A higher-headroom base uses a negative weight for SDR displays.
+pub fn apply_gain_map(base: heme.core.RasterImage, gain_map: heme.core.RasterImage,
+    meta: GainMapMetadata, display_headroom_stops: f32) -> heme.core.RasterImage fails { heme.core.HemeError } {
+    check_raster(base)?
+    gm_check_map(gain_map)?
+    gm_validate(meta)?
+    if !std.f32.is_finite(display_headroom_stops) { fail .InvalidParameter { detail: "display headroom" } }
+    let span = meta.alternate_hdr_headroom - meta.base_hdr_headroom
+    let w = std.f32.clamp((display_headroom_stops - meta.base_hdr_headroom) / span, 0.0f32, 1.0f32)
+    if span < 0.0f32 { w = -w }
+    let desc = base.meta
+    desc.format = .F32
+    desc.color_space = desc.color_space.to_linear()
+    desc.icc = .None
+    if desc.channels() < 3 && (meta.is_multichannel || gain_map.meta.layout == .Rgb) {
+        desc.layout = if desc.layout.has_alpha() { .Rgba } else { .Rgb }
+        desc.color_space = .LinearSrgb
+    }
+    if desc.layout.has_alpha() { desc.alpha = .Straight }
+    let out = heme.core.RasterImage.zeros(desc)?
+    let colors = if desc.channels() < 3 { 1u64 } else { 3u64 }
+    for y in 0..desc.height {
+        let sy = gm_axis(y, gain_map.meta.height, desc.height)
+        for x in 0..desc.width {
+            let s = gm_pixel(base, x.to_i64(), y.to_i64(), true)
+            let p = y.to_u64() * out.tile.stride_elems + x.to_u64() * desc.channels().to_u64()
+            if desc.layout.has_alpha() { out.tile.f32_data[p + colors] = s[3] }
+            if w == 0.0f32 {
+                for c in 0..colors { out.tile.f32_data[p + c] = s[c] }
+                continue
+            }
+            let g = gm_bilinear(gain_map, gm_axis(x, gain_map.meta.width, desc.width), sy, false)
+            for c in 0..colors {
+                let k = if meta.is_multichannel { c } else { 0u64 }
+                let sample = std.f32.clamp(g[c], 0.0f32, 1.0f32)
+                let v = if meta.gamma[k] == 1.0f32 { sample } else { std.f32.pow(sample, 1.0f32 / meta.gamma[k]) }
+                let boost = std.f32.lerp(meta.gain_map_min[k], meta.gain_map_max[k], v)
+                let hdr = (s[c] + meta.base_offset[k]) * std.f32.exp2(w * boost) - meta.alternate_offset[k]
+                if !std.f32.is_finite(hdr) { fail .InvalidParameter { detail: "non-finite reconstructed gain" } }
+                out.tile.f32_data[p + c] = hdr
+            }
+        }
+    }
+    out
+}
+
+/// Reinhard mapping of linear luminance with a linear exposure multiplier.
+/// All channels receive the same scale before sRGB encoding.
+pub fn tonemap_hdr_to_srgb(hdr_linear: heme.core.RasterImage, exposure: f32)
+    -> heme.core.RasterImage fails { heme.core.HemeError } {
+    check_raster(hdr_linear)?
+    let desc = hdr_linear.meta
+    if desc.format != .F32 || !desc.color_space.is_linear() || !std.f32.is_finite(exposure) || exposure < 0.0f32 {
+        fail .InvalidParameter { detail: "expected linear F32 and nonnegative exposure" }
+    }
+    let colors = if desc.channels() < 3 { 1u64 } else { 3u64 }
+    desc.format = .U8
+    desc.icc = .None
+    desc.color_space = if colors == 1 { .GraySrgb } else { .Srgb }
+    if desc.layout.has_alpha() { desc.alpha = .Straight }
+    let out = heme.core.RasterImage.zeros(desc)?
+    for y in 0..desc.height {
+        for x in 0..desc.width {
+            let v = gm_linear_srgb(hdr_linear, x, y)
+            let lum = 0.2126f32 * v[0] + 0.7152f32 * v[1] + 0.0722f32 * v[2]
+            let scale = exposure / (1.0f32 + exposure * std.f32.max(lum, 0.0f32))
+            for c in 0..colors { out.tile.set_f32(x.to_i64(), y.to_i64(), c.to_u8(), gm_srgb(v[c] * scale)) }
+            if desc.layout.has_alpha() { out.tile.set_f32(x.to_i64(), y.to_i64(), colors.to_u8(), v[3]) }
+        }
+    }
+    out
+}
+
+priv fn gm_resize(img: heme.core.RasterImage, width: u32, height: u32, color: bool)
+    -> heme.core.RasterImage fails { heme.core.HemeError } {
+    let desc = img.meta
+    desc.width = width
+    desc.height = height
+    let out = heme.core.RasterImage.zeros(desc)?
+    let colors = if desc.channels() < 3 { 1u64 } else { 3u64 }
+    for y in 0..height {
+        let sy = gm_axis(y, img.meta.height, height)
+        for x in 0..width {
+            let v = gm_bilinear(img, gm_axis(x, img.meta.width, width), sy, color)
+            for c in 0..colors {
+                let s = v[c]
+                if color && !desc.color_space.is_linear() {
+                    s = if desc.color_space == .AdobeRgb { std.f32.pow(s, 256.0f32 / 563.0f32) } else { gm_srgb(s) }
+                }
+                if desc.alpha == .Premultiplied { s *= v[3] }
+                out.tile.set_f32(x.to_i64(), y.to_i64(), c.to_u8(), s)
+            }
+            if desc.layout.has_alpha() { out.tile.set_f32(x.to_i64(), y.to_i64(), colors.to_u8(), v[3]) }
+        }
+    }
+    out
+}
+
+priv fn gm_scale(size: u32, src: u32, dst: u32) -> u32 fails { heme.core.HemeError } {
+    let n = (size.to_u64() * dst.to_u64() + src.to_u64() / 2) / src.to_u64()
+    if n > heme.core.MAX_DIMENSION.to_u64() { fail .LimitExceeded { detail: "resized gain map dimension" } }
+    std.num.max(n, 1u64).to_u32()
+}
+
+pub fn resize_gain_map_bundle(bundle: GainMapBundle, target_w: u32, target_h: u32)
+    -> GainMapBundle fails { heme.core.HemeError } {
+    check_raster(bundle.base.image)?
+    gm_check_map(bundle.gain_map)?
+    let a = bundle.base.image.meta
+    let w = gm_scale(bundle.gain_map.meta.width, a.width, target_w)?
+    let h = gm_scale(bundle.gain_map.meta.height, a.height, target_h)?
+    let base = DecodedImage { image: gm_resize(bundle.base.image, target_w, target_h, true)?,
+        metadata: bundle.base.metadata.clone(), format: bundle.base.format }
+    update_exif_dimensions(mut base.metadata.exif, target_w, target_h)
+    GainMapBundle { base: move base, gain_map: gm_resize(bundle.gain_map, w, h, false)?,
+        metadata: bundle.metadata.clone(), gain_map_bytes: [] }
+}
+
+// JPEG marker spans are relative to the SOI of the image being scanned.
+// MP offsets, in contrast, are relative to the TIFF byte-order field.
+priv struct GmJpeg {
+    end: u64 = 0,
+    mpf: AvBox = AvBox {},
+    xmp: AvBox = AvBox {},
+    iso: AvBox = AvBox {},
+    exif: AvBox = AvBox {},
+}
+
+priv fn gm_jpeg(d: [u8]) -> GmJpeg fails { heme.core.HemeError } {
+    if !d.starts_with(b"\xff\xd8") { fail .MalformedInput { detail: "gain map JPEG SOI" } }
+    let hdr = GmJpeg {}
+    let p = 2u64
+    let scan = false
+    while p < d.len() {
+        if scan {
+            p = d.find_byte(p, d.len(), 255)
+            if p == d.len() { break }
+            if p + 1 < d.len() && d[p + 1] == 0 {
+                p += 2
+                continue
+            }
+        }
+        let marker = jpeg_marker(d, mut p)?
+        if marker == 0xd9 {
+            hdr.end = p
+            return hdr
+        }
+        if marker == 1 || (marker >= 0xd0 && marker <= 0xd7) { continue }
+        if marker == 0xd8 || d.len() - p < 2 { fail .MalformedInput { detail: "gain map JPEG marker" } }
+        let n = d.load_u16_be(p).to_u64()
+        if n < 2 || n > d.len() - p { fail .MalformedInput { detail: "gain map JPEG segment" } }
+        let b = AvBox { p: p + 2, end: p + n }
+        let v = d[b.p..b.end]
+        if marker == 0xe2 && v.starts_with(b"MPF\x00") {
+            if hdr.mpf.end != 0 { fail .MalformedInput { detail: "duplicate MP index" } }
+            hdr.mpf = AvBox { p: b.p + 4, end: b.end }
+        } else if marker == 0xe2 && v.starts_with(GM_ISO) { hdr.iso = b }
+        else if marker == 0xe1 && v.starts_with(XMP_JPEG_HEADER) { hdr.xmp = b }
+        else if marker == 0xe1 && exif_prefix(v) != 0 { hdr.exif = b }
+        scan = marker == 0xda
+        p += n
+    }
+    fail .MalformedInput { detail: "missing gain map JPEG EOI" }
+}
+
+priv fn gm_mpf(data: [u8], hdr: GmJpeg) -> Vec<AvBox> fails { heme.core.HemeError } {
+    let d = data[hdr.mpf.p..hdr.mpf.end]
+    let le = d.starts_with(b"II")
+    if d.len() < 8 || (!le && !d.starts_with(b"MM")) || exif_u16(d, 2, le) != 42 {
+        fail .MalformedInput { detail: "invalid MPF byte order or magic" }
+    }
+    let ifd = exif_u32(d, 4, le).to_u64()
+    if ifd < 8 || ifd + 2 > d.len() { fail .MalformedInput { detail: "MP index offset" } }
+    let n = exif_u16(d, ifd, le).to_u64()
+    if ifd + 6 + n * 12 > d.len() { fail .MalformedInput { detail: "short MP index" } }
+    let count = 0u64
+    let bytes = 0u64
+    let start = 0u64
+    for i in 0..n {
+        let p = ifd + 2 + i * 12
+        let tag = exif_u16(d, p, le)
+        let kind = exif_u16(d, p + 2, le)
+        let len = exif_u32(d, p + 4, le).to_u64()
+        let value = exif_u32(d, p + 8, le).to_u64()
+        if tag == 0xb001 && kind == 4 && len == 1 { count = value }
+        if tag == 0xb002 && kind == 7 {
+            start = value
+            bytes = len
+        }
+    }
+    if count == 0 || count > 256 || count * 16 != bytes || start + bytes > d.len() {
+        fail .MalformedInput { detail: "invalid MPEntry array" }
+    }
+    let spans: Vec<AvBox> = []
+    let last = hdr.end
+    for i in 0..count {
+        let p = start + i * 16
+        let size = exif_u32(d, p + 4, le).to_u64()
+        let offset = exif_u32(d, p + 8, le).to_u64()
+        if i == 0 {
+            // Some iOS exports retain a stale primary length after editing
+            // metadata. Only the scanned EOI determines the primary boundary.
+            if offset != 0 || size < 4 || size > data.len() { fail .MalformedInput { detail: "MPF primary extent" } }
+            continue
+        }
+        let pos = hdr.mpf.p + offset
+        if pos < last || pos > data.len() || size > data.len() - pos || size < 4 {
+            fail .MalformedInput { detail: "MPF secondary extent" }
+        }
+        last = pos + size
+        spans.push(AvBox { p: pos, end: last })
+    }
+    spans
+}
+
+// GContainer lengths are per item. Account for primary padding and any
+// intervening resources, never treating another item's length as the map's.
+priv fn gm_directory(data: [u8], hdr: GmJpeg) -> Vec<AvBox> fails { heme.core.HemeError } {
+    if hdr.xmp.end == 0 { return [] }
+    let d = gm_xml(data[hdr.xmp.p..hdr.xmp.end])
+    let nodes = xmp_index(d)?
+    let p = hdr.end
+    for i in 0..nodes.len() {
+        if nodes[i].name != "Container:Item" && nodes[i].name != "GContainer:Item" { continue }
+        let ancestor = nodes[i].parent
+        while ancestor != XMP_ROOT && nodes[ancestor].name != "Container:Directory" && nodes[ancestor].name != "GContainer:Directory" {
+            ancestor = nodes[ancestor].parent
+        }
+        if ancestor == XMP_ROOT { continue }
+        let semantic = ""
+        let mime = ""
+        let size = 0u64
+        let pad = 0u64
+        for j in i + 1..nodes.len() {
+            let node = nodes[j]
+            if node.parent != i || !node.attribute { break }
+            match node.name {
+                "Item:Semantic" | "GContainerItem:Semantic" => semantic = gm_text(d, node)?,
+                "Item:Mime" | "GContainerItem:Mime" => mime = gm_text(d, node)?,
+                "Item:Length" | "GContainerItem:Length" => {
+                    size = std.num.parse_u64(gm_text(d, node)?) ?? fail .MalformedInput { detail: "gain map length" }
+                },
+                "Item:Padding" | "GContainerItem:Padding" => {
+                    pad = std.num.parse_u64(gm_text(d, node)?) ?? fail .MalformedInput { detail: "gain map padding" }
+                },
+                _ => {},
+            }
+        }
+        if semantic == "Primary" { size = 0 }
+        if size > data.len() - p || pad > data.len() - p - size { fail .MalformedInput { detail: "XMP item extent" } }
+        if semantic == "GainMap" && (mime == "" || mime == "image/jpeg") {
+            if size == 0 { fail .MalformedInput { detail: "empty XMP gain map" } }
+            return [AvBox { p, end: p + size }]
+        }
+        p += size + pad
+    }
+    []
+}
+
+priv struct GmSource {
+    metadata: GainMapMetadata,
+    primary: u64 = 0,
+    jpeg: AvBox = AvBox {},
+    apple: bool = false,
+    item: HcItem = HcItem { id: 0, kind: AvBox {} },
+    pitm: AvBox = AvBox {},
+    base_id: u64 = 0,
+    map_avif: bool = false,
+}
+
+// Apple's auxiliary samples encode a power curve over a linear ratio.
+// Convert to ISO log samples once so the public math and encoders are shared.
+priv fn gm_apple_meta(stops: f32) -> GainMapMetadata {
+    GainMapMetadata { alternate_hdr_headroom: stops, gain_map_max: [stops; 3],
+        base_offset: [0.0f32; 3], alternate_offset: [0.0f32; 3] }
+}
+
+priv fn gm_apple_stops(exif: [u8]) -> f32 {
+    // A bare auxC signals the curve but carries no headroom. In the absence
+    // of the MakerNote use a conservative 2x peak.
+    let doc = parse_exif(exif) ?? return 1.0f32
+    let .Some(.Undefined(note)) = doc.get_tag(.ExifIFD, 0x927c) else { return 1.0f32 }
+    let d = note.view_of()
+    if d.len() < 16 || !d.starts_with(b"Apple iOS\x00\x00\x01MM") { return 1.0f32 }
+    let count = d.load_u16_be(14).to_u64()
+    if 16 + 12 * count > d.len() { return 1.0f32 }
+    let a = std.f32.NAN
+    let b = 0.0f32
+    for i in 0..count {
+        let p = 16 + 12 * i
+        let tag = d.load_u16_be(p)
+        if (tag != 33 && tag != 48) || d.load_u16_be(p + 2) != 10 || d.load_u32_be(p + 4) != 1 { continue }
+        let q = d.load_u32_be(p + 8).to_u64()
+        if q + 8 > d.len() { continue }
+        let den = d.load_u32_be(q + 4).to_i32()
+        if den == 0 { continue }
+        let v = d.load_u32_be(q).to_i32().to_f32() / den.to_f32()
+        if tag == 33 { a = v } else { b = v }
+    }
+    if std.f32.is_nan(a) { return 1.0f32 }
+    let stops = if a < 1.0f32 {
+        if b <= 0.01f32 { 1.8f32 - 20.0f32 * b } else { 1.601f32 - 0.101f32 * b }
+    } else if b <= 0.01f32 { 3.0f32 - 70.0f32 * b } else { 2.303f32 - 0.303f32 * b }
+    if stops > 0.0f32 && stops < 32.0f32 { stops } else { 1.0f32 }
+}
+
+priv fn gm_apple_xmp(data: [u8], exif: [u8]) -> Option<GainMapMetadata> fails { heme.core.HemeError } {
+    let d = gm_xml(data)
+    let nodes = xmp_index(d)?
+    let apple = false
+    let headroom = 0.0f32
+    for node in nodes.view_of() {
+        if node.name.ends_with(":AuxiliaryImageType") && gm_text(d, node)? == GM_APPLE { apple = true }
+        if node.name.ends_with(":HDRGainMapHeadroom") { headroom = gm_number(d, node)? }
+    }
+    if !apple { return .None }
+    let stops = if headroom > 1.0f32 { std.f32.log2(headroom) } else { gm_apple_stops(exif) }
+    .Some(gm_apple_meta(stops))
+}
+
+priv fn gm_jpeg_source(data: [u8]) -> Option<GmSource> fails { heme.core.HemeError } {
+    let hdr = gm_jpeg(data)?
+    let spans = if hdr.mpf.end != 0 { gm_mpf(data, hdr)? } else { gm_directory(data, hdr)? }
+    for span in spans.view_of() {
+        let d = data[span.p..span.end]
+        let map = gm_jpeg(d)?
+        if map.end != d.len() { fail .MalformedInput { detail: "gain map JPEG extent mismatch" } }
+        let source = GmSource { primary: hdr.end, jpeg: span, metadata: GainMapMetadata {} }
+        if map.iso.end != 0 {
+            let iso = d[map.iso.p..map.iso.end]
+            if (try parse_iso21496_metadata(iso)) is .Ok(m) {
+                source.metadata = m
+                return .Some(move source)
+            }
+            if map.xmp.end == 0 { fail .MalformedInput { detail: "invalid gain map APP2" } }
+        }
+        if map.xmp.end == 0 { continue }
+        let xml = d[map.xmp.p..map.xmp.end]
+        if xml.find(0, xml.len(), GM_ADOBE) != xml.len() || xml.find(0, xml.len(), b"hdrgm:") != xml.len() {
+            source.metadata = parse_hdrgm_xmp(xml)?
+            return .Some(move source)
+        }
+        if gm_apple_xmp(xml, data[hdr.exif.p..hdr.exif.end])? is .Some(m) {
+            source.metadata = m
+            source.apple = true
+            return .Some(move source)
+        }
+    }
+    .None
+}
+
+priv fn gm_app1(mut d: Vec<u8>, xml: [u8]) {
+    let body = std.bytes.of_str(XMP_JPEG_HEADER)
+    body.push_bytes(xml)
+    jpeg_segment(mut d, 0xe1, body)
+}
+
+priv fn gm_write_mpf(mut out: Vec<u8>, remaining: u64, secondary: u64) fails { heme.core.HemeError } {
+    let mp: Vec<u8> = b"MPF\x00MM\x00\x2a"
+    mp.push_u32_be(8)
+    mp.push_u16_be(3)
+    mp.push_u16_be(0xb000)
+    mp.push_u16_be(7)
+    mp.push_u32_be(4)
+    mp.push_bytes(b"0100")
+    mp.push_u16_be(0xb001)
+    mp.push_u16_be(4)
+    mp.push_u32_be(1)
+    mp.push_u32_be(2)
+    mp.push_u16_be(0xb002)
+    mp.push_u16_be(7)
+    mp.push_u32_be(32)
+    mp.push_u32_be(50)
+    mp.push_u32_be(0)
+    let origin = out.len() + 8
+    let primary = out.len() + 4 + mp.len() + 32 + remaining
+    if primary > 4294967295 || secondary > 4294967295 { fail .LimitExceeded { detail: "MPF image size" } }
+    mp.push_u32_be(0x20030000)
+    mp.push_u32_be(primary.to_u32())
+    mp.push_u64_be(0)
+    mp.push_u32_be(0)
+    mp.push_u32_be(secondary.to_u32())
+    mp.push_u32_be((primary - origin).to_u32())
+    mp.push_u32_be(0)
+    jpeg_segment(mut out, 0xe2, mp)
+}
+
+// Keep Heme's leading JFIF, EXIF and ICC markers in place.
+priv fn gm_insert_at(d: [u8]) -> u64 {
+    let p = 2u64
+    while p + 4 <= d.len() && d[p] == 255 && d[p + 1] >= 0xe0 && d[p + 1] <= 0xef {
+        p += 2 + d.load_u16_be(p + 2).to_u64()
+    }
+    p
+}
+
+pub fn encode_ultrahdr_jpeg(base: heme.core.RasterImage, gain_map: heme.core.RasterImage,
+    gm_meta: GainMapMetadata, img_meta: ImageMetadata, options: EncodeOptions) -> Vec<u8> fails { heme.core.HemeError } {
+    gm_check_map(gain_map)?
+    let iso = serialize_iso21496_metadata(gm_meta, .App2)?
+    let opts = options
+    opts.subsampling = .Some(if gain_map.meta.layout == .Gray { .Gray } else { .Yuv444 })
+    let map = encode_jpeg(gain_map, ImageMetadata.empty(), opts)?
+    let q = gm_insert_at(map)
+    let extra: Vec<u8> = []
+    gm_app1(mut extra, build_uhdr_gainmap_xmp(gm_meta)?)
+    jpeg_segment(mut extra, 0xe2, iso)
+    let length = map.len() + extra.len()
+    let main = encode_jpeg(base, img_meta, options)?
+    let p = gm_insert_at(main)
+    let out = Vec.with_capacity<u8>(main.len() + length + 1024)
+    out.push_bytes(main.view_of()[..p])
+    gm_app1(mut out, build_uhdr_primary_xmp(length))
+    jpeg_segment(mut out, 0xe2, iso.view_of()[..GM_ISO.len() + 4])
+    gm_write_mpf(mut out, main.len() - p, length)?
+    out.push_bytes(main.view_of()[p..])
+    out.push_bytes(map.view_of()[..q])
+    out.append_copy(extra)
+    out.push_bytes(map.view_of()[q..])
+    out
+}
+
+// HEIF item discovery. Reuse the HEIC extent and reference readers for both
+// codecs. Here the auxiliary selector is HDR instead of the usual alpha.
+priv fn gm_properties(d: [u8], iprp: AvBox, mut items: [HcItem]) fails { heme.core.HemeError } {
+    let co = av_find(d, iprp, b"ipco")?
+    let props: Vec<AvBox> = []
+    while co.p < co.end {
+        if props.len() >= 32767 { fail .LimitExceeded { detail: "gain map property count" } }
+        props.push(hc_box(mut co, d)?)
+    }
+    let boxes = iprp
+    let total = 0u64
+    while boxes.p < boxes.end {
+        let b = hc_box(mut boxes, d)?
+        if !hc_is(b, b"ipma") { continue }
+        let version = hc_take(mut b, d, 1)?
+        let size = 1 + (hc_take(mut b, d, 3)? & 1)
+        let count = hc_take(mut b, d, 4)?
+        total += count
+        if version > 1 || total > 8192 { fail .LimitExceeded { detail: "gain map property associations" } }
+        for _ in 0..count {
+            let id = hc_take(mut b, d, 2 + 2 * version)?
+            let idx = hc_index(items, id)?
+            let n = hc_take(mut b, d, 1)?
+            for _ in 0..n {
+                let entry = hc_take(mut b, d, size)?
+                let k = entry & (if size == 1 { 127u64 } else { 32767u64 })
+                if k == 0 { continue }
+                if k > props.len() { fail .MalformedInput { detail: "gain map property index" } }
+                let prop = props[k - 1]
+                if hc_is(prop, b"auxC") {
+                    hc_take(mut prop, d, 4)?
+                    let v = d[prop.p..prop.end]
+                    if v.starts_with(GM_APPLE) && v.len() > GM_APPLE.len() && v[GM_APPLE.len()] == 0 {
+                        items[idx].aux = true
+                    }
+                } else if hc_is(prop, b"av1C") { items[idx].config = prop }
+                else { hc_prop(d, prop, mut items[idx], k != entry)? }
+            }
+        }
+    }
+}
+
+priv fn gm_heif_stops(d: [u8], items: [HcItem], exif: u64) -> f32 {
+    if exif == 0 { return 1.0f32 }
+    let payload = hc_payload(d, items[exif - 1], PROFILE_LIMIT) ?? return 1.0f32
+    if payload.len() < 4 { return 1.0f32 }
+    let start = payload.view_of().load_u32_be(0).to_u64() + 4
+    if start > payload.len() { return 1.0f32 }
+    gm_apple_stops(payload.view_of()[start..])
+}
+
+priv fn gm_bmff_source(d: [u8]) -> Option<GmSource> fails { heme.core.HemeError } {
+    let meta = av_find(d, AvBox { end: d.len() }, b"meta")?
+    hc_take(mut meta, d, 4)?
+    let pitm = av_find(d, meta, b"pitm")?
+    let pv = hc_take(mut pitm, d, 4)? >> 24
+    if pv > 1 { fail .UnsupportedFormat { detail: "gain map pitm version" } }
+    let field = AvBox { p: pitm.p, end: pitm.end }
+    let main = hc_take(mut pitm, d, 2 + 2 * pv)?
+    if main == 0 || pitm.p != pitm.end { fail .MalformedInput { detail: "gain map primary ID" } }
+    let refs = av_find(d, meta, b"iref")?
+    if refs.end == 0 { return .None }
+    let info = av_find(d, meta, b"iinf")?
+    let iv = hc_take(mut info, d, 4)? >> 24
+    let n = hc_take(mut info, d, 2 + 2 * av_flag(iv != 0))?
+    if n > 4096 { fail .LimitExceeded { detail: "gain map item count" } }
+    let items: Vec<HcItem> = []
+    for _ in 0..n {
+        let b = hc_box(mut info, d)?
+        if !hc_is(b, b"infe") { fail .MalformedInput { detail: "gain map item info" } }
+        let version = hc_take(mut b, d, 4)? >> 24
+        if version > 3 { fail .UnsupportedFormat { detail: "gain map item version" } }
+        let id = hc_take(mut b, d, if version == 3 { 4u64 } else { 2u64 })?
+        let protection = hc_take(mut b, d, 2)?
+        let kind = AvBox { tag: if version >= 2 { hc_take(mut b, d, 4)? } else { 0u64 } }
+        if id == 0 { fail .MalformedInput { detail: "zero item ID" } }
+        for item in items.view_of() { if id == item.id { fail .MalformedInput { detail: "duplicate item ID" } } }
+        items.push(HcItem { id, kind, unknown: protection != 0 })
+    }
+    let root = hc_index(items, main)?
+    hc_locations(d, av_find(d, meta, b"iloc")?, av_find(d, meta, b"idat")?, mut items.view_of_mut())?
+    gm_properties(d, av_find(d, meta, b"iprp")?, mut items.view_of_mut())?
+    let exif = hc_refs(d, refs, main, mut items.view_of_mut())?
+    let base = root
+    let map = n
+    let m = GainMapMetadata {}
+    for i in 0..n {
+        if !hc_is(items[i].kind, b"tmap") { continue }
+        let refs = items[i].tiles.view_of()
+        if refs.len() != 2 || refs[0] == refs[1] || refs[0] == i || refs[1] == i {
+            fail .MalformedInput { detail: "tmap requires distinct base and gain inputs" }
+        }
+        if refs[0] != root && i != root { continue }
+        base = refs[0]
+        map = refs[1]
+        if items[i].unknown || items[i].w == 0 || items[i].h == 0 ||
+            items[i].w != items[base].w || items[i].h != items[base].h {
+            fail .MalformedInput { detail: "inconsistent tmap properties" }
+        }
+        m = parse_iso21496_metadata(hc_payload(d, items[i], 65535)?, true)?
+        break
+    }
+    let apple = map == n
+    if apple {
+        if items[root].alpha == 0 { return .None }
+        map = items[root].alpha - 1
+        m = gm_apple_meta(gm_heif_stops(d, items, exif))
+    }
+    let item = items[map]
+    let avif = hc_is(item.kind, b"av01")
+    if (!avif && !hc_is(item.kind, b"hvc1") && !hc_is(item.kind, b"grid")) ||
+        item.unknown || item.size == 0 || item.w == 0 || item.h == 0 || items[base].size == 0 ||
+        (avif && !hc_is(item.config, b"av1C")) || (pv == 0 && (item.id > 65535 || items[base].id > 65535)) {
+        fail .MalformedInput { detail: "invalid gain map item" }
+    }
+    .Some(GmSource { metadata: m, primary: main, apple, item: item.clone(), pitm: field,
+        base_id: items[base].id, map_avif: avif })
+}
+
+priv fn gm_source(data: [u8]) -> Option<GmSource> fails { heme.core.HemeError } {
+    if data.starts_with(b"\xff\xd8") { return gm_jpeg_source(data)? }
+    if sniff_avif(data) || sniff_heic(data) { return gm_bmff_source(data)? }
+    .None
+}
+
+/// Check the container, references and gain metadata without decoding pixels.
+pub fn has_gain_map(data: [u8]) -> bool {
+    (gm_source(data) ?? return false) is .Some(_)
+}
+
+// Re-select the primary on a private copy only when the decoder needs the
+// original HEIF graph (in particular an HEVC grid, clap or tile references).
+priv fn gm_decode_primary(data: [u8], source: GmSource, id: u64, options: DecodeOptions)
+    -> DecodedImage fails { heme.core.HemeError } {
+    if id == source.primary { return decode_image(data, options)? }
+    let d = std.slice.to_vec(data)
+    let p = source.pitm.p
+    if source.pitm.end - p == 2 { exif_put_u16(mut d.view_of_mut(), p, false, id.to_u16()) }
+    else { d.put_u32_be(p, id.to_u32()) }
+    decode_image(d, options)?
+}
+
+priv fn gm_avif_image(data: [u8], bytes: [u8], item: HcItem, options: DecodeOptions)
+    -> heme.core.RasterImage fails { heme.core.HemeError } {
+    let a = AvItems { main: [], alpha: [], metadata: ImageMetadata.empty(), width: item.w.to_u32(),
+        height: item.h.to_u32(), rotation: item.rotation, mirror: item.mirror, nclx: item.matrix != 256,
+        matrix: item.matrix, full: item.full }
+    av_property(data, item.config, mut a, false, true)?
+    let desc = av_image_meta(a)?
+    validate_decode_dims(a.width, a.height, options, "AVIF gain map")?
+    validate_decode_dims(desc.width, desc.height, options, "AVIF gain map")?
+    let image = heme.core.RasterImage.zeros(desc)?
+    provide { AvSerial } { av_decode_obus(bytes, a, mut image, false)? }
+    image
+}
+
+priv fn gm_normalize_apple(mut img: heme.core.RasterImage, stops: f32) {
+    let scale = std.f32.exp2(stops) - 1.0f32
+    for y in 0..img.meta.height.to_i64() {
+        for x in 0..img.meta.width.to_i64() {
+            for c in 0..img.meta.channels() {
+                let v = img.tile.sample_f32(x, y, c)
+                let g = std.f32.log2(1.0f32 + scale * std.f32.pow(v, 1.961f32)) / stops
+                img.tile.set_f32(x, y, c, g)
+            }
+        }
+    }
+}
+
+/// Return None for an ordinary image. Invalid offsets, extents, or coded
+/// images propagate a typed codec error. Both rasters obey the decode limits.
+pub fn decode_with_gain_map(data: [u8], options: DecodeOptions) -> Option<GainMapBundle> fails { heme.core.HemeError } {
+    let .Some(source) = gm_source(data)? else { return .None }
+    let jpeg = source.jpeg.end != 0
+    let base = if jpeg { decode_jpeg(data[..source.primary], options)? }
+        else { gm_decode_primary(data, source, source.base_id, options)? }
+    let bytes = if jpeg { std.slice.to_vec(data[source.jpeg.p..source.jpeg.end]) }
+        else { hc_payload(data, source.item, data.len())? }
+    let opts = options
+    opts.preserve_metadata = false
+    let map = if jpeg { decode_jpeg(bytes, opts)?.image }
+        else if source.map_avif { gm_avif_image(data, bytes, source.item, opts)? }
+        else { gm_decode_primary(data, source, source.item.id, opts)?.image }
+    gm_check_map(map)?
+    if source.apple { gm_normalize_apple(mut map, source.metadata.alternate_hdr_headroom) }
+    .Some(GainMapBundle { base: move base, gain_map: move map, metadata: move source.metadata, gain_map_bytes: move bytes })
+}
+
+pub fn extract_gain_map(data: [u8], options: DecodeOptions = DecodeOptions {})
+    -> Option<GainMapBundle> fails { heme.core.HemeError } {
+    decode_with_gain_map(data, options)?
+}
+
+// Mux the stills produced by Heme's AVIF writer. Copy the existing property
+// associations (including optional alpha, ICC and Exif) and relocate their
+// extents when the new meta size is known. No AV1 bitstream is re-encoded.
+priv fn gm_avif_meta(d: [u8]) -> AvBox fails { heme.core.HemeError } {
+    let b = av_find(d, AvBox { end: d.len() }, b"meta")?
+    hc_take(mut b, d, 4)?
+    b
+}
+
+priv fn gm_avif_info(mut out: Vec<u8>, id: u16, name: [u8], hidden: bool) {
+    let b = av_begin(mut out, b"infe")
+    out.push_u32_be(if hidden { 0x02000001u32 } else { 0x02000000u32 })
+    out.push_u16_be(id)
+    out.push_u16_be(0)
+    out.push_bytes(name)
+    out.push(0)
+    av_end(mut out, b)
+}
+
+priv fn gm_avif_props(mut out: Vec<u8>, base: [u8], map: [u8], primary: AvBox, secondary: AvBox,
+    tone_id: u16, map_id: u16, mono: bool, hdr: bool) fails { heme.core.HemeError } {
+    let a = av_find(base, primary, b"iprp")?
+    let b = av_find(map, secondary, b"iprp")?
+    let props = av_begin(mut out, b"iprp")
+    let co = av_begin(mut out, b"ipco")
+    let orig = av_find(base, a, b"ipco")?
+    let count = 0u8
+    out.push_bytes(base[orig.p..orig.end])
+    while orig.p < orig.end {
+        let _ = hc_box(mut orig, base)?
+        count += 1
+    }
+    let other = av_find(map, b, b"ipco")?
+    // The gain stream has ispe, av1C, pixi and nclx. Its samples have no
+    // color transfer of their own. Retain the coded matrix and range.
+    while other.p < other.end {
+        let p = other.p
+        let prop = hc_box(mut other, map)?
+        if hc_is(prop, b"colr") {
+            let colr = av_begin(mut out, b"colr")
+            out.push_bytes(b"nclx")
+            out.push_u16_be(2)
+            out.push_u16_be(2)
+            out.push_bytes(map[prop.p + 8..prop.end])
+            av_end(mut out, colr)
+        } else { out.push_bytes(map[p..prop.end]) }
+    }
+    let pix = av_begin(mut out, b"pixi")
+    out.push_u32_be(0)
+    let channels = if mono { 1u8 } else { 3u8 }
+    out.push(channels)
+    for _ in 0..channels { out.push(if hdr { 10u8 } else { 8u8 }) }
+    av_end(mut out, pix)
+    let colr = av_begin(mut out, b"colr")
+    out.push_bytes(b"nclx")
+    out.push_u16_be(1)
+    out.push_u16_be(if hdr { 16u16 } else { 13u16 })
+    out.push_u16_be(6)
+    out.push(128)
+    av_end(mut out, colr)
+    av_end(mut out, co)
+    let ma = av_begin(mut out, b"ipma")
+    let assoc = av_find(base, a, b"ipma")?
+    out.push_u32_be(0)
+    hc_take(mut assoc, base, 4)?
+    out.push_u32_be(hc_take(mut assoc, base, 4)?.to_u32() + 2)
+    out.push_bytes(base[assoc.p..assoc.end])
+    out.push_u16_be(tone_id)
+    out.push(3)
+    out.push(1)
+    out.push(count + 5)
+    out.push(count + 6)
+    out.push_u16_be(map_id)
+    out.push(4)
+    out.push(count + 1)
+    out.push(count + 130)
+    out.push(count + 3)
+    out.push(count + 4)
+    av_end(mut out, ma)
+    av_end(mut out, props)
+}
+
+priv fn gm_avif_mux(base: [u8], map: [u8], tone: [u8], mono: bool, hdr: bool)
+    -> Vec<u8> fails { heme.core.HemeError } {
+    if base.len() + map.len() + tone.len() > 4294966271 {
+        fail .LimitExceeded { detail: "gain map AVIF exceeds 32-bit offsets" }
+    }
+    let a = gm_avif_meta(base)?
+    let b = gm_avif_meta(map)?
+    let first = av_find(base, AvBox { end: base.len() }, b"mdat")?
+    let second = av_find(map, AvBox { end: map.len() }, b"mdat")?
+    let out = Vec.with_capacity<u8>(base.len() + map.len() + tone.len() + 512)
+    let ftyp = av_begin(mut out, b"ftyp")
+    out.push_bytes(b"avif\x00\x00\x00\x00avifmif1miaftmap")
+    av_end(mut out, ftyp)
+    let meta = av_begin(mut out, b"meta")
+    out.push_u32_be(0)
+    for name in ["hdlr", "pitm"] {
+        let field = av_find(base, a, name)?
+        let p = av_begin(mut out, name)
+        out.push_bytes(base[field.p..field.end])
+        av_end(mut out, p)
+    }
+    let loc = av_find(base, a, b"iloc")?
+    if hc_take(mut loc, base, 6)? != 0x4400 { fail .UnsupportedFormat { detail: "AVIF encoder extent layout" } }
+    let count = hc_take(mut loc, base, 2)?
+    let tone_id = (count + 1).to_u16()
+    let map_id = (count + 2).to_u16()
+    let iloc = av_begin(mut out, b"iloc")
+    out.push_u32_be(0)
+    out.push_u16_be(0x4400)
+    out.push_u16_be(map_id)
+    let records = out.len()
+    out.push_bytes(base[loc.p..loc.end])
+    for id in [tone_id, map_id] {
+        out.push_u16_be(id)
+        out.push_u16_be(0)
+        out.push_u16_be(1)
+        out.push_u32_be(0)
+        out.push_u32_be(if id == tone_id { tone.len().to_u32() } else { (second.end - second.p).to_u32() })
+    }
+    av_end(mut out, iloc)
+    let info = av_find(base, a, b"iinf")?
+    hc_take(mut info, base, 6)?
+    let iinf = av_begin(mut out, b"iinf")
+    out.push_u32_be(0)
+    out.push_u16_be(map_id)
+    out.push_bytes(base[info.p..info.end])
+    gm_avif_info(mut out, tone_id, b"tmap", false)
+    gm_avif_info(mut out, map_id, b"av01", true)
+    av_end(mut out, iinf)
+    let refs = av_find(base, a, b"iref")?
+    let iref = av_begin(mut out, b"iref")
+    out.push_u32_be(0)
+    if refs.end != 0 { out.push_bytes(base[refs.p + 4..refs.end]) }
+    let dimg = av_begin(mut out, b"dimg")
+    out.push_u16_be(tone_id)
+    out.push_u16_be(2)
+    out.push_u16_be(1)
+    out.push_u16_be(map_id)
+    av_end(mut out, dimg)
+    av_end(mut out, iref)
+    gm_avif_props(mut out, base, map, a, b, tone_id, map_id, mono, hdr)?
+    let grpl = av_begin(mut out, b"grpl")
+    let altr = av_begin(mut out, b"altr")
+    out.push_u32_be(0)
+    out.push_u32_be(map_id.to_u32() + 1)
+    out.push_u32_be(2)
+    out.push_u32_be(tone_id.to_u32())
+    out.push_u32_be(1)
+    av_end(mut out, altr)
+    av_end(mut out, grpl)
+    av_end(mut out, meta)
+    let mdat = av_begin(mut out, b"mdat")
+    for i in 0..count {
+        let at = records + 14 * i + 6
+        let offset = out.view_of().load_u32_be(at).to_u64() - first.p
+        out.put_u32_be(at, (out.len() + offset).to_u32())
+    }
+    out.push_bytes(base[first.p..first.end])
+    out.put_u32_be(records + 14 * count + 6, out.len().to_u32())
+    out.push_bytes(tone)
+    out.put_u32_be(records + 14 * (count + 1) + 6, out.len().to_u32())
+    out.push_bytes(map[second.p..second.end])
+    av_end(mut out, mdat)
+    out
+}
+
+/// Store a backward-compatible primary AV1 still, hidden gain map, and a
+/// tone-mapped alternative whose dimg inputs are ordered base then gain.
+pub fn encode_avif_with_gain_map(base: heme.core.RasterImage, gain_map: heme.core.RasterImage,
+    gm_meta: GainMapMetadata, img_meta: ImageMetadata, options: EncodeOptions) -> Vec<u8> fails { heme.core.HemeError } {
+    gm_check_map(gain_map)?
+    let tone = serialize_iso21496_metadata(gm_meta, .Tmap)?
+    let main = encode_avif(base, img_meta, options)?
+    let secondary = encode_avif(gain_map, ImageMetadata.empty(), options)?
+    let mono = base.meta.channels() < 3 && gain_map.meta.layout == .Gray && !gm_meta.is_multichannel
+    gm_avif_mux(main, secondary, tone, mono, gm_meta.alternate_hdr_headroom > gm_meta.base_hdr_headroom)?
+}
