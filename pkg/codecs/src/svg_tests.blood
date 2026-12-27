@@ -845,3 +845,158 @@ test "SVG filter and stylesheet expansion caps apply even to tiny images" {
     let xml = "<svg width='1' height='1'><g filter='$chain'/></svg>"
     assert (try decode_svg(xml,DecodeOptions {})).is_err()
 }
+
+// Original, file-free SFNT with 1000 units/em. A and V are rectangles of
+// different heights, O has four off-curve points, and AV kerns by -100.
+priv fn svg_test_table(mut bytes: std.bytes.Bytes, index: u64, name: str, data: [u8]) {
+    let p = 12+16*index
+    bytes.put_u32_be(p, std.bytes.load_u32_be(name, 0))
+    bytes.put_u32_be(p+8, bytes.len().to_u32())
+    bytes.put_u32_be(p+12, data.len().to_u32())
+    bytes.push_bytes(data)
+    while bytes.len()%4 != 0 { bytes.push_byte(0) }
+}
+
+priv fn svg_test_font(has_v: bool) -> heme.ops.Font fails { heme.core.HemeError } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.resize(12+16*8, 0)
+    bytes.put_u32_be(0, 65536)
+    bytes.put_u16_be(4, 8)
+    let head = std.bytes.Bytes.new()
+    head.resize(54, 0)
+    head.put_u32_be(12, 0x5f0f3cf5)
+    head.put_u16_be(18, 1000)
+    svg_test_table(mut bytes, 0, "head", head)
+    let maxp = std.bytes.Bytes.new()
+    maxp.resize(32, 0)
+    maxp.put_u32_be(0, 65536)
+    maxp.put_u16_be(4, 5)
+    svg_test_table(mut bytes, 1, "maxp", maxp)
+    let hhea = std.bytes.Bytes.new()
+    hhea.resize(36, 0)
+    hhea.put_u16_be(4, 800)
+    hhea.put_u16_be(6, (-200i32).to_u16())
+    hhea.put_u16_be(34, 5)
+    svg_test_table(mut bytes, 2, "hhea", hhea)
+    let hmtx = std.bytes.Bytes.new()
+    for advance in [600u16, 300, 600, 600, 600] {
+        hmtx.push_u16_be(advance)
+        hmtx.push_u16_be(0)
+    }
+    svg_test_table(mut bytes, 3, "hmtx", hmtx)
+    let loca = std.bytes.Bytes.new()
+    let glyf = std.bytes.Bytes.new()
+    for i in 0..3u64 { loca.push_u16_be(0) }
+    for h in [700i32, 350, 500] {
+        for v in [1i32, 0, 0, 500, h, 3, 0] { glyf.push_u16_be(v.to_u16()) }
+        glyf.push_u32_be(if h == 500 { 0u32 } else { 0x01010101u32 })
+        for v in [0i32, 0, 500, 0, 0, h, 0, -h] { glyf.push_u16_be(v.to_u16()) }
+        loca.push_u16_be((glyf.len()/2).to_u16())
+    }
+    svg_test_table(mut bytes, 4, "loca", loca)
+    svg_test_table(mut bytes, 5, "glyf", glyf)
+    let cmap = std.bytes.Bytes.new()
+    for v in [0u16,1,3,10,0,12, 12,0,0,88,0,0,0,6] { cmap.push_u16_be(v) }
+    let v_id = if has_v { 3u32 } else { 0u32 }
+    // The contextual forms of Baa + Lam-Alef render like VA in visual order.
+    for value in [32u32,32,1, 65,65,2, 79,79,4, 86,86,v_id, 0xfe91,0xfe91,2, 0xfefc,0xfefc,3] {
+        cmap.push_u32_be(value)
+    }
+    svg_test_table(mut bytes, 6, "cmap", cmap)
+    let kern = std.bytes.Bytes.new()
+    for v in [0i32,1, 0,20,1, 1,6,0,0, 2,3,-100] { kern.push_u16_be(v.to_u16()) }
+    svg_test_table(mut bytes, 7, "kern", kern)
+    heme.ops.Font.parse(bytes)?
+}
+
+priv fn svg_card(body: str, options: SvgOptions) -> DecodedImage fails { heme.core.HemeError } {
+    decode_svg_with_options("<svg width='80' height='96' font-size='20'>$body</svg>", DecodeOptions {}, options)?
+}
+
+test "SVG TrueType outlines, implied midpoints, kerning across spans and fallback" {
+    let opt = SvgOptions {}
+    opt.fonts.add_face("Card", 400, false, svg_test_font(true)?)
+    let text = "<text x='4' y='20' fill='red'>A<tspan fill='blue'>V</tspan></text>"
+    let r = svg_card(text, opt)?
+    let paths = "<path d='M4 20V6H14V20Z' fill='red'/><path d='M14 20V13H24V20Z' fill='blue'/>"
+    assert r == svg_card(paths, SvgOptions {})?
+    assert svg_pixel(svg_card(text.replace("x='4'", "x='4' letter-spacing='2'"), opt)?, 15, 15) == 0
+    let curve = svg_card("<text x='4' y='20'>O</text>", opt)?
+    assert curve == svg_card("<path d='M9 20Q4 20 4 15Q4 10 9 10Q14 10 14 15Q14 20 9 20Z'/>", SvgOptions {})?
+    let missing = "<text x='5' y='20'>W</text>"
+    assert svg_card(missing, opt)? == svg_card(missing, SvgOptions {})?
+    opt.fonts.add_face("First", 400, false, svg_test_font(false)?)
+    let css = "<style>g {font-family: 'First', Card}</style><g>$text</g>"
+    let separate = svg_card(css, opt)?
+    assert svg_pixel(separate, 15, 15) == 0 && svg_pixel(separate, 16, 15) == 0x0000ffff
+    assert svg_card("<text y='20'>بلا</text>", opt)? == svg_card("<text y='20'>VA</text>", opt)?
+}
+
+test "SVG TrueType text receives path paints, stroke, filters, clipping and synthetic styles" {
+    let opt = SvgOptions {}
+    opt.fonts.add_face("Card", 400, false, svg_test_font(true)?)
+    let defs = "<defs><linearGradient id='g'><stop stop-color='red'/><stop offset='1' stop-color='blue'/></linearGradient><filter id='f' filterUnits='userSpaceOnUse' x='0' y='0' width='80' height='96'><feDropShadow dx='16' dy='3' stdDeviation='0' flood-color='blue'/></filter><clipPath id='c'><rect width='29' height='32'/></clipPath></defs>"
+    let style = "stroke='lime' stroke-width='2' fill='url(#g)' transform='translate(2)' filter='url(#f)' clip-path='url(#c)'"
+    let text = svg_card("$defs<text $style x='4' y='20'>A</text>", opt)?
+    let path = svg_card("$defs<path $style d='M4 20V6H14V20Z'/>", SvgOptions {})?
+    assert text == path && svg_pixel(text, 6, 12) == 0x00ff00ff
+    assert svg_pixel(text, 9, 12) != svg_pixel(text, 12, 12)
+    assert svg_pixel(text, 25, 15) == 0x0000ffff && svg_pixel(text, 31, 15) == 0
+    let normal = svg_card("<text x='4' y='20'>A</text>", opt)?
+    let styled = "<text x='4' y='20' style='font-weight:bold;font-style:italic'>A</text>"
+    assert svg_ink(svg_card(styled, opt)?) > svg_ink(normal)
+    opt.fonts.add_face("Card", 700, true, svg_test_font(true)?)
+    assert svg_card(styled, opt)? == normal
+}
+
+test "SVG inline-size wraps words across spans, long words and pre-wrap newlines per anchor" {
+    let opt = SvgOptions {}
+    opt.fonts.add_face("Card", 400, false, svg_test_font(true)?)
+    for anchor in ["start", "middle", "end"] {
+        let pos = "x='40' text-anchor='$anchor'"
+        let reference = svg_card("<text $pos y='20'>AV</text><text $pos y='50'>A</text><text $pos y='80'>AV</text>", opt)?
+        for height in ["1.5", "30px", "150%"] {
+            let style = "inline-size:22px; line-height:$height;white-space:pre-wrap"
+            let wrapped = "<text $pos y='20' style='$style'>A<tspan>V A</tspan>\r\nAV</text>"
+            assert svg_card(wrapped, opt)? == reference
+        }
+        let long = "<text $pos y='20' inline-size='22'>AVA</text>"
+        assert svg_card(long, opt)? == svg_card("<text $pos y='20'>AV</text><text $pos y='44'>A</text>", opt)?
+    }
+    let builtin = "<text y='20' inline-size='14'>A A</text>"
+    assert svg_card(builtin, SvgOptions {})? == svg_card("<text y='20'>A</text><text y='44'>A</text>", SvgOptions {})?
+    let lines = "<text y='20' inline-size='14' white-space='pre-wrap'>A A\nA</text>"
+    let plain = "<text y='20'>A</text><text y='44'>A</text><text y='68'>A</text>"
+    assert svg_card(lines, SvgOptions {})? == svg_card(plain, SvgOptions {})?
+    assert decode_svg_with_options(SVG_ICON, DecodeOptions {}, SvgOptions {})? == decode_svg(SVG_ICON, DecodeOptions {})?
+}
+
+test "SVG preloaded raster assets, sniffed data URIs, target sizing and bounded nested images" {
+    let src = decode_svg("<svg width='8' height='8'><rect width='8' height='8' fill='red'/></svg>", DecodeOptions {})?
+    let xml = "<svg width='4' height='4'><image href='asset:logo' width='4' height='4'/></svg>"
+    let opt = SvgOptions {}
+    for fmt in [CodecFormat.Png, .Jpeg, .Webp, .Gif, .Qoi, .Avif, .Jxl, .Tiff, .Bmp, .Ico, .Tga] {
+        let blob = encode_image(src.image, fmt, src.metadata, EncodeOptions { quality: 100, lossless: true })?
+        let payload = std.enc.base64_str(blob, .Standard)
+        opt.assets.insert("asset:logo", move blob)
+        let r = decode_svg_with_options(xml, DecodeOptions {}, opt)?
+        assert (svg_pixel(r, 1, 1) >> 24) >= 245
+        let mime = if fmt == .Avif { "avif" } else if fmt == .Webp { "webp" } else { "other" }
+        assert decode_svg(xml.replace("asset:logo", "data:image/$mime;base64,$payload"), DecodeOptions {})? == r
+        assert (try decode_svg_with_options(xml, DecodeOptions { max_pixels: 16 }, opt)).is_err()
+    }
+    for asset in [std.enc.base64_decode_vec(HC_MAIN10, .Standard)?, extra_psd(1, 3, 3, 8, true),
+        extra_psd(1, 4, 4, 16, false)] {
+        opt.assets.insert("photo", asset.clone())
+        let photo = decode_svg_with_options(xml.replace("asset:logo", "photo"), DecodeOptions {}, opt)?
+        assert (svg_pixel(photo, 2, 2) & 255) == 255
+    }
+    opt.target = .Some((16, 16))
+    let nested = xml.replace("asset:logo", "inner.svg")
+    opt.assets.insert("inner.svg", std.slice.to_vec(std.bytes.of_str(xml)))
+    let scaled = decode_svg_with_options(nested, DecodeOptions {}, opt)?
+    assert scaled.image.meta.width == 16 && scaled.image.meta.height == 16 && svg_pixel(scaled, 15, 15) != 0
+    opt.assets.insert("inner.svg", std.slice.to_vec(std.bytes.of_str(nested)))
+    assert (try decode_svg_with_options(nested, DecodeOptions {}, opt)).is_err()
+    assert (try decode_svg(xml, DecodeOptions {})).is_err()
+}

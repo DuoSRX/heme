@@ -444,6 +444,13 @@ priv fn SvgPath.cubic(mut path: SvgPath, a: SvgPoint, b: SvgPoint, c: SvgPoint, 
     path.cubic(mid, right, cd, d, depth + 1)?
 }
 
+priv fn SvgPath.quad(mut path: SvgPath, a: SvgPoint, control: SvgPoint, end: SvgPoint)
+    fails { heme.core.HemeError } {
+    let b = a.add(control.mul(2.0)).mul(1.0 / 3.0)
+    let c = end.add(control.mul(2.0)).mul(1.0 / 3.0)
+    path.cubic(a, b, c, end, 0)?
+}
+
 // The sagitta of a unit circle projected through the ellipse is bounded
 // by max(rx, ry) * angle_step^2 / 8.
 priv fn svg_steps(radius: f64, sweep: f64, tol: f64) -> u64 {
@@ -546,9 +553,7 @@ priv fn SvgPath.parse(mut path: SvgPath, d: [u8]) fails { heme.core.HemeError } 
                 control = if cmd == 113 { svg_pair(d, mut i)?.add(origin) }
                     else if prev == 113 || prev == 116 { current.mul(2.0).sub(control) } else { current }
                 let end = svg_pair(d, mut i)?.add(origin)
-                let b = current.add(control.mul(2.0)).mul(1.0 / 3.0)
-                let c = end.add(control.mul(2.0)).mul(1.0 / 3.0)
-                path.cubic(current, b, c, end, 0)?
+                path.quad(current, control, end)?
                 current = end
             },
             97 => { // A
@@ -1536,7 +1541,7 @@ priv fn SvgDraw.resolve(mut draw: SvgDraw, g: SvgGradient, index: u64, viewport:
 }
 
 
-priv fn svg_compile(data: [u8], options: DecodeOptions, target: Option<(u32, u32)>, mut budget: SvgBudget) -> SvgScene
+priv fn svg_compile(data: [u8], options: DecodeOptions, svg: view SvgOptions, mut budget: SvgBudget) -> SvgScene
     fails { heme.core.HemeError } {
     if data.len() > 33554432 { fail .LimitExceeded { detail: "SVG exceeds 32 MiB" } }
     if !std.bytes.is_valid_utf8(data) { fail .MalformedInput { detail: "invalid SVG UTF-8" } }
@@ -1557,7 +1562,7 @@ priv fn svg_compile(data: [u8], options: DecodeOptions, target: Option<(u32, u32
     let root = svg_tag(data, mut i)?
     let prefixed = root.name == "svg:svg" && root.attr("xmlns:svg","") == "http://www.w3.org/2000/svg"
     if root.closing || (root.name != "svg" && !prefixed) { fail .MalformedInput { detail: "missing SVG root" } }
-    let doc = SvgDocument { nodes: [], ids: Map.new(), options }
+    let doc = SvgDocument { nodes: [], ids: Map.new(), options, svg }
     let css = ""
     let stack: Vec<u64> = []
     if !root.empty { stack.push(0) }
@@ -1620,6 +1625,7 @@ priv fn svg_compile(data: [u8], options: DecodeOptions, target: Option<(u32, u32
         }
     }
     doc.cascade(svg_rules(css)?)?
+    let target: Option<(u32, u32)> = if budget.images == 0 { svg.target } else { .None }
     let view = svg_viewport(doc.nodes[0].tag, target, options)?
     let scene = move view.0
     scene.collect_gradients(doc, mut budget)?
@@ -1643,6 +1649,7 @@ priv struct SvgDocument {
     nodes: Vec<SvgNode>,
     ids: Map<str, u64>,
     options: DecodeOptions,
+    svg: view SvgOptions,
     attributes: u64 = 0,
 }
 
@@ -1699,6 +1706,7 @@ priv fn svg_declarations(mut rules: Vec<SvgRule>, selector: str, parent: str, ra
             "fill-opacity" | "stroke-opacity" | "opacity" | "color" | "display" | "visibility" |
             "clip-path" | "mask" | "mask-type" | "filter" | "color-interpolation-filters" |
             "flood-color" | "flood-opacity" | "stop-color" | "stop-opacity" | "lighting-color" |
+            "font-family" | "line-height" | "inline-size" | "white-space" |
             "font-size" | "font-style" | "font-weight" | "letter-spacing" | "text-anchor" |
             "dominant-baseline" | "paint-order" | "overflow" | "transform" | "mix-blend-mode" | "isolation" |
             "x" | "y" | "width" | "height" | "rx" | "ry" | "r" | "cx" | "cy" => true,
@@ -2206,7 +2214,7 @@ priv fn SvgScene.render_node(mut s: SvgScene, doc: SvgDocument, mut budget: SvgB
         let layout = svg_layout(doc, mut budget, i, f)?
         s.children(doc, mut budget, i, f, layout)?
     } else if t.name == "" {
-        let path = svg_letters(runs[i - runs[0].root], f)?
+        let path = svg_letters(runs[i - runs[0].root], f, doc.svg.fonts)?
         s.paint_path(doc, mut budget, path, f, 1.0)?
     } else { s.children(doc, mut budget, i, f, runs)? }
     if effects {
@@ -2369,14 +2377,13 @@ priv fn SvgScene.pattern(mut s: SvgScene, doc: SvgDocument, mut budget: SvgBudge
     budget.refs -= 1
 }
 
-priv fn svg_data(uri: str, options: DecodeOptions, mut budget: SvgBudget) -> DecodedImage
-    fails { heme.core.HemeError } {
+priv fn svg_inline_bytes(uri: str) -> Vec<u8> fails { heme.core.HemeError } {
     if (!uri.starts_with("data:image/") && !uri.starts_with("data:;base64,")) || uri.len() > 16777216 {
         fail .UnsupportedFormat { detail: "SVG image requires a bounded inline data URI" }
     }
     let split = uri.split_once(",") ?? fail .MalformedInput { detail: "invalid SVG image URI" }
     let header = split.before.ascii_lower_str()
-    let bytes = if header.ends_with(";base64") {
+    if header.ends_with(";base64") {
         let payload: [u8] = split.after
         let compact = Vec.with_capacity<u8>(payload.len())
         for c in payload { if !svg_space(c) { compact.push(c) } }
@@ -2385,30 +2392,34 @@ priv fn svg_data(uri: str, options: DecodeOptions, mut budget: SvgBudget) -> Dec
     } else if header == "data:image/svg+xml" || header == "data:image/svg+xml;charset=utf-8" {
         std.enc.percent_decode_bytes(split.after) ?? fail .MalformedInput { detail: "invalid SVG image escape" }
     } else { fail .UnsupportedFormat { detail: "unsupported SVG image encoding" } }
-    if header == "data:;base64" {
-        if sniff_svg(bytes) { header = "data:image/svg+xml;base64" }
-        else if bytes.view_of().starts_with(b"\xff\xd8") { header = "data:image/jpeg;base64" }
-        else if bytes.view_of().starts_with(b"\x89PNG") { header = "data:image/png;base64" }
+}
+
+priv fn svg_data(uri: str, doc: SvgDocument, mut budget: SvgBudget) -> DecodedImage
+    fails { heme.core.HemeError } {
+    if doc.svg.assets.get_view(uri) is .Some(bytes) {
+        return svg_decode_asset(bytes.view_of(), doc, mut budget)?
     }
-    let limits = options
+    svg_decode_asset(svg_inline_bytes(uri)?, doc, mut budget)?
+}
+
+priv fn svg_decode_asset(bytes: [u8], doc: SvgDocument, mut budget: SvgBudget) -> DecodedImage
+    fails { heme.core.HemeError } {
+    let limits = doc.options
     limits.shrink_factor = 1
     limits.max_pixels = std.num.min(limits.max_pixels, std.num.min(16777216u64, 67108864u64 - budget.surfaces))
     limits.preserve_metadata = false
-    let result = match header {
-        "data:image/png;base64" => decode_png(bytes, limits)?,
-        "data:image/jpeg;base64" | "data:image/jpg;base64" => decode_jpeg(bytes, limits)?,
-        "data:image/webp;base64" => decode_webp(bytes, limits)?,
-        "data:image/gif;base64" => decode_gif(bytes, limits)?,
-        "data:image/svg+xml" | "data:image/svg+xml;base64" | "data:image/svg+xml;charset=utf-8"
-            | "data:image/svg+xml;charset=utf-8;base64" => {
-            if budget.images >= 4 { fail .MalformedInput { detail: "excessive SVG image nesting" } }
-            budget.images += 1
-            let scene = svg_compile(bytes, limits, .None, mut budget)?
-            budget.images -= 1
-            svg_render(scene)?
-        },
-        _ => fail .UnsupportedFormat { detail: "unsupported SVG image media type" },
+    limits.page = .None
+    // Dispatch by content, including for mislabeled data URIs. Nested SVGs
+    // must retain the parent's resource limits, fonts and asset lookup.
+    if sniff_svg(bytes) {
+        if budget.images >= 4 { fail .MalformedInput { detail: "excessive SVG image nesting" } }
+        budget.images += 1
+        let scene = svg_compile(bytes, limits, doc.svg, mut budget)?
+        budget.images -= 1
+        svg_reserve(mut budget, scene.w*scene.h)?
+        return svg_render(scene)?
     }
+    let result = decode_image(bytes, limits)?
     svg_reserve(mut budget, result.image.meta.width.to_u64() * result.image.meta.height.to_u64())?
     result
 }
@@ -2417,7 +2428,7 @@ priv fn SvgScene.embedded(mut s: SvgScene, doc: SvgDocument, mut budget: SvgBudg
     frame: SvgFrame, area: Option<SvgMatrix>) -> SvgBox fails { heme.core.HemeError } {
     let uri = t.href()
     if uri == "" { return SvgBox {} }
-    let decoded = svg_data(uri, doc.options, mut budget)?
+    let decoded = svg_data(uri, doc, mut budget)?
     let w = decoded.image.meta.width.to_u64()
     let h = decoded.image.meta.height.to_u64()
     let size = pt(w.to_f64(), h.to_f64())
@@ -2436,6 +2447,15 @@ priv fn SvgScene.embedded(mut s: SvgScene, doc: SvgDocument, mut budget: SvgBudg
     if first < s.draws.len() {
         let pixels = if decoded.image.meta.layout == .Rgba && decoded.image.meta.format == .U8 {
             move decoded.image.tile.u8_data
+        } else if decoded.image.meta.layout == .Cmyk {
+            let bytes = Vec.with_capacity<u8>(4*w*h)
+            for y in 0..h {
+                for x in 0..w {
+                    bytes.push_bytes(cmyk_to_rgb8(decoded.image.tile, x.to_i64(), y.to_i64()))
+                    bytes.push(255)
+                }
+            }
+            bytes
         } else {
             let argb = ext_pixels(decoded.image)?
             let bytes = Vec.zeroed_u8(4*w*h)
@@ -2708,10 +2728,23 @@ priv fn svg_band_rows(w: u64) -> u64 {
     std.num.clamp(131072u64 / w, 1u64, 64u64)
 }
 
+/// Caller-provided fonts and images are borrowed during compilation. The
+/// optional target sets the outer viewport only. No external I/O is performed.
+pub struct SvgOptions {
+    pub fonts: heme.ops.FontRegistry = heme.ops.FontRegistry.empty(),
+    pub assets: Map<str, Vec<u8>> = Map.new(),
+    pub target: Option<(u32, u32)> = .None,
+}
+
+pub fn decode_svg_with_options(data: [u8], options: DecodeOptions, svg_options: SvgOptions)
+    -> DecodedImage fails { heme.core.HemeError } {
+    let budget = SvgBudget {}
+    svg_render(svg_compile(data, options, svg_options, mut budget)?)?
+}
+
 /// Render a standalone SVG at its intrinsic viewport size.
 pub fn decode_svg(data: [u8], options: DecodeOptions) -> DecodedImage fails { heme.core.HemeError } {
-    let budget = SvgBudget {}
-    svg_render(svg_compile(data, options, .None, mut budget)?)?
+    decode_svg_with_options(data, options, SvgOptions {})?
 }
 
 priv fn svg_render(scene: SvgScene) -> DecodedImage fails { heme.core.HemeError } {
@@ -2742,14 +2775,14 @@ priv fn svg_render_parallel(scene: SvgScene) -> DecodedImage needs { std.tasks.T
 pub fn decode_svg_parallel(data: [u8], options: DecodeOptions) -> DecodedImage
     needs { std.tasks.Tasks } fails { heme.core.HemeError } {
     let budget = SvgBudget {}
-    svg_render_parallel(svg_compile(data, options, .None, mut budget)?)?
+    svg_render_parallel(svg_compile(data, options, SvgOptions {}, mut budget)?)?
 }
 
 /// Rasterize directly in the requested viewport, flattening curves at its scale.
 pub fn decode_svg_sized_parallel(data: [u8], width: u32, height: u32, options: DecodeOptions) -> DecodedImage
     needs { std.tasks.Tasks } fails { heme.core.HemeError } {
     let budget = SvgBudget {}
-    svg_render_parallel(svg_compile(data, options, .Some((width, height)), mut budget)?)?
+    svg_render_parallel(svg_compile(data, options, SvgOptions { target: .Some((width, height)) }, mut budget)?)?
 }
 
 // Shared entry points for the font and filter modules.
@@ -2876,30 +2909,82 @@ priv fn svg_bold_normal(a: SvgPoint, b: SvgPoint) -> SvgPoint {
     pt(v.y, -v.x).mul(1.0/std.f64.max(v.norm(), 1.0e-10))
 }
 
-priv fn svg_letters(run: SvgRun, f: SvgFrame) -> SvgPath fails { heme.core.HemeError } {
+// Convert Y-up font units to SVG coordinates before flattening curves.
+// Consecutive off-curve controls meet at an implicit on-curve midpoint,
+// including the pair that straddles the contour boundary.
+priv fn svg_font_point(p: heme.ops.GlyphPoint) -> SvgPoint { pt(p.x, -p.y) }
+
+priv fn SvgPath.truetype(mut path: SvgPath, outline: heme.ops.GlyphOutline) fails { heme.core.HemeError } {
+    let start = 0u64
+    for end in outline.contour_ends {
+        let a = outline.points[start]
+        let b = outline.points[end-1]
+        let origin = if a.on_curve { svg_font_point(a) } else if b.on_curve { svg_font_point(b) }
+            else { svg_font_point(a).add(svg_font_point(b)).mul(0.5) }
+        let i = if a.on_curve { start+1 } else { start }
+        let stop = if !a.on_curve && b.on_curve { end-1 } else { end }
+        start = end
+        if i == stop { continue }
+        path.line(origin)?
+        let current = origin
+        while i < stop {
+            let point = outline.points[i]
+            let p = svg_font_point(point)
+            i += 1
+            if point.on_curve {
+                path.line(p)?
+                current = p
+            } else {
+                let next = origin
+                if i < stop {
+                    let q = outline.points[i]
+                    next = svg_font_point(q)
+                    if q.on_curve { i += 1 } else { next = p.add(next).mul(0.5) }
+                }
+                path.quad(current, p, next)?
+                current = next
+            }
+        }
+        path.finish(true)
+    }
+}
+
+priv fn svg_letters(run: SvgRun, f: SvgFrame, fonts: heme.ops.FontRegistry) -> SvgPath fails { heme.core.HemeError } {
     let font = f.style.font
-    let scale = font.size/16.0
-    let tolerance = 0.13 / std.f64.max(1.0e-12, f.matrix.scale_bound())
+    let zoom = std.f64.max(1.0e-12, f.matrix.scale_bound())
+    let tolerance = 0.13 / zoom
     let path = SvgPath { points: [], contours: [], tolerance }
-    if scale == 0.0 { return path }
+    if font.size == 0.0 { return path }
     for item in run.glyphs {
+        let scale = if item.id == 0 { font.size/16.0 } else { item.scale }
         let glyph = SvgPath { points: [], contours: [], tolerance: tolerance/scale }
-        glyph.parse(svg_glyph(item.code))?
+        let baseline = 12.0f64
+        let strength = if font.weight_num >= 600 { 0.38f64 } else { 0.0f64 }
+        let italic = font.italic
+        if item.id == 0 { glyph.parse(svg_glyph(item.code))? }
+        else {
+            let face = fonts.faces[item.face]
+            glyph.tolerance = (if f.fine { 0.04f64 } else { 0.18f64 }) / zoom / scale
+            baseline = 0.0
+            italic = italic && !face.italic
+            strength = if face.weight >= 600 { 0.0f64 } else { strength*face.font.units_per_em().to_f64()/16.0 }
+            glyph.truetype(face.font.glyph_outline(item.id)?)?
+        }
         for c in glyph.contours {
             let end = c.end
             if glyph.points[c.first].sub(glyph.points[end-1]).norm() < 1.0e-10 { end -= 1 }
             if end <= c.first + 2 { continue }
             for i in c.first..end {
                 let p = glyph.points[i]
-                if font.weight {
+                if strength > 0.0 {
                     let before = if i == c.first { end-1 } else { i-1 }
                     let after = if i+1 == end { c.first } else { i+1 }
                     let a = svg_bold_normal(glyph.points[before], p)
                     let b = svg_bold_normal(p, glyph.points[after])
-                    p = p.add(a.add(b).mul(0.38/std.f64.max(0.5, 1.0 + a.dot(b))))
+                    p = p.add(a.add(b).mul(strength/std.f64.max(0.5, 1.0 + a.dot(b))))
                 }
-                let shear = if font.italic { (12.0-p.y)*0.2 } else { 0.0f64 }
-                path.line(pt(item.x + (p.x+shear)*scale, item.y + (p.y-12.0)*scale))?
+                let shear = if italic { (baseline-p.y)*0.2 } else { 0.0f64 }
+                path.line(pt(item.x + (p.x+shear)*scale, item.y + (p.y-baseline)*scale))?
             }
             path.finish(true)
         }
