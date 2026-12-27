@@ -1,0 +1,242 @@
+namespace heme.cli
+
+pub struct ParsedUrl {
+    pub scheme: http.Scheme,
+    pub host: str,
+    pub port: u16,
+    pub target: str,
+}
+
+pub struct RemoteProxyConfig {
+    // A bare host permits either scheme on any port. Use a full origin to
+    // pin the scheme and port (including a scheme's implicit default port).
+    pub allowed_origins: Vec<str> = [],
+    pub max_bytes: u64 = 52428800,
+    pub max_redirects: u32 = 3,
+    pub timeout_ms: u64 = 10000,
+    // For loopback tests only. Never expose this as a server option.
+    pub allow_private_ips: bool = false,
+}
+
+// Accept DNS labels and canonical IP literals only. In particular, don't let a
+// resolver reinterpret short, octal, hexadecimal or integer IPv4 spellings.
+priv fn origin_dns_name(host: str) -> bool {
+    if host == "" || host.len() > 253 { return false }
+    let labels = host.split(".")
+    for label in labels {
+        if label == "" || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+        for i in 0..label.len() {
+            let b = label.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != '-' { return false }
+        }
+    }
+    let last = labels[labels.len() - 1]
+    if last.starts_with("0x") {
+        for i in 2..last.len() {
+            if !std.text.is_ascii_hexdigit(last.byte(i)) { return true }
+        }
+        return false
+    }
+    for i in 0..last.len() {
+        if !std.text.is_ascii_digit(last.byte(i)) { return true }
+    }
+    false
+}
+
+priv fn origin_bare_host(host: str) -> str {
+    if host.starts_with("[") && host.ends_with("]") { return host[1..host.len() - 1].clone() }
+    host.clone()
+}
+
+/// pkg/http checks RFC 6890 IPv4 and IPv6 ranges, including IPv4-mapped,
+/// NAT64 and 6to4 addresses. Only allow global unicast IPv6, and also exclude
+/// the Azure platform virtual address and reserved local DNS namespaces.
+pub fn is_forbidden_ip(ip_str: str) -> bool {
+    let host = origin_bare_host(ip_str).ascii_lower_str()
+    if http.parse_ip(host) is .Some(ip) {
+        // Outside 2000::/3, or in the documentation prefix 3fff::/20.
+        if ip is .V6 { hi, .. } && (hi >> 61 != 1 || hi >> 44 == 0x3fff0) { return true }
+        return http.is_private(host) || host == "168.63.129.16"
+    }
+    !origin_dns_name(host) || host == "localhost" || host.ends_with(".localhost")
+        || host == "local" || host.ends_with(".local") || host == "internal" || host.ends_with(".internal")
+}
+
+priv fn origin_host_matches(host: str, pattern: str) -> bool {
+    if host == pattern { return true }
+    // Include the dot in the suffix so the apex and sibling domains never match.
+    pattern.starts_with("*.") && host.ends_with(pattern[1..]) && http.parse_ip(host) is .None
+}
+
+priv fn origin_allowed(url: http.Url, rules: Vec<str>) -> bool {
+    for rule in rules {
+        if rule.contains("://") {
+            if (try check_remote_text(rule)) is .Err { continue }
+            let origin = http.parse_url(rule) ?? continue
+            if origin.target == "/" && url.scheme == origin.scheme && url.port == origin.port
+                && origin_host_matches(url.host, origin.host) { return true }
+        } else if origin_host_matches(url.host, rule.ascii_lower_str()) {
+            return true
+        }
+    }
+    false
+}
+
+// Check Location before resolving it as well. The HTTP parser drops fragments.
+priv fn check_remote_text(text: str) fails { heme.core.HemeError } {
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b <= 32 || b >= 127 || b == '#' || b == '\\' {
+            fail .InvalidParameter { detail: "invalid character in remote URL" }
+        }
+        if b == '%' {
+            if i + 2 >= text.len() { fail .InvalidParameter { detail: "short URL escape" } }
+            let hi = std.enc.hex_nibble(text.byte(i + 1)) ?? fail .InvalidParameter { detail: "invalid URL escape" }
+            let lo = std.enc.hex_nibble(text.byte(i + 2)) ?? fail .InvalidParameter { detail: "invalid URL escape" }
+            if hi < 2 || (hi == 7 && lo == 15) { fail .InvalidParameter { detail: "escaped control in remote URL" } }
+            i += 2
+        }
+        i += 1
+    }
+    // RFC 3986 permits an empty port, which parse_url normalizes away.
+    // Require a strict HTTP authority on both absolute and //host redirects.
+    let start = if text.starts_with("//") { 2u64 }
+        else if text.len() >= 7 && text[0..7].eq_ignore_ascii_case("http://") { 7u64 }
+        else if text.len() >= 8 && text[0..8].eq_ignore_ascii_case("https://") { 8u64 }
+        else { return }
+    let slash = std.bytes.find_byte(text, start, text.len(), '/')
+    let end = std.bytes.find_byte(text, start, slash, '?')
+    if !http.is_valid_host(text[start..end]) { fail .InvalidParameter { detail: "invalid remote authority" } }
+}
+
+priv fn check_origin(parsed: http.Url, config: RemoteProxyConfig) fails { heme.core.HemeError } {
+    if parsed.port == 0 || !origin_allowed(parsed, config.allowed_origins) {
+        fail .InvalidParameter { detail: "remote origin not allowed" }
+    }
+    if is_forbidden_ip(parsed.host) && !config.allow_private_ips {
+        fail .InvalidParameter { detail: "forbidden remote host" }
+    }
+}
+
+priv fn parse_remote_url(url: str, config: RemoteProxyConfig) -> http.Url fails { heme.core.HemeError } {
+    if config.allowed_origins.is_empty() { fail .InvalidParameter { detail: "remote origins disabled" } }
+    check_remote_text(url)?
+    let parsed = http.parse_url(url) ?? fail .InvalidParameter { detail: "invalid HTTP(S) origin URL" }
+    check_origin(parsed, config)?
+    parsed
+}
+
+pub fn validate_remote_url(url: str, config: RemoteProxyConfig) -> ParsedUrl fails { heme.core.HemeError } {
+    let parsed = parse_remote_url(url, config)?
+    ParsedUrl { scheme: parsed.scheme, host: parsed.host, port: parsed.port, target: parsed.target }
+}
+
+priv fn redirect_target(current: http.Url, headers: http.ClientHeaders, config: RemoteProxyConfig)
+    -> http.Url fails { heme.core.HemeError } {
+    let location = ""
+    for header in headers.entries() {
+        if !header.name.eq_ignore_ascii_case("Location") { continue }
+        if location != "" || header.value.is_empty() { fail .InvalidParameter { detail: "invalid redirect Location" } }
+        location = std.text.from_utf8_slice(header.value.view_of()) ?? fail .InvalidParameter { detail: "invalid redirect Location" }
+    }
+    check_remote_text(location)?
+    let next = http.resolve_location(current, location) ?? fail .InvalidParameter { detail: "invalid remote redirect" }
+    if current.scheme is .Https && next.scheme is .Http {
+        fail .InvalidParameter { detail: "HTTPS redirect downgrade" }
+    }
+    check_origin(next, config)?
+    next
+}
+
+// Filter the entire answer inside the client's lookup. The transport dials
+// these exact numeric addresses, with no second lookup between check and use.
+priv layer OriginLookup(allow_private_ips: bool): http.HostLookup needs { http.HostLookup } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        let addresses = http.HostLookup.resolve(host)?
+        for addr in addresses {
+            if http.parse_ip(addr) is .None { fail .BadAddress { addr: addr.clone() } }
+            if !allow_private_ips && is_forbidden_ip(addr) {
+                fail .PrivateAddress { host: host.clone(), addr: addr.clone() }
+            }
+        }
+        addresses
+    }
+}
+
+priv fn origin_request(url: http.Url, cap: u64, timeout_ms: u64) -> http.ClientRequest {
+    let req = http.ClientRequest.get(http.url_text(url))
+    req.max_response_bytes = cap
+    req.timeout = http.ClientTimeout {
+        total_ms: timeout_ms, connect_ms: timeout_ms, headers_ms: timeout_ms, idle_ms: timeout_ms,
+    }
+    req
+}
+
+priv fn fetch_origin_chain(url: str, config: RemoteProxyConfig,
+    send: |http.ClientRequest| -> Result<http.ClientResponse, http.ClientError> from {}) -> Vec<u8>
+    needs { std.sys.Clock } fails { heme.core.HemeError, std.sys.IoError } {
+    let deadline = http.read_deadline(std.sys.Clock.now(), config.timeout_ms)
+    let current = parse_remote_url(url, config)?
+    let redirects = 0u32
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail std.sys.io(.TimedOut, current.host) }
+        // Round up to a millisecond. The client treats a zero timeout as unlimited.
+        let remaining = 1 + (deadline - now - 1) / 1000000
+        let req = origin_request(current, config.max_bytes, remaining)
+        let reply = try {
+            send(req)?
+        } catch {
+            http.ClientError.Response { kind: .BodyTooLarge { .. }, .. } =>
+                fail .LimitExceeded { detail: "remote image exceeds byte limit" },
+            http.ClientError.Response { .. } => fail .InvalidParameter { detail: "invalid remote HTTP response" },
+            http.ClientError.Request { kind: .Timeout { .. }, .. } => fail std.sys.io(.TimedOut, current.host),
+            http.ClientError.Request { kind: .Insecure, .. } => fail .InvalidParameter { detail: "HTTPS requires TLS services" },
+            http.ClientError.Request { .. } => fail .InvalidParameter { detail: "remote request failed or address blocked" },
+        }
+        match reply.status {
+            200 => break move reply.body,
+            301 | 302 | 303 | 307 | 308 => {
+                if redirects >= config.max_redirects { fail .InvalidParameter { detail: "too many remote redirects" } }
+                current = redirect_target(current, reply.headers, config)?
+                redirects += 1
+            },
+            _ => fail .InvalidParameter { detail: "remote HTTP status ${reply.status}" },
+        }
+    }
+}
+
+/// HTTP/1.1 with Connection: close. Callers holding just Net, Poll and Clock
+/// can resolve names and stream HTTP. Refuse HTTPS before opening a socket.
+pub fn fetch_remote_image(url: str, config: RemoteProxyConfig) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { heme.core.HemeError, std.sys.IoError } {
+    let options = http.StreamConfig {
+        allow_http: true, allow_private_ips: config.allow_private_ips,
+        max_head_bytes: 65536, max_body_bytes: .Some(config.max_bytes),
+    }
+    provide { std.sys.Dns.Live, http.DnsLookup, OriginLookup(config.allow_private_ips), http.TlsNone } {
+        fetch_origin_chain(url, config, { req => try {
+            if req.url.starts_with("https://") {
+                fail http.ClientError.Request { method: .Get, url: req.url.clone(), kind: .Insecure }
+            }
+            let stream = http.HttpStream.open(req, options)?
+            defer http.HttpStream.close(move stream)
+            let status = stream.status()
+            let body: Vec<u8> = if status == 200 { stream.read_all_bytes()? } else { [] }
+            http.ClientResponse { status, headers: stream.headers(), body: move body }
+        } })?
+    }
+}
+
+/// For heme serve with HTTPS enabled. ClientFetch verifies certificates with
+/// the system roots and uses a single HTTP/1.1 exchange per hop. Its Reader
+/// bounds headers, Content-Length, chunked and close-delimited bodies as read.
+pub fn fetch_remote_image_with_tls(url: str, config: RemoteProxyConfig) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots }
+    fails { heme.core.HemeError, std.sys.IoError } {
+    let transport = http.ClientFetchConfig { allow_http: true, allow_private_ips: config.allow_private_ips }
+    provide { http.DnsLookup, OriginLookup(config.allow_private_ips), http.ClientFetch(transport) } {
+        fetch_origin_chain(url, config, { req => try http.Client.execute(req) })?
+    }
+}

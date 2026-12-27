@@ -1,0 +1,89 @@
+namespace heme.cli
+
+pub struct SigningConfig {
+    pub key: Vec<u8>,
+    pub salt: Vec<u8>,
+    pub signature_bytes: u64 = 32,
+}
+
+pub fn sha256(data: [u8]) -> [u8; 32] {
+    std.crypto.sha256(data)
+}
+
+pub fn hmac_sha256(key: [u8], msg: [u8]) -> [u8; 32] {
+    std.crypto.hmac_sha256(key, msg)
+}
+
+pub fn constant_time_eq(a: [u8], b: [u8]) -> bool {
+    std.crypto.ct_eq(a, b)
+}
+
+pub fn base64url_encode(data: [u8]) -> str {
+    std.enc.base64_str(data, .UrlNoPad)
+}
+
+pub fn base64url_decode(encoded: str) -> Vec<u8> fails { heme.core.HemeError } {
+    std.enc.base64_decode_vec(encoded, .UrlNoPad) ?? fail .InvalidParameter { detail: "invalid unpadded base64url" }
+}
+
+pub fn decode_hex_key(hex: str) -> Vec<u8> fails { heme.core.HemeError } {
+    if hex == "" { fail .InvalidParameter { detail: "expected nonempty hex key or salt" } }
+    std.enc.hex_decode_vec(hex) ?? fail .InvalidParameter { detail: "invalid hex key or salt" }
+}
+
+/// Sign the exact escaped path including its first slash. An invalid config or
+/// relative path produces an empty tag, which the verifier always rejects.
+pub fn sign_path(config: SigningConfig, path_without_sig: str) -> str {
+    let n = config.signature_bytes
+    if n == 0 || n > 32 || config.key.is_empty() || config.salt.is_empty() || !path_without_sig.starts_with("/") {
+        return ""
+    }
+    let mac = std.crypto.HmacSha256.new(config.key.view_of())
+    mac.update(config.salt.view_of())
+    mac.update(path_without_sig)
+    let digest = mac.finish()
+    base64url_encode(digest[0..n])
+}
+
+/// Verify before URL decoding, parsing operations, or looking up a cache hit.
+/// The HTTP handler should map these failures to 403.
+pub fn verify_signed_request_path(config: SigningConfig, full_path: str) -> str fails { heme.core.HemeError } {
+    if !full_path.starts_with("/") { fail .InvalidParameter { detail: "missing URL signature" } }
+    let rest = full_path[1..]
+    let end = rest.find("/") ?? fail .InvalidParameter { detail: "missing signed URL path" }
+    if end == 0 { fail .InvalidParameter { detail: "missing URL signature" } }
+    let path = rest[end..]
+    let expected = sign_path(config, path)
+    // Compare encoded tags so noncanonical encodings cannot name the same MAC.
+    // ct_eq runs for the length of its first argument, which is public and fixed.
+    if expected == "" || !constant_time_eq(expected, rest[0..end]) {
+        fail .InvalidParameter { detail: "invalid URL signature" }
+    }
+    path.clone()
+}
+
+pub fn sign_url_command(args: Vec<str>) -> str fails { heme.core.HemeError } {
+    let config = SigningConfig { key: [], salt: [] }
+    let path = ""
+    let i = 1u64
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        match flag {
+            "--key" => config.key = decode_hex_key(argument(args, mut i)?)?,
+            "--salt" => config.salt = decode_hex_key(argument(args, mut i)?)?,
+            "--signature-size" => config.signature_bytes = number(argument(args, mut i)?, 1, 32)?,
+            _ => {
+                if !flag.starts_with("/") || path != "" {
+                    fail .InvalidParameter { detail: "expected one URL path starting with '/'" }
+                }
+                path = flag.clone()
+            },
+        }
+    }
+    let tag = sign_path(config, path)
+    if tag == "" {
+        fail .InvalidParameter { detail: "expected sign-url --key HEX --salt HEX [--signature-size N] /PATH" }
+    }
+    "/$tag$path"
+}

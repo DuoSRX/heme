@@ -1,0 +1,236 @@
+namespace heme.cli
+
+test "signed proxy SHA-256 NIST one and two block examples and RFC 4231 HMAC cases 1, 2, 6" {
+    assert std.enc.hex_32(sha256(b"abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let blocks = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+    assert std.enc.hex_32(sha256(blocks)) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    let key = Vec.filled<u8>(20, 0x0b)
+    assert std.enc.hex_32(hmac_sha256(key, b"Hi There")) == "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+    let second = hmac_sha256(b"Jefe", b"what do ya want for nothing?")
+    assert std.enc.hex_32(second) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    let long_key = Vec.filled<u8>(131, 0xaa)
+    let sixth = hmac_sha256(long_key, b"Test Using Larger Than Block-Size Key - Hash Key First")
+    assert std.enc.hex_32(sixth) == "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+    assert constant_time_eq(second, second)
+    assert !constant_time_eq(second, sixth)
+    assert !constant_time_eq(second, second[0..31])
+    assert !constant_time_eq(b"", b"x") && !constant_time_eq(b"x", b"")
+}
+
+test "signed proxy strict binary encodings" {
+    let bytes = decode_hex_key("FbFf")?
+    assert base64url_encode(bytes) == "-_8"
+    assert base64url_decode("-_8")? == bytes
+    assert base64url_decode("")?.is_empty()
+    for bad in ["+/8", "-_8=", "-_9", "A", "a b"] {
+        assert (try base64url_decode(bad)) is .Err
+    }
+    for bad in ["", "001", "XY", "0x22", " 0"] {
+        assert (try decode_hex_key(bad)) is .Err
+    }
+}
+
+test "signed proxy imgproxy signatures, CLI and exact path verification" {
+    // https://docs.imgproxy.net/usage/signing_url
+    let example = "/rs:fill:300:400:0/g:sm/aHR0cDovL2V4YW1w/bGUuY29tL2ltYWdl/cy9jdXJpb3NpdHku/anBn.png"
+    let signed = sign_url_command(["sign-url", "--key", "736563726574", "--salt", "68656C6C6F", example.clone()])?
+    assert signed == "/oKfUtW34Dvo2BGQehJFR4Nr0_rIjOtdtzJ3QFsUcXH8$example"
+
+    let key = "943b421c9eb07c830af81030552c86009268de4e532ba2ee2eab8247c6da0881"
+    let salt = "520f986b998545b4785e0defbc4f3c1203f22de2374a3d53cb7a7fe9fea309c5"
+    let path = "/rs:fill:300:400:0/g:sm/aHR0cDovL2V4YW1wbGUuY29tL2ltYWdlcy9jdXJpb3NpdHkuanBn.png"
+    let config = SigningConfig { key: decode_hex_key(key)?, salt: decode_hex_key(salt)? }
+    let tag = sign_path(config, path)
+    assert tag == "4e9HplX3xN8DgbCf3GPatgfy42W8pLOfGHxXdnPxeHw"
+    assert verify_signed_request_path(config, "/$tag$path")? == path
+    for bad in ["", "/", "//$tag$path", path.clone(), "/$tag", "/$tag=$path", "/$tag$path!", "$tag$path"] {
+        assert (try verify_signed_request_path(config, bad)) is .Err
+    }
+    config.signature_bytes = 16
+    assert sign_path(config, path) == "4e9HplX3xN8DgbCf3GPatg"
+    assert (try verify_signed_request_path(config, "/$tag$path")) is .Err
+    let args: Vec<str> = ["sign-url", "--key", key.clone(), "--salt", salt.clone(), "--signature-size", "16", path.clone()]
+    assert verify_signed_request_path(config, sign_url_command(args)?)? == path
+    config.signature_bytes = 1
+    assert sign_path(config, path) == "4Q"
+    assert (try verify_signed_request_path(config, "/4R$path")) is .Err
+    for n in [0u64, 33u64] {
+        config.signature_bytes = n
+        assert sign_path(config, path) == ""
+        assert (try verify_signed_request_path(config, "/$tag$path")) is .Err
+        assert (try sign_url_command(["sign-url", "--key", "aa", "--salt", "01", "--signature-size", "$n", "/x"])) is .Err
+    }
+    assert (try sign_url_command(["sign-url", "--key", "aa", "/x"])) is .Err
+    assert (try sign_url_command(["sign-url", "--key", "aa", "--salt", "01", "relative"])) is .Err
+    assert (try sign_url_command(["sign-url", "--key", "aa", "--salt", "01", "/x", "/y"])) is .Err
+}
+
+test "signed proxy refuses local, special-use and ambiguous addresses" {
+    for host in [
+        "0.0.0.0", "0.1.2.3", "127.0.0.1", "127.255.255.255", "10.8.9.1", "172.16.0.1",
+        "172.31.255.255", "192.168.0.1", "169.254.169.254", "100.64.0.1", "100.127.255.255",
+        "224.0.0.1", "240.0.0.1", "255.255.255.255", "168.63.129.16", "198.18.0.1",
+        "::", "::1", "[::1]", "0:0:0:0:0:0:0:1", "fc00::1", "FDFF::2", "fe80::2", "febf::1",
+        "fe80::1%en0", "ff02::1", "::ffff:127.0.0.1", "::ffff:169.254.169.254", "::ffff:a9fe:a9fe",
+        "0:0:0:0:0:ffff:7f00:1", "::192.168.0.1", "64:ff9b::a9fe:a9fe", "2002:7f00:1::1",
+        "localhost", "LOCALHOST.", "a.localhost", "something.Local", "metadata.google.internal",
+        "127.1", "0177.0.0.1", "0x7f000001", "2130706433", "0x7f.0x0.0x0.0x1",
+    ] {
+        assert is_forbidden_ip(host)
+    }
+    for host in ["8.8.8.8", "100.63.255.255", "100.128.0.1", "172.15.1.2", "172.32.0.1",
+        "2606:4700:4700::1111", "[2001:4860:4860::8888]", "images.example.org"] {
+        assert !is_forbidden_ip(host)
+    }
+}
+
+test "signed proxy validates exact origins, wildcard labels, schemes, ports and request targets" {
+    let config = RemoteProxyConfig {}
+    assert (try validate_remote_url("http://example.org", config)) is .Err
+    config.allowed_origins = ["Example.org", "https://*.cdn.example.org:8443", "http://static.test", "*.images.test"]
+    let parsed = validate_remote_url("https://EXAMPLE.ORG/img%20x?size=9", config)?
+    assert parsed.scheme is .Https && parsed.host == "example.org" && parsed.port == 443
+    assert parsed.target == "/img%20x?size=9"
+    assert validate_remote_url("https://a.b.cdn.example.org:8443", config)?.target == "/"
+    assert validate_remote_url("http://static.test:80/?x", config)?.target == "/?x"
+    assert validate_remote_url("http://a.images.test/photo", config)?.host == "a.images.test"
+    for bad in [
+        "file://example.org/foo", "http://user:pass@example.org", "http://@example.org", "http://example.org@elsewhere.test",
+        "http://example.org/#frag", "http://example.org/#", "http://example.org/a b", "http://example.org/a\r\nX:foo",
+        "http://example.org/%0d%0AX-Test", "http://example.org/\\evil", "http://example.org:/x",
+        "http://example.org:0", "http://example.org:-1", "http://example.org:65536", "http://example.org:1a",
+        "http://example.org.attacker.net", "http://disallowed.org", "http://cdn.example.org:8443",
+        "https://cdn.example.org:8443", "https://badcdn.example.org:8443", "https://a.cdn.example.org",
+        "http://a.cdn.example.org:8443", "https://static.test", "http://static.test:8080", "http://images.test",
+    ] {
+        assert (try validate_remote_url(bad, config)) is .Err
+    }
+    for host in ["127.0.0.1", "[::1]", "[::ffff:169.254.169.254]", "localhost", "foo.internal", "foo.local", "127.1"] {
+        config.allowed_origins = [host.clone()]
+        assert (try validate_remote_url("http://$host/image", config)) is .Err
+    }
+}
+
+test "signed proxy checks every address in a DNS answer before dialing" {
+    provide { std.sys.Dns.Memory, http.DnsLookup, OriginLookup(false) } {
+        let host = "images.example.org"
+        std.sys.DnsTable.set(host, ["8.8.8.8", "2606:4700:4700::1111"])
+        assert http.HostLookup.resolve(host)?.len() == 2
+        for addr in ["127.0.0.1", "169.254.169.254", "::ffff:7f00:1", "fd00::5", "not-an-address"] {
+            std.sys.DnsTable.set(host, ["8.8.8.8", addr.clone()])
+            assert (try http.HostLookup.resolve(host)) is .Err
+        }
+    }
+}
+
+// Each scripted reply gets its own connection. Bound both accept and request
+// reads so a regression that drops a request cannot strand the test worker.
+priv fn reply_to_origin_requests(listener: std.os.Fd, replies: Vec<str>) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll)?
+    std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let deadline = http.read_deadline(std.sys.Clock.now(), 5000)
+    for i in 0..replies.len() {
+        if http.poll.wait_until(mut poll, mut events, .Some(deadline))? != .Ready { return false }
+        let socket = http.Socket.from_fd(std.sys.Net.accept(listener)?)?
+        defer http.Socket.close(move socket)
+        let target = if i == 0 { "/dir/photo?x=1" } else { "/final?x=2" }
+        let line = socket.read_line_str(1024, deadline) ?? return false
+        if line != .Some("GET $target HTTP/1.1") { return false }
+        let close = false
+        loop {
+            let next = socket.read_line_str(1024, deadline) ?? return false
+            let header = next ?? return false
+            if header == "" { break }
+            if header.eq_ignore_ascii_case("Connection: close") { close = true }
+        }
+        if !close { return false }
+        socket.write_all(replies[i], deadline) ?? return false
+    }
+    true
+}
+
+priv fn loopback_fetch(replies: Vec<str>, max_redirects: u32 = 3, use_tls_client: bool = false) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { heme.core.HemeError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) ?? fail .InvalidParameter { detail: "listen failed" }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) ?? fail .InvalidParameter { detail: "missing TCP port" }
+    let host = if use_tls_client { "images.example.org" } else { "127.0.0.1" }
+    let origin = "http://$host:$port"
+    let config = RemoteProxyConfig {
+        allowed_origins: [origin.clone()], allow_private_ips: true,
+        max_bytes: 4, max_redirects, timeout_ms: 3000,
+    }
+    scope {
+        let server = fork { reply_to_origin_requests(listener, replies) ?? false }
+        defer { assert std.tasks.Task.join_ok(move server) }
+        try {
+            let url = "$origin/dir/photo?x=1"
+            if use_tls_client { fetch_remote_image_with_tls(url, config)? }
+            else { fetch_remote_image(url, config)? }
+        } catch {
+            std.sys.IoError { kind, .. } => fail .InvalidParameter { detail: "test socket ${std.text.show(kind)}" },
+            _ => ?,
+        }
+    }
+}
+
+test "signed proxy loopback HTTP framing, size bounds, redirects and statuses" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Dns.Memory,
+        std.sys.Random.Live, std.sys.TlsRoots.Live, std.tasks.PoolTasks } {
+        let ok = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody"
+        let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nbo\r\n2\r\ndy\r\n0\r\n\r\n"
+        let redirect = "HTTP/1.1 302 Found\r\nLocation: ../final?x=2\r\nContent-Length: 0\r\n\r\n"
+        let blocked = "HTTP/1.1 302 Found\r\nLocation: //localhost/latest\r\nContent-Length: 0\r\n\r\n"
+        std.sys.DnsTable.set("images.example.org", ["127.0.0.1"])
+        assert constant_time_eq(loopback_fetch([redirect.clone(), chunked.clone()], 1, true)?, b"body")
+        assert constant_time_eq(loopback_fetch([ok.clone()])?, b"body")
+        assert constant_time_eq(loopback_fetch([chunked])?, b"body")
+        assert constant_time_eq(loopback_fetch(["HTTP/1.1 200 OK\r\n\r\nbody"])?, b"body")
+        assert constant_time_eq(loopback_fetch([redirect.clone(), ok])?, b"body")
+        for big in [
+            "HTTP/1.1 200 OK\r\nContent-Length: 99999999\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\n123\r\n2\r\n45\r\n0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\n\r\n12345",
+        ] {
+            let result = try loopback_fetch([big.clone()])
+            assert result is .Err(heme.core.HemeError.LimitExceeded { .. })
+        }
+        let denied = try loopback_fetch([blocked])
+        assert denied is .Err(heme.core.HemeError.InvalidParameter { detail: "remote origin not allowed" })
+        let limit = try loopback_fetch([redirect], 0)
+        assert limit is .Err(heme.core.HemeError.InvalidParameter { detail: "too many remote redirects" })
+        let missing = try loopback_fetch(["HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"])
+        assert missing is .Err(heme.core.HemeError.InvalidParameter { detail: "remote HTTP status 404" })
+        assert (try loopback_fetch(["HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabc"])) is .Err
+        assert (try loopback_fetch(["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabc"])) is .Err
+        assert (try loopback_fetch(["HTTP/1.1 302 Found\r\nLocation: /a\r\nLocation: /b\r\n\r\n"])) is .Err
+    }
+}
+
+test "signed proxy refuses unsafe redirects before requesting the next hop" {
+    let config = RemoteProxyConfig { allowed_origins: ["img.example.org", "169.254.169.254"] }
+    provide { std.sys.Clock.Fixed } {
+        for target in ["https://169.254.169.254/", "https://other.example.org/", "http://img.example.org/",
+            "//user@img.example.org/", "/img#fragment", "/img%0d%0aheader", "https://img.example.org:/"] {
+            let headers = http.ClientHeaders.new()
+            headers.append("Location", target)?
+            let count = 0u64
+            let denied = try {
+                let _ = fetch_origin_chain("https://img.example.org/photo", config, { req =>
+                    count += 1
+                    assert req.timeout.total_ms == 10000 && req.max_response_bytes == 52428800
+                    .Ok(http.ClientResponse { status: 307, headers: headers.clone() })
+                })?
+                false
+            } catch {
+                heme.core.HemeError.InvalidParameter { .. } => true,
+                _ => ?,
+            }
+            assert denied && count == 1
+        }
+    }
+}
