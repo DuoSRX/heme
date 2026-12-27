@@ -4,12 +4,42 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#090909">
-  <title>Convert Images Locally · Heme</title>
-  <meta name="description" content="Blazing-fast client-side image converter powered by Heme WebAssembly. Converts across every CPU core in your browser — nothing is uploaded or stored.">
+  <title>Free Local Image Converter (HEIC, AVIF, WebP, JXL, PSD, RAW, SVG) · Heme</title>
+  <meta name="description" content="Convert 15 image formats in your browser with zero uploads. Keeps Ultra HDR gain maps, tunes quality by measured SSIM, and runs multi-core WebAssembly.">
   <link rel="canonical" href="https://heme.cc/convert/">
-  <meta property="og:title" content="Blazing-fast local image converter · Heme">
-  <meta property="og:description" content="Multi-core browser image converter via WebAssembly. Zero uploads, zero storage.">
-  <meta property="og:image" content="https://heme.cc/assets/logo.png">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://heme.cc/convert/">
+  <meta property="og:title" content="Free local image converter · Heme">
+  <meta property="og:description" content="15 formats, Ultra HDR gain maps and Auto-SSIM quality on every CPU core. Zero uploads.">
+  <meta property="og:image" content="https://heme.cc/assets/og-convert.jpg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:creator" content="@DuoSRX">
+  <meta name="twitter:title" content="Free local image converter · Heme">
+  <meta name="twitter:description" content="15 formats, Ultra HDR gain maps and Auto-SSIM quality on every CPU core. Zero uploads.">
+  <meta name="twitter:image" content="https://heme.cc/assets/og-convert.jpg">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "WebApplication",
+    "name": "Heme Convert",
+    "url": "https://heme.cc/convert/",
+    "image": "https://heme.cc/assets/og-convert.jpg",
+    "applicationCategory": "MultimediaApplication",
+    "operatingSystem": "Any",
+    "browserRequirements": "Requires JavaScript and WebAssembly",
+    "description": "Free image converter that runs entirely in the browser. Reads 15 formats, preserves Ultra HDR gain maps, optimizes quality by measured SSIM, and uploads nothing.",
+    "isAccessibleForFree": true,
+    "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
+    "author": {
+      "@type": "Person",
+      "name": "Xavier Perez",
+      "url": "https://xavier-perez.com",
+      "sameAs": ["https://github.com/DuoSRX", "https://x.com/DuoSRX"]
+    }
+  }
+  </script>
   <link rel="icon" href="../assets/favicon.png">
   <link rel="preload" href="../assets/fonts/d-din-condensed-bold.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="../assets/fonts/openmono-regular.woff2" as="font" type="font/woff2" crossorigin>
@@ -73,11 +103,11 @@
     </div>
     <div class="samples" role="group" aria-label="Sample images">
       <span>Try a sample:</span>
-      <button data-sample="q85.jpg">JPG</button>
-      <button data-sample="png8.png">PNG</button>
-      <button data-sample="png24.webp">WebP</button>
-      <button data-sample="q65.avif">AVIF</button>
-      <button data-sample="q85.jpg png8.png png24.webp q65.avif">All 4</button>
+      <button data-sample="twilight.jpg">JPG</button>
+      <button data-sample="twilight.png">PNG</button>
+      <button data-sample="twilight.webp">WebP</button>
+      <button data-sample="twilight.avif">AVIF</button>
+      <button data-sample="twilight.jpg twilight.png twilight.webp twilight.avif">All 4</button>
     </div>
     <p class="reads">Inputs: JPG, PNG, WebP, AVIF, HEIC, JXL, GIF, TIFF, SVG, PSD, RAW, ICO, BMP, TGA, QOI.</p>
     <input type="file" id="picker" multiple hidden accept="image/*,.avif,.heic,.heif,.jxl,.tif,.tiff,.svg,.psd,.psb,.ico,.cur,.bmp,.tga,.qoi,.dng,.cr2,.nef,.arw,.orf,.rw2">
@@ -92,7 +122,7 @@
 
     <div class="quality" id="quality">
       <div class="quality-head">
-        <label for="slider">Quality</label>
+        <label for="slider" id="measure">Quality</label>
         <output id="level" for="slider">80</output>
       </div>
       <input type="range" id="slider" min="1" max="100" value="80">
@@ -100,6 +130,7 @@
         <button type="button" data-preset="small">Small</button>
         <button type="button" data-preset="balanced">Balanced</button>
         <button type="button" data-preset="lossless">Lossless</button>
+        <button type="button" data-preset="auto" title="Pick the quality by measured similarity">Auto</button>
       </div>
       <p class="note" id="note"></p>
     </div>
@@ -155,7 +186,7 @@
 
 <footer class="wrap">
   <p>100% client-side WebAssembly. Nothing is uploaded, logged, or stored — works offline once loaded.</p>
-  <p>Sample photo adapted from <a href="https://commons.wikimedia.org/wiki/File:Tunnel_View,_Yosemite_Valley,_Yosemite_NP_-_Diliff.jpg">Tunnel View, Yosemite Valley</a> by David Iliff, <a href="https://creativecommons.org/licenses/by-sa/3.0/">CC BY-SA 3.0</a>.</p>
+  <p class="byline">Built by <a href="https://xavier-perez.com">Xavier Perez</a> · <a href="https://xavier-perez.com">Website</a> · <a href="https://github.com/DuoSRX">GitHub</a> · <a href="https://x.com/DuoSRX">X</a></p>
 </footer>
 
 <div class="curtain" id="curtain" aria-hidden="true">
@@ -191,7 +222,7 @@
 <template id="row">
   <li class="file">
     <button class="thumb"><svg class="peek" aria-hidden="true"><use href="#split"/></svg></button>
-    <div class="who"><h3></h3><p></p></div>
+    <div class="who"><h3></h3><p></p><p class="score"></p></div>
     <div class="weight"><p></p><div class="drain"><i></i></div></div>
     <strong class="delta"></strong>
     <span class="ms"></span>
