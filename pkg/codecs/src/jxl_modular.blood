@@ -114,7 +114,7 @@ priv fn jxl_mod_header(d: [u8], mut r: JxlBits, move planes: Vec<JxlPlane>) -> J
             t.deltas = match jxl_get(d, mut r, 2) { 0 => 0, 1 => 1 + jxl_get(d, mut r, 8), 2 => 257 + jxl_get(d, mut r, 10), _ => 1281 + jxl_get(d, mut r, 16) }
             t.param += t.deltas
             t.pred = jxl_get(d, mut r, 4)
-            if t.count > 4 || t.pred > 13 || m.meta >= 16 { fail jxl_bad("palette size") }
+            if t.count > 19 || t.pred > 13 || m.meta >= 16 { fail jxl_bad("palette size") }
         } else { fail jxl_bad("unknown transform") }
         if start + t.count > m.planes.len() { fail jxl_bad("transform extent") }
         for i in start + 1..start + t.count {
@@ -270,7 +270,8 @@ priv fn jxl_mod_pixels(d: [u8], mut r: JxlBits, mut m: JxlMod, count: u64, strea
                 while node.property > 0 {
                     let p = node.property - 1
                     let pv = if p < 16 { props[p] } else { jxl_extra(m.planes, c, i, x, p - 16) }
-                    node = ma.nodes[if pv > node.threshold { node.child } else { node.child + 1 }]
+                    // MA properties are signed 32-bit even for wider predictor arithmetic.
+                    node = ma.nodes[if pv.to_i32().to_i64() > node.threshold { node.child } else { node.child + 1 }]
                     depth += 1
                     if depth > 256 { fail jxl_bad("MA depth") }
                 }
@@ -341,6 +342,7 @@ priv fn jxl_palette_value(table: JxlPlane, index: i64, c: u64, depth: u64) -> i6
         return if k % 2 == 0 { -value } else { value }
     }
     if index.to_u64() < table.w { return table.v[c * table.w + index.to_u64()].to_i64() }
+    if c >= 3 { return 0 }
     let k = index.to_u64() - table.w
     let maxval = (1u64 << depth) - 1
     if k < 64 { return (((k >> (2 * c)) & 3) * maxval / 4 + (1u64 << (std.num.max(depth, 3u64) - 3))).to_i64() }

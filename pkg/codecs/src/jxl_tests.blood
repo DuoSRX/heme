@@ -286,3 +286,114 @@ test "JXL progressive LF and AC passes filter at the visible image boundary" {
         assert std.i64.abs(image.tile.u8_data[i].to_i64() - expected[i].to_i64()) <= 1
     }
 }
+
+test "JXL associated alpha preserves color precision and skips unrelated planes" {
+    let meta = heme.core.ImageMeta.new(2, 1, .U16, .Srgb, .Rgba)?.with_alpha(.Premultiplied)
+    let src = heme.core.RasterImage.from_u16(meta, [0,0,0,0,31,257,193,8191])?
+    let file = encode_jxl(src, ImageMetadata.empty(), EncodeOptions { lossless: true })?
+    assert probe_jxl(file.view_of())?.meta.alpha == .Premultiplied
+    assert decode_jxl(file.view_of(), DecodeOptions {})?.image == src
+
+    // A 12-bit color descriptor and 16-bit associated alpha share a U16
+    // output. Quantizing RGB through 4095 first would change all three values.
+    let bits = JxlBits {}
+    let h = jxl_header(file.view_of(), mut bits, DecodeOptions {})?
+    h.depth = 12
+    h.extras.insert(0, JxlExtra { kind: 1 })?
+    h.alpha_index = 1
+    let pixels: Vec<f32> = [0.0,31.0,0.0,257.0,0.0,193.0,1234.0,999.0,0.0,8191.0]
+    for i in 0..pixels.len() { pixels[i] /= 65535.0f32 }
+    assert jxl_output(JxlCanvas { w: 2, h: 1, pixels: move pixels }, h)? == src
+}
+
+test "JXL grayscale XYB with a source ICC is reconstructed as linear luminance" {
+    let meta = heme.core.ImageMeta.new(8, 8, .U8, .GraySrgb, .Gray)?
+    let src = heme.core.RasterImage.from_u8(meta, Vec.filled<u8>(64, 128))?
+    let w = JxlWriter { data: [] }
+    jxl_write_header(mut w, meta, 1, true, true)
+    jxl_write_icc(mut w, b"source gray profile")?
+    jxl_flush(mut w)
+    provide { JxlSerial } { jxl_write_vardct(mut w, src, 95)? }
+    let decoded = decode_jxl(w.data.view_of(), DecodeOptions {})?
+    assert decoded.image.meta.color_space == .GrayLinear && decoded.metadata.icc.is_empty()
+    // sRGB 128 is 0.21586 in linear light.
+    for v in decoded.image.tile.u8_data { assert v >= 54 && v <= 56 }
+}
+
+test "JXL transfer functions preserve the encoded light scale" {
+    let files = jxl_vectors()
+    let bits = JxlBits {}
+    let h = jxl_header(files[1].view_of(), mut bits, DecodeOptions {})?
+    h.gamma = 0.5f32
+    h.intensity = 1000.0f32
+    for pair in [(0u64,0.5f32), (1,0.48994), (8,0.25), (13,0.53710), (16,0.60256), (17,0.58673), (18,0.73855)] {
+        h.tf = pair.0
+        assert std.f32.abs(jxl_transfer(0.25f32, h) - pair.1) < 0.0001f32
+    }
+}
+
+// 9x7 color ramp encoded by cjxl 0.13.0. Check both edges and the middle
+// against djxl, allowing one code value for the reference PNG dither.
+priv fn jxl_check_ramp(file: [u8], expected: [u8]) fails { heme.core.HemeError } {
+    let decoded = decode_jxl(file, DecodeOptions {})?
+    let ch = decoded.image.meta.channels().to_u64()
+    assert decoded.image.meta.width == 9 && decoded.image.meta.height == 7 && expected.len() == 3 * ch
+    for k in 0..3u64 {
+        for c in 0..ch {
+            let v = decoded.image.tile.u8_data[31 * k * ch + c]
+            assert std.i64.abs(v.to_i64() - expected[k * ch + c].to_i64()) <= 1
+        }
+    }
+    assert (try decode_jxl(file[..file.len() - 1], DecodeOptions {})).is_err()
+}
+
+test "JXL JPEG transcode with centered 4:2:0 chroma and odd edges" {
+    let file = std.text.from_hex("ff0a30301009e05b0210000c030a6a0a6a0a6afeff0e8008080085c6c66e000000050000f0030000")?
+    file.append_move(std.text.from_hex("000000000010b024718ab85bd703cae61c7e804261460a0a939102968a8c318a8c8a8c318a899714")?)
+    file.append_move(std.text.from_hex("00a0fe1e84258b3e40939e004e0031b74fd60cdeff38a5aa2611f80490da001a8d0808fd41a96f41")?)
+    file.append_move(std.text.from_hex("78cd5230c61aad3eaeba0199d13204ee9ce5f496d671c077c63294f68b9532404742d3956d742840")?)
+    file.append_move(std.text.from_hex("010000000000a024919ca01bde3ff535c8364343e394ff5945c14c0044bb7d9baeecdb763efb3088")?)
+    file.append_move(std.text.from_hex("7e0e560166022000")?)
+    jxl_check_ramp(file.view_of(), [0,3,0, 102,110,112, 202,222,225])?
+}
+
+test "JXL Modular and VarDCT upsampling with independently subsampled alpha" {
+    let modular = std.text.from_hex("ff0a3030b01388030800c4000030005000504a28a2ba65b7383b389fef81624f240b6009c9221a24")?
+    modular.append_move(std.text.from_hex("28249c20db5c99f09fc4e3b954aa593cee671b8400")?)
+    jxl_check_ramp(modular.view_of(), [52,51,51,110, 127,102,104,110, 155,204,202,152])?
+    let vardct = std.text.from_hex("ff0a3030b013404e8028002001b59fe0258ccdf65c281824249c81f3866ae7a37900217d7da1e699")?
+    vardct.append_move(std.text.from_hex("ec758735622a49a4046b63db7d0f49086911b4fdebed9c5fef462756e7284101b51420d7c37ad4e25482a4b26b")?)
+    jxl_check_ramp(vardct.view_of(), [40,22,18,51, 109,114,104,107, 205,222,217,218])?
+}
+
+test "JXL multiply layers are resolved before returning the first displayed frame" {
+    // libjxl/conformance mul_no_extra_channels, two 8x8 Modular layers.
+    let file = std.text.from_hex("ff0a410024080602001c004b38294802201808c62900001c004b382948022018")?
+    let decoded = decode_jxl(file.view_of(), DecodeOptions {})?
+    assert decoded.image.tile.u8_data == Vec.filled<u8>(8 * 8 * 3, 64)
+    assert (try decode_jxl(file.view_of()[..18], DecodeOptions {})).is_err()
+    provide { std.tasks.PoolTasks } { assert decode_jxl_parallel(file.view_of(), DecodeOptions {})? == decoded }
+}
+
+test "JXL custom gamma keeps Modular samples and describes the transfer in the output profile" {
+    // cjxl -d 0 -x color_space=RGB_D65_SRG_Rel_g0.45455
+    let file = std.text.from_hex("ff0a0000048080cabd5514010800010044004b188b15c209635cd8fb007ba3680f5d0f")?
+    let got = decode_jxl(file.view_of(), DecodeOptions {})?
+    assert got.image.tile.u8_data == [231u8,105,42,231,105,42,231,105,42]
+    let icc = got.metadata.icc.view_of()
+    assert icc.load_u32_be(0).to_u64() == icc.len() && icc.load_u32_be(36) == 0x61637370
+    let trc = icc.find(0, icc.len(), b"rTRC")
+    assert trc < icc.len()
+    let off = icc.load_u32_be(trc + 4).to_u64()
+    assert icc.load_u32_be(off) == 0x70617261 && icc.load_u32_be(off + 12) == 0x23332
+    let stripped = decode_jxl(file.view_of(), DecodeOptions { preserve_metadata: false })?
+    assert stripped.metadata.icc.is_empty() && stripped.image.tile == got.image.tile
+}
+
+test "JXL float samples keep their bit patterns outside the unit interval" {
+    // Raw codestream from a two-pixel PFM encoded with cjxl -d 0.
+    let file = std.text.from_hex("ff0a00707200c5850800010084004b188b15c2028d691f68feffff170c00c039080000c0170000550000c03fffff32")?
+    let decoded = decode_jxl(file.view_of(), DecodeOptions {})?
+    assert decoded.image.meta.format == .F32
+    assert decoded.image.tile.f32_data == [-0.25f32,0.5,1.75,0.0,2.5,1.0]
+}

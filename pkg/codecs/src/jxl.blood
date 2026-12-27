@@ -32,6 +32,7 @@ priv fn jxl_unbox(data: [u8], options: DecodeOptions, probe: bool) -> JxlFile fa
     let index = 0u64
     let done = false
     let total = 0u64
+    let prefix = 2048u64
     while p < data.len() {
         if data.len() - p < 8 { fail jxl_bad("short box") }
         let size = data.load_u32_be(p).to_u64()
@@ -68,17 +69,19 @@ priv fn jxl_unbox(data: [u8], options: DecodeOptions, probe: bool) -> JxlFile fa
                 file.start = p + header + start
                 file.end = p + size
             } else {
-                // The supported header includes at most one 1071-byte name.
+                // Bound the prefix including extra-channel names and filter tables.
                 // Validate it before copying a large part, even if split at
                 // a byte boundary. Probes need only this bounded prefix.
-                let prefix = 2048u64
-                if file.stream.len() < prefix {
+                while file.stream.len() < prefix && start < payload.len() {
                     let stop = std.num.min(payload.len(), start + prefix - file.stream.len())
                     file.stream.push_bytes(payload[start..stop])
                     start = stop
                     if file.stream.len() == prefix {
                         let r = JxlBits {}
-                        let _ = jxl_header(file.stream.view_of(), mut r, options)?
+                        if (try jxl_header(file.stream.view_of(), mut r, options)) is .Err(e) {
+                            if !r.bad || prefix == 32768 { fail e }
+                            prefix *= 2
+                        }
                     }
                 }
                 if !probe { file.stream.push_bytes(payload[start..]) }
@@ -170,19 +173,87 @@ priv fn jxl_size(d: [u8], mut r: JxlBits) -> [u64; 2] {
 }
 
 priv fn jxl_depth(d: [u8], mut r: JxlBits) -> u64 fails { heme.core.HemeError } {
-    if jxl_get(d, mut r, 1) != 0 { fail .UnsupportedFormat { detail: "JXL floating point" } }
+    if jxl_get(d, mut r, 1) != 0 {
+        if jxl_get(d, mut r, 2) != 0 || jxl_get(d, mut r, 4) != 7 {
+            fail .UnsupportedFormat { detail: "JXL floating point format" }
+        }
+        return 32
+    }
     let depth = match jxl_get(d, mut r, 2) { 0 => 8u64, 1 => 10, 2 => 12, _ => 1 + jxl_get(d, mut r, 6) }
     if depth > 16 { fail .UnsupportedFormat { detail: "JXL bit depth" } }
     depth
 }
 
 @derive(Copy)
+priv struct JxlExtra {
+    kind: u64 = 0,
+    depth: u64 = 8,
+    shift: u64 = 0,
+    associated: bool = false,
+    spot: [f32; 4] = [0.0; 4],
+}
+
+priv fn jxl_extra_info(d: [u8], mut r: JxlBits) -> JxlExtra fails { heme.core.HemeError } {
+    let e = JxlExtra {}
+    if jxl_get(d, mut r, 1) != 0 { return e }
+    e.kind = jxl_enum(d, mut r)
+    if e.kind > 6 && e.kind != 16 { fail jxl_bad("reserved extra channel") }
+    e.depth = jxl_depth(d, mut r)?
+    e.shift = match jxl_get(d, mut r, 2) { 0 => 0, 1 => 3, 2 => 4, _ => 1 + jxl_get(d, mut r, 3) }
+    if e.shift > 3 { fail jxl_bad("extra channel shift") }
+    jxl_name(d, mut r)
+    if e.kind == 0 { e.associated = jxl_get(d, mut r, 1) != 0 }
+    if e.kind == 2 { for i in 0..4u64 { e.spot[i] = jxl_half(d, mut r)? } }
+    if e.kind == 5 {
+        let bits: [u64; 4] = [0,2,4,8]
+        let len = bits[jxl_get(d, mut r, 2)]
+        let _ = jxl_get(d, mut r, len)
+    }
+    e
+}
+
 priv struct JxlHeader {
     meta: heme.core.ImageMeta,
     depth: u64,
     alpha: u64,
+    alpha_index: u64,
+    extras: Vec<JxlExtra>,
     xyb: bool,
     icc: bool,
+    animation: bool,
+    timecodes: bool,
+    primaries: u64,
+    intent: u32,
+    tf: u64,
+    gamma: f32,
+    intensity: f32,
+    matrix: [f32; 9] = [11.031566902,-9.866943922,-0.1646229965,
+        -3.25414738,4.418770392,-0.1646229965, -3.658851286,2.712923047,1.945928239],
+    bias: [f32; 3] = [-0.0037930733; 3],
+    root: [f32; 3] = [0.1559542; 3],
+    quant_bias: [f32; 4] = [0.9453499267,0.9299455011,0.9500648967,0.145],
+    kernels: Vec<Vec<f32>> = [[],[],[]],
+}
+
+priv fn jxl_custom_transform(d: [u8], mut r: JxlBits, mut h: JxlHeader) fails { heme.core.HemeError } {
+    if jxl_get(d, mut r, 1) != 0 { return }
+    if h.xyb && jxl_get(d, mut r, 1) == 0 {
+        for i in 0..9u64 { h.matrix[i] = jxl_half(d, mut r)? }
+        for i in 0..3u64 {
+            let b = jxl_half(d, mut r)?
+            h.bias[i] = b
+            let root = std.f32.pow(std.f32.abs(b), 1.0f32 / 3.0f32)
+            h.root[i] = if b > 0.0f32 { -root } else { root }
+        }
+        for i in 0..4u64 { h.quant_bias[i] = jxl_half(d, mut r)? }
+    }
+    let mask = jxl_get(d, mut r, 3)
+    let sizes: [u64; 3] = [15,55,210]
+    for i in 0..3u64 {
+        if (mask & (1u64 << i)) != 0 {
+            for _ in 0..sizes[i] { h.kernels[i].push(jxl_half(d, mut r)?) }
+        }
+    }
 }
 
 priv fn jxl_header(d: [u8], mut r: JxlBits, options: DecodeOptions) -> JxlHeader fails { heme.core.HemeError } {
@@ -195,29 +266,44 @@ priv fn jxl_header(d: [u8], mut r: JxlBits, options: DecodeOptions) -> JxlHeader
     let associated = false
     let xyb = true
     let gray = false
-    let linear = false
-    let p3 = false
+    let tf = 13u64
+    let gamma = 1.0f32
+    let intensity = 255.0f32
+    let animation = false
+    let timecodes = false
+    let extras: Vec<JxlExtra> = []
+    let alpha_index = 0u64
+    let primaries = 1u64
+    let intent = 1u32
     let icc = false
     if jxl_get(d, mut r, 1) == 0 {
         let extra = jxl_get(d, mut r, 1) != 0
         if extra {
             orientation = heme.core.ExifOrientation.from_tag((1 + jxl_get(d, mut r, 3)).to_u16())
             if jxl_get(d, mut r, 1) != 0 { let _ = jxl_size(d, mut r) }
-            if jxl_get(d, mut r, 2) != 0 { fail .UnsupportedFormat { detail: "JXL preview or animation" } }
+            if jxl_get(d, mut r, 1) != 0 { fail .UnsupportedFormat { detail: "JXL preview" } }
+            animation = jxl_get(d, mut r, 1) != 0
+            if animation {
+                let widths: [[u64; 4]; 3] = [[0,0,10,30],[0,0,8,10],[0,3,16,32]]
+                for row in widths {
+                    let bits = row[jxl_get(d, mut r, 2)]
+                    let _ = jxl_get(d, mut r, bits)
+                }
+                timecodes = jxl_get(d, mut r, 1) != 0
+            }
         }
         depth = jxl_depth(d, mut r)?
         let _ = jxl_get(d, mut r, 1)
-        let ec = jxl_get(d, mut r, 2)
-        if ec > 1 { fail .UnsupportedFormat { detail: "JXL extra channels" } }
-        if ec == 1 {
-            alpha = 8
-            if jxl_get(d, mut r, 1) == 0 {
-                if jxl_enum(d, mut r) != 0 { fail .UnsupportedFormat { detail: "JXL non-alpha channel" } }
-                alpha = jxl_depth(d, mut r)?
-                if jxl_get(d, mut r, 2) != 0 { fail .UnsupportedFormat { detail: "JXL reduced alpha" } }
-                jxl_name(d, mut r)
-                associated = jxl_get(d, mut r, 1) != 0
+        let ec = match jxl_get(d, mut r, 2) { 0 => 0u64, 1 => 1, 2 => 2 + jxl_get(d, mut r, 4), _ => 1 + jxl_get(d, mut r, 12) }
+        if ec > 16 { fail .LimitExceeded { detail: "JXL extra channels" } }
+        for c in 0..ec {
+            let e = jxl_extra_info(d, mut r)?
+            if e.kind == 0 && alpha == 0 {
+                alpha_index = c
+                alpha = e.depth
+                associated = e.associated
             }
+            extras.push(e)
         }
         xyb = jxl_get(d, mut r, 1) != 0
         if jxl_get(d, mut r, 1) == 0 {
@@ -228,32 +314,52 @@ priv fn jxl_header(d: [u8], mut r: JxlBits, options: DecodeOptions) -> JxlHeader
             if !icc {
                 if jxl_enum(d, mut r) != 1 { fail .UnsupportedFormat { detail: "JXL white point" } }
                 if !gray {
-                    let prim = jxl_enum(d, mut r)
-                    p3 = prim == 11
-                    if prim != 1 && !p3 { fail .UnsupportedFormat { detail: "JXL primaries" } }
+                    primaries = jxl_enum(d, mut r)
+                    if primaries != 1 && primaries != 9 && primaries != 11 { fail .UnsupportedFormat { detail: "JXL primaries" } }
                 }
-                if jxl_get(d, mut r, 1) != 0 { fail .UnsupportedFormat { detail: "JXL custom gamma" } }
-                let tf = jxl_enum(d, mut r)
-                linear = tf == 8
-                if !linear && tf != 13 { fail .UnsupportedFormat { detail: "JXL transfer" } }
-                let _ = jxl_enum(d, mut r)
+                if jxl_get(d, mut r, 1) != 0 {
+                    tf = 0
+                    let g = jxl_get(d, mut r, 24)
+                    if g > 10000000 || g * 8192 < 10000000 { fail jxl_bad("transfer gamma") }
+                    gamma = g.to_f32() / 10000000.0f32
+                } else {
+                    tf = jxl_enum(d, mut r)
+                    if tf != 1 && tf != 8 && tf != 13 && tf != 16 && tf != 17 && tf != 18 {
+                        fail .UnsupportedFormat { detail: "JXL transfer" }
+                    }
+                }
+                intent = jxl_enum(d, mut r).to_u32()
+                if intent > 3 { fail jxl_bad("rendering intent") }
             }
         }
-        if extra && jxl_get(d, mut r, 1) == 0 { fail .UnsupportedFormat { detail: "JXL tone mapping" } }
+        if extra && jxl_get(d, mut r, 1) == 0 {
+            intensity = jxl_half(d, mut r)?
+            let low = jxl_half(d, mut r)?
+            let relative = jxl_get(d, mut r, 1) != 0
+            let below = jxl_half(d, mut r)?
+            if intensity <= 0.0f32 || low < 0.0f32 || low > intensity || below < 0.0f32 || (relative && below > 1.0f32) {
+                fail jxl_bad("tone mapping range")
+            }
+        }
         if jxl_uint(d, mut r) != 0 { fail .UnsupportedFormat { detail: "JXL image extensions" } }
     }
-    if jxl_get(d, mut r, 1) == 0 { fail .UnsupportedFormat { detail: "JXL custom transform" } }
+    // With an arbitrary source ICC, XYB reconstruction is in linear sRGB.
+    // The embedded profile describes the original, not these output samples.
+    if xyb && icc { tf = 8 }
     if r.bad { fail jxl_bad("short header") }
     let ch = if gray { 1u8 } else { 3u8 }
     if alpha != 0 { ch += 1 }
-    let cs: heme.core.ColorSpace = if gray { .GraySrgb } else if p3 { .DisplayP3 } else { .Srgb }
+    let cs: heme.core.ColorSpace = if gray { .GraySrgb } else if primaries == 11 { .DisplayP3 } else { .Srgb }
     let meta = heme.core.ImageMeta.new(size[0].to_u32(), size[1].to_u32(),
-        if depth > 8 || alpha > 8 { .U16 } else { .U8 }, if linear { cs.to_linear() } else { cs },
+        if depth == 32 || alpha == 32 { .F32 } else if depth > 8 || alpha > 8 { .U16 } else { .U8 }, if tf == 8 { cs.to_linear() } else { cs },
         heme.core.ChannelLayout.from_channels(ch)?)?
     if associated { meta.alpha = .Premultiplied }
     meta.orientation = orientation
     if meta.total_samples() > 134217728 { fail .LimitExceeded { detail: "JXL sample budget" } }
-    JxlHeader { meta, depth, alpha, xyb, icc }
+    let h = JxlHeader { meta, depth, alpha, alpha_index, extras: move extras, xyb, icc, animation, timecodes, primaries, intent, tf, gamma, intensity }
+    jxl_custom_transform(d, mut r, mut h)?
+    if r.bad { fail jxl_bad("short transform") }
+    h
 }
 
 pub fn probe_jxl(data: [u8]) -> ProbeInfo fails { heme.core.HemeError } {

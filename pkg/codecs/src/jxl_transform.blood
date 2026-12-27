@@ -94,6 +94,10 @@ priv fn jxl_weights(b: JxlBlock, f: JxlFrame, q: JxlQuant) -> Vec<f32> {
         let scale = 65536.0f32 * scales[c] / q.scale.to_f32()
         let sets: [u64; 27] = [0,1,2,3,4,5,6,6,7,7,8,8,9,9,10,10,10,10,11,12,12,13,14,14,15,16,16]
         let index = sets[b.kind] * 3 + c
+        if q.raw[sets[b.kind]] {
+            for v in q.bands[index] { out.push(scale * v) }
+            continue
+        }
         let custom = q.bands.len() > 0 && q.bands[index].len() != 0
         let bands = if custom { q.bands[index].clone() } else if b.order != 1 { jxl_bands(b.order, c) } else { [] }
         for y in 0..size[1] {

@@ -527,9 +527,9 @@ priv fn destination_black(
 }
 
 priv fn media_white(profile: IccProfile) -> [f32; 3] {
-    // v2 monitor wtpt describes the actual display illuminant. Its
+    // Pre-v4 monitor wtpt describes the actual display illuminant. Its
     // media-relative white in the adapted PCS is D50 (as in v4).
-    if profile.version == 2 && profile.display { PCS_WHITE } else { profile.white_point }
+    if profile.version < 4 && profile.display { PCS_WHITE } else { profile.white_point }
 }
 
 /// Prepared, immutable transform. Only the selected tables are retained.

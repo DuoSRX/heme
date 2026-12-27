@@ -1,0 +1,149 @@
+namespace heme.codecs
+
+priv struct JxlSpline {
+    points: Vec<[f32; 2]>,
+    coeff: [[f32; 32]; 4] = [[0.0; 32]; 4],
+}
+
+priv fn jxl_splines(d: [u8], mut r: JxlBits, pixels: u64) -> Vec<JxlSpline> fails { heme.core.HemeError } {
+    let code = jxl_code(d, mut r, 6, 0)?
+    let s = jxl_begin(d, mut r, code)
+    let n = 1 + jxl_read(d, mut r, code, mut s, 2, 0)
+    let limit = std.num.min(1048576u64, pixels / 2)
+    if n > limit || n > 32768 { fail .LimitExceeded { detail: "JXL spline count" } }
+    limit -= n
+    let out = Vec.with_capacity<JxlSpline>(n)
+    let pos = [0i64; 2]
+    for i in 0..n {
+        for c in 0..2u64 {
+            let v = jxl_read(d, mut r, code, mut s, 1, 0)
+            pos[c] += if i == 0 { v.to_i64() } else { jxl_signed(v) }
+            if std.i64.abs(pos[c]) >= 8388608 { fail jxl_bad("spline origin") }
+        }
+        out.push(JxlSpline { points: [[pos[0].to_f32(),pos[1].to_f32()]] })
+    }
+    let adj = jxl_signed(jxl_read(d, mut r, code, mut s, 0, 0)).to_f32() / 8.0f32
+    let scale = if adj < 0.0f32 { 1.0f32 - adj } else { 1.0f32 / (1.0f32 + adj) }
+    let weight: [f32; 4] = [0.0042,0.075,0.07,0.3333]
+    for spline in mut out {
+        let count = jxl_read(d, mut r, code, mut s, 3, 0)
+        if count > limit { fail .LimitExceeded { detail: "JXL spline points" } }
+        limit -= count
+        let delta = [0i64; 2]
+        let point = spline.points[0]
+        for _ in 0..count {
+            for c in 0..2u64 {
+                delta[c] += jxl_signed(jxl_read(d, mut r, code, mut s, 4, 0))
+                point[c] += delta[c].to_f32()
+                if std.i64.abs(delta[c]) >= 8388608 || std.f32.abs(point[c]) >= 8388608.0f32 { fail jxl_bad("spline coordinate") }
+            }
+            if delta == [0i64; 2] { fail jxl_bad("repeated spline point") }
+            spline.points.push(point)
+        }
+        for c in 0..4u64 {
+            for k in 0..32u64 {
+                let value = jxl_signed(jxl_read(d, mut r, code, mut s, 5, 0))
+                spline.coeff[c][k] = value.to_f32() * weight[c] * scale
+            }
+        }
+    }
+    jxl_end(r, code, s)?
+    out
+}
+
+priv fn jxl_lerp_point(a: [f32; 2], b: [f32; 2], t: f32) -> [f32; 2] {
+    [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]
+}
+
+// Subdivide each centripetal Catmull-Rom span into sixteen chords, then
+// sample the resulting polyline at one-pixel intervals of arc length.
+priv fn jxl_spline_path(points: Vec<[f32; 2]>, mut budget: u64, mut tail: f32) -> Vec<[f32; 2]> fails { heme.core.HemeError } {
+    let path: Vec<[f32; 2]> = [points[0]]
+    let prev = points[0]
+    tail = 0.0f32
+    for i in 1..points.len() {
+        let a = points[i - 1]
+        let b = points[i]
+        let p0 = if i == 1 { jxl_lerp_point(a, b, -1.0f32) } else { points[i - 2] }
+        let p3 = if i + 1 == points.len() { jxl_lerp_point(b, a, -1.0f32) } else { points[i + 1] }
+        let p = [p0,a,b,p3]
+        let d = [0.0f32; 3]
+        for j in 0..3u64 {
+            d[j] = std.f32.sqrt(std.f32.hypot(p[j + 1][0] - p[j][0], p[j + 1][1] - p[j][1]))
+        }
+        for k in 1..=16u64 {
+            let t = k.to_f32() / 16.0f32 * d[1]
+            let l = jxl_lerp_point(p0, a, (t + d[0]) / d[0])
+            let m = jxl_lerp_point(a, b, t / d[1])
+            let r = jxl_lerp_point(b, p3, (t - d[1]) / d[2])
+            let left = jxl_lerp_point(l, m, (t + d[0]) / (d[0] + d[1]))
+            let right = jxl_lerp_point(m, r, t / (d[1] + d[2]))
+            let next = if k == 16 { b } else { jxl_lerp_point(left, right, t / d[1]) }
+            while true {
+                let dx = next[0] - prev[0]
+                let dy = next[1] - prev[1]
+                let len = std.f32.sqrt(dx * dx + dy * dy)
+                if len + tail < 1.0f32 {
+                    tail += len
+                    prev = next
+                    break
+                }
+                if budget == 0 { fail .LimitExceeded { detail: "JXL spline length" } }
+                budget -= 1
+                prev = jxl_lerp_point(prev, next, (1.0f32 - tail) / len)
+                path.push(prev)
+                tail = 0.0f32
+            }
+        }
+    }
+    path.push(prev)
+    path
+}
+
+priv fn jxl_draw_splines(mut frame: JxlCanvas, splines: Vec<JxlSpline>, corr: [f32; 2]) fails { heme.core.HemeError } {
+    let n = frame.w * frame.h
+    let remaining = std.num.min(4194304u64, 65536 + 8 * n)
+    let area = std.num.min(268435456u64, 4194304 + 128 * n)
+    for spline in splines {
+        let tail = 0.0f32
+        let path = jxl_spline_path(spline.points, mut remaining, mut tail)?
+        let length = (path.len() - 2).to_f32() + tail
+        if length <= 0.0f32 { continue }
+        for i in 0..path.len() {
+            let point = path[i]
+            let t = 31.0f32 * std.f32.min(1.0f32, i.to_f32() / length)
+            let v = [0.0f32; 4]
+            for c in 0..4u64 { v[c] = spline.coeff[c][0] }
+            for k in 1..32u64 {
+                let w = 1.41421356f32 * std.f32.cos(std.f32.PI / 32.0f32 * k.to_f32() * (t + 0.5f32))
+                for c in 0..4u64 { v[c] += w * spline.coeff[c][k] }
+            }
+            v[0] += corr[0] * v[1]
+            v[2] += corr[1] * v[1]
+            let sigma = v[3]
+            let weight = if i + 1 == path.len() { tail } else { 1.0f32 }
+            if sigma == 0.0f32 || weight == 0.0f32 { continue }
+            let peak = 0.01f32
+            for c in 0..3u64 { peak = std.f32.max(peak, std.f32.abs(v[c] * weight)) }
+            let radius = std.f32.abs(sigma) * std.f32.sqrt(2.0f32 * std.f32.ln(1000.0f32 * peak))
+            let x0 = std.f32.round(point[0] - radius).to_u64()
+            let y0 = std.f32.round(point[1] - radius).to_u64()
+            let x1 = std.num.min(frame.w, (std.f32.round(point[0] + radius) + 1.0f32).to_u64())
+            let y1 = std.num.min(frame.h, (std.f32.round(point[1] + radius) + 1.0f32).to_u64())
+            if x0 >= x1 || y0 >= y1 { continue }
+            let size = (x1 - x0) * (y1 - y0)
+            if size > area { fail .LimitExceeded { detail: "JXL spline coverage" } }
+            area -= size
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let dx = x.to_f32() - point[0]
+                    let dy = y.to_f32() - point[1]
+                    let d = 0.5f32 * std.f32.sqrt(dx * dx + dy * dy)
+                    let g = std.f32.erf((d + 0.353553391f32) / sigma) - std.f32.erf((d - 0.353553391f32) / sigma)
+                    let mul = 0.25f32 * sigma * weight * g * g
+                    for c in 0..3u64 { frame.pixels[c * n + y * frame.w + x] += v[c] * mul }
+                }
+            }
+        }
+    }
+}

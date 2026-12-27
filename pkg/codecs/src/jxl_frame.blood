@@ -1,6 +1,39 @@
 namespace heme.codecs
 
+@derive(Copy)
+priv struct JxlBlend {
+    mode: u64 = 0,
+    source: u64 = 0,
+    alpha: u64 = 0,
+    clamp: bool = false,
+}
+
 priv struct JxlFrame {
+    kind: u64 = 0,
+    w: u64 = 0,
+    h: u64 = 0,
+    width: u64,
+    height: u64,
+    x: i64 = 0,
+    y: i64 = 0,
+    last: bool = true,
+    duration: u64 = 0,
+    save: u64 = 0,
+    before_color: bool = false,
+    blend: Vec<JxlBlend>,
+    ycbcr: bool = false,
+    subsampled: bool = false,
+    sx: [u64; 3] = [0; 3],
+    sy: [u64; 3] = [0; 3],
+    up: u64 = 0,
+    ec_up: Vec<u64>,
+    gabor: [[f32; 2]; 3] = [[0.115169525,0.061248592]; 3],
+    sharp: [f32; 8] = [0.0,0.14285714,0.28571429,0.42857143,0.57142857,0.71428571,0.85714286,1.0],
+    distance: [f32; 3] = [40.0,5.0,3.5],
+    sigma_scale: [f32; 3] = [0.9,1.0,6.5],
+    border: f32 = 0.666666667,
+    quant_mul: f32 = 0.46,
+    sigma: f32 = 1.0,
     modular: bool = false,
     group: u64 = 256,
     flags: u64 = 0,
@@ -19,25 +52,139 @@ priv struct JxlFrame {
     ends: Vec<u64>,
 }
 
+priv fn jxl_crop_size(d: [u8], mut r: JxlBits) -> u64 {
+    match jxl_get(d, mut r, 2) {
+        0 => jxl_get(d, mut r, 8), 1 => 256 + jxl_get(d, mut r, 11),
+        2 => 2304 + jxl_get(d, mut r, 14), _ => 18688 + jxl_get(d, mut r, 30),
+    }
+}
+
+priv fn jxl_blend_info(d: [u8], mut r: JxlBits, partial: bool, count: u64) -> JxlBlend fails { heme.core.HemeError } {
+    let b = JxlBlend { mode: jxl_get(d, mut r, 2) }
+    if b.mode == 3 { b.mode += jxl_get(d, mut r, 2) }
+    if b.mode > 4 { fail jxl_bad("blend mode") }
+    let alpha = count > 0 && (b.mode == 2 || b.mode == 3)
+    if alpha {
+        b.alpha = jxl_get(d, mut r, 2)
+        if b.alpha == 3 { b.alpha += jxl_get(d, mut r, 3) }
+        if b.alpha >= count { fail jxl_bad("blend alpha index") }
+    }
+    if alpha || b.mode == 4 { b.clamp = jxl_get(d, mut r, 1) != 0 }
+    if partial || b.mode != 0 { b.source = jxl_get(d, mut r, 2) }
+    // Use patch mode numbering in the shared compositor.
+    let modes: [u64; 5] = [1,2,4,6,3]
+    b.mode = modes[b.mode]
+    b
+}
+
+priv fn jxl_frame_bounds(d: [u8], mut r: JxlBits, h: JxlHeader, mut f: JxlFrame) fails { heme.core.HemeError } {
+    if f.kind == 1 {
+        f.level = 1 + jxl_get(d, mut r, 2)
+        let scale = 1u64 << (3 * f.level)
+        f.width = (f.width + scale - 1) / scale
+        f.height = (f.height + scale - 1) / scale
+        f.last = false
+        return
+    }
+    if jxl_get(d, mut r, 1) != 0 {
+        if f.kind != 2 {
+            f.x = jxl_signed(jxl_crop_size(d, mut r))
+            f.y = jxl_signed(jxl_crop_size(d, mut r))
+        }
+        f.width = jxl_crop_size(d, mut r)
+        f.height = jxl_crop_size(d, mut r)
+        if f.width == 0 || f.height == 0 { fail jxl_bad("empty frame") }
+    }
+    let partial = f.x > 0 || f.y > 0 || f.x + f.width.to_i64() < h.meta.width.to_i64() || f.y + f.height.to_i64() < h.meta.height.to_i64()
+    if f.kind == 2 { f.last = false }
+    else {
+        for i in 0..f.blend.len() { f.blend[i] = jxl_blend_info(d, mut r, partial, h.extras.len())? }
+        if h.animation {
+            f.duration = match jxl_get(d, mut r, 2) { 0 => 0, 1 => 1, 2 => jxl_get(d, mut r, 8), _ => jxl_get(d, mut r, 32) }
+            if h.timecodes { let _ = jxl_get(d, mut r, 32) }
+        }
+        f.last = jxl_get(d, mut r, 1) != 0
+    }
+    if !f.last {
+        f.save = jxl_get(d, mut r, 2)
+        if f.kind == 2 || ((f.duration == 0 || f.save != 0) && !partial && f.blend[0].mode == 1) {
+            f.before_color = jxl_get(d, mut r, 1) != 0
+        }
+    }
+}
+
+priv fn jxl_filter_info(d: [u8], mut r: JxlBits, mut f: JxlFrame) fails { heme.core.HemeError } {
+    if jxl_get(d, mut r, 1) != 0 { return }
+    f.gab = jxl_get(d, mut r, 1) != 0
+    if f.gab && jxl_get(d, mut r, 1) != 0 {
+        for i in 0..3u64 {
+            f.gabor[i] = [jxl_half(d, mut r)?, jxl_half(d, mut r)?]
+            if std.f32.abs(1.0f32 + 4.0f32 * (f.gabor[i][0] + f.gabor[i][1])) < 1.0e-8f32 { fail jxl_bad("Gaborish weights") }
+        }
+    }
+    f.epf = jxl_get(d, mut r, 2)
+    if f.epf != 0 {
+        if !f.modular && jxl_get(d, mut r, 1) != 0 {
+            for i in 0..8u64 { f.sharp[i] = jxl_half(d, mut r)? }
+        }
+        if jxl_get(d, mut r, 1) != 0 {
+            for i in 0..3u64 { f.distance[i] = jxl_half(d, mut r)? }
+            // Reserved zero-flush thresholds.
+            for _ in 0..2u64 { let _ = jxl_half(d, mut r)? }
+        }
+        if jxl_get(d, mut r, 1) != 0 {
+            if !f.modular { f.quant_mul = jxl_half(d, mut r)? }
+            f.sigma_scale[0] = jxl_half(d, mut r)?
+            f.sigma_scale[2] = jxl_half(d, mut r)?
+            f.border = jxl_half(d, mut r)?
+        }
+        if f.modular {
+            f.sigma = jxl_half(d, mut r)?
+            if f.sigma < 1.0e-8f32 { fail jxl_bad("Modular EPF sigma") }
+        }
+    }
+    if jxl_uint(d, mut r) != 0 { fail .UnsupportedFormat { detail: "JXL filter extensions" } }
+}
+
 priv fn jxl_frame(d: [u8], mut r: JxlBits, h: JxlHeader) -> JxlFrame fails { heme.core.HemeError } {
     jxl_align(d, mut r)?
-    let f = JxlFrame { offsets: [], ends: [] }
+    let f = JxlFrame { offsets: [], ends: [], width: h.meta.width.to_u64(), height: h.meta.height.to_u64(),
+        blend: Vec.filled<JxlBlend>(1 + h.extras.len(), JxlBlend { mode: 1 }), ec_up: Vec.filled<u64>(h.extras.len(), 0) }
+    if !h.xyb { f.xscale = 2 }
     if jxl_get(d, mut r, 1) == 0 {
-        let kind = jxl_get(d, mut r, 2)
-        if kind > 1 { fail .UnsupportedFormat { detail: "JXL nonregular frame" } }
+        f.kind = jxl_get(d, mut r, 2)
         f.modular = jxl_get(d, mut r, 1) != 0
         f.flags = jxl_uint(d, mut r)
-        if (f.flags & 23) != 0 { fail .UnsupportedFormat { detail: "JXL frame features" } }
-        if !h.xyb && jxl_get(d, mut r, 1) != 0 { fail .UnsupportedFormat { detail: "JXL YCbCr" } }
-        if (f.flags & 32) == 0 && (jxl_get(d, mut r, 2) != 0 || (h.alpha > 0 && jxl_get(d, mut r, 2) != 0)) {
-            fail .UnsupportedFormat { detail: "JXL upsampling" }
+        f.ycbcr = !h.xyb && jxl_get(d, mut r, 1) != 0
+        if (f.flags & 32) == 0 {
+            if f.ycbcr {
+                let max_x = 0u64
+                let max_y = 0u64
+                for i in 0..3u64 {
+                    let mode = jxl_get(d, mut r, 2)
+                    f.sx[i] = if mode == 1 || mode == 2 { 1 } else { 0 }
+                    f.sy[i] = mode % 2
+                    max_x = std.num.max(max_x, f.sx[i])
+                    max_y = std.num.max(max_y, f.sy[i])
+                }
+                for i in 0..3u64 {
+                    f.sx[i] = max_x - f.sx[i]
+                    f.sy[i] = max_y - f.sy[i]
+                    f.subsampled = f.subsampled || f.sx[i] + f.sy[i] > 0
+                }
+            }
+            f.up = jxl_get(d, mut r, 2)
+            for i in 0..h.extras.len() {
+                f.ec_up[i] = jxl_get(d, mut r, 2) + h.extras[i].shift
+                if f.ec_up[i] < f.up || f.ec_up[i] > 3 { fail jxl_bad("extra channel upsampling") }
+            }
         }
         if f.modular { f.group = 128u64 << jxl_get(d, mut r, 2) }
         else if h.xyb {
             f.xscale = jxl_get(d, mut r, 3)
             f.bscale = jxl_get(d, mut r, 3)
         }
-        f.passes = 1 + jxl_get(d, mut r, 2)
+        if f.kind != 2 { f.passes = 1 + jxl_get(d, mut r, 2) }
         if f.passes == 4 { f.passes += jxl_get(d, mut r, 3) }
         if f.passes > 1 {
             let nd = jxl_get(d, mut r, 2)
@@ -56,23 +203,17 @@ priv fn jxl_frame(d: [u8], mut r: JxlBits, h: JxlHeader) -> JxlFrame fails { hem
             }
             for j in 0..top { f.resolution[j] = f.passes - 1 }
         }
-        if kind == 1 { f.level = 1 + jxl_get(d, mut r, 2) }
-        else if jxl_get(d, mut r, 3) != 0 || (h.alpha > 0 && jxl_get(d, mut r, 2) != 0) || jxl_get(d, mut r, 1) == 0 {
-            fail .UnsupportedFormat { detail: "JXL crop, blending or multiple frames" }
-        }
+        jxl_frame_bounds(d, mut r, h, mut f)?
         jxl_name(d, mut r)
-        if jxl_get(d, mut r, 1) == 0 {
-            f.gab = jxl_get(d, mut r, 1) != 0
-            if f.gab && jxl_get(d, mut r, 1) != 0 { fail .UnsupportedFormat { detail: "JXL custom Gaborish" } }
-            f.epf = jxl_get(d, mut r, 2)
-            if f.epf != 0 && (f.modular || jxl_get(d, mut r, 3) != 0) { fail .UnsupportedFormat { detail: "JXL custom EPF" } }
-            if jxl_uint(d, mut r) != 0 { fail .UnsupportedFormat { detail: "JXL filter extensions" } }
-        }
+        jxl_filter_info(d, mut r, mut f)?
         if jxl_uint(d, mut r) != 0 { fail .UnsupportedFormat { detail: "JXL frame extensions" } }
     }
-    let scale = 1u64 << (3 * f.level)
-    let w = (h.meta.width.to_u64() + scale - 1) / scale
-    let height = (h.meta.height.to_u64() + scale - 1) / scale
+    let scale = 1u64 << f.up
+    let w = (f.width + scale - 1) / scale
+    let height = (f.height + scale - 1) / scale
+    f.w = w
+    f.h = height
+    if f.width * f.height > 134217728 / (3 + h.extras.len()) { fail .LimitExceeded { detail: "JXL frame samples" } }
     f.cols = (w + f.group - 1) / f.group
     f.groups = f.cols * ((height + f.group - 1) / f.group)
     let lfsize = f.group * 8
@@ -220,11 +361,44 @@ priv layer JxlReadParallel: JxlDecoding needs { std.tasks.Tasks } {
     }
 }
 
-priv fn jxl_modular(d: [u8], h: JxlHeader, f: JxlFrame, mut reference: Vec<f32>) -> Vec<JxlPlane> needs { JxlDecoding } fails { heme.core.HemeError } {
+priv struct JxlRaw {
+    pixels: Vec<f32>,
+    extras: Vec<JxlPlane>,
+    corr: [f32; 2] = [0.0,1.0],
+}
+
+priv fn jxl_mod_planes(f: JxlFrame, colors: u64) -> Vec<JxlPlane> {
+    let channels: Vec<JxlPlane> = []
+    for i in 0..colors {
+        let sx = f.sx[i]
+        let sy = f.sy[i]
+        channels.push(JxlPlane { sx, sy, w: (f.w + sx) >> sx, h: (f.h + sy) >> sy, v: [] })
+    }
+    for up in f.ec_up {
+        let scale = 1u64 << up
+        channels.push(JxlPlane { sx: up - f.up, sy: up - f.up,
+            w: (f.width + scale - 1) / scale, h: (f.height + scale - 1) / scale, v: [] })
+    }
+    channels
+}
+
+priv fn jxl_samples(plane: JxlPlane, depth: u64, mut dst: [f32], stride: u64) fails { heme.core.HemeError } {
+    if plane.w > stride || plane.h * stride > dst.len() || plane.w * plane.h != plane.v.len() {
+        fail jxl_bad("channel dimensions")
+    }
+    let scale = 1.0f32 / ((1u64 << depth) - 1).to_f32()
+    for y in 0..plane.h {
+        for x in 0..plane.w {
+            let v = plane.v[y * plane.w + x]
+            dst[y * stride + x] = if depth == 32 { std.f32.from_bits(v.to_u32()) } else { v.to_f32() * scale }
+        }
+    }
+}
+
+priv fn jxl_modular(d: [u8], h: JxlHeader, f: JxlFrame, start: u64) -> JxlRaw needs { JxlDecoding } fails { heme.core.HemeError } {
     if (f.flags & 32) != 0 { fail .UnsupportedFormat { detail: "JXL progressive Modular groups" } }
-    if f.epf > 0 || (!h.xyb && f.gab) { fail .UnsupportedFormat { detail: "JXL filtered Modular frame" } }
     let bytes = d[f.offsets[0]..f.ends[0]]
-    let r = JxlBits {}
+    let r = JxlBits { pos: start - f.offsets[0] * 8 }
     let weights: [f32; 3] = [0.03125,0.25,0.5]
     if jxl_get(bytes, mut r, 1) == 0 {
         for i in 0..3u64 {
@@ -233,11 +407,8 @@ priv fn jxl_modular(d: [u8], h: JxlHeader, f: JxlFrame, mut reference: Vec<f32>)
         }
     }
     let ma: Option<JxlMa> = if jxl_get(bytes, mut r, 1) == 1 { .Some(jxl_tree(bytes, mut r)?) } else { .None }
-    let w = h.meta.width.to_u64()
-    let height = h.meta.height.to_u64()
-    let channels = if h.xyb { if h.alpha == 0 { 3u64 } else { 4u64 } } else { h.meta.channels().to_u64() }
-    if h.xyb && w * height > 33554432 { fail .LimitExceeded { detail: "JXL XYB workspace" } }
-    let m = jxl_mod_header(bytes, mut r, jxl_planes(w, height, channels))?
+    let colors = if h.xyb || f.ycbcr || h.meta.channels() >= 3 { 3u64 } else { 1u64 }
+    let m = jxl_mod_header(bytes, mut r, jxl_mod_planes(f, colors))?
     let count = jxl_global_count(m, f)?
     jxl_mod_read(bytes, mut r, mut m, count, 0, ma)?
     jxl_align(bytes, mut r)?
@@ -255,29 +426,24 @@ priv fn jxl_modular(d: [u8], h: JxlHeader, f: JxlFrame, mut reference: Vec<f32>)
         for i in 0..f.groups { jxl_part_join(mut m, f, parts, groups[i], false, i)? }
     }
     jxl_inverse(mut m, h.depth)?
+    let n = f.w * f.h
+    let pixels = Vec.filled<f32>(3 * n, 0.0)
     if h.xyb {
-        let n = w * height
-        let xyb = Vec.filled<f32>(3 * n, 0.0)
         for i in 0..n {
             let y = m.planes[0].v[i].to_f32()
-            xyb[i] = m.planes[1].v[i].to_f32() * weights[0] / 128.0f32
-            xyb[n + i] = y * weights[1] / 128.0f32
-            xyb[2 * n + i] = (m.planes[2].v[i].to_f32() + y) * weights[2] / 128.0f32
+            pixels[i] = m.planes[1].v[i].to_f32() * weights[0] / 128.0f32
+            pixels[n + i] = y * weights[1] / 128.0f32
+            pixels[2 * n + i] = (m.planes[2].v[i].to_f32() + y) * weights[2] / 128.0f32
         }
-        if f.gab {
-            let filtered = Vec.filled<f32>(3 * n, 0.0)
-            jxl_gabor(xyb.view_of(), mut filtered.view_of_mut(), w, height)
-            xyb = move filtered
+    } else {
+        for c in 0..3u64 {
+            jxl_samples(m.planes[c % colors], h.depth, mut pixels[c * n..(c + 1) * n], f.w)?
         }
-        if f.level != 0 {
-            reference = move xyb
-            return []
-        }
-        let result = jxl_to_samples(xyb.view_of(), w, n, h)
-        if h.alpha != 0 { result.push(m.planes.pop() ?? fail jxl_bad("Modular alpha")) }
-        return result
+        if f.subsampled { jxl_chroma(mut pixels.view_of_mut(), f) }
     }
-    m.planes
+    let extras: Vec<JxlPlane> = []
+    for i in colors..m.planes.len() { extras.push(std.Vec.replace(mut m.planes, i, JxlPlane { w: 0, h: 0, v: [] }) ?? fail jxl_bad("missing channel")) }
+    JxlRaw { pixels: jxl_restore(move pixels, f, []), extras: move extras }
 }
 
 priv fn jxl_decode(data: [u8], options: DecodeOptions) -> DecodedImage needs { JxlDecoding } fails { heme.core.HemeError } {
@@ -285,44 +451,69 @@ priv fn jxl_decode(data: [u8], options: DecodeOptions) -> DecodedImage needs { J
     let d = if file.stream.len() == 0 { data[file.start..file.end] } else { file.stream.view_of() }
     let r = JxlBits {}
     let h = jxl_header(d, mut r, options)?
-    if h.icc { let icc = jxl_read_icc(d, mut r)?
-        if options.preserve_metadata { file.metadata.icc = move icc }
+    let black = h.extras.len()
+    for i in 0..h.extras.len() {
+        if h.extras[i].kind == 4 && h.icc && !h.xyb { black = i }
     }
-    // A progressive DC frame supplies the next finer frame's LF planes.
+    let ink_profile: Vec<u8> = []
+    if h.icc {
+        let icc = jxl_read_icc(d, mut r)?
+        if black < h.extras.len() && icc.len() >= 20 && icc.view_of().load_u32_be(16) == 0x434d594b {
+            ink_profile = move icc
+        } else if options.preserve_metadata && !h.xyb { file.metadata.icc = move icc }
+    } else if options.preserve_metadata && (h.primaries == 9 || (h.tf != 8 && h.tf != 13)) {
+        file.metadata.icc = jxl_profile(h)
+    }
+    let refs: Vec<JxlCanvas> = []
+    for _ in 0..4u64 { refs.push(JxlCanvas {}) }
     let reference: Vec<f32> = []
-    let planes: Vec<JxlPlane> = []
     let previous = 5u64
-    while previous > 0 {
+    let budget = 536870912u64
+    for index in 0..256u64 {
         let f = jxl_frame(d, mut r, h)?
-        if f.level >= previous || ((f.flags & 32) != 0 && (previous != f.level + 1 || reference.len() == 0)) {
+        validate_decode_dims(f.width.to_u32(), f.height.to_u32(), options, "JXL")?
+        let displayed = f.last || f.duration > 0
+        let compose = f.kind != 2 && f.level == 0 && (!f.before_color || displayed)
+        let area = f.width * f.height
+        if compose { area = std.num.max(area, h.meta.width.to_u64() * h.meta.height.to_u64()) }
+        let work = area * (3 + h.extras.len())
+        if work > budget { fail .LimitExceeded { detail: "JXL layer sample budget" } }
+        budget -= work
+        if f.level >= previous || ((f.flags & 32) != 0 && (previous != f.level + 1 || reference.is_empty())) {
             fail jxl_bad("missing or misordered LF frame")
         }
         if f.level != 0 && !h.xyb { fail .UnsupportedFormat { detail: "JXL non-XYB LF frame" } }
-        let scaled = h
-        let scale = 1u32 << (f.level.to_u32() * 3)
-        scaled.meta.width = (h.meta.width + scale - 1) / scale
-        scaled.meta.height = (h.meta.height + scale - 1) / scale
-        planes = if f.modular { jxl_modular(d, scaled, f, mut reference)? } else { jxl_vardct(d, scaled, f, mut reference)? }
-        previous = f.level
+        let bits = JxlBits { pos: f.offsets[0] * 8 }
+        let features = jxl_features(d[..f.ends[0]], mut bits, h, f, refs)?
+        let raw = if f.modular { jxl_modular(d, h, f, bits.pos)? } else { jxl_vardct(d, h, f, reference, bits.pos)? }
         for end in f.ends { r.pos = std.num.max(r.pos, end * 8) }
-    }
-    if planes.len() != h.meta.channels().to_u64() { fail jxl_bad("output channel count") }
-    let image = heme.core.RasterImage.zeros(h.meta)?
-    image.meta.icc = profile_kind(file.metadata.icc.view_of())
-    let ch = h.meta.channels().to_u64()
-    for c in 0..ch {
-        if planes[c].v.len() != h.meta.width.to_u64() * h.meta.height.to_u64() { fail jxl_bad("output dimensions") }
-        let depth = if c + 1 == ch && h.alpha > 0 { h.alpha } else { h.depth }
-        let maxval = (1i64 << depth.to_i64()) - 1
-        let out = if h.meta.format == .U8 { 255i64 } else { 65535i64 }
-        for i in 0..planes[c].v.len() {
-            let v = (std.num.clamp(planes[c].v[i].to_i64(), 0i64, maxval) * out + maxval / 2) / maxval
-            if h.meta.format == .U8 { image.tile.u8_data[i * ch + c] = v.to_u8() }
-            else { image.tile.u16_data[i * ch + c] = v.to_u16() }
+        let canvas = jxl_expand_frame(move raw, h, f, features, refs, index)?
+        if f.level > 0 {
+            previous = f.level
+            // Only the three color planes predict the next level.
+            canvas.pixels.truncate(3 * canvas.w * canvas.h)
+            reference = move canvas.pixels
+            continue
         }
+        previous = 5
+        reference.clear()
+        if !f.before_color || displayed {
+            canvas.encoded = false
+            jxl_color(mut canvas.pixels.view_of_mut(), f.width * f.height, h, f.ycbcr)
+            if compose { canvas = jxl_composite(move canvas, h, f, refs)? }
+        }
+        // This API returns the first displayed frame. Zero-duration layers
+        // and reference-only frames must be resolved before it can be shown.
+        if displayed {
+            if !ink_profile.is_empty() { jxl_ink_rgb(mut canvas, ink_profile.view_of(), black, h)? }
+            let image = jxl_output(canvas, h)?
+            image.meta.icc = profile_kind(file.metadata.icc.view_of())
+            if options.preserve_metadata { file.metadata.orientation = h.meta.orientation }
+            return DecodedImage { image: move image, metadata: move file.metadata, format: .Jxl }
+        }
+        refs[f.save] = move canvas
     }
-    if options.preserve_metadata { file.metadata.orientation = h.meta.orientation }
-    DecodedImage { image: move image, metadata: move file.metadata, format: .Jxl }
+    fail .LimitExceeded { detail: "JXL layer count" }
 }
 
 pub fn decode_jxl(data: [u8], options: DecodeOptions) -> DecodedImage fails { heme.core.HemeError } {

@@ -1,0 +1,226 @@
+namespace heme.codecs
+
+// All channels stay planar and unquantized until the displayed frame.
+// References used by patches are saved before the color transform.
+priv struct JxlCanvas {
+    w: u64 = 0,
+    h: u64 = 0,
+    encoded: bool = false,
+    pixels: Vec<f32> = [],
+}
+
+priv struct JxlPatch {
+    ref_id: u64,
+    left: u64, top: u64, w: u64, h: u64,
+    x: u64, y: u64,
+    blend: Vec<JxlBlend>,
+}
+
+priv struct JxlFeatures {
+    patches: Vec<JxlPatch> = [],
+    splines: Vec<JxlSpline> = [],
+    noise: [f32; 8] = [0.0; 8],
+}
+
+priv fn jxl_features(d: [u8], mut r: JxlBits, h: JxlHeader, f: JxlFrame, refs: Vec<JxlCanvas>) -> JxlFeatures fails { heme.core.HemeError } {
+    let features = JxlFeatures {}
+    if (f.flags & 2) != 0 {
+        let code = jxl_code(d, mut r, 10, 0)?
+        let state = jxl_begin(d, mut r, code)
+        let count = jxl_read(d, mut r, code, mut state, 0, 0)
+        let budget = f.w * f.h * 16
+        let limit = std.num.min(262144u64, 4096 + f.w * f.h)
+        if count > limit { fail .LimitExceeded { detail: "JXL patch count" } }
+        for _ in 0..count {
+            let id = jxl_read(d, mut r, code, mut state, 1, 0)
+            if id >= 4 || !refs[id].encoded { fail jxl_bad("patch reference") }
+            let left = jxl_read(d, mut r, code, mut state, 3, 0)
+            let top = jxl_read(d, mut r, code, mut state, 3, 0)
+            let w = 1 + jxl_read(d, mut r, code, mut state, 2, 0)
+            let height = 1 + jxl_read(d, mut r, code, mut state, 2, 0)
+            if left + w > refs[id].w || top + height > refs[id].h { fail jxl_bad("patch source bounds") }
+            let n = 1 + jxl_read(d, mut r, code, mut state, 7, 0)
+            if n > limit - features.patches.len() || n > budget / (w * height) { fail .LimitExceeded { detail: "JXL patch area" } }
+            budget -= n * w * height
+            let x = 0i64
+            let y = 0i64
+            for i in 0..n {
+                if i == 0 {
+                    x = jxl_read(d, mut r, code, mut state, 4, 0).to_i64()
+                    y = jxl_read(d, mut r, code, mut state, 4, 0).to_i64()
+                } else {
+                    x += jxl_signed(jxl_read(d, mut r, code, mut state, 6, 0))
+                    y += jxl_signed(jxl_read(d, mut r, code, mut state, 6, 0))
+                }
+                if x < 0 || y < 0 || x.to_u64() + w > f.w || y.to_u64() + height > f.h { fail jxl_bad("patch destination bounds") }
+                let blend: Vec<JxlBlend> = []
+                for _ in 0..1 + h.extras.len() {
+                    let b = JxlBlend { mode: jxl_read(d, mut r, code, mut state, 5, 0) }
+                    if b.mode > 7 { fail jxl_bad("patch blend mode") }
+                    if b.mode >= 4 && h.extras.len() > 1 {
+                        b.alpha = jxl_read(d, mut r, code, mut state, 8, 0)
+                        if b.alpha >= h.extras.len() { fail jxl_bad("patch alpha") }
+                    }
+                    if b.mode >= 3 { b.clamp = jxl_read(d, mut r, code, mut state, 9, 0) != 0 }
+                    blend.push(b)
+                }
+                features.patches.push(JxlPatch { ref_id: id, left, top, w, h: height, x: x.to_u64(), y: y.to_u64(), blend: move blend })
+            }
+        }
+        jxl_end(r, code, state)?
+    }
+    if (f.flags & 16) != 0 { features.splines = jxl_splines(d, mut r, f.w * f.h)? }
+    if (f.flags & 1) != 0 {
+        for i in 0..8u64 { features.noise[i] = jxl_get(d, mut r, 10).to_f32() / 1024.0f32 }
+    }
+    if r.bad { fail jxl_bad("frame features") }
+    features
+}
+
+priv fn jxl_blend_sample(b: JxlBlend, bg: f32, fg: f32, bg_alpha: f32, fg_alpha: f32, alpha: bool, associated: bool) -> f32 {
+    if b.mode == 0 { return bg }
+    if b.mode == 1 { return fg }
+    if b.mode == 2 { return bg + fg }
+    if b.mode == 3 { return bg * if b.clamp { std.f32.clamp(fg, 0.0f32, 1.0f32) } else { fg } }
+    let below = b.mode % 2 != 0
+    let top = if below { bg } else { fg }
+    let bottom = if below { fg } else { bg }
+    let a = if below { bg_alpha } else { fg_alpha }
+    let base = if below { fg_alpha } else { bg_alpha }
+    if b.clamp { a = std.f32.clamp(a, 0.0f32, 1.0f32) }
+    if b.mode >= 6 { return if alpha { bottom } else { bottom + top * a } }
+    let sum = 1.0f32 - (1.0f32 - a) * (1.0f32 - base)
+    if alpha { return sum }
+    if associated { return top + bottom * (1.0f32 - a) }
+    if sum <= 0.0f32 { 0.0f32 } else { (top * a + bottom * base * (1.0f32 - a)) / sum }
+}
+
+priv fn jxl_overlay(mut dst: JxlCanvas, src: JxlCanvas, h: JxlHeader, blend: Vec<JxlBlend>, patch: JxlPatch) {
+    let n = dst.w * dst.h
+    let m = src.w * src.h
+    let channels = 3 + h.extras.len()
+    for y in 0..patch.h {
+        let a = (patch.y + y) * dst.w + patch.x
+        let b = (patch.top + y) * src.w + patch.left
+        for x in 0..patch.w {
+            let values = [0.0f32; 19]
+            for c in 0..channels {
+                let mode = blend[if c < 3 { 0u64 } else { c - 2 }]
+                let alpha = 3 + mode.alpha
+                let use_alpha = mode.mode >= 4 && (c >= 3 || h.alpha > 0)
+                let ba = if use_alpha { dst.pixels[alpha * n + a + x] } else { 1.0f32 }
+                let fa = if use_alpha { src.pixels[alpha * m + b + x] } else { 1.0f32 }
+                values[c] = jxl_blend_sample(mode, dst.pixels[c * n + a + x], src.pixels[c * m + b + x], ba, fa,
+                    c == alpha, use_alpha && h.extras[mode.alpha].associated)
+            }
+            if h.alpha > 0 && (blend[0].mode == 4 || blend[0].mode == 5) {
+                let c = 3 + blend[0].alpha
+                values[c] = jxl_blend_sample(blend[0], 0.0f32, 0.0f32, dst.pixels[c * n + a + x], src.pixels[c * m + b + x], true, false)
+            }
+            for c in 0..channels { dst.pixels[c * n + a + x] = values[c] }
+        }
+    }
+}
+
+priv fn jxl_composite(move source: JxlCanvas, h: JxlHeader, f: JxlFrame, refs: Vec<JxlCanvas>) -> JxlCanvas fails { heme.core.HemeError } {
+    let w = h.meta.width.to_u64()
+    let height = h.meta.height.to_u64()
+    let replace = true
+    for b in f.blend { if b.mode != 1 { replace = false } }
+    let full = f.x == 0 && f.y == 0 && source.w == w && source.h == height
+    if replace && full { return source }
+    let n = w * height
+    let nc = 3 + h.extras.len()
+    if n > 134217728 / nc { fail .LimitExceeded { detail: "JXL canvas" } }
+    let canvas = JxlCanvas { w, h: height, pixels: Vec.filled<f32>(n * nc, 0.0) }
+    for c in 0..nc {
+        let b = f.blend[if c < 3 { 0u64 } else { c - 2 }]
+        let id = b.source
+        if refs[id].w == 0 || (full && b.mode == 1 && c < 3) { continue }
+        if refs[id].encoded || refs[id].w != w || refs[id].h != height { fail jxl_bad("invalid blending reference") }
+        for i in c * n..(c + 1) * n { canvas.pixels[i] = refs[id].pixels[i] }
+    }
+    let x = std.num.max(0i64, f.x).to_u64()
+    let y = std.num.max(0i64, f.y).to_u64()
+    let left = std.num.max(0i64, -f.x).to_u64()
+    let top = std.num.max(0i64, -f.y).to_u64()
+    if x < w && y < height && left < source.w && top < source.h {
+        let patch = JxlPatch { ref_id: 0, left, top, x, y, w: std.num.min(w - x, source.w - left), h: std.num.min(height - y, source.h - top), blend: [] }
+        jxl_overlay(mut canvas, source, h, f.blend, patch)
+    }
+    canvas
+}
+
+priv fn jxl_expand_frame(move raw: JxlRaw, h: JxlHeader, f: JxlFrame, features: JxlFeatures, refs: Vec<JxlCanvas>, index: u64) -> JxlCanvas fails { heme.core.HemeError } {
+    let n = f.w * f.h
+    let size = f.width * f.height
+    if raw.extras.len() != h.extras.len() { fail jxl_bad("extra channel count") }
+    let frame = JxlCanvas { w: f.w, h: f.h, pixels: move raw.pixels, encoded: f.before_color }
+    let together = true
+    for up in f.ec_up { if up != f.up { together = false } }
+    if !together && f.up > 0 && !features.patches.is_empty() { fail jxl_bad("patch upsampling mismatch") }
+    let extra: Vec<f32> = []
+    for c in 0..h.extras.len() {
+        let p = raw.extras[c]
+        let up = f.ec_up[c]
+        let scale = 1u64 << up
+        if p.w != (f.width + scale - 1) / scale || p.h != (f.height + scale - 1) / scale { fail jxl_bad("extra channel dimensions") }
+        let values = Vec.filled<f32>(p.w * p.h, 0.0)
+        jxl_samples(p, h.extras[c].depth, mut values.view_of_mut(), p.w)?
+        if !together && up != 0 {
+            let expanded = Vec.filled<f32>(size, 0.0)
+            jxl_upsample(values.view_of(), mut expanded.view_of_mut(), f.width, f.height, up, jxl_kernels(h, up).view_of())
+            values = move expanded
+        }
+        if together || f.up == 0 { frame.pixels.append_move(move values) }
+        else { extra.append_move(move values) }
+    }
+    for patch in features.patches { jxl_overlay(mut frame, refs[patch.ref_id], h, patch.blend, patch) }
+    if !features.splines.is_empty() { jxl_draw_splines(mut frame, features.splines, raw.corr)? }
+    if f.up > 0 {
+        let kernel = jxl_kernels(h, f.up)
+        let channels = frame.pixels.len() / n
+        let out = Vec.filled<f32>(size * channels, 0.0)
+        for c in 0..channels {
+            jxl_upsample(frame.pixels.view_of()[c * n..(c + 1) * n], mut out[c * size..(c + 1) * size], f.width, f.height, f.up, kernel.view_of())
+        }
+        out.append_move(move extra)
+        frame.pixels = move out
+        frame.w = f.width
+        frame.h = f.height
+    }
+    if (f.flags & 1) != 0 {
+        let seed = if f.last || f.duration > 0 { 1u64 << 32 } else { index + 1 }
+        jxl_noise(mut frame, f.group, seed, features.noise, raw.corr)
+    }
+    frame
+}
+
+priv fn jxl_output(canvas: JxlCanvas, h: JxlHeader) -> heme.core.RasterImage fails { heme.core.HemeError } {
+    let n = h.meta.width.to_u64() * h.meta.height.to_u64()
+    if canvas.pixels.len() != n * (3 + h.extras.len()) || canvas.encoded { fail jxl_bad("invalid displayed frame") }
+    let image = heme.core.RasterImage.zeros(h.meta)?
+    let ch = h.meta.channels().to_u64()
+    for c in 0..ch {
+        let alpha = h.alpha > 0 && c == ch - 1
+        let plane = if alpha { 3 + h.alpha_index } else { c }
+        for i in 0..n {
+            let value = canvas.pixels[plane * n + i]
+            if !alpha {
+                for k in 0..h.extras.len() {
+                    if h.extras[k].kind != 2 { continue }
+                    let spot = h.extras[k].spot
+                    let mix = spot[3] * canvas.pixels[(k + 3) * n + i]
+                    value = value * (1.0f32 - mix) + spot[c] * mix
+                }
+            }
+            let j = i * ch + c
+            match h.meta.format {
+                .U8 => image.tile.u8_data[j] = (value * 255.0f32 + 0.5f32).to_u8(),
+                .U16 => image.tile.u16_data[j] = std.f32.round_ties_even(value * 65535.0f32).to_u16(),
+                .F32 => image.tile.f32_data[j] = value,
+            }
+        }
+    }
+    image
+}

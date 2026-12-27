@@ -588,3 +588,20 @@ test "ICC constant sampled inverses distinguish the endpoint from out-of-gamut v
         }
     }
 }
+
+test "ICC version 3.4 monitor uses the legacy display white and matrix tags" {
+    let data = icc_p3_fixture()
+    put_icc(mut data, 8, 0x03400000)
+    put_icc(mut data, 12, 0x6d6e7472)
+    let v3 = parse_icc_profile(data.view_of())?
+    assert v3.version == 3 && v3.kind == .DisplayP3
+    v3.white_point = [0.95f32, 1.0f32, 1.09f32]
+    let target = IccProfile.srgb()
+    let absolute = build_icc_transform(v3, target, IccTransformOptions { intent: .AbsoluteColorimetric })?
+    let relative = build_icc_transform(v3, target, IccTransformOptions {})?
+    let pixel = [0.5f32, 0.4f32, 0.3f32, 1.0f32]
+    assert absolute.pixel(pixel) == relative.pixel(pixel)
+    data[8] = 5
+    assert parse_icc_profile_kind(data.view_of()) == .Custom
+    assert (try parse_icc_profile(data.view_of())).is_err()
+}

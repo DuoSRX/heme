@@ -68,7 +68,7 @@ pub fn parse_icc_profile_kind(bytes: [u8]) -> heme.core.IccProfileKind {
     if bytes.len() < 132u64 || std.bytes.load_u32_be(bytes, 36u64) != 0x61637370u32 { return .None }
     let limit = std.bytes.load_u32_be(bytes, 0u64).to_u64()
     if limit < 132u64 || limit > bytes.len() { return .None }
-    if bytes[8] != 2u8 && bytes[8] != 4u8 { return .Custom }
+    if bytes[8] < 2u8 || bytes[8] > 4u8 { return .Custom }
     let model = std.bytes.load_u32_be(bytes, 16u64)
     if model == 0x434d594bu32 { return .Cmyk }
     if model != 0x52474220u32 { return .Custom }
@@ -211,7 +211,7 @@ pub fn parse_icc_profile(bytes: [u8]) -> IccProfile fails { heme.core.HemeError 
     let limit = std.bytes.load_u32_be(bytes, 0).to_u64()
     if limit < 132 || limit > bytes.len() { fail .MalformedInput { detail: "invalid ICC profile size" } }
     let version = bytes[8]
-    if version != 2 && version != 4 { fail .UnsupportedFormat { detail: "expected ICC v2 or v4" } }
+    if version < 2 || version > 4 { fail .UnsupportedFormat { detail: "expected ICC v2, v3 or v4" } }
     let color_space = icc_space(std.bytes.load_u32_be(bytes, 16))?
     let pcs = icc_space(std.bytes.load_u32_be(bytes, 20))?
     if !(pcs is .Xyz | .Lab) { fail .UnsupportedFormat { detail: "expected ICC XYZ or Lab PCS" } }
