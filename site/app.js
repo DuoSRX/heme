@@ -280,7 +280,7 @@ const fmt = (n, digits = 1) => {
 };
 
 const GRAMMAR = {
-  sh: /(?<c>(?<=^|\s)#.*)|(?<s>"[^"]*"|'[^']*')|(?<k>(?<=^|\n)(?:git|blood|\.?\/?heme(?:-workbench)?|curl|BLOOD_CPU=native)(?=\s))|(?<f>(?<=\s)--?[a-zA-Z][\w-]*)/gm,
+  sh: /(?<c>(?<=^|\s)#.*)|(?<s>"[^"]*"|'[^']*')|(?<k>(?<=^|\n)(?:git|blood|\.?\/?heme(?:-workbench)?|curl|irm|BLOOD_CPU=native)(?=\s))|(?<f>(?<=\s)--?[a-zA-Z][\w-]*)/gm,
   blood: /(?<c>\/\/.*)|(?<s>b?"[^"]*")|(?<k>\b(?:namespace|fn|pub|let|needs|fails|move|mut|provide)\b)|(?<p>[{}()[\]<>,;?])/g,
   js: /(?<c>\/\/.*)|(?<s>"[^"]*")|(?<k>\b(?:import|from|const|new|await)\b)|(?<p>[{}()[\],;])/g,
   url: /(?<k>(?<=\/)(?:rs|sc|sh|f|q|pal|trellis|dering|levels|gamma|grayscale)(?=[:/]))|(?<p>[/:])/g,

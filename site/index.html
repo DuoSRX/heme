@@ -45,24 +45,35 @@
 
   <div class="hero-start" data-tabs>
     <div class="tabs" role="tablist" aria-label="Quick start">
-      <button role="tab" id="qs-t1" aria-controls="qs-1" aria-selected="true">CLI</button>
+      <button role="tab" id="qs-t1" aria-controls="qs-1" aria-selected="true">Install</button>
       <button role="tab" id="qs-t2" aria-controls="qs-2" aria-selected="false" tabindex="-1">Server</button>
-      <button role="tab" id="qs-t3" aria-controls="qs-3" aria-selected="false" tabindex="-1">Library</button>
+      <button role="tab" id="qs-t3" aria-controls="qs-3" aria-selected="false" tabindex="-1">From source</button>
+      <button role="tab" id="qs-t4" aria-controls="qs-4" aria-selected="false" tabindex="-1">Library</button>
     </div>
     <div role="tabpanel" id="qs-1" aria-labelledby="qs-t1">
+      <div class="code"><pre><code data-lang="sh"># macOS (Apple Silicon) &amp; Linux
+curl -fsSL https://xavier-perez.com/heme/install.sh | sh
+
+# Windows (PowerShell)
+irm https://xavier-perez.com/heme/install.ps1 | iex
+
+heme resize photo.jpg thumb.webp --width 800</code></pre></div>
+      <p class="note">Self-contained ~3&nbsp;MB binary, zero shared library dependencies. Or download archives from <a class="link" href="https://github.com/DuoSRX/heme/releases">GitHub Releases</a>.</p>
+    </div>
+    <div role="tabpanel" id="qs-2" aria-labelledby="qs-t2" hidden>
+      <div class="code"><pre><code data-lang="sh">heme serve --root ./public --port 8080
+curl -o thumb.webp \
+  http://127.0.0.1:8080/rs:fit:800:600/f:webp/plain/photo.jpg</code></pre></div>
+      <p class="note">Listens on <code>127.0.0.1</code> unless you pass <code>--host</code>.</p>
+    </div>
+    <div role="tabpanel" id="qs-3" aria-labelledby="qs-t3" hidden>
       <div class="code"><pre><code data-lang="sh">git clone https://github.com/DuoSRX/heme &amp;&amp; cd heme
 blood pkg fetch
 BLOOD_CPU=native blood build heme.cli.main --opt 3 -o ./heme
 ./heme resize photo.jpg thumb.webp --width 800</code></pre></div>
       <p class="note">Needs <code>blood 0.0.23</code> on your <code>PATH</code>.</p>
     </div>
-    <div role="tabpanel" id="qs-2" aria-labelledby="qs-t2" hidden>
-      <div class="code"><pre><code data-lang="sh">./heme serve --root ./public --port 8080
-curl -o thumb.webp \
-  http://127.0.0.1:8080/rs:fit:800:600/f:webp/plain/photo.jpg</code></pre></div>
-      <p class="note">Listens on <code>127.0.0.1</code> unless you pass <code>--host</code>.</p>
-    </div>
-    <div role="tabpanel" id="qs-3" aria-labelledby="qs-t3" hidden>
+    <div role="tabpanel" id="qs-4" aria-labelledby="qs-t4" hidden>
       <div class="code"><pre><code data-lang="sh">git clone https://github.com/DuoSRX/heme
 
 # then, in your workspace.blood

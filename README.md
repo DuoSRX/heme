@@ -10,9 +10,45 @@ One codebase ships as a single-binary CLI (`heme`), an `imgproxy`-style HTTP ima
 
 ![Heme Workbench](assets/workbench-hero.png)
 
-## Quick Start
+## Install
 
-Requires `blood 0.0.23` on `PATH`:
+Download the self-contained executable (no Blood toolchain or shared libraries required — ~1.5 MiB compressed, single binary):
+
+**macOS (Apple Silicon) & Linux:**
+
+```sh
+curl -fsSL https://xavier-perez.com/heme/install.sh | sh
+```
+
+**Windows (PowerShell):**
+
+```powershell
+irm https://xavier-perez.com/heme/install.ps1 | iex
+```
+
+Or grab prebuilt archives (`macos-arm64`, `linux-x86_64`, `linux-arm64`, `windows-x86_64`, `wasm32`) and `SHA256SUMS.txt` directly from [GitHub Releases](https://github.com/DuoSRX/heme/releases).
+
+### Quick Start
+
+Inspect metadata, resize, convert formats, run multi-stage pipelines, or batch-process directories (`info`, `convert`, `resize`, `pipeline`, `bench`, `serve`):
+
+```sh
+heme info photo.jpg --json
+heme resize photo.jpg thumb.webp --width 800 --kernel lanczos3 --quality 85
+heme resize photo.jpg card.avif --width 800 --height 800 --smartcrop attention --quality 65
+heme convert photo.jpg web.jpg --quality 85 --trellis --deringing --progressive
+heme pipeline in.jpg out.png --ops "orient,crop:100,100,2000,2000,resize:1024x1024,sharpen:1.0:0.8"
+```
+
+Run the HTTP image transform server:
+
+```sh
+heme serve --root ./public --port 8080
+# GET http://127.0.0.1:8080/rs:fit:800:600/blur:1.5/q:85/f:webp/plain/photo.jpg
+```
+
+<details>
+<summary>Build from source (requires <code>blood 0.0.23</code>)</summary>
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
@@ -20,22 +56,7 @@ blood pkg fetch
 BLOOD_CPU=native blood build heme.cli.main --opt 3 -o ./heme
 ```
 
-Inspect metadata, resize, convert formats, run multi-stage pipelines, or batch-process directories (`info`, `convert`, `resize`, `pipeline`, `bench`, `serve`):
-
-```sh
-./heme info photo.jpg --json
-./heme resize photo.jpg thumb.webp --width 800 --kernel lanczos3 --quality 85
-./heme resize photo.jpg card.avif --width 800 --height 800 --smartcrop attention --quality 65
-./heme convert photo.jpg web.jpg --quality 85 --trellis --deringing --progressive
-./heme pipeline in.jpg out.png --ops "orient,crop:100,100,2000,2000,resize:1024x1024,sharpen:1.0:0.8"
-```
-
-Run the HTTP image transform server:
-
-```sh
-./heme serve --root ./public --port 8080
-# GET http://127.0.0.1:8080/rs:fit:800:600/blur:1.5/q:85/f:webp/plain/photo.jpg
-```
+</details>
 
 ## Benchmarks
 
