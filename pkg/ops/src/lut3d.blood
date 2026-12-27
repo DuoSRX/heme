@@ -1,0 +1,436 @@
+namespace heme.ops
+
+/// A single Adobe/Resolve Cube table. RGB triples are interleaved, with
+/// red varying fastest in a 3D grid. A 1D table holds three independent curves.
+@derive(Eq)
+pub struct CubeLut {
+    pub title: str = "",
+    pub is_3d: bool,
+    pub size: u32,
+    pub domain_min: [f32; 3] = [0.0f32; 3],
+    pub domain_max: [f32; 3] = [1.0f32; 3],
+    pub table: Vec<f32> = [],
+}
+
+// Zero denotes an invalid shape. Bound the size before any products, even
+// for a public CubeLut assembled by a caller.
+priv fn cube_length(size: u32, is_3d: bool) -> u64 {
+    let n = size.to_u64()
+    if n < 2 || n > 65536 || (is_3d && n > 65) { return 0 }
+    if is_3d { 3 * n * n * n } else { 3 * n }
+}
+
+priv fn cube_valid_number(v: f32) -> bool {
+    std.f32.is_finite(v) && std.f32.abs(v) <= 1.0e37f32
+}
+
+priv fn cube_valid_domain(lut: CubeLut) -> bool {
+    for c in 0..3u64 {
+        let lo = lut.domain_min[c]
+        let hi = lut.domain_max[c]
+        if !cube_valid_number(lo) || !cube_valid_number(hi) || hi <= lo { return false }
+    }
+    true
+}
+
+priv fn cube_spaces(line: [u8], mut at: u64) {
+    while at < line.len() && (line[at] == 32 || line[at] == 9) { at += 1 }
+}
+
+// The cursor points to the first non-space byte, a comment, or end of line.
+priv fn cube_word(line: [u8], mut at: u64) -> [u8] from { line } {
+    let start = at
+    let end = std.bytes.find_byte3(line, at, line.len(), 32, 9, 35)
+    at = end
+    cube_spaces(line, mut at)
+    line[start..end]
+}
+
+priv fn cube_number(line: [u8], mut at: u64) -> f32 fails { heme.core.HemeError } {
+    let v = std.num.parse_f32_bytes(cube_word(line, mut at))
+        ?? fail .MalformedInput { detail: "expected a decimal Cube value" }
+    if !cube_valid_number(v) { fail .MalformedInput { detail: "Cube value outside numeric range" } }
+    v
+}
+
+priv fn cube_triple(line: [u8], mut at: u64) -> [f32; 3] fails { heme.core.HemeError } {
+    let values = [0.0f32; 3]
+    for c in 0..3u64 { values[c] = cube_number(line, mut at)? }
+    values
+}
+
+priv fn cube_valid_title(text: [u8]) -> bool {
+    if text.len() > 242 { return false } // 250 bytes including TITLE and quotes
+    for b in text {
+        if b < 32 || b == 34 || b == 127 { return false }
+    }
+    true
+}
+
+priv fn cube_title(line: [u8], mut at: u64) -> str fails { heme.core.HemeError } {
+    if at == line.len() || line[at] != 34 {
+        fail .MalformedInput { detail: "expected a quoted Cube title" }
+    }
+    let start = at + 1
+    let end = std.bytes.find_byte(line, start, line.len(), 34)
+    if end == line.len() { fail .MalformedInput { detail: "unterminated Cube title" } }
+    if !cube_valid_title(line[start..end]) { fail .MalformedInput { detail: "invalid Cube title" } }
+    at = end + 1
+    cube_spaces(line, mut at)
+    std.bytes.to_str(line[start..end]) ?? fail .MalformedInput { detail: "invalid UTF-8 in Cube title" }
+}
+
+/// Parse one 1D or 3D table. Resolve INPUT_RANGE is a uniform input domain.
+/// Headers may appear in any order before the first sample.
+pub fn CubeLut.parse(bytes: [u8]) -> CubeLut fails { heme.core.HemeError } {
+    let lut = CubeLut { size: 0, is_3d: false }
+    let expected = 0u64
+    let title = false
+    let low = false
+    let high = false
+    let range_3d: Option<bool> = .None
+    let pos = if bytes.starts_with(b"\xef\xbb\xbf") { 3u64 } else { 0u64 }
+    while pos < bytes.len() {
+        let end = std.bytes.find_byte2(bytes, pos, bytes.len(), 10, 13)
+        let line = bytes[pos..end]
+        pos = end
+        if pos < bytes.len() { pos += 1 }
+        if line.len() > 250 { fail .MalformedInput { detail: "Cube line exceeds 250 bytes" } }
+        let at = 0u64
+        cube_spaces(line, mut at)
+        if at == line.len() || line[at] == 35 { continue }
+        if line[at] >= 65 && line[at] <= 90 {
+            if !lut.table.is_empty() { fail .MalformedInput { detail: "Cube header after table data" } }
+            let key = std.bytes.to_str(cube_word(line, mut at))
+                ?? fail .MalformedInput { detail: "invalid Cube keyword" }
+            match key {
+                "TITLE" => {
+                    if title { fail .MalformedInput { detail: "duplicate Cube title" } }
+                    lut.title = cube_title(line, mut at)?
+                    title = true
+                },
+                "LUT_1D_SIZE" | "LUT_3D_SIZE" => {
+                    if expected != 0 { fail .MalformedInput { detail: "multiple Cube sizes" } }
+                    let token = std.bytes.to_str(cube_word(line, mut at))
+                        ?? fail .MalformedInput { detail: "invalid Cube size" }
+                    lut.size = std.num.parse_u32(token) ?? fail .MalformedInput { detail: "invalid Cube size" }
+                    lut.is_3d = key == "LUT_3D_SIZE"
+                    expected = cube_length(lut.size, lut.is_3d)
+                    if expected == 0 { fail .MalformedInput { detail: "Cube size outside supported range" } }
+                    // At least one separator and one digit per sample. A short
+                    // file claiming a large grid cannot force a large allocation.
+                    if bytes.len() - end < 2 * expected { fail .MalformedInput { detail: "short Cube table" } }
+                    lut.table = Vec.with_capacity<f32>(expected)
+                },
+                "DOMAIN_MIN" => {
+                    if low { fail .MalformedInput { detail: "duplicate Cube domain minimum" } }
+                    lut.domain_min = cube_triple(line, mut at)?
+                    low = true
+                },
+                "DOMAIN_MAX" => {
+                    if high { fail .MalformedInput { detail: "duplicate Cube domain maximum" } }
+                    lut.domain_max = cube_triple(line, mut at)?
+                    high = true
+                },
+                "LUT_1D_INPUT_RANGE" | "LUT_3D_INPUT_RANGE" => {
+                    if low || high { fail .MalformedInput { detail: "conflicting Cube input domains" } }
+                    range_3d = .Some(key == "LUT_3D_INPUT_RANGE")
+                    lut.domain_min = [cube_number(line, mut at)?; 3]
+                    lut.domain_max = [cube_number(line, mut at)?; 3]
+                    low = true
+                    high = true
+                },
+                _ => fail .MalformedInput { detail: "unknown Cube header" },
+            }
+        } else {
+            if expected == 0 { fail .MalformedInput { detail: "missing Cube size" } }
+            if lut.table.len() >= expected { fail .MalformedInput { detail: "extra Cube table rows" } }
+            let rgb = cube_triple(line, mut at)?
+            for v in rgb { lut.table.push(v) }
+        }
+        if at < line.len() && line[at] != 35 {
+            fail .MalformedInput { detail: "extra values on Cube line" }
+        }
+    }
+    if expected == 0 || lut.table.len() != expected { fail .MalformedInput { detail: "incomplete Cube table" } }
+    if range_3d is .Some(dim) && dim != lut.is_3d {
+        fail .MalformedInput { detail: "Cube input range does not match table dimension" }
+    }
+    if !cube_valid_domain(lut) { fail .MalformedInput { detail: "invalid Cube input domain" } }
+    move lut
+}
+
+priv fn cube_write_row(mut out: str, row: [f32]) {
+    std.text.push_f32_shortest(mut out, row[0])
+    out.push(" ")
+    std.text.push_f32_shortest(mut out, row[1])
+    out.push(" ")
+    std.text.push_f32_shortest(mut out, row[2])
+    out.push("\n")
+}
+
+/// Emit standard Adobe headers and round-trippable decimal RGB triples.
+/// Omit a caller-supplied title if it cannot fit in one valid quoted line.
+pub fn CubeLut.to_cube(lut: CubeLut) -> str {
+    let out = std.text.with_capacity(128 + 10 * lut.table.len())
+    if !lut.title.is_empty() && cube_valid_title(lut.title) { out.push("TITLE \"${lut.title}\"\n") }
+    let kind = if lut.is_3d { "LUT_3D_SIZE" } else { "LUT_1D_SIZE" }
+    out.push("$kind ${lut.size}\nDOMAIN_MIN ")
+    cube_write_row(mut out, lut.domain_min)
+    out.push("DOMAIN_MAX ")
+    cube_write_row(mut out, lut.domain_max)
+    let data = lut.table.view_of()
+    for i in 0..data.len() / 3 { cube_write_row(mut out, data[3 * i..]) }
+    move out
+}
+
+// Walk from 000 to 111 in descending fractional order. The first two
+// steps select the intermediate vertices of one of the six tetrahedra.
+// Barycentric weights give the exact stored value at either endpoint,
+// including when neighboring vertices have very different magnitudes.
+@inline
+@overflow(wrap)
+priv fn cube_tetra(data: [f32], n: u64, base: u64, f: [f32; 3]) -> [f32; 3] {
+    let r = f[0]
+    let g = f[1]
+    let b = f[2]
+    let dr = 3u64
+    let dg = 3 * n
+    let db = dg * n
+    let (first, second, hi, mid, lo) = if r >= g {
+        if g >= b { (dr, dg, r, g, b) }
+        else if r >= b { (dr, db, r, b, g) }
+        else { (db, dr, b, r, g) }
+    } else {
+        if r >= b { (dg, dr, g, r, b) }
+        else if g >= b { (dg, db, g, b, r) }
+        else { (db, dg, b, g, r) }
+    }
+    let v1 = base + first
+    let v2 = v1 + second
+    let v3 = base + dr + dg + db
+    let q = [0.0f32; 3]
+    for c in 0..3u64 {
+        q[c] = (1.0f32 - hi) * data[base + c] + (hi - mid) * data[v1 + c]
+            + (mid - lo) * data[v2 + c] + lo * data[v3 + c]
+    }
+    q
+}
+
+// The upper endpoint lies in the final cell with fraction one.
+@inline
+@overflow(wrap)
+priv fn cube_lookup(lut: CubeLut, p: [f32; 4]) -> [f32; 3] {
+    let n = lut.size.to_u64()
+    let index = [0u64; 3]
+    let f = [0.0f32; 3]
+    for c in 0..3u64 {
+        let lo = lut.domain_min[c]
+        let x = unit((p[c] - lo) / (lut.domain_max[c] - lo)) * (n - 1).to_f32()
+        index[c] = std.num.min(n - 2, x.to_u64())
+        f[c] = x - index[c].to_f32()
+    }
+    let data = lut.table.view_of()
+    if lut.is_3d {
+        let base = 3 * (index[0] + n * (index[1] + n * index[2]))
+        return cube_tetra(data, n, base, f)
+    }
+    let q = [0.0f32; 3]
+    for c in 0..3u64 {
+        let at = 3 * index[c] + c
+        q[c] = (1.0f32 - f[c]) * data[at] + f[c] * data[at + 3]
+    }
+    q
+}
+
+// Floating-point interpolation on an arbitrary lattice can round an
+// identity grade by one ULP. Recognize the actual samples, never the title.
+priv fn cube_is_identity(lut: CubeLut) -> bool {
+    if lut.domain_min != [0.0f32; 3] || lut.domain_max != [1.0f32; 3] { return false }
+    let n = lut.size.to_u64()
+    let last = (n - 1).to_f32()
+    for i in 0..lut.table.len() / 3 {
+        let r = if lut.is_3d { i % n } else { i }
+        let g = if lut.is_3d { (i / n) % n } else { i }
+        let b = if lut.is_3d { i / (n * n) } else { i }
+        if lut.table[3 * i] != r.to_f32() / last || lut.table[3 * i + 1] != g.to_f32() / last
+            || lut.table[3 * i + 2] != b.to_f32() / last { return false }
+    }
+    true
+}
+
+priv fn check_cube(
+    image: heme.core.RasterImage, lut: CubeLut, intensity: f32,
+) -> bool fails { heme.core.HemeError } {
+    image.validate_storage()?
+    if image.meta.layout is .Cmyk { fail .UnsupportedFormat { detail: "convert CMYK to RGB before Cube grading" } }
+    if !(intensity >= 0.0f32 && intensity <= 1.0f32) {
+        fail .InvalidParameter { detail: "Cube intensity must be in [0, 1]" }
+    }
+    let expected = cube_length(lut.size, lut.is_3d)
+    if expected == 0 || lut.table.len() != expected || !cube_valid_domain(lut) {
+        fail .InvalidParameter { detail: "invalid Cube shape or domain" }
+    }
+    for v in lut.table {
+        if !cube_valid_number(v) { fail .InvalidParameter { detail: "invalid Cube sample" } }
+    }
+    image.meta.format is .F32 && cube_is_identity(lut)
+}
+
+@overflow(wrap)
+priv fn cube_strip<T: heme.core.FilterSample + std.Copy>(
+    src: [T], mut dst: [T], stride: u64, m: heme.core.ImageMeta, lut: CubeLut, intensity: f32, identity: bool,
+) {
+    let row = m.row_elems()
+    let ch = m.channels().to_u64()
+    let colors = if ch <= 2 { 1u64 } else { 3u64 }
+    let limit = m.alpha is .Premultiplied && !(m.format is .F32)
+    for y in 0..dst.len() / row {
+        for x in 0..m.width.to_u64() {
+            let from = y * stride + x * ch
+            let to = y * row + x * ch
+            let p = color_sample(src, from, m)
+            let a = if m.alpha is .Premultiplied { p[3] } else { 1.0f32 }
+            if ch > colors { dst[to + colors] = src[from + colors] }
+            let q = if identity { [unit(p[0]), unit(p[1]), unit(p[2])] } else { cube_lookup(lut, p) }
+            if colors == 1 && (q[0] != q[1] || q[0] != q[2]) { q[0] = luma([q[0], q[1], q[2], p[3]]) }
+            for c in 0..colors {
+                if identity && a > 0.0f32 && q[c] == p[c] {
+                    dst[to + c] = src[from + c]
+                    continue
+                }
+                let v = if intensity == 1.0f32 { q[c] } else { p[c] * (1.0f32 - intensity) + q[c] * intensity }
+                // Extended outputs must fit the straight integer range before
+                // scaling by alpha, so coverage always bounds stored color.
+                if limit { v = unit(v) }
+                dst[to + c] = heme.core.FilterSample.quantized(v * a)
+            }
+        }
+    }
+}
+
+priv fn cube_rows<T: heme.core.FilterSample + std.Copy + std.Portable + std.Shareable>(
+    src: [T], mut dst: [T], stride: u64, m: heme.core.ImageMeta, lut: CubeLut, intensity: f32, identity: bool,
+) needs { std.tasks.Tasks } {
+    let rows = std.num.max(1u64, 16384u64 / m.width.to_u64())
+    std.tasks.par_for_chunks_mut(mut dst, rows * m.row_elems(), { index, mut chunk =>
+        cube_strip(src[index * rows * stride..], mut chunk, stride, m, lut, intensity, identity)
+    })
+}
+
+/// Apply a Cube in the raster's own encoding. Grade straight RGB, reduce
+/// gray via Rec. 709 luma and preserve alpha. F32 retains extended outputs.
+pub fn apply_cube_lut(
+    image: heme.core.RasterImage, lut: CubeLut, intensity: f32,
+) -> heme.core.RasterImage fails { heme.core.HemeError } {
+    let identity = check_cube(image, lut, intensity)?
+    if intensity == 0.0f32 { return image.clone() }
+    let m = image.meta
+    let stride = image.tile.stride_elems
+    let out = heme.core.RasterImage.zeros(m)?
+    match m.format {
+        .U8 => cube_strip(image.tile.u8_data.view_of(), mut out.tile.u8_data[..], stride, m, lut, intensity, identity),
+        .U16 => cube_strip(image.tile.u16_data.view_of(), mut out.tile.u16_data[..], stride, m, lut, intensity, identity),
+        .F32 => cube_strip(image.tile.f32_data.view_of(), mut out.tile.f32_data[..], stride, m, lut, intensity, identity),
+    }
+    move out
+}
+
+/// Same evaluation as apply_cube_lut, on disjoint chunks of output rows.
+pub fn apply_cube_lut_parallel(
+    image: heme.core.RasterImage, lut: CubeLut, intensity: f32,
+) -> heme.core.RasterImage needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let identity = check_cube(image, lut, intensity)?
+    if intensity == 0.0f32 { return image.clone() }
+    let m = image.meta
+    let stride = image.tile.stride_elems
+    let out = heme.core.RasterImage.zeros(m)?
+    match m.format {
+        .U8 => cube_rows(image.tile.u8_data.view_of(), mut out.tile.u8_data[..], stride, m, lut, intensity, identity),
+        .U16 => cube_rows(image.tile.u16_data.view_of(), mut out.tile.u16_data[..], stride, m, lut, intensity, identity),
+        .F32 => cube_rows(image.tile.f32_data.view_of(), mut out.tile.f32_data[..], stride, m, lut, intensity, identity),
+    }
+    move out
+}
+
+/// Generate an evenly spaced 3D identity grid in Cube file order.
+pub fn CubeLut.identity(size: u32) -> CubeLut fails { heme.core.HemeError } {
+    let len = cube_length(size, true)
+    if len == 0 { fail .InvalidParameter { detail: "3D Cube size must be in [2, 65]" } }
+    let table = Vec.with_capacity<f32>(len)
+    let last = (size - 1).to_f32()
+    for b in 0..size {
+        for g in 0..size {
+            for r in 0..size {
+                table.push(r.to_f32() / last)
+                table.push(g.to_f32() / last)
+                table.push(b.to_f32() / last)
+            }
+        }
+    }
+    CubeLut { title: "Identity", size, is_3d: true, table: move table }
+}
+
+@derive(Copy)
+priv enum CubeLook { WarmFilm, TealOrange, BleachBypass, Noir, VintageFade }
+
+priv fn cube_s_curve(x: f32) -> f32 { x * x * (3.0f32 - 2.0f32 * x) }
+
+// Shape the neutral axis separately from chroma so contrast and tint can
+// follow luminance without independently crushing individual color channels.
+priv fn cube_film(look: CubeLook, r: f32, g: f32, b: f32) -> [f32; 3] {
+    let y = unit(luma([r, g, b, 1.0f32]))
+    let (tone, saturation, tint) = match look {
+        .WarmFilm => {
+            let sun = cube_s_curve(y)
+            let v = 0.025f32 + 0.94f32 * (0.76f32 * y + 0.24f32 * sun)
+            (v, 0.98f32, [0.045f32 * sun, 0.012f32 * sun, -0.054f32 * sun])
+        },
+        .TealOrange => {
+            let warm = cube_s_curve(unit((y - 0.18f32) * 1.5f32 + 0.34f32 * (r - b)))
+            let cool = 1.0f32 - warm
+            (y, 1.02f32, [0.065f32 * warm - 0.06f32 * cool, 0.03f32 * cool + 0.012f32 * warm,
+                0.065f32 * cool - 0.09f32 * warm])
+        },
+        .BleachBypass => {
+            // Overlay a silver (monochrome) layer, retaining a little dye.
+            let v = if y <= 0.5f32 { 2.0f32 * y * y } else { 1.0f32 - 2.0f32 * (1.0f32 - y) * (1.0f32 - y) }
+            (0.25f32 * y + 0.75f32 * v, 0.38f32, [0.0f32; 3])
+        },
+        .Noir => {
+            let v = cube_s_curve(unit(1.14f32 * y - 0.07f32))
+            let selenium = v * (1.0f32 - v)
+            (v, 0.0f32, [-0.032f32 * selenium, -0.056f32 * selenium, 0.048f32 * selenium])
+        },
+        .VintageFade => {
+            let v = 0.085f32 + 0.83f32 * y * (1.27f32 - 0.27f32 * y)
+            (v, 0.74f32, [0.02f32, 0.005f32, -0.025f32 * y])
+        },
+    }
+    [
+        unit(tone + saturation * (r - y) + tint[0]),
+        unit(tone + saturation * (g - y) + tint[1]),
+        unit(tone + saturation * (b - y) + tint[2]),
+    ]
+}
+
+/// Bake warm_film, teal_orange, bleach_bypass, noir or vintage_fade into
+/// a bounded 3D table, ready for serialization or repeated evaluation.
+pub fn CubeLut.preset(name: str, size: u32) -> CubeLut fails { heme.core.HemeError } {
+    let look: CubeLook = match name {
+        "warm_film" => .WarmFilm,
+        "teal_orange" => .TealOrange,
+        "bleach_bypass" => .BleachBypass,
+        "noir" => .Noir,
+        "vintage_fade" => .VintageFade,
+        _ => fail .InvalidParameter { detail: "unknown Cube preset" },
+    }
+    let lut = CubeLut.identity(size)?
+    lut.title = name.clone()
+    for i in 0..lut.table.len() / 3 {
+        let at = 3 * i
+        let q = cube_film(look, lut.table[at], lut.table[at + 1], lut.table[at + 2])
+        for c in 0..3u64 { lut.table[at + c] = q[c] }
+    }
+    move lut
+}

@@ -1,0 +1,298 @@
+namespace heme.ops
+
+priv const CUBE_3D_TEXT: str = "# test grid\r\n TITLE \"Grid #1\" # title\r\nDOMAIN_MIN -1 +.25 2.5e-1\r\nLUT_3D_SIZE 2\r\nDOMAIN_MAX 1 1.25 +2E0\r\n0 0 0\r\n1 0 0\r\n0 1 0\r\n1 1 0\r\n# blue plane\r\n0 0 1\r\n1 0 1\r\n0 1 1\r\n1 1 1"
+priv const CUBE_1D_TEXT: str = "TITLE \"Courbe été\"\rDOMAIN_MAX 1 2 3\rLUT_1D_SIZE\t3\rDOMAIN_MIN -1 0 1\r 0 1. -2 # black\r.5 2.5e-1 0\r1 0 1.5\r"
+
+test "Cube parses comments, custom domains, CRLF, CR and exact decimal round trips" {
+    let grid = CubeLut.parse(CUBE_3D_TEXT)?
+    assert grid.title == "Grid #1" && grid.is_3d && grid.size == 2
+    assert grid.domain_min == [-1.0f32, 0.25f32, 0.25f32]
+    assert grid.domain_max == [1.0f32, 1.25f32, 2.0f32]
+    assert grid.table.len() == 24 && grid.table[3] == 1.0f32 && grid.table[14] == 1.0f32
+    assert CubeLut.parse(grid.to_cube())? == grid
+    let curves = CubeLut.parse(CUBE_1D_TEXT)?
+    assert curves.title == "Courbe été" && !curves.is_3d && curves.size == 3
+    assert curves.domain_min == [-1.0f32, 0.0f32, 1.0f32]
+    assert curves.domain_max == [1.0f32, 2.0f32, 3.0f32]
+    assert curves.table == [0.0f32, 1.0f32, -2.0f32, 0.5f32, 0.25f32, 0.0f32, 1.0f32, 0.0f32, 1.5f32]
+    assert CubeLut.parse(curves.to_cube())? == curves
+    let limits = CubeLut.parse("LUT_1D_SIZE 2\n1e-45 1e37 -1e37\n0 -0.0 0.123456789")?
+    let round = CubeLut.parse(limits.to_cube())?
+    assert round == limits && std.f32.to_bits(round.table[4]) == 0x80000000
+}
+
+test "Cube reads both Resolve ranges, optional BOM and default domains" {
+    let curves = CubeLut.parse(b"\xef\xbb\xbfLUT_1D_INPUT_RANGE -1 2\nLUT_1D_SIZE 2\n0 0 0\n1 1 1")?
+    assert curves.domain_min == [-1.0f32; 3] && curves.domain_max == [2.0f32; 3]
+    let grid = CubeLut.parse("LUT_3D_SIZE 2\nLUT_3D_INPUT_RANGE 0.1 0.9\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1")?
+    assert grid.domain_min == [0.1f32; 3] && grid.domain_max == [0.9f32; 3]
+    assert CubeLut.parse(grid.to_cube())? == grid
+    let plain = CubeLut.parse("LUT_1D_SIZE 2\n0 0 0\n1 1 1")?
+    assert plain.title == "" && plain.domain_min == [0.0f32; 3] && plain.domain_max == [1.0f32; 3]
+    let external = plain.clone()
+    external.title = "one\"\nDOMAIN_MIN -1 -1 -1\n#"
+    assert CubeLut.parse(external.to_cube())? == plain
+}
+
+test "Cube rejects duplicate or conflicting headers, invalid numbers, sizes and row counts" {
+    let body = "LUT_1D_SIZE 2\n0 0 0\n1 1 1\n"
+    for header in [
+        "LUT_3D_SIZE 2", "LUT_1D_SIZE 2", "TITLE \"a\"\nTITLE \"b\"", "TITLE unquoted", "TITLE \"open",
+        "TITLE \"a\" extra", "UNKNOWN 1", "DOMAIN_MIN 0 0", "DOMAIN_MIN 0 0 0 0", "DOMAIN_MIN 0 0 0\nDOMAIN_MIN 0 0 0",
+        "DOMAIN_MAX 1 0 1", "DOMAIN_MIN 0 1.1 0", "DOMAIN_MIN 0 0 NaN", "DOMAIN_MAX 0 1 1",
+        "LUT_3D_INPUT_RANGE 0 1", "LUT_1D_INPUT_RANGE 1 0", "LUT_1D_INPUT_RANGE 0 1\nDOMAIN_MAX 1 1 1",
+        "DOMAIN_MIN 0 0 0\nLUT_1D_INPUT_RANGE 0 1", "LUT_1D_INPUT_RANGE 0 1 2",
+    ] {
+        assert (try CubeLut.parse("$header\n$body")).is_err()
+    }
+    for bad in [
+        "", "# only", "0 0 0", "LUT_1D_SIZE 0", "LUT_3D_SIZE 1\n0 0 0", "LUT_1D_SIZE 1\n0 0 0", "LUT_3D_SIZE 66",
+        "LUT_1D_SIZE 65537", "LUT_1D_SIZE 4294967298\n0 0 0\n1 1 1", "LUT_1D_SIZE 999999999999999999999999999",
+        "LUT_1D_SIZE 2.0\n0 0 0\n1 1 1", "LUT_3D_SIZE 65\n0 0 0", "LUT_1D_SIZE 2\n0 0 0\n# too short",
+        "LUT_1D_SIZE 2\n0 0 0 1 1 1", "LUT_1D_SIZE 2\n0 0 0\nTITLE \"late\"\n1 1 1", "${body}0 0 0",
+    ] {
+        assert (try CubeLut.parse(bad)).is_err()
+    }
+    for invalid in ["NaN", "-inf", "1e+", "1.2.3", "1e38", "1e999999999999999999999", ".", "0x30", "1 2", "1z"] {
+        assert (try CubeLut.parse("LUT_1D_SIZE 2\n0 0 0\n1 1 $invalid")).is_err()
+    }
+    assert (try CubeLut.parse(b"TITLE \"\xff\"\nLUT_1D_SIZE 2\n0 0 0\n1 1 1")).is_err()
+    let spaces = " ".repeat(251)
+    assert (try CubeLut.parse("$spaces\n$body")).is_err()
+    let bytes = std.bytes.of_str(CUBE_3D_TEXT)
+    for n in 0..bytes.len() { assert (try CubeLut.parse(bytes.view_of()[..n])).is_err() }
+}
+
+priv fn cube_mutation_ok(bytes: [u8]) -> bool {
+    if (try CubeLut.parse(bytes)) is .Ok(lut) {
+        if (try CubeLut.parse(lut.to_cube())) is .Ok(again) { return again == lut }
+        return false
+    }
+    true
+}
+
+test "Cube verify hostile bytes, truncation and mutations of valid tables" (seed: u64) {
+    let seeds = [CUBE_1D_TEXT, CUBE_3D_TEXT, "LUT_1D_SIZE 2\nLUT_1D_INPUT_RANGE -1e-2 1.0\n0 0 0\n1 1 1"]
+    verify.property(seed: 43250u64 + seed, trials: 1000u64) { mut t =>
+        let n = t.pick(512u64)
+        let bytes = [t.pick(256u64).to_u8() for _ in 0..n]
+        let changed = std.bytes.of_str(seeds[t.pick(seeds.len())])
+        for _ in 0..t.uint_span(1u64, 6u64) {
+            let at = t.pick(changed.len())
+            changed[at] = t.pick(256u64).to_u8()
+        }
+        let cut = t.pick(changed.len())
+        cube_mutation_ok(bytes) && cube_mutation_ok(changed) && cube_mutation_ok(changed.view_of()[..cut])
+    }
+}
+
+test "Cube tetrahedra reproduce affine and nonlinear fields on vertices, faces and all six interiors" {
+    // At binary vertices these columns are R + 2G + 4B, RG + 2GB + 4BR,
+    // and RGB. Tetrahedral interpolation extends each product to the
+    // minimum of its operands. Trilinear interpolation would keep products.
+    let lut = CubeLut.parse("LUT_3D_SIZE 2\n0 0 0\n1 0 0\n2 0 0\n3 1 0\n4 0 0\n5 4 0\n6 2 0\n7 7 1")?
+    for bi in 0..=8u64 {
+        for gi in 0..=8u64 {
+            for ri in 0..=8u64 {
+                let r = ri.to_f32() / 8.0f32
+                let g = gi.to_f32() / 8.0f32
+                let b = bi.to_f32() / 8.0f32
+                let q = cube_lookup(lut, [r, g, b, 1.0f32])
+                let rg = std.f32.min(r, g)
+                let gb = std.f32.min(g, b)
+                let br = std.f32.min(b, r)
+                assert q[0] == r + 2.0f32 * g + 4.0f32 * b
+                assert q[1] == rg + 2.0f32 * gb + 4.0f32 * br
+                assert q[2] == std.f32.min(rg, b)
+            }
+        }
+    }
+    // Exercise nonzero cell offsets and both sides of the last plane.
+    let grid = CubeLut.identity(5)?
+    for i in 0..grid.table.len() / 3 {
+        let j = 3 * i
+        grid.table[j] = grid.table[j] + 2.0f32 * grid.table[j + 1] - grid.table[j + 2]
+    }
+    assert cube_lookup(grid, [0.625f32, 0.875f32, 1.0f32, 1.0f32]) == [1.375f32, 0.875f32, 1.0f32]
+    assert cube_lookup(grid, [1.0f32, 0.5f32, 0.8125f32, 1.0f32]) == [1.1875f32, 0.5f32, 0.8125f32]
+}
+
+test "Cube normalizes and clamps each domain and preserves extended 1D outputs" {
+    let curves = CubeLut.parse(CUBE_1D_TEXT)?
+    let m = heme.core.ImageMeta.new(3, 1, .F32, .Srgb, .Rgb)?
+    let input = heme.core.RasterImage.from_f32(m, [-0.5f32, 1.5f32, 2.5f32, -5.0f32, 0.0f32, -1.0f32, 2.0f32, 3.0f32, 9.0f32])?
+    let graded = apply_cube_lut(input, curves, 1.0f32)?
+    assert graded.tile.f32_data == [0.25f32, 0.125f32, 0.75f32, 0.0f32, 1.0f32, -2.0f32, 1.0f32, 0.0f32, 1.5f32]
+    let grid = CubeLut.parse(CUBE_3D_TEXT)?
+    assert cube_lookup(grid, [0.5f32, 0.5f32, 1.125f32, 1.0f32]) == [0.75f32, 0.25f32, 0.5f32]
+    assert cube_lookup(grid, [-3.0f32, 2.0f32, 4.0f32, 1.0f32]) == [0.0f32, 1.0f32, 1.0f32]
+    let identity = CubeLut.identity(4)?
+    let clipped = apply_cube_lut(input, identity, 1.0f32)?
+    assert clipped.tile.f32_data == [0.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32]
+}
+
+test "Cube identity is pixel exact for every depth and RGB, RGBA, gray and gray-alpha" {
+    let id = CubeLut.identity(6)?
+    let lut = CubeLut.parse(id.to_cube())?
+    assert lut == id
+    for layout in [heme.core.ChannelLayout.Rgb, .Rgba, .Gray, .GrayAlpha] {
+        let space: heme.core.ColorSpace = if layout.channels() < 3 { .GraySrgb } else { .DisplayP3 }
+        let m = heme.core.ImageMeta.new(257, 3, .U8, space, layout)?
+        let n = m.total_samples()
+        let bytes = heme.core.RasterImage.from_u8(m, [(i * 83).to_u8() for i in 0..n])?
+        let words = heme.core.RasterImage.from_u16(m.with_format(.U16), [(i * 5377).to_u16() for i in 0..n])?
+        let samples = [(i % 211).to_f32() / 210.0f32 for i in 0..n]
+        let floats = heme.core.RasterImage.from_f32(m.with_format(.F32), move samples)?
+        for image in [bytes, words, floats] {
+            assert apply_cube_lut(image, lut, 1.0f32)? == image
+            provide { std.tasks.PoolTasks } {
+                assert apply_cube_lut_parallel(image, lut, 1.0f32)? == image
+            }
+        }
+    }
+}
+
+test "Cube blends in straight RGB, preserves alpha and handles zero coverage and padded rows" {
+    let inv = CubeLut.identity(3)?
+    for i in 0..inv.table.len() { inv.table[i] = 1.0f32 - inv.table[i] }
+    let m = heme.core.ImageMeta.rgba_f32(1, 2)?
+    let input = heme.core.RasterImage.from_f32(m, [0.125f32, 0.5f32, 0.75f32, 0.5f32, 0.0f32, 0.25f32, 1.0f32, 0.0f32])?
+    assert apply_cube_lut(input, inv, 0.0f32)? == input
+    let half = apply_cube_lut(input, inv, 0.5f32)?
+    assert half.tile.f32_data == [0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.0f32]
+    let full = apply_cube_lut(input, inv, 1.0f32)?
+    assert full.tile.f32_data == [0.875f32, 0.5f32, 0.25f32, 0.5f32, 1.0f32, 0.75f32, 0.0f32, 0.0f32]
+    let pre = heme.core.RasterImage.from_f32(m.with_alpha(.Premultiplied),
+        [0.125f32, 0.375f32, 0.5f32, 0.5f32, 9.0f32, 8.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32])?
+    pre.tile.stride_elems = 6
+    let result = apply_cube_lut(pre, inv, 1.0f32)?
+    assert result.meta == pre.meta
+    assert result.tile.f32_data == [0.375f32, 0.125f32, 0.0f32, 0.5f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    provide { std.tasks.PoolTasks } {
+        assert apply_cube_lut_parallel(pre, inv, 1.0f32)? == result
+    }
+    let gray = heme.core.ImageMeta.new(2, 1, .U8, .GraySrgb, .GrayAlpha)?.with_alpha(.Premultiplied)
+    let ga = heme.core.RasterImage.from_u8(gray, [32u8, 128, 0, 0])?
+    assert apply_cube_lut(ga, inv, 1.0f32)?.tile.u8_data == [96u8, 128, 0, 0]
+    let red = CubeLut.parse("LUT_1D_SIZE 2\n1 0 0\n1 0 0")?
+    let gray_f = heme.core.ImageMeta.new(1, 1, .F32, .GrayLinear, .Gray)?
+    assert apply_cube_lut(heme.core.RasterImage.zeros(gray_f)?, red, 1.0f32)?.tile.f32_data[0] == 0.2126f32
+}
+
+test "Cube serial and parallel match over several chunks and a short final strip" {
+    let grid = CubeLut.preset("teal_orange", 17)?
+    let curves = CubeLut.parse(CUBE_1D_TEXT)?
+    let m = heme.core.ImageMeta.rgba_u8(257, 131)?
+    let stride = m.row_elems() + 5
+    let n = (m.height.to_u64() - 1) * stride + m.row_elems()
+    let byte_image = heme.core.RasterImage.from_u8(m, [(i * 71 + i / 3).to_u8() for i in 0..n])?
+    let word_image = heme.core.RasterImage.from_u16(m.with_format(.U16), [(i * 337 + i / 5).to_u16() for i in 0..n])?
+    let fp = [((i * 7) % 113).to_f32() / 112.0f32 for i in 0..n]
+    let float_image = heme.core.RasterImage.from_f32(m.with_format(.F32), move fp)?
+    provide { std.tasks.PoolTasks } {
+        for image in [byte_image, word_image, float_image] {
+            let padded = image
+            padded.tile.stride_elems = stride
+            for amount in [0.0f32, 0.5f32, 1.0f32] {
+                let serial = apply_cube_lut(padded, grid, amount)?
+                assert apply_cube_lut_parallel(padded, grid, amount)? == serial
+                if amount == 0.0f32 { assert serial == padded }
+                else {
+                    for y in 0..m.height.to_u64() {
+                        for x in 0..m.width.to_u64() {
+                            let at = y * stride + x * 4 + 3
+                            let to = y * m.row_elems() + x * 4 + 3
+                            match padded.meta.format {
+                                .U8 => { assert serial.tile.u8_data[to] == padded.tile.u8_data[at] },
+                                .U16 => { assert serial.tile.u16_data[to] == padded.tile.u16_data[at] },
+                                .F32 => { assert serial.tile.f32_data[to] == padded.tile.f32_data[at] },
+                            }
+                        }
+                    }
+                }
+            }
+            assert apply_cube_lut_parallel(padded, curves, 0.73f32)? == apply_cube_lut(padded, curves, 0.73f32)?
+        }
+    }
+}
+
+test "Cube extended grades respect integer coverage and retain premultiplied F32 headroom" {
+    let extended = CubeLut.parse("LUT_1D_SIZE 2\n1.5 -1 0.5\n1.5 -1 0.5")?
+    let m = heme.core.ImageMeta.rgba_u8(1, 1)?.with_alpha(.Premultiplied)
+    let bytes = heme.core.RasterImage.from_u8(m, [0u8, 0, 0, 128])?
+    let words = heme.core.RasterImage.from_u16(m.with_format(.U16), [0u16, 0, 0, 32768])?
+    let floats = heme.core.RasterImage.from_f32(m.with_format(.F32), [0.0f32, 0.0f32, 0.0f32, 0.5f32])?
+    assert apply_cube_lut(bytes, extended, 1.0f32)?.tile.u8_data == [128u8, 0, 64, 128]
+    assert apply_cube_lut(words, extended, 1.0f32)?.tile.u16_data == [32768u16, 0, 16384, 32768]
+    assert apply_cube_lut(floats, extended, 1.0f32)?.tile.f32_data == [0.75f32, -0.5f32, 0.25f32, 0.5f32]
+}
+
+test "Cube presets round trip, stay bounded and have distinct film characteristics" {
+    let swatches: Vec<[f32; 3]> = []
+    for name in ["warm_film", "teal_orange", "bleach_bypass", "noir", "vintage_fade"] {
+        let lut = CubeLut.preset(name, 9)?
+        assert lut.is_3d && lut.title == name && lut.size == 9 && lut.table.len() == 2187
+        assert CubeLut.parse(lut.to_cube())? == lut
+        for x in lut.table { assert x >= 0.0f32 && x <= 1.0f32 }
+        let color = cube_lookup(lut, [0.75f32, 0.375f32, 0.25f32, 1.0f32])
+        for previous in swatches { assert color != previous }
+        swatches.push(color)
+        let shadow = cube_lookup(lut, [0.25f32; 4])
+        let light = cube_lookup(lut, [0.75f32; 4])
+        match name {
+            "warm_film" => {
+                assert lut.table[0] > 0.0f32 && light[0] > light[1] && light[1] > light[2]
+            },
+            "teal_orange" => {
+                assert shadow[2] > shadow[1] && shadow[1] > shadow[0]
+                assert light[0] > light[1] && light[1] > light[2]
+            },
+            "bleach_bypass" => {
+                assert shadow[0] < 0.25f32 && light[0] > 0.75f32
+                assert color[0] - color[2] < 0.25f32
+            },
+            "noir" => {
+                assert shadow[1] < 0.25f32 && light[1] > 0.75f32
+                assert color[2] > color[1] && color[2] - color[1] < 0.03f32
+            },
+            _ => {
+                assert lut.table[0] > 0.08f32 && lut.table[lut.table.len() - 1] < 0.95f32
+                assert light[0] > light[2]
+            },
+        }
+    }
+}
+
+test "Cube size boundaries and invalid external tables, intensities and rasters" {
+    let biggest = CubeLut.identity(65)?
+    assert biggest.table.len() == 823875 && biggest.table[823874] == 1.0f32
+    assert CubeLut.parse(biggest.to_cube())? == biggest
+    let rows = "0 0 0\n".repeat(65536)
+    assert CubeLut.parse("LUT_1D_SIZE 65536\n$rows")?.table.len() == 196608
+    assert (try CubeLut.parse("LUT_1D_SIZE 65537\n${rows}1 1 1")).is_err()
+    for size in [0u32, 1, 66, std.u32.MAX] {
+        assert (try CubeLut.identity(size)).is_err()
+        assert (try CubeLut.preset("noir", size)).is_err()
+    }
+    assert (try CubeLut.preset("unknown", 17)).is_err()
+    let lut = CubeLut.identity(2)?
+    let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgba_u8(2, 2)?)?
+    for bad in [-0.1f32, 1.01f32, std.f32.NAN, std.f32.INFINITY] {
+        assert (try apply_cube_lut(image, lut, bad)).is_err()
+    }
+    let cmyk = heme.core.RasterImage.zeros(heme.core.ImageMeta.new(1, 1, .U16, .Cmyk, .Cmyk)?)?
+    assert (try apply_cube_lut(cmyk, lut, 1.0f32)).is_err()
+    for i in 0..5u64 {
+        let bad = lut.clone()
+        match i {
+            0 => bad.size = std.u32.MAX,
+            1 => bad.table.truncate(23),
+            2 => bad.domain_min[1] = 1.0f32,
+            3 => bad.domain_max[2] = std.f32.INFINITY,
+            _ => bad.table[4] = std.f32.NAN,
+        }
+        assert (try apply_cube_lut(image, bad, 1.0f32)).is_err()
+    }
+    image.tile.stride_elems = std.u64.MAX
+    assert (try apply_cube_lut(image, lut, 1.0f32)).is_err()
+}
