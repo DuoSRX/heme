@@ -6,7 +6,7 @@
 
 Ships as **1 standalone ~3.6 MB CLI binary (~1.95 MB compressed) with 0 shared libraries** (vs 60 transitive `.dylib`s / 34.3 MB for Homebrew `libvips`), a separate standalone `imgproxy`-style HTTP CDN binary (`heme-server`, ~4.6 MB), drop-in `vips` CLI shims, `@heme/sharp` (Node & Bun) + C/Node/Python/Rust/Go bindings, `heme.wasm`, and a Split-Wipe visual workbench.
 
-[**Website**](https://heme.cc/) · [**Live Wasm Playground**](https://heme.cc/playground/) · [**Releases**](https://github.com/DuoSRX/heme/releases) · [**Benchmarks**](#benchmarks) · [**12-Corpus Conformance**](#conformance)
+[**Website**](https://heme.cc/) · [**Local Converter**](https://heme.cc/convert/) · [**Wasm Workbench**](https://heme.cc/playground/) · [**Releases**](https://github.com/DuoSRX/heme/releases) · [**Benchmarks**](#benchmarks) · [**12-Corpus Conformance**](#conformance)
 
 ![Heme Workbench](assets/workbench-hero.png)
 

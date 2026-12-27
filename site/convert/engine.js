@@ -33,7 +33,7 @@ export class Engine {
       return await this[job.type](job);
     } catch (error) {
       trapped = error instanceof WebAssembly.RuntimeError;
-      throw trapped ? new Error("Heme ran out of road on this file") : error;
+      throw trapped ? new Error("Wasm memory limit reached on this file. Try setting a max size.") : error;
     } finally {
       if (trapped || this.#instance.exports.memory.buffer.byteLength > RECYCLE_AT) await this.#boot();
     }
@@ -68,7 +68,7 @@ export class Engine {
     } catch (error) {
       if (error instanceof WebAssembly.RuntimeError) throw error;
       const pdf = bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46;
-      throw new Error(pdf ? "Heme writes PDFs but can’t read them" : "Heme can’t read this. It may be damaged, or not an image.");
+      throw new Error(pdf ? "PDF is output-only (not supported as input)." : "Unsupported or corrupted image file.");
     }
   }
 

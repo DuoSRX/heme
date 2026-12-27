@@ -4,11 +4,11 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#090909">
-  <title>Convert images in your browser · Heme</title>
-  <meta name="description" content="Convert JPG, PNG, HEIC, AVIF, PSD and more to WebP, AVIF, JPG, PNG and nine other formats. Runs on every core of your own machine with Heme Wasm. Nothing is uploaded.">
+  <title>Convert Images Locally · Heme</title>
+  <meta name="description" content="Blazing-fast client-side image converter powered by Heme WebAssembly. Converts across every CPU core in your browser — nothing is uploaded or stored.">
   <link rel="canonical" href="https://heme.cc/convert/">
-  <meta property="og:title" content="Drop images. Draw blood.">
-  <meta property="og:description" content="A multi-core image converter that never uploads a byte.">
+  <meta property="og:title" content="Blazing-fast local image converter · Heme">
+  <meta property="og:description" content="Multi-core browser image converter via WebAssembly. Zero uploads, zero storage.">
   <meta property="og:image" content="https://heme.cc/assets/logo.png">
   <link rel="icon" href="../assets/favicon.png">
   <link rel="preload" href="../assets/fonts/d-din-condensed-bold.woff2" as="font" type="font/woff2" crossorigin>
@@ -63,23 +63,23 @@
   <section class="intake" id="intake" aria-labelledby="title">
     <canvas id="vein" aria-hidden="true"></canvas>
     <i class="mark" aria-hidden="true"></i><i class="mark" aria-hidden="true"></i><i class="mark" aria-hidden="true"></i><i class="mark" aria-hidden="true"></i>
-    <p class="status" id="status" data-state="boot">Warming up</p>
-    <h1 id="title">Drop images. <em>Draw blood.</em></h1>
-    <p class="lede">Convert to WebP, AVIF, JPG, PNG and nine more. Every core on this machine does the work, and no file ever leaves it.</p>
+    <p class="status" id="status" data-state="boot">Loading Wasm…</p>
+    <h1 id="title">Blazing-fast. <em>100% local.</em></h1>
+    <p class="lede">Convert images across all your CPU cores right in the browser via WebAssembly. Nothing is uploaded, stored, or logged — files never leave your device.</p>
     <div class="pick">
       <button class="cta" id="choose"><svg aria-hidden="true"><use href="#plus"/></svg><span>Choose images</span></button>
-      <span class="hint">or drop them anywhere, or paste</span>
+      <span class="hint">or drop anywhere, or paste</span>
       <button class="plain" id="clear">Clear all</button>
     </div>
     <div class="samples" role="group" aria-label="Sample images">
-      <span>Nothing handy? Try</span>
+      <span>Try a sample:</span>
       <button data-sample="q85.jpg">JPG</button>
       <button data-sample="png8.png">PNG</button>
       <button data-sample="png24.webp">WebP</button>
       <button data-sample="q65.avif">AVIF</button>
-      <button data-sample="q85.jpg png8.png png24.webp q65.avif">All four</button>
+      <button data-sample="q85.jpg png8.png png24.webp q65.avif">All 4</button>
     </div>
-    <p class="reads">Reads JPG, PNG, WebP, AVIF, HEIC, JXL, GIF, TIFF, SVG, PSD, camera RAW, ICO, BMP, TGA and QOI.</p>
+    <p class="reads">Inputs: JPG, PNG, WebP, AVIF, HEIC, JXL, GIF, TIFF, SVG, PSD, RAW, ICO, BMP, TGA, QOI.</p>
     <input type="file" id="picker" multiple hidden accept="image/*,.avif,.heic,.heif,.jxl,.tif,.tiff,.svg,.psd,.psb,.ico,.cur,.bmp,.tga,.qoi,.dng,.cr2,.nef,.arw,.orf,.rw2">
   </section>
 
@@ -109,7 +109,7 @@
     <details id="options">
       <summary><span>Options</span><small id="chosen"></small></summary>
       <div class="option">
-        <label for="cap">Max size<small>Longest side. Never enlarges.</small></label>
+        <label for="cap">Max size<small>Longest side, never upscales.</small></label>
         <span class="field">
           <input type="number" id="custom" min="1" max="16383" step="1" value="1600" inputmode="numeric" aria-label="Custom max size in pixels" hidden>
           <select id="cap">
@@ -123,11 +123,11 @@
         </span>
       </div>
       <div class="option">
-        <label for="orient">Auto-orient<small>Turns sideways photos upright.</small></label>
+        <label for="orient">Auto-orient<small>Apply EXIF rotation automatically.</small></label>
         <input type="checkbox" class="toggle" id="orient" checked>
       </div>
       <div class="option">
-        <label for="flatten">Flatten alpha<small>Fills transparency with a color.</small></label>
+        <label for="flatten">Flatten alpha<small>Composite transparency over a background.</small></label>
         <span class="field">
           <input type="color" id="background" value="#ffffff" aria-label="Fill color">
           <input type="checkbox" class="toggle" id="flatten">
@@ -154,12 +154,12 @@
 </main>
 
 <footer class="wrap">
-  <p>Files stay in this tab’s memory. Once the page has loaded you can go offline and keep converting.</p>
+  <p>100% client-side WebAssembly. Nothing is uploaded, logged, or stored — works offline once loaded.</p>
   <p>Sample photo adapted from <a href="https://commons.wikimedia.org/wiki/File:Tunnel_View,_Yosemite_Valley,_Yosemite_NP_-_Diliff.jpg">Tunnel View, Yosemite Valley</a> by David Iliff, <a href="https://creativecommons.org/licenses/by-sa/3.0/">CC BY-SA 3.0</a>.</p>
 </footer>
 
 <div class="curtain" id="curtain" aria-hidden="true">
-  <div><strong>Let go.</strong><p></p></div>
+  <div><strong>Drop to convert locally.</strong><p></p></div>
   <svg viewBox="0 0 1200 120" preserveAspectRatio="none"><path d="M0 0H1200V22C1180 22 1178 58 1164 58S1150 30 1130 28 1102 34 1092 34 1080 104 1066 104 1054 40 1030 34 960 20 940 24 926 70 912 70 900 36 876 32 800 38 786 38 770 88 754 88 742 34 716 28 640 20 616 24 604 116 588 116 574 40 548 34 470 24 452 28 440 62 426 62 412 32 390 30 330 36 316 36 304 96 290 96 278 38 252 32 180 20 160 26 148 74 134 74 122 36 98 32 40 28 28 28 14 50 0 50Z"/></svg>
 </div>
 
@@ -175,7 +175,7 @@
   </div>
   <div class="frame" id="frame">
     <div class="layer"></div><div class="layer after"></div>
-    <p class="wait">Developing</p>
+    <p class="wait">Rendering…</p>
     <div class="blade" aria-hidden="true"></div>
     <div id="handle" role="slider" tabindex="0" aria-label="Before and after split" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">
       <svg aria-hidden="true" viewBox="0 0 32 24"><path d="m11 5-7 7 7 7m10-14 7 7-7 7"/></svg>

@@ -118,7 +118,7 @@ export async function compare(meta, original, output) {
   $("#compare-save").href = output.url;
   $("#compare-save").download = meta.download;
   frame.classList.add("loading");
-  $(".wait").textContent = "Developing";
+  $(".wait").textContent = "Rendering…";
   dialog.showModal();
   setZoom(0);
   const [a, b] = await Promise.all([
@@ -130,6 +130,6 @@ export async function compare(meta, original, output) {
   after.replaceChildren(...b ? [b] : []);
   frame.classList.toggle("loading", !a || !b);
   handle.focus({ preventScroll: true });
-  if (!a || !b) $(".wait").textContent = b ? "The original can’t be shown here" : "This output can’t be shown here";
+  if (!a || !b) $(".wait").textContent = "Preview unavailable for this format.";
   place();
 }
