@@ -607,6 +607,11 @@ priv fn vl_decode(d: [u8], w: u64, h: u64) -> Vec<u32> fails { heme.core.HemeErr
             width = (width + packing - 1) / packing
             tr.map = vl_entropy(d, mut bit, n, 1, false)?
             for i in 1..n { tr.map[i] = vl_add(tr.map[i], tr.map[i - 1]) }
+            // VP8L unused indices denote transparent black, even if the
+            // header's alpha_is_used hint is clear. Pad after undoing deltas.
+            let entries = 1u64 << (8 / packing)
+            tr.map.reserve(entries - n)
+            for _ in n..entries { tr.map.push(0) }
         }
         transforms.push(move tr)
     }
@@ -622,7 +627,7 @@ priv fn vl_decode(d: [u8], w: u64, h: u64) -> Vec<u32> fails { heme.core.HemeErr
                 for x in 0..tr.w {
                     let p = pixels[y * cols + x / step].to_u64()
                     let index = (p >> (8 + bits * (x % step))) & ((1u64 << bits) - 1)
-                    expanded.push(if index < tr.map.len() { tr.map[index] } else { 0u32 })
+                    expanded.push(tr.map[index])
                 }
             }
             pixels = move expanded

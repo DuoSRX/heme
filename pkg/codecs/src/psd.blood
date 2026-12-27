@@ -157,7 +157,18 @@ priv fn psd_composite(d: [u8], options: DecodeOptions) -> PsdComposite fails { h
             // Positive counts describe saved selections. Flat writers
             // without layer data store an unmatted first extra channel.
             alpha = count < 0
-            matted = alpha && !(count == -1 && psd_straight_copy(layer, d[p..], width, height, planes, psb))
+            // Photoshop grayscale layers identify a dedicated transparency
+            // plane (-1) alongside gray (0). Preserve the merged gray values
+            // as stored, as in ImageMagick's GrayAlpha composite. A negative
+            // count alone gives no channel records in some flattened files.
+            let desc = if psb { 10u64 } else { 6u64 }
+            let gray_alpha = false
+            if mode == 1 && count == -1 && layer.len() >= 20 + 2 * desc && layer.load_u16_be(18) == 2 {
+                let a = layer.load_u16_be(20)
+                let b = layer.load_u16_be(20 + desc)
+                gray_alpha = (a == 65535 && b == 0) || (a == 0 && b == 65535)
+            }
+            matted = alpha && !gray_alpha && !(count == -1 && psd_straight_copy(layer, d[p..], width, height, planes, psb))
         }
     }
     let layout: heme.core.ChannelLayout = match mode {

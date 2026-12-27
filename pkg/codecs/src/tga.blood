@@ -36,7 +36,10 @@ priv fn tga_header(d: [u8]) -> Option<TgaHeader> {
     if indexed {
         if d[1] != 1 || bits != 8 || colors == 0 || first + colors > 256 || !tga_color_depth(d[7]) { return .None }
     } else {
-        if d[1] != 0 || first != 0 || colors != 0 || d[7] != 0 { return .None }
+        // True-color images can carry an unused map before the raster.
+        if d[1] == 1 {
+            if gray || colors == 0 || !tga_color_depth(d[7]) { return .None }
+        } else if first != 0 || colors != 0 || d[7] != 0 { return .None }
         if gray {
             if bits != 8 && bits != 16 { return .None }
         } else if !tga_color_depth(bits) { return .None }
@@ -65,8 +68,13 @@ priv fn tga_header(d: [u8]) -> Option<TgaHeader> {
                 end = std.num.min(end, off)
                 if i == 26 && available != 0 && d.len() - 26 - off >= 495 {
                     let size = d.load_u16_le(off).to_u64()
-                    premultiplied = size >= 495 && size <= d.len() - 26 - off && d[off + 494] == 4
-                    if premultiplied { alpha = true }
+                    if size >= 495 && size <= d.len() - 26 - off {
+                        // Attribute bits describe storage. Types 0..2 are
+                        // absent or undefined and confer no transparency.
+                        let kind = d[off + 494]
+                        if kind <= 4 { alpha = kind == 3 || kind == 4 }
+                        premultiplied = kind == 4
+                    }
                 }
             }
         }

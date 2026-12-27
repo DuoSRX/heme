@@ -25,6 +25,7 @@ priv fn RawIfd.field(dir: RawIfd, d: [u8], id: u64) -> TifField {
             1 | 2 | 7 => 1u64,
             3 => 2u64,
             4 | 13 => 4u64,
+            5 | 10 => 8u64,
             _ => continue,
         }
         let count = tif_long(d, p + 4, le)
@@ -35,8 +36,8 @@ priv fn RawIfd.field(dir: RawIfd, d: [u8], id: u64) -> TifField {
     TifField {}
 }
 
-priv fn raw_value(f: TifField, d: [u8], i: u64) -> u64 {
-    if i >= f.count { return 0 }
+priv fn raw_value(f: TifField, d: [u8], i: u64, fallback: u64 = 0) -> u64 {
+    if i >= f.count || f.unit > 4 { return fallback }
     let p = f.at + i * f.unit
     if f.unit == 1 { d[p].to_u64() } else if f.unit == 2 { tif_short(d, p, f.le) } else { tif_long(d, p, f.le) }
 }
@@ -123,8 +124,12 @@ priv fn raw_has_orientation(exif: [u8]) -> bool {
     field.unit == 2 && field.count == 1 && v >= 1 && v <= 8
 }
 
+@derive(Copy, Eq)
+priv enum RawSource { Jpeg, Tiff, Bayer }
+
 @derive(Copy)
 priv struct RawPreview {
+    source: RawSource = .Jpeg,
     start: u64,
     end: u64,
     width: u32,
@@ -174,6 +179,39 @@ priv fn raw_candidate(d: [u8], start: u64, len: u64, options: DecodeOptions, mut
     }
 }
 
+// MakerNote offsets are relative to three different origins. Nikon Scan
+// places the preview IFD and JPEG outside the note, in the parent file.
+priv fn raw_maker(d: [u8], note: TifField, options: DecodeOptions, mut search: RawSearch) {
+    if note.unit != 1 || note.count < 16 { return }
+    let bytes = d[note.at..note.at + note.count]
+    if bytes.starts_with(b"Nikon\x00\x02") && bytes.len() >= 18 {
+        let base = note.at + 10
+        let tiff = bytes[10..]
+        let le = tiff.starts_with(b"II")
+        if (!le && !tiff.starts_with(b"MM")) || tif_short(tiff, 2, le) != 42 { return }
+        let .Some(dir) = raw_ifd(tiff, tif_long(tiff, 4, le), le) else { return }
+        let off = dir.value(tiff, 0x0011)
+        // The preview IFD can straddle the declared MakerNote boundary.
+        let .Some(preview) = raw_ifd(d[base..], off, le) else { return }
+        raw_candidate(d, base + preview.value(d[base..], 513), preview.value(d[base..], 514), options, mut search)
+    } else if bytes.starts_with(b"OLYMP\x00") {
+        let .Some(dir) = raw_ifd(d, note.at + 8, note.le) else { return }
+        if dir.start + 12 * dir.count > note.at + note.count { return }
+        let thumb = dir.field(d, 0x0100)
+        if thumb.unit == 1 { raw_candidate(d, thumb.at, thumb.count, options, mut search) }
+    } else if bytes.starts_with(b"OLYMPUS\x00") {
+        let le = bytes[8..].starts_with(b"II")
+        if !le && !bytes[8..].starts_with(b"MM") { return }
+        let .Some(dir) = raw_ifd(bytes, 12, le) else { return }
+        let thumb = dir.field(d[note.at..], 0x0100)
+        if thumb.unit == 1 { raw_candidate(d, note.at + thumb.at, thumb.count, options, mut search) }
+        let field = dir.field(bytes, 0x2020)
+        let off = if field.unit == 1 && field.count > 4 { field.at } else { raw_value(field, bytes, 0) }
+        let .Some(settings) = raw_ifd(bytes, off, le) else { return }
+        raw_candidate(d, note.at + settings.value(bytes, 0x0101), settings.value(bytes, 0x0102), options, mut search)
+    }
+}
+
 priv fn raw_visit(d: [u8], off: u64, le: bool, depth: u64, options: DecodeOptions, mut search: RawSearch) {
     if off == 0 || depth >= 16 || search.visited.len() >= 64 || search.visited.contains(off) { return }
     let .Some(dir) = raw_ifd(d, off, le) else { return }
@@ -183,6 +221,7 @@ priv fn raw_visit(d: [u8], off: u64, le: bool, depth: u64, options: DecodeOption
         search.profile = dir.field(d, 0x8773)
     }
     raw_candidate(d, dir.value(d, 0x0201), dir.value(d, 0x0202), options, mut search)
+    raw_maker(d, dir.field(d, 0x927c), options, mut search)
     // JpgFromRaw is a BYTE/UNDEFINED blob, with its own offset and count.
     let blob = dir.field(d, 0x002e)
     if blob.unit == 1 { raw_candidate(d, blob.at, blob.count, options, mut search) }
@@ -190,8 +229,10 @@ priv fn raw_visit(d: [u8], off: u64, le: bool, depth: u64, options: DecodeOption
     let lengths = dir.field(d, 0x0117)
     // Even for compression 6/7 a standalone strip must start with JPEG SOI.
     // Some cameras store the same self-contained JPEG with compression 1.
-    for i in 0..std.num.min(4096u64, std.num.min(offsets.count, lengths.count)) {
-        raw_candidate(d, raw_value(offsets, d, i), raw_value(lengths, d, i), options, mut search)
+    if dir.value(d, 262) != 32803 {
+        for i in 0..std.num.min(4096u64, std.num.min(offsets.count, lengths.count)) {
+            raw_candidate(d, raw_value(offsets, d, i), raw_value(lengths, d, i), options, mut search)
+        }
     }
     for id in [0x014au64, 0x8769u64] {
         let children = dir.field(d, id)
@@ -202,6 +243,283 @@ priv fn raw_visit(d: [u8], off: u64, le: bool, depth: u64, options: DecodeOption
     }
     let next = tif_long(d, dir.start + 12 * dir.count, le)
     raw_visit(d, next, le, depth + 1, options, mut search)
+}
+
+// Some DNGs contain only a Bayer image, or a Bayer image and a reduced
+// thumbnail. Support two specific layouts for a display preview: packed
+// strips and 12-bit, single-component sequential JPEG tiles. Do not try to
+// interpret proprietary or lossless JPEG sensor compression as ordinary JPEG.
+priv struct RawBayer {
+    meta: heme.core.ImageMeta,
+    width: u64,
+    height: u64,
+    left: u64,
+    top: u64,
+    bits: u64,
+    pattern: [u64; 4],
+    offsets: TifField,
+    lengths: TifField,
+    block_width: u64,
+    block_height: u64,
+    tiled: bool,
+}
+
+priv fn raw_bayer_info(d: [u8], dir: RawIfd) -> RawBayer fails { heme.core.HemeError } {
+    let width = dir.value(d, 256)
+    let height = dir.value(d, 257)
+    let bits = dir.value(d, 258)
+    let compression = dir.value(d, 259)
+    let tiled = compression == 7
+    let repeat = dir.field(d, 0x828d)
+    let cfa = dir.field(d, 0x828e)
+    if width < 2 || height < 2 || width > heme.core.MAX_DIMENSION.to_u64() || height > heme.core.MAX_DIMENSION.to_u64()
+        || dir.value(d, 277) != 1 || repeat.count != 2 || raw_value(repeat, d, 0) != 2 || raw_value(repeat, d, 1) != 2
+        || cfa.count != 4 || cfa.unit != 1 || (compression != 1 && !tiled) || (tiled && bits != 12)
+        || (bits != 10 && bits != 12 && bits != 14) || dir.value(d, 266) > 1 || dir.value(d, 317) > 1 {
+        fail .UnsupportedFormat { detail: "DNG sensor packing" }
+    }
+    let pattern = [0u64; 4]
+    for i in 0..4u64 { pattern[i] = raw_value(cfa, d, i) }
+    if pattern != [0u64,1,1,2] && pattern != [2u64,1,1,0] && pattern != [1u64,0,2,1] && pattern != [1u64,2,0,1] {
+        fail .UnsupportedFormat { detail: "DNG sensor pattern" }
+    }
+    let offsets = dir.field(d, if tiled { 324u64 } else { 273u64 })
+    let lengths = dir.field(d, if tiled { 325u64 } else { 279u64 })
+    let bw = if tiled { dir.value(d, 322) } else { width }
+    let strip = dir.field(d, 278)
+    let bh = if tiled { dir.value(d, 323) } else { std.num.min(height, raw_value(strip, d, 0, height)) }
+    if bw == 0 || bh == 0 || (tiled && (width % bw != 0 || height % bh != 0))
+        || offsets.count != (width / bw) * ((height + bh - 1) / bh) || lengths.count != offsets.count
+        || offsets.count > 4096 || width * height > heme.core.MAX_BUFFER_SAMPLES / 3 {
+        fail .MalformedInput { detail: "invalid DNG sensor blocks" }
+    }
+    // Validate spans before allocating the mosaic, including on probe.
+    let budget = d.len() * 2
+    for i in 0..offsets.count {
+        let pos = raw_value(offsets, d, i)
+        let n = raw_value(lengths, d, i)
+        if pos + n > d.len() || n > budget || n == 0 { fail .MalformedInput { detail: "invalid DNG block span" } }
+        budget -= n
+        if tiled {
+            if !d[pos..pos + n].starts_with(b"\xff\xd8\xff") { fail .UnsupportedFormat { detail: "DNG tile compression" } }
+            // Reject lossless JPEG and impossible tile dimensions before
+            // committing to an image-sized mosaic or selecting this IFD.
+            if i == 0 {
+                let opts = DecodeOptions { max_pixels: bw * bh, preserve_metadata: false }
+                let m = raw_probe_jpeg(d[pos..pos + n], pos, opts)?.meta
+                if m.layout != .Gray || m.format != .U16 || m.total_samples() != bw * bh {
+                    fail .UnsupportedFormat { detail: "DNG sensor JPEG format" }
+                }
+            }
+        } else if n < std.num.min(bh, height - i * bh) * ((width * bits + 7) / 8) {
+            fail .MalformedInput { detail: "short DNG strip" }
+        }
+    }
+    let area = dir.field(d, 50829)
+    let origin = dir.field(d, 50719)
+    let crop = dir.field(d, 50720)
+    let left = raw_value(area, d, 1) + raw_value(origin, d, 0)
+    let top = raw_value(area, d, 0) + raw_value(origin, d, 1)
+    let right = raw_value(area, d, 3, width)
+    let bottom = raw_value(area, d, 2, height)
+    if right > width || bottom > height || left >= right || top >= bottom || crop.unit > 4 || origin.unit > 4 {
+        fail .MalformedInput { detail: "invalid DNG active area" }
+    }
+    let w = raw_value(crop, d, 0, right - left)
+    let h = raw_value(crop, d, 1, bottom - top)
+    if left + w > right || top + h > bottom {
+        fail .MalformedInput { detail: "invalid DNG crop" }
+    }
+    let meta = heme.core.ImageMeta.rgb_u8(w.to_u32(), h.to_u32())?
+    RawBayer { meta, width, height, left, top, bits, pattern, offsets, lengths, block_width: bw, block_height: bh, tiled }
+}
+
+priv fn raw_bayer_samples(d: [u8], info: RawBayer) -> Vec<u16>
+    needs { RawExecution } fails { heme.core.HemeError } {
+    let w = info.width
+    let h = info.height
+    let bw = info.block_width
+    let bh = info.block_height
+    let bits = info.bits
+    let row = (w * bits + 7) / 8
+    let samples = Vec.filled<u16>(w * h, 0)
+    for i in 0..info.offsets.count {
+        let pos = raw_value(info.offsets, d, i)
+        let n = raw_value(info.lengths, d, i)
+        let block = d[pos..pos + n]
+        if info.tiled {
+            // A JPEG scanline may contain several consecutive CFA rows.
+            // Bound the decoder before allocating any coefficient planes.
+            let opts = DecodeOptions { max_pixels: bw * bh, preserve_metadata: false }
+            let tile = RawExecution.decode(block, opts)?.image
+            let m = tile.meta
+            if m.layout != .Gray || m.format != .U16 || m.total_samples() != bw * bh {
+                fail .MalformedInput { detail: "incorrect DNG tile geometry" }
+            }
+            let x0 = (i % (w / bw)) * bw
+            let y0 = (i / (w / bw)) * bh
+            for y in 0..bh {
+                for x in 0..bw {
+                    // Undo the JPEG decoder's 12-to-16 bit scaling.
+                    samples[(y0 + y) * w + x0 + x] = tile.tile.u16_data[y * bw + x] >> 4
+                }
+            }
+        } else {
+            let rows = std.num.min(bh, h - i * bh)
+            for y in 0..rows {
+                let acc = 0u32
+                let count = 0u64
+                let at = y * row
+                for x in 0..w {
+                    while count < bits {
+                        acc = ((acc & 65535) << 8) | block[at].to_u32()
+                        count += 8
+                        at += 1
+                    }
+                    count -= bits
+                    samples[(i * bh + y) * w + x] = ((acc >> count.to_u32()) & ((1u32 << bits.to_u32()) - 1)).to_u16()
+                }
+            }
+        }
+    }
+    samples
+}
+
+// Bilinear reconstruction uses the four axial or diagonal neighbours
+// at red/blue sites and the two like-coloured neighbours at green sites.
+priv fn raw_bayer_pixel(v: [u16], w: u64, h: u64, x: u64, y: u64, pattern: [u64; 4]) -> [f32; 3] {
+    let at = y * w + x
+    let left = if x == 0 { at + 1 } else { at - 1 }
+    let right = if x + 1 == w { at - 1 } else { at + 1 }
+    let up = if y == 0 { at + w } else { at - w }
+    let down = if y + 1 == h { at - w } else { at + w }
+    let side = v[left].to_f32() + v[right].to_f32()
+    let vertical = v[up].to_f32() + v[down].to_f32()
+    let site = y % 2 * 2 + x % 2
+    let c = pattern[site]
+    let rgb = [0.0f32; 3]
+    rgb[c] = v[at].to_f32()
+    if c == 1 {
+        rgb[pattern[site ^ 1]] = side * 0.5f32
+        rgb[pattern[site ^ 2]] = vertical * 0.5f32
+    } else {
+        rgb[1] = (side + vertical) * 0.25f32
+        let l = left % w
+        let r = right % w
+        rgb[2 - c] = (v[up - x + l].to_f32() + v[up - x + r].to_f32()
+            + v[down - x + l].to_f32() + v[down - x + r].to_f32()) * 0.25f32
+    }
+    rgb
+}
+
+// Convert the DNG daylight XYZ-to-camera matrix to a white-balanced
+// camera-to-linear-sRGB matrix. Absent or singular calibrations leave the
+// white-balanced samples unchanged.
+priv fn raw_camera_matrix(d: [u8], root: RawIfd) -> [f32; 9] {
+    let identity = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let field = root.field(d, 50722)
+    if field.count == 0 { field = root.field(d, 50721) }
+    if field.count != 9 || field.unit != 8 { return identity }
+    let xyz = [0.4124564f32, 0.3575761f32, 0.1804375f32, 0.2126729f32, 0.7151522f32,
+        0.0721750f32, 0.0193339f32, 0.1191920f32, 0.9503041f32]
+    let m = [0.0f32; 9]
+    for row in [0u64, 3, 6] {
+        for k in 0..3u64 {
+            let p = field.at + 8 * (row + k)
+            let den = tif_long(d, p + 4, root.le).to_i32()
+            if den == 0 { return identity }
+            let v = tif_long(d, p, root.le).to_i32().to_f32() / den.to_f32()
+            for c in 0..3u64 { m[row + c] += v * xyz[k * 3 + c] }
+        }
+        let sum = m[row] + m[row + 1] + m[row + 2]
+        if sum < 0.000001f32 { return identity }
+        for c in 0..3u64 { m[row + c] /= sum }
+    }
+    let inv = [0.0f32; 9]
+    for r in 0..3u64 {
+        let a = (r + 1) % 3 * 3
+        let b = (r + 2) % 3 * 3
+        for c in 0..3u64 {
+            let x = (c + 1) % 3
+            let y = (c + 2) % 3
+            inv[c * 3 + r] = m[a + x] * m[b + y] - m[a + y] * m[b + x]
+        }
+    }
+    let det = m[0] * inv[0] + m[1] * inv[3] + m[2] * inv[6]
+    if !std.f32.is_finite(det) || std.f32.abs(det) < 0.000001f32 { return identity }
+    for i in 0..9u64 { inv[i] /= det }
+    inv
+}
+
+priv fn raw_bayer_preview(d: [u8], dir: RawIfd, options: DecodeOptions) -> DecodedImage
+    needs { RawExecution } fails { heme.core.HemeError } {
+    let info = raw_bayer_info(d, dir)?
+    validate_decode_dims(info.width.to_u32(), info.height.to_u32(), options, "DNG sensor")?
+    let black = dir.value(d, 50714)
+    let saturation = dir.field(d, 50717)
+    let white = raw_value(saturation, d, 0, (1u64 << info.bits) - 1)
+    let lut = dir.field(d, 50712)
+    if white <= black || white > 65535 || (lut.count != 0 && (lut.unit != 2 || lut.count != 1u64 << info.bits)) {
+        fail .MalformedInput { detail: "invalid DNG levels" }
+    }
+    let samples = raw_bayer_samples(d, info)?
+    if lut.count != 0 {
+        for v in mut samples { v = raw_value(lut, d, v.to_u64()).to_u16() }
+    }
+    let root = raw_ifd(d, tif_long(d, 4, dir.le), dir.le) ?? dir
+    let neutral = root.field(d, 50728)
+    let gain = [1.0f32; 3]
+    if neutral.unit == 8 && neutral.count == 3 {
+        for c in 0..3u64 {
+            let p = neutral.at + c * 8
+            let num = tif_long(d, p, dir.le)
+            let den = tif_long(d, p + 4, dir.le)
+            if num != 0 && den != 0 { gain[c] = den.to_f32() / num.to_f32() }
+        }
+    }
+    let scale = gain[1] * (white - black).to_f32()
+    let matrix = raw_camera_matrix(d, root)
+    let image = heme.core.RasterImage.zeros(info.meta)?
+    for y in 0..info.meta.height.to_u64() {
+        for x in 0..info.meta.width.to_u64() {
+            let rgb = raw_bayer_pixel(samples, info.width, info.height, x + info.left, y + info.top, info.pattern)
+            let p = y * info.meta.row_elems() + x * 3
+            for c in 0..3u64 {
+                rgb[c] = std.f32.clamp((rgb[c] - black.to_f32()) * gain[c] / scale, 0.0f32, 1.0f32)
+            }
+            for c in 0..3u64 {
+                let value = rgb[0] * matrix[3 * c] + rgb[1] * matrix[3 * c + 1] + rgb[2] * matrix[3 * c + 2]
+                image.tile.u8_data[p + c] = (255.0f32 * gm_srgb(value) + 0.5f32).to_u8()
+            }
+        }
+    }
+    DecodedImage { image, metadata: ImageMetadata.empty(), format: .Raw }
+}
+
+// Reuse the classic TIFF decoder for rendered RGB directories, including
+// nested ones. Never classify a sensor plane as an RGB strip or a tile JPEG
+// as a complete preview.
+priv fn raw_raster_previews(d: [u8], le: bool, options: DecodeOptions, mut search: RawSearch) {
+    let dng = detect_raw_brand(d) == .Some("dng")
+    for off in search.visited.view_of() {
+        let .Some(dir) = raw_ifd(d, off, le) else { continue }
+        let photo = dir.value(d, 262)
+        if dng && photo == 32803 {
+            if (try raw_bayer_info(d, dir)) is .Ok(info) {
+                search.previews.push(RawPreview { source: .Bayer, start: off, end: 0,
+                    width: info.width.to_u32(), height: info.height.to_u32(), meta: info.meta, orientation_present: false })
+            }
+            continue
+        }
+        if photo != 2 || dir.field(d, 0x828e).count != 0 { continue }
+        let compression = raw_value(dir.field(d, 259), d, 0, 1)
+        if compression != 1 && compression != 5 && compression != 8 && compression != 32946 && compression != 32773 { continue }
+        let .Ok(tags) = try tif_fields(d, off, le, d.len()) else { continue }
+        if tags[273].count == 0 && tags[324].count == 0 { continue }
+        let .Ok((meta, _)) = try tif_description(d, tags, options) else { continue }
+        search.previews.push(RawPreview { source: .Tiff, start: off, end: 0, width: meta.width,
+            height: meta.height, meta, orientation_present: tags[274].count == 1 })
+    }
 }
 
 priv fn raw_search(d: [u8], options: DecodeOptions) -> RawSearch fails { heme.core.HemeError } {
@@ -216,17 +534,18 @@ priv fn raw_search(d: [u8], options: DecodeOptions) -> RawSearch fails { heme.co
     // thumbnail must not silently replace a preview that exceeds a limit.
     let probe = DecodeOptions { max_pixels: std.u64.MAX, shrink_factor: scale, preserve_metadata: options.preserve_metadata }
     raw_visit(d, tif_long(d, 4, le), le, 0, probe, mut search)
-    if search.previews.is_empty() { fail .MalformedInput { detail: "no readable RAW JPEG preview" } }
+    if search.previews.is_empty() { raw_raster_previews(d, le, probe, mut search) }
+    if search.previews.is_empty() { fail .MalformedInput { detail: "no readable RAW preview" } }
     search
 }
 
 priv fn raw_best(previews: [RawPreview], options: DecodeOptions) -> u64 fails { heme.core.HemeError } {
     let best = 0u64
     for i in 1..previews.len() {
-        // JPEG dimensions are 16-bit, so the product fits in u32.
-        if previews[i].width * previews[i].height > previews[best].width * previews[best].height { best = i }
+        if previews[i].width.to_u64() * previews[i].height.to_u64()
+            > previews[best].width.to_u64() * previews[best].height.to_u64() { best = i }
     }
-    validate_decode_dims(previews[best].width, previews[best].height, options, "RAW JPEG")?
+    validate_decode_dims(previews[best].width, previews[best].height, options, "RAW preview")?
     best
 }
 
@@ -243,18 +562,30 @@ pub fn probe_raw(data: [u8], options: DecodeOptions) -> heme.core.ImageMeta fail
     meta
 }
 
-/// Decode the largest usable embedded JPEG. A broken entropy stream can
-/// pass header probing, so try the next preview if decoding it fails.
+priv fn raw_read_preview(data: [u8], preview: RawPreview, options: DecodeOptions) -> DecodedImage
+    needs { RawExecution } fails { heme.core.HemeError } {
+    let le = data[0] == 73
+    match preview.source {
+        .Jpeg => RawExecution.decode(data[preview.start..preview.end], options)?,
+        .Tiff => tif_decode_directory(data, tif_fields(data, preview.start, le, data.len())?, le, options)?,
+        .Bayer => {
+            let .Some(dir) = raw_ifd(data, preview.start, le) else { fail .MalformedInput { detail: "invalid DNG directory" } }
+            raw_bayer_preview(data, dir, options)?
+        },
+    }
+}
+
+/// A broken entropy stream can pass header probing, so try the next
+/// preview if decoding it fails.
 priv fn raw_decode(data: [u8], options: DecodeOptions) -> DecodedImage
     needs { RawExecution } fails { heme.core.HemeError } {
     let search = raw_search(data, options)?
     while !search.previews.is_empty() {
         let best = raw_best(search.previews, options)?
         let preview = search.previews.swap_remove(best) ?? break
-        let jpeg = data[preview.start..preview.end]
-        let .Ok(decoded) = try RawExecution.decode(jpeg, options) else { continue }
+        let .Ok(decoded) = try raw_read_preview(data, preview, options) else { continue }
         if options.preserve_metadata {
-            if !raw_has_orientation(decoded.metadata.exif) {
+            if !preview.orientation_present {
                 decoded.metadata.orientation = search.orientation
                 decoded.image.meta.orientation = search.orientation
             }
@@ -268,7 +599,7 @@ priv fn raw_decode(data: [u8], options: DecodeOptions) -> DecodedImage
         decoded.format = .Raw
         return decoded
     }
-    fail .MalformedInput { detail: "corrupt RAW JPEG previews" }
+    fail .MalformedInput { detail: "corrupt RAW previews" }
 }
 
 // A pure/Wasm caller cannot install a scheduler. Use the same split as JPEG.

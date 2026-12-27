@@ -532,3 +532,242 @@ test "extra RAW ranks by full-resolution area and recovers from bad JPEG entropy
     let broken = extra_raw("cr2", small, large)
     assert decode_raw(broken, DecodeOptions {})?.image.meta.width == 9
 }
+
+test "conformance BMP OS2 core palettes, odd rows and high bits first" {
+    for bits in [1u16, 4, 8] {
+        let core = Vec.filled<u8>(40, 0)
+        core.put_u16_le(0, 0x4d42)
+        core.put_u32_le(2, 26)
+        core.put_u32_le(10, 32)
+        core.put_u32_le(14, 12)
+        core.put_u16_le(18, 3)
+        core.put_u16_le(20, 2)
+        core.put_u16_le(22, 1)
+        core.put_u16_le(24, bits)
+        core[28] = 255
+        core[29] = 255
+        core[36] = if bits == 1 { 0xa0u8 } else if bits == 4 { 0x10u8 } else { 1u8 }
+        if bits == 4 { core[37] = 0x10 }
+        if bits == 8 { core[38] = 1 }
+        let image = decode_bmp(core, DecodeOptions {})?.image
+        assert image.tile.u8_data == [0u8,0,255, 255,0,0, 0,0,255, 255,0,0, 255,0,0, 255,0,0]
+        core.truncate(39)
+        assert (try decode_bmp(core, DecodeOptions {})).is_err()
+    }
+}
+
+test "conformance BMP 555 and 16-bit alpha fields use only declared bits" {
+    let d = audit_bmp(2, 1, 16, 0)
+    d.put_u16_le(54, 0xfc00)
+    d.put_u16_le(56, 0x03e0)
+    assert decode_bmp(d, DecodeOptions {})?.image.tile.u8_data == [255u8,0,0, 0,255,0]
+    d.resize_u8(74, 0)
+    d.put_u32_le(2, 74)
+    d.put_u32_le(10, 70)
+    d.put_u32_le(30, 6)
+    for i in 0..4u64 { d.put_u32_le(54 + i * 4, 15u32 << (i.to_u32() * 4)) }
+    d.put_u16_le(70, 0x8123)
+    d.put_u16_le(72, 0xfa00)
+    assert decode_bmp(d, DecodeOptions {})?.image.tile.u8_data == [51u8,34,17,136, 0,0,170,255]
+    d.put_u32_le(66, 0x10000)
+    assert (try decode_bmp(d, DecodeOptions {})).is_err()
+}
+
+priv fn extra_rle_bmp(bits: u16, body: [u8]) -> Vec<u8> {
+    let d = audit_bmp(5, 2, 8, 0)
+    d.truncate(62)
+    d.put_u16_le(28, bits)
+    d.put_u32_le(30, if bits == 4 { 2u32 } else { 1u32 })
+    d.push_bytes(body)
+    d.put_u32_le(2, d.len().to_u32())
+    d
+}
+
+test "conformance BMP RLE runs, deltas, word-aligned literals and row bounds" {
+    let a = extra_rle_bmp(4, [0u8,5,0x10,0x10,0x10,0xff, 0,0, 0,2,1,0, 4,0x10, 0,1])
+    let b = extra_rle_bmp(8, [0u8,5,1,0,1,0,1,0xff, 0,0, 0,2,1,0, 1,1,1,0,1,1,1,0, 0,1])
+    for d in [a, b] {
+        let image = decode_bmp(d, DecodeOptions {})?.image
+        for i in 0..10u64 {
+            assert image.tile.u8_data[3 * i] == if i % 2 == 0 { 17u8 } else { 0u8 }
+        }
+    }
+    for bad in [b"\x06\x00\x00\x01", b"\x00\x05\x01\x00", b"\x00\x02\x07\x09", b"\x00\x00\x00\x00"] {
+        assert (try decode_bmp(extra_rle_bmp(8, bad), DecodeOptions {})).is_err()
+    }
+}
+
+test "conformance TGA undefined attributes do not turn an opaque image transparent" {
+    for depth in [16u8, 32] {
+        let d = if depth == 16 { extra_tga(2, depth, 1, 1, 1, b"\x00\x7c") }
+            else { extra_tga(2, depth, 8, 1, 1, b"\x00\x00\xff\x00") }
+        let off = d.len()
+        d.resize_u8(off + 495, 0)
+        d.put_u16_le(off, 495)
+        d.push_u32_le(off.to_u32())
+        d.push_u32_le(0)
+        d.push_str(TGA_SIGNATURE)
+        for kind in 0..=3u8 {
+            d[off + 494] = kind
+            let image = decode_tga(d, DecodeOptions {})?.image
+            assert image.meta == probe_tga(d, DecodeOptions {})?
+            if kind < 3 { assert image.tile.u8_data == [255u8, 0, 0] }
+            else { assert image.tile.u8_data == [255u8, 0, 0, 0] }
+        }
+    }
+}
+
+test "conformance PSD and PSB gray with explicit transparency preserves merged gray" {
+    for version in [1u16, 2] {
+        let d = audit_psd_header(1, 2, 8)
+        d.put_u16_be(4, version)
+        d.push_u64_be(0)
+        let layer = Vec.filled<u8>(20, 0)
+        layer.put_u16_be(0, 65535)
+        layer.put_u32_be(10, 1)
+        layer.put_u32_be(14, 3)
+        layer.put_u16_be(18, 2)
+        for id in [65535u16, 0] {
+            layer.push_u16_be(id)
+            if version == 2 { layer.push_u32_be(0) }
+            layer.push_u32_be(5)
+        }
+        layer.push_bytes(b"8BIMnorm\xff\x00\x08\x00")
+        layer.push_u32_be(12)
+        layer.push_u64_be(0)
+        layer.push_u32_be(0)
+        layer.push_bytes(b"\x00\x00\x01\x80\xff\x00\x00\x42\x42\x42")
+        if version == 2 {
+            d.push_u64_be(layer.len() + 12)
+            d.push_u64_be(layer.len())
+        } else {
+            d.push_u32_be(layer.len().to_u32() + 8)
+            d.push_u32_be(layer.len().to_u32())
+        }
+        d.append_move(move layer)
+        d.push_u32_be(0)
+        d.push_bytes(b"\x00\x00\xfe\xa0\x42\x01\x80\xff")
+        let image = decode_psd(d, DecodeOptions {})?.image
+        assert image.meta.layout == .GrayAlpha
+        assert image.tile.u8_data == [254u8,1,160,128,66,255]
+    }
+}
+
+test "conformance RAW MakerNote file-relative, TIFF-relative and note-relative JPEG offsets" {
+    let jpeg = extra_jpeg(23, 15, ImageMetadata.empty())?
+    for family in 0..3u64 {
+        let d = Vec.filled<u8>(256, 0)
+        d.put_u32_be(0, if family == 0 { 0x49492a00u32 } else { 0x49495253u32 })
+        d.put_u32_le(4, 8)
+        d.put_u16_le(8, 2)
+        extra_tag(mut d, 10, true, 0xc612, 1, 4, 1)
+        extra_tag(mut d, 22, true, 0x8769, 4, 1, 40)
+        d.put_u16_le(40, 1)
+        extra_tag(mut d, 42, true, 0x927c, 7, if family == 0 { 36u64 } else { 128u64 }, 128)
+        if family == 0 {
+            // Big-endian Nikon maker TIFF inside a little-endian container.
+            d.put_u32_be(128, 0x4e696b6f)
+            d[132] = 110
+            d[134] = 2
+            d.put_u32_be(138, 0x4d4d002a)
+            d.put_u32_be(142, 8)
+            d.put_u16_be(146, 1)
+            extra_tag(mut d, 148, false, 0x11, 4, 1, 40)
+            d.put_u16_be(178, 2)
+            extra_tag(mut d, 180, false, 513, 4, 1, 118)
+            extra_tag(mut d, 192, false, 514, 4, 1, jpeg.len())
+        } else {
+            d.put_u32_be(128, 0x4f4c594d)
+            if family == 1 {
+                d[132] = 80
+                d.put_u16_le(136, 1)
+                extra_tag(mut d, 138, true, 256, 7, jpeg.len(), 256)
+            } else {
+                d.put_u32_be(132, 0x50555300)
+                d.put_u16_be(136, 0x4949)
+                d.put_u16_le(140, 1)
+                extra_tag(mut d, 142, true, 0x2020, 13, 1, 48)
+                d.put_u16_le(176, 2)
+                extra_tag(mut d, 178, true, 257, 4, 1, 128)
+                extra_tag(mut d, 190, true, 258, 4, 1, jpeg.len())
+            }
+        }
+        d.append_copy(jpeg)
+        let result = decode_raw(d, DecodeOptions {})?
+        assert result.image == decode_jpeg(jpeg, DecodeOptions {})?.image
+        assert probe_raw(d, DecodeOptions {})? == result.image.meta
+        d.truncate(d.len() - 1)
+        assert (try decode_raw(d, DecodeOptions {})).is_err()
+    }
+}
+
+test "conformance DNG chooses largest RGB SubIFD without streaming the thumbnail" {
+    let d: Vec<u8> = b"II\x2a\x00\x08\x00\x00\x00"
+    for w in [1u64, 2] {
+        d.push_u16_le(10)
+        tif_tag(mut d, 256, 4, 1, w)
+        tif_tag(mut d, 257, 4, 1, 1)
+        tif_tag(mut d, 258, 3, 1, 8)
+        tif_tag(mut d, 259, 3, 1, 1)
+        tif_tag(mut d, 262, 3, 1, 2)
+        tif_tag(mut d, 273, 4, 1, if w == 1 { 260u64 } else { 263u64 })
+        tif_tag(mut d, 277, 3, 1, 3)
+        tif_tag(mut d, 279, 4, 1, w * 3)
+        tif_tag(mut d, 330, 4, 1, if w == 1 { 134u64 } else { 0u64 })
+        tif_tag(mut d, 50706, 1, 4, 1)
+        d.push_u32_le(0)
+    }
+    d.push_bytes(b"\x00\x00\x00\x11\x22\x33\x44\x55\x66")
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        std.sys.Fs.write("camera.dng", d)?
+        let fd = std.sys.Fs.open("camera.dng", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        assert probe_uncompressed_tiff_fd(fd, DecodeOptions {})? is .None
+    }
+    let result = decode_image(d, DecodeOptions {})?
+    assert result.format == .Raw && result.image.meta == probe_raw(d, DecodeOptions {})?
+    assert result.image.tile.u8_data == [17u8,34,51,68,85,102]
+    assert (try decode_raw(d, DecodeOptions { max_pixels: 1 })) is .Err(.LimitExceeded { .. })
+}
+
+test "conformance DNG packed 10-bit strips and 12-bit JPEG sensor tile previews" {
+    for tiled in [false, true] {
+        let payload: Vec<u8> = [255, 192, 0, 0, 0, 0]
+        if tiled {
+            payload = synthetic_frame(0xc1, 8, 8, b"\x11")
+            let sof = payload.view_of().find(0, payload.len(), b"\xff\xc1")
+            payload[sof + 4] = 12
+            synthetic_tables(mut payload)
+            jpeg_segment(mut payload, 0xda, b"\x01\x01\x00\x00\x3f\x00")
+            payload.push_bytes(b"\xb7\xff\xd9")
+        }
+        let d: Vec<u8> = b"II\x2a\x00\x08\x00\x00\x00"
+        let w = if tiled { 8u64 } else { 2u64 }
+        let tags = if tiled { 13u64 } else { 11u64 }
+        d.push_u16_le(tags.to_u16())
+        tif_tag(mut d, 256, 4, 1, w)
+        tif_tag(mut d, 257, 4, 1, w)
+        tif_tag(mut d, 258, 3, 1, if tiled { 12u64 } else { 10u64 })
+        tif_tag(mut d, 259, 3, 1, if tiled { 7u64 } else { 1u64 })
+        tif_tag(mut d, 262, 3, 1, 32803)
+        tif_tag(mut d, 277, 3, 1, 1)
+        if tiled {
+            tif_tag(mut d, 322, 4, 1, w)
+            tif_tag(mut d, 323, 4, 1, w)
+        }
+        tif_tag(mut d, if tiled { 324u16 } else { 273u16 }, 4, 1, 14 + 12 * tags)
+        tif_tag(mut d, if tiled { 325u16 } else { 279u16 }, 4, 1, payload.len())
+        tif_tag(mut d, 33421, 3, 2, 0x00020002)
+        tif_tag(mut d, 33422, 1, 4, 0x02010100)
+        tif_tag(mut d, 50706, 1, 4, 1)
+        d.push_u32_le(0)
+        d.append_move(move payload)
+        let image = decode_raw(d, DecodeOptions {})?.image
+        assert image.meta == probe_raw(d, DecodeOptions {})?
+        if tiled { assert image.tile.u8_data == Vec.filled<u8>(192, 188) }
+        else { assert image.tile.u8_data == [255u8,0,0, 255,0,0, 255,0,0, 255,0,0] }
+        assert (try decode_raw(d, DecodeOptions { max_pixels: 1 })) is .Err(.LimitExceeded { .. })
+        d.truncate(d.len() - 1)
+        assert (try decode_raw(d, DecodeOptions {})).is_err()
+    }
+}
