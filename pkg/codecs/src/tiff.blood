@@ -23,9 +23,24 @@ priv fn TifField.get(f: TifField, data: [u8], i: u64, fallback: u64) -> u64 {
     if f.unit == 1 { data[p].to_u64() } else if f.unit == 2 { tif_short(data, p, f.le) } else { tif_long(data, p, f.le) }
 }
 
-priv fn tif_directory(data: [u8], le: bool) -> Vec<TifField> fails { heme.core.HemeError } {
+// Follow only the count and next-IFD pointer of skipped pages. Offsets
+// need not increase, and the selected directory must also be unique.
+priv fn tif_check_offset(off: u64, size: u64, mut seen: Set<u64>) fails { heme.core.HemeError } {
+    if off == 0 && !seen.is_empty() { fail .InvalidParameter { detail: "TIFF page out of range" } }
+    if off < 8 || off + 2 > size { fail .MalformedInput { detail: "bad TIFF IFD offset" } }
+    if !seen.insert(off) { fail .MalformedInput { detail: "cyclic TIFF directory chain" } }
+}
+
+priv fn tif_directory(data: [u8], le: bool, page: u32 = 0) -> Vec<TifField> fails { heme.core.HemeError } {
     let off = tif_long(data, 4, le)
-    if off < 8 { fail .MalformedInput { detail: "bad TIFF IFD offset" } }
+    let seen = Set.new<u64>()
+    for i in 0..=page.to_u64() {
+        tif_check_offset(off, data.len(), mut seen)?
+        if i == page.to_u64() { break }
+        let next = off + 2 + 12 * tif_short(data, off, le)
+        if next + 4 > data.len() { fail .MalformedInput { detail: "truncated TIFF directory" } }
+        off = tif_long(data, next, le)
+    }
     tif_fields(data, off, le, data.len())?
 }
 
@@ -139,14 +154,14 @@ priv fn tif_description(data: [u8], t: Vec<TifField>, options: DecodeOptions)
     (meta, move metadata)
 }
 
-/// Read the first classic TIFF directory. Color maps are expanded to RGB,
+/// Read the selected classic TIFF directory. Color maps are expanded to RGB,
 /// while separated CMYK samples retain their original channels.
 pub fn decode_tiff(data: [u8], options: DecodeOptions) -> DecodedImage fails { heme.core.HemeError } {
     if data.len() < 8 || sniff_format(data) != .Some(.Tiff) {
         fail .MalformedInput { detail: "bad TIFF header" }
     }
     let le = data[0] == 73
-    let t = tif_directory(data, le)?
+    let t = tif_directory(data, le, options.page ?? 0)?
     let (meta, metadata) = tif_description(data, t, options)?
     let w = meta.width.to_u64()
     let h = meta.height.to_u64()
@@ -429,9 +444,18 @@ pub fn probe_uncompressed_tiff_fd(fd: std.os.Fd, options: DecodeOptions) -> Opti
     if sniff_format(buf.view_of()) != .Some(.Tiff) { return .None }
     let le = buf.view_of()[0] == 73
     let off = tif_long(buf.view_of(), 4, le)
-    if off < 8 || off + 2 > stat.len { fail .MalformedInput { detail: "bad TIFF IFD offset" } }
-    buf.clear()
-    tif_read_exact(fd, off, 2, mut buf)?
+    let seen = Set.new<u64>()
+    let page = options.page ?? 0u32
+    for i in 0..=page.to_u64() {
+        tif_check_offset(off, stat.len, mut seen)?
+        buf.clear()
+        tif_read_exact(fd, off, 2, mut buf)?
+        if i == page.to_u64() { break }
+        let next = off + 2 + 12 * tif_short(buf.view_of(), 0, le)
+        buf.clear()
+        tif_read_exact(fd, next, 4, mut buf)?
+        off = tif_long(buf.view_of(), 0, le)
+    }
     let bytes = 12 * tif_short(buf.view_of(), 0, le) + 4
     tif_read_exact(fd, off + 2, bytes, mut buf)?
     let t = tif_fields(buf.view_of(), 0, le, stat.len)?

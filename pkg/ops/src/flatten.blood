@@ -1,0 +1,91 @@
+namespace heme.ops
+
+priv fn color_digit(c: u8) -> u8 fails { heme.core.HemeError } {
+    if c >= 48 && c <= 57 { return c - 48 }
+    let lower = std.text.ascii_lower(c)
+    if lower >= 97 && lower <= 102 { return lower - 87 }
+    fail .InvalidParameter { detail: "invalid hexadecimal background color" }
+}
+
+/// Parse RGB or RRGGBB with an optional '#' prefix, or black and white.
+pub fn parse_hex_color(color: str) -> [u8; 3] fails { heme.core.HemeError } {
+    let name = color.trim()
+    if name == "white" { return [255u8; 3] }
+    if name == "black" { return [0u8; 3] }
+    let bytes: [u8] = name
+    let first = if name.starts_with("#") { 1u64 } else { 0u64 }
+    let n = bytes.len() - first
+    if n != 3 && n != 6 {
+        fail .InvalidParameter { detail: "expected #RGB, #RRGGBB, white or black" }
+    }
+    let rgb = [0u8; 3]
+    for i in 0..3u64 {
+        let at = first + i * (n / 3)
+        let hi = color_digit(bytes[at])?
+        let lo = if n == 3 { hi } else { color_digit(bytes[at + 1])? }
+        rgb[i] = hi * 16 + lo
+    }
+    rgb
+}
+
+priv fn flattened_meta(m: heme.core.ImageMeta, rgb: [u8; 3]) -> heme.core.ImageMeta {
+    if m.layout == .GrayAlpha {
+        if rgb[0] == rgb[1] && rgb[1] == rgb[2] { return m.with_layout(.Gray) }
+        let out = m.with_layout(.Rgb)
+        out.color_space = if m.color_space == .GrayLinear { .LinearSrgb } else { .Srgb }
+        out.icc = .None
+        return out
+    }
+    m.with_layout(.Rgb)
+}
+
+priv fn flatten_background(rgb: [u8; 3]) -> [f32; 4] {
+    [rgb[0].to_f32() / 255.0f32, rgb[1].to_f32() / 255.0f32, rgb[2].to_f32() / 255.0f32, 1.0f32]
+}
+
+/// Composite in the supplied sample space. Reuse the tiled Over operator
+/// with the same transfer on both inputs so it combines the codes directly.
+/// The resulting node retains the actual image color space.
+pub fn add_flatten(mut pipe: heme.core.Pipeline, input: heme.core.NodeId, rgb: [u8; 3])
+    -> heme.core.NodeId fails { heme.core.HemeError } {
+    let m = pipe.meta_of(input)?
+    if !m.layout.has_alpha() { return input }
+    let out = flattened_meta(m, rgb)
+    let overlay = pipe.add_custom_op(m.with_color_space(.LinearSrgb), .CastFormat { input, target: m.format })?
+    let base = pipe.add_solid(out.with_color_space(.LinearSrgb), flatten_background(rgb))?
+    pipe.add_custom_op(out, .Blend { base, overlay, mode: .Over, dx: 0, dy: 0, opacity: 1.0f32 })?
+}
+
+priv fn flatten_rgba<T: heme.core.FilterSample>(
+    src: [T], mut dst: [T], stride: u64, m: heme.core.ImageMeta, out: heme.core.ImageMeta, bg: [f32; 4],
+) {
+    let inc = m.channels().to_u64()
+    let step = out.channels().to_u64()
+    for y in 0..m.height.to_u64() {
+        for x in 0..m.width.to_u64() {
+            let p = color_sample(src, y * stride + x * inc, m)
+            let a = std.f32.clamp(p[3], 0.0f32, 1.0f32)
+            let at = y * out.row_elems() + x * step
+            for c in 0..step {
+                dst[at + c] = heme.core.FilterSample.quantized(p[c] * a + bg[c] * (1.0f32 - a))
+            }
+        }
+    }
+}
+
+/// Remove alpha from RGBA or GrayAlpha, preserving sample depth. An opaque
+/// image, including a four-ink CMYK image, passes through unchanged.
+pub fn flatten_image(img: heme.core.RasterImage, r: u8, g: u8, b: u8) -> heme.core.RasterImage {
+    let m = img.meta
+    if !m.layout.has_alpha() || (try validate_color_image(img)).is_err() { return img.clone() }
+    let out = flattened_meta(m, [r, g, b])
+    let .Ok(result) = try heme.core.RasterImage.zeros(out) else { return img.clone() }
+    let bg = flatten_background([r, g, b])
+    let stride = img.tile.stride_elems
+    match m.format {
+        .U8 => flatten_rgba(img.tile.u8_data, mut result.tile.u8_data[..], stride, m, out, bg),
+        .U16 => flatten_rgba(img.tile.u16_data, mut result.tile.u16_data[..], stride, m, out, bg),
+        .F32 => flatten_rgba(img.tile.f32_data, mut result.tile.f32_data[..], stride, m, out, bg),
+    }
+    move result
+}

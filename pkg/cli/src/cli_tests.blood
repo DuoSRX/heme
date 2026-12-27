@@ -610,3 +610,299 @@ test "jxl convert info sharpen_lab pipeline and http negotiation" {
         }
     }
 }
+
+test "CLI flatten flag, ordered DSL and batch composite alpha before encoding" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let dir = temp.join("inputs")?
+        std.sys.Fs.create_dir(dir)?
+        let src = "$dir/alpha.png"
+        let jpg = temp.join("preview.jpg")?
+        let out = temp.join("out.png")?
+        let batch = temp.join("batch")?
+        let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgba_u8(64, 32)?)?
+        for i in 0..2048u64 {
+            image.tile.u8_data[4 * i] = 255
+            image.tile.u8_data[4 * i + 3] = if i % 64 < 32 { 0u8 } else { 128u8 }
+        }
+        let png = heme.codecs.encode_png(image, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
+        std.sys.Fs.write(src, png)?
+        assert execute(["convert", src.clone(), jpg.clone(), "--flatten", "#FFFFFF"]) == 0
+        let decoded = heme.codecs.decode_jpeg(std.sys.Fs.read(jpg)?, heme.codecs.DecodeOptions {})?
+        for c in 0..3u64 { assert decoded.image.tile.u8_data[c] >= 253 }
+        assert execute(["pipeline", src.clone(), out.clone(), "--ops", "flatten:#0f0,negate"]) == 0
+        let result = heme.codecs.decode_png(std.sys.Fs.read(out)?, heme.codecs.DecodeOptions {})?
+        assert result.image.meta.layout == .Rgb
+        assert result.image.tile.u8_data.view_of()[..3] == b"\xff\x00\xff"
+        assert result.image.tile.u8_data.view_of()[189..192] == b"\x7f\x80\xff"
+        assert execute(["pipeline", "--batch", dir, batch.clone(), "--flatten", "white", "--ops", "flop,flop"]) == 0
+        let got = heme.codecs.decode_png(std.sys.Fs.read("$batch/alpha.png")?, heme.codecs.DecodeOptions {})?
+        assert got.image == heme.ops.flatten_image(image, 255, 255, 255)
+        assert execute(["resize", src.clone(), out.clone(), "--width", "32", "--flatten", "black"]) == 0
+        assert file_meta(out)?.layout == .Rgb
+        for bad in ["#12345", "fffgff", "#", "red"] {
+            assert execute(["convert", src.clone(), out.clone(), "--flatten", bad.clone()]) == 2
+        }
+        assert heme.ops.parse_hex_color("aB12Ef")? == [171u8, 18, 239]
+        assert heme.ops.parse_hex_color("#FFF")? == [255u8; 3]
+    }
+}
+
+test "CLI flatten preserves U16 and F32, GrayAlpha and premultiplied inputs" {
+    let m = heme.core.ImageMeta.new(2, 1, .U16, .Srgb, .Rgba)?
+    let image = heme.core.RasterImage.from_u16(m, [65535u16, 0, 0, 32768, 0, 100, 50000, 65535])?
+    let rgb = heme.ops.flatten_image(image, 0, 0, 255)
+    assert rgb.meta.layout == .Rgb && rgb.meta.alpha == .None
+    assert rgb.tile.u16_data == [32768u16, 0, 32767, 0, 100, 50000]
+    assert heme.ops.flatten_image(rgb, 255, 255, 255) == rgb
+    let gray = heme.core.ImageMeta.new(1, 1, .F32, .GrayLinear, .GrayAlpha)?.with_alpha(.Premultiplied)
+    let ga = heme.core.RasterImage.from_f32(gray, [0.25f32, 0.5f32])?
+    let opaque = heme.ops.flatten_image(ga, 255, 255, 255)
+    assert opaque.meta.layout == .Gray && opaque.tile.f32_data == [0.75f32]
+    let color = heme.ops.flatten_image(ga, 255, 0, 0)
+    assert color.meta.layout == .Rgb && color.tile.f32_data == [0.75f32, 0.25f32, 0.25f32]
+    let pipe = heme.core.Pipeline.new()
+    let source = pipe.add_raster(move ga)?
+    let root = heme.ops.add_flatten(mut pipe, source, [255, 0, 0])?
+    let result = heme.core.render_sequential(heme.ops.FullBackend.new(), pipe, root, gray.bounds(),
+        heme.core.RenderConfig.default())?
+    assert result.0 == color.tile
+}
+
+priv fn cli_animation() -> heme.codecs.AnimatedImage fails { heme.core.HemeError } {
+    let frames: Vec<heme.codecs.AnimatedFrame> = []
+    for c in [0u64, 2u64] {
+        let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgba_u8(16, 16)?)?
+        for i in 0..256u64 {
+            image.tile.u8_data[4 * i + c] = 255
+            image.tile.u8_data[4 * i + 3] = 255
+        }
+        frames.push(heme.codecs.AnimatedFrame { image, offset_x: 0, offset_y: 0, delay_ms: 90 })
+    }
+    heme.codecs.AnimatedImage {
+        width: 16, height: 16, loop_count: 1, background_rgba: [0u8; 4],
+        frames, format: .Gif, metadata: heme.codecs.ImageMetadata.empty(),
+    }
+}
+
+test "CLI first-frame and page select displayed GIF and WebP frames and disable animation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let anim = cli_animation()?
+        let options = heme.codecs.EncodeOptions { lossless: true }
+        for fmt in [heme.codecs.CodecFormat.Gif, .Webp] {
+            let src = temp.join("input")?
+            let out = temp.join("selected.${fmt.extension()}")?
+            std.sys.Fs.write(src, heme.codecs.encode_animated(anim, fmt, options)?)?
+            assert execute(["convert", src.clone(), out.clone(), "--lossless"]) == 0
+            assert heme.codecs.is_animated(std.sys.Fs.read(out)?)
+            for i in 0..3u64 {
+                let args: Vec<str> = if i == 0 {
+                    ["convert", src.clone(), out.clone(), "--first-frame", "--lossless"]
+                } else {
+                    ["resize", src.clone(), out.clone(), "--width", "8", "--page", "${i - 1}", "--lossless"]
+                }
+                assert execute(args) == 0
+                let bytes = std.sys.Fs.read(out)?
+                assert !heme.codecs.is_animated(bytes)
+                let image = heme.codecs.decode_image(bytes, heme.codecs.DecodeOptions {})?.image
+                let c = if i == 2 { 2u64 } else { 0u64 }
+                assert image.tile.u8_data[c] >= 245 && image.tile.u8_data[2 - c] < 10
+            }
+            assert execute(["convert", src.clone(), out.clone(), "--page", "2"]) == 2
+            assert execute(["convert", src, out, "--page", "1", "--first-frame"]) == 2
+        }
+    }
+}
+
+test "CLI lenient and max-pixels apply to convert, resize and batch jobs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let dir = temp.join("inputs")?
+        std.sys.Fs.create_dir(dir)?
+        let batch = temp.join("batch")?
+        let out = temp.join("output.png")?
+        let image = pattern(192)?
+        for fmt in [heme.codecs.CodecFormat.Jpeg, .Png] {
+            let path = "$dir/image.${fmt.extension()}"
+            let bytes = heme.codecs.encode_image(image, fmt, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
+            std.sys.Fs.write(path, bytes)?
+            assert execute(["convert", path.clone(), out.clone(), "--max-pixels", "36863"]) != 0
+            assert execute(["convert", path.clone(), out.clone(), "--max-pixels", "36864"]) == 0
+            let short = bytes.slice(0, bytes.len() * 3 / 5)
+            std.sys.Fs.write(path, short)?
+            assert execute(["convert", path.clone(), out.clone()]) != 0
+            assert execute(["convert", path.clone(), out.clone(), "--lenient"]) == 0
+            let got = heme.codecs.decode_png(std.sys.Fs.read(out)?, heme.codecs.DecodeOptions {})?.image
+            assert got == heme.codecs.decode_image(short, heme.codecs.DecodeOptions { lenient: true })?.image
+            assert execute(["resize", path.clone(), out.clone(), "--width", "32", "--lenient"]) == 0
+            assert file_meta(out)?.width == 32
+            assert execute(["convert", path, out.clone(), "--lenient", "--max-pixels", "20"]) != 0
+        }
+        assert execute(["pipeline", "--batch", dir, batch.clone(), "--ops", "resize:32x32", "--lenient"]) == 0
+        assert file_meta("$batch/image.jpg")?.width == 32 && file_meta("$batch/image.png")?.height == 32
+        let wide = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(65537, 1)?)?
+        let src = temp.join("wide.png")?
+        std.sys.Fs.write(src, heme.codecs.encode_png(wide, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?)?
+        assert execute(["convert", src.clone(), out.clone()]) != 0
+        assert execute(["convert", src.clone(), out.clone(), "--max-pixels", "0"]) == 2
+        assert execute(["pipeline", src.clone(), out.clone(), "--ops", "crop:0,0,2,1", "--max-pixels", "300000000"]) == 0
+        assert file_meta(out)?.width == 2
+        assert execute(["convert", src, out, "--max-pixels", "300000000", "--page", "1"]) == 2
+    }
+}
+
+// Compact Display P3 v4 matrix profile with one shared parametric curve.
+priv fn cli_p3_profile() -> Vec<u8> {
+    let bytes = Vec.filled<u8>(132, 0)
+    bytes[8] = 4
+    bytes.put_u32_be(16, 0x52474220)
+    bytes.put_u32_be(20, 0x58595a20)
+    bytes.put_u32_be(36, 0x61637370)
+    bytes.put_u32_be(128, 6)
+    let tags = [0x7258595au32, 0x6758595a, 0x6258595a, 0x72545243, 0x67545243, 0x62545243]
+    for i in 0..6u64 {
+        bytes.push_u32_be(tags[i])
+        bytes.push_u32_be(204 + 20 * std.num.min(i.to_u32(), 3u32))
+        bytes.push_u32_be(if i < 3 { 20u32 } else { 32u32 })
+    }
+    for tag in [
+        "58595a2000000000000083df00003dbfffffffbb",
+        "58595a200000000000004abf0000b13700000ab9",
+        "58595a2000000000000028380000110b0000c8b9",
+        "706172610000000000030000000266660000f2a700000d59000013d000000a5b",
+    ] { bytes.append_copy(std.text.from_hex(tag) ?? []) }
+    bytes.put_u32_be(0, bytes.len().to_u32())
+    bytes
+}
+
+test "CLI to-srgb converts Display P3, clears the source profile and preserves window overlap" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let src = temp.join("p3.png")?
+        let out = temp.join("converted.png")?
+        let image = pattern(129)?
+        image.tile.u8_data[0] = 128
+        image.tile.u8_data[1] = 64
+        image.tile.u8_data[2] = 32
+        let md = heme.codecs.ImageMetadata { exif: [], icc: cli_p3_profile() }
+        let data = heme.codecs.encode_png(image, md, heme.codecs.EncodeOptions {})?
+        std.sys.Fs.write(src, data)?
+        assert execute(["convert", src.clone(), out.clone(), "--to-srgb"]) == 0
+        let got = heme.codecs.decode_png(std.sys.Fs.read(out)?, heme.codecs.DecodeOptions {})?
+        assert got.metadata.icc.is_empty() && got.image.meta.color_space == .Srgb
+        let ref = [138i32, 59, 21]
+        for k in 0..3u64 { assert std.i32.abs(got.image.tile.u8_data[k].to_i32() - ref[k]) <= 1 }
+        let ops = "resize:81x81,sharpen:1"
+        assert execute(["pipeline", src, out.clone(), "--ops", ops.clone(), "--strips", "1", "--to-srgb"]) == 0
+        let resized = heme.codecs.decode_png(std.sys.Fs.read(out)?, heme.codecs.DecodeOptions {})?
+        let expected = transform(move data, Job { steps: parse_ops(ops)?, to_srgb: true })?
+        assert resized == heme.codecs.decode_png(expected.bytes, heme.codecs.DecodeOptions {})?
+        let anim = cli_animation()?
+        anim.metadata = move md
+        let webp = temp.join("p3.webp")?
+        let mapped = temp.join("mapped.webp")?
+        let packed = heme.codecs.encode_animated(anim, .Webp, heme.codecs.EncodeOptions { lossless: true })?
+        std.sys.Fs.write(webp, packed)?
+        assert execute(["convert", webp, mapped.clone(), "--to-srgb", "--lossless"]) == 0
+        let frames = heme.codecs.decode_animated(std.sys.Fs.read(mapped)?, heme.codecs.DecodeOptions {})?
+        assert frames.metadata.icc.is_empty() && frames.frames.len() == 2
+    }
+}
+
+// Return the value field of a short, inline tag in a Heme-encoded TIFF.
+priv fn cli_tiff_field(bytes: [u8], ifd: u64, tag: u16) -> u64 fails { heme.core.HemeError } {
+    for i in 0..bytes.load_u16_le(ifd).to_u64() {
+        let at = ifd + 2 + i * 12
+        if bytes.load_u16_le(at) == tag { return at + 8 }
+    }
+    fail .MalformedInput { detail: "missing TIFF fixture tag" }
+}
+
+// A small CMYK-to-Lab table in which only K affects lightness. This
+// intentionally differs from the conversion for an untagged ink image.
+priv fn cli_cmyk_profile() -> Vec<u8> {
+    let bytes = Vec.filled<u8>(144 + 48, 0)
+    bytes[8] = 2
+    bytes.put_u32_be(16, 0x434d594b)
+    bytes.put_u32_be(20, 0x4c616220)
+    bytes.put_u32_be(36, 0x61637370)
+    bytes.put_u32_be(128, 1)
+    bytes.put_u32_be(132, 0x41324230)
+    bytes.put_u32_be(136, 144)
+    bytes.put_u32_be(144, 0x6d667431)
+    bytes[152] = 4
+    bytes[153] = 3
+    bytes[154] = 2
+    for i in 0..3u64 { bytes.put_u32_be(156 + i * 16, 65536) }
+    for i in 0..1024u64 { bytes.push(i.to_u8()) }
+    for i in 0..16u64 {
+        bytes.push(if i % 2 == 0 { 255u8 } else { 0u8 })
+        bytes.push_bytes([128, 128])
+    }
+    for i in 0..768u64 { bytes.push(i.to_u8()) }
+    bytes.put_u32_be(0, bytes.len().to_u32())
+    bytes.put_u32_be(140, bytes.len().to_u32() - 144)
+    bytes
+}
+
+test "CLI to-srgb converts untagged CMYK and page selects a streamed TIFF directory" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let path = temp.join("input.tif")?
+        let out = temp.join("output.png")?
+        let raw = heme.codecs.EncodeOptions { compression_level: 0 }
+        let md = heme.codecs.ImageMetadata.empty()
+        let pixels = heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgba_u8(2, 1)?, [0, 255, 255, 0, 0, 0, 0, 255])?
+        let ink = heme.codecs.encode_tiff(pixels, md, raw)?
+        let off = ink.view_of().load_u32_le(4).to_u64()
+        let photo = cli_tiff_field(ink, off, 262)?
+        ink.put_u16_le(photo, 5)
+        std.sys.Fs.write(path, ink)?
+        assert execute(["convert", path.clone(), out.clone(), "--to-srgb"]) == 0
+        let got = heme.codecs.decode_png(std.sys.Fs.read(out)?, heme.codecs.DecodeOptions {})?
+        assert got.image.meta.layout == .Rgb && got.image.meta.color_space == .Srgb && got.metadata.icc.is_empty()
+        assert got.image.tile.u8_data.view_of() == b"\xff\x00\x00\x00\x00\x00"
+
+        let tagged = heme.codecs.ImageMetadata { exif: [], icc: cli_cmyk_profile() }
+        let ink_icc = heme.codecs.encode_tiff(pixels, tagged, raw)?
+        let tagged_off = ink_icc.view_of().load_u32_le(4).to_u64()
+        let tagged_photo = cli_tiff_field(ink_icc, tagged_off, 262)?
+        ink_icc.put_u16_le(tagged_photo, 5)
+        std.sys.Fs.write(path, ink_icc)?
+        assert execute(["convert", path.clone(), out.clone(), "--to-srgb"]) == 0
+        let profiled = heme.codecs.decode_png(std.sys.Fs.read(out)?, heme.codecs.DecodeOptions {})?
+        assert profiled.metadata.icc.is_empty()
+        assert profiled.image.tile.u8_data.view_of() == b"\xff\xff\xff\x00\x00\x00"
+
+        let data = heme.codecs.encode_tiff(pattern(8)?, md, raw)?
+        let first = data.view_of().load_u32_le(4).to_u64()
+        let next = data.len() - 4
+        let copy = data.slice(first, data.len())
+        let second = data.len()
+        data.put_u32_le(next, second.to_u32())
+        data.append_copy(copy)
+        // Share the strip and expose only its first row on the second page.
+        let height = cli_tiff_field(data, second, 257)?
+        data.put_u32_le(height, 1)
+        std.sys.Fs.write(path, data)?
+        assert execute(["convert", path.clone(), out.clone(), "--first-frame"]) == 0
+        assert file_meta(out)?.height == 8
+        assert execute(["convert", path.clone(), out.clone(), "--page", "1"]) == 0
+        assert file_meta(out)?.height == 1
+        assert execute(["convert", path.clone(), out.clone(), "--page", "2"]) == 2
+        data.put_u32_le(data.len() - 4, first.to_u32())
+        std.sys.Fs.write(path, data)?
+        assert execute(["convert", path, out, "--page", "2"]) != 0
+    }
+}

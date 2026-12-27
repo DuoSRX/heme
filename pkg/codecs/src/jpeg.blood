@@ -60,7 +60,7 @@ priv struct JpegFrame {
 
 priv fn jpeg_ceil(x: u64, unit: u64) -> u64 { (x + unit - 1) / unit }
 
-priv fn jpeg_frame(mut f: JpegFrame, d: [u8], marker: u8, options: DecodeOptions) fails { heme.core.HemeError } {
+priv fn jpeg_frame(mut f: JpegFrame, d: [u8], marker: u8, options: DecodeOptions, windowed: bool = false) fails { heme.core.HemeError } {
     if f.w != 0 || d.len() < 6 { fail .MalformedInput { detail: "invalid JPEG frame header" } }
     let progressive = marker == 0xc2
     f.wide = d[0] == 12 && marker != 0xc0
@@ -108,7 +108,9 @@ priv fn jpeg_frame(mut f: JpegFrame, d: [u8], marker: u8, options: DecodeOptions
         plane.height = jpeg_ceil(f.h * plane.v * plane.ny, f.max_v * 8)
         samples += plane.cols * plane.rows * (if progressive { 64u64 } else { plane.nx * plane.ny })
     }
-    if samples > heme.core.MAX_BUFFER_SAMPLES || width * height * count > heme.core.MAX_BUFFER_SAMPLES {
+    // The streaming probe allocates only MCU bands. The fallback decoder
+    // checks the full planes again before materializing a raster.
+    if !windowed && (samples > heme.core.MAX_BUFFER_SAMPLES || width * height * count > heme.core.MAX_BUFFER_SAMPLES) {
         fail .LimitExceeded { detail: "JPEG planes exceed sample limit" }
     }
 }
@@ -792,7 +794,7 @@ priv fn jpeg_budget(mut f: JpegFrame, selectors: Vec<JpegSelector>, mcus: u64) f
 }
 
 priv fn jpeg_scan_header(data: [u8], pos: u64, s: [u8], mut f: JpegFrame,
-    q: Vec<Vec<u16>>, restart: u64) -> JpegScan fails { heme.core.HemeError } {
+    q: Vec<Vec<u16>>, restart: u64, lenient: bool = false) -> JpegScan fails { heme.core.HemeError } {
     let band = jpeg_band(s, f.progressive, f.wide)?
     let cols = jpeg_ceil(f.w, f.max_h * 8)
     let rows = jpeg_ceil(f.h, f.max_v * 8)
@@ -805,7 +807,7 @@ priv fn jpeg_scan_header(data: [u8], pos: u64, s: [u8], mut f: JpegFrame,
         }
     }
     // Each initial DC block needs at least one bit, even with an optimized DHT.
-    if band.start == 0 && cols * rows > (data.len() - pos) * 8 {
+    if !lenient && band.start == 0 && cols * rows > (data.len() - pos) * 8 {
         fail .MalformedInput { detail: "insufficient JPEG entropy data" }
     }
     let selectors = jpeg_prepare(mut f, s, band, q)?
@@ -821,19 +823,22 @@ priv struct JpegScan {
     restart: u64,
 }
 
-// Allocate only on execution. A stream probe can validate the first
-// scan's selectors and quantizers even for a progressive or 12-bit file.
+// Zero DCT coefficients reconstruct to the midpoint, including on planes
+// whose first DC scan never arrived.
+priv fn jpeg_neutral_plane(mut plane: JpegPlane, wide: bool) {
+    let size = plane.cols * plane.rows * plane.nx * plane.ny
+    if wide { plane.pixels12 = Vec.filled<u16>(size, 2048) }
+    else { plane.pixels = Vec.filled<u8>(size, 128) }
+}
+
 priv fn jpeg_allocate_planes(mut f: JpegFrame, scan: JpegScan) {
     for sel in scan.selectors {
         let i = sel.index
         let blocks = f.planes[i].cols * f.planes[i].rows
-        let size = blocks * f.planes[i].nx * f.planes[i].ny
         if f.progressive {
             if f.planes[i].coeff.is_empty() { f.planes[i].coeff = Vec.filled<i16>(blocks * 64, 0) }
-        } else if f.wide {
-            f.planes[i].pixels12 = Vec.filled<u16>(size, 0)
         } else {
-            f.planes[i].pixels = Vec.filled<u8>(size, 0)
+            jpeg_neutral_plane(mut f.planes[i], f.wide)
         }
     }
 }
@@ -1636,7 +1641,7 @@ priv fn jpeg_join_icc(mut hdr: JpegHeaders) fails { heme.core.HemeError } {
 }
 
 // Return the SOS payload offset, leaving p at its entropy, or zero at EOI.
-priv fn jpeg_next_scan(data: [u8], mut p: u64, mut hdr: JpegHeaders, options: DecodeOptions)
+priv fn jpeg_next_scan(data: [u8], mut p: u64, mut hdr: JpegHeaders, options: DecodeOptions, windowed: bool = false)
     -> u64 fails { heme.core.HemeError } {
     while p < data.len() {
         let marker = jpeg_marker(data, mut p)?
@@ -1648,7 +1653,7 @@ priv fn jpeg_next_scan(data: [u8], mut p: u64, mut hdr: JpegHeaders, options: De
         p += len
         match marker {
             0xc0 | 0xc1 | 0xc2 => {
-                jpeg_frame(mut hdr.frame, d, marker, options)?
+                jpeg_frame(mut hdr.frame, d, marker, options, windowed)?
                 hdr.baseline = marker == 0xc0
             },
             0xc4 => jpeg_dht(mut hdr.tables, d)?,
@@ -1694,11 +1699,42 @@ priv fn jpeg_decode(data: [u8], options: DecodeOptions) -> DecodedImage
     needs { JpegExecution } fails { heme.core.HemeError } {
     let hdr = jpeg_headers(data, options)?
     let p = 2u64
+    let recovering = false
     loop {
-        let start = jpeg_next_scan(data, mut p, mut hdr, options)?
+        let start = try { jpeg_next_scan(data, mut p, mut hdr, options)? } catch {
+            heme.core.HemeError.MalformedInput { detail } => {
+                if recovering { break }
+                fail .MalformedInput { detail: detail.clone() }
+            },
+            _ => ?,
+        }
         if start == 0 { break }
-        let scan = jpeg_scan_header(data, p, data[start..p], mut hdr.frame, hdr.q, hdr.restart)?
-        p = JpegExecution.scan(data, p, mut hdr.frame, hdr.tables, scan)?
+        let scan = jpeg_scan_header(data, p, data[start..p], mut hdr.frame, hdr.q, hdr.restart, options.lenient)?
+        if !options.lenient {
+            p = JpegExecution.scan(data, p, mut hdr.frame, hdr.tables, scan)?
+            continue
+        }
+        // Commit blocks directly to the frame. A parallel batch or restart
+        // job could otherwise discard completed blocks on its first error.
+        for sel in scan.selectors {
+            if (scan.band.start == 0 && scan.band.high == 0 && hdr.tables[sel.dc].symbols.is_empty())
+                || (scan.band.end != 0 && hdr.tables[sel.ac].symbols.is_empty()) {
+                fail .MalformedInput { detail: "undefined JPEG Huffman table" }
+            }
+        }
+        recovering = true
+        p = try { jpeg_decode_mcus(data, p, mut hdr.frame, hdr.tables, scan, scan.mcus, 0)? } catch {
+            heme.core.HemeError.MalformedInput { .. } => break,
+            _ => ?,
+        }
+    }
+    if recovering {
+        for plane in mut hdr.frame.planes {
+            if plane.levels[0] == 255 {
+                jpeg_neutral_plane(mut plane, hdr.frame.wide)
+                plane.levels[0] = 0
+            }
+        }
     }
     jpeg_join_icc(mut hdr)?
     jpeg_render(mut hdr.frame, hdr.n, move hdr.metadata)?
@@ -1729,7 +1765,8 @@ pub fn JpegStreamReader.open(move data: Vec<u8>, options: DecodeOptions)
     -> Result<JpegStreamReader, Vec<u8>> fails { heme.core.HemeError } {
     let hdr = jpeg_headers(data, options)?
     let p = 2u64
-    let start = jpeg_next_scan(data, mut p, mut hdr, options)?
+    if options.lenient { return .Err(move data) }
+    let start = jpeg_next_scan(data, mut p, mut hdr, options, true)?
     if start == 0 || hdr.frame.planes.is_empty() { fail .MalformedInput { detail: "missing JPEG frame or scan" } }
     let scan = jpeg_scan_header(data, p, data.view_of()[start..p], mut hdr.frame, hdr.q, hdr.restart)?
     for sel in scan.selectors {
@@ -1868,6 +1905,9 @@ pub fn JpegStreamReader.read_window(mut r: JpegStreamReader, rect: heme.core.Til
         fail .InvalidRect { x: rect.x, y: rect.y, w: rect.w, h: rect.h }
     }
     if rect.is_empty() { return heme.core.TileBuffer.zeros(rect, .U8, m.channels())? }
+    if r.meta.row_bytes() * rect.h.to_u64() > heme.core.MAX_BUFFER_SAMPLES {
+        fail .LimitExceeded { detail: "JPEG window too large" }
+    }
     let y = rect.y.to_u64()
     if y < r.win_y0 { fail .InvalidParameter { detail: "backward JPEG window" } }
     if r.failed { fail .MalformedInput { detail: "JPEG scan already failed" } }

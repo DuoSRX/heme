@@ -6,6 +6,17 @@ priv struct Job {
     encode: heme.codecs.EncodeOptions = heme.codecs.EncodeOptions {},
     strips: Option<u32> = .None,
     max_pixels: u64 = 268435456,
+    max_dimension: u32 = 65536,
+    page: Option<u32> = .None,
+    lenient: bool = false,
+    to_srgb: bool = false,
+}
+
+priv fn decode_options(job: Job, shrink_factor: u32 = 1) -> heme.codecs.DecodeOptions {
+    heme.codecs.DecodeOptions {
+        max_pixels: job.max_pixels, max_width: job.max_dimension, max_height: job.max_dimension,
+        shrink_factor, page: job.page, lenient: job.lenient,
+    }
 }
 
 priv struct Product {
@@ -129,6 +140,7 @@ priv fn apply_step(
         .Sharpen(sigma, amount, threshold) => heme.ops.add_sharpen(mut pipe, input, sigma, amount, threshold)?,
         .Gamma(g) => heme.ops.add_gamma(mut pipe, input, g)?,
         .Modulate(b, s, h) => heme.ops.add_modulate(mut pipe, input, b, s, h)?,
+        .Flatten(rgb) => heme.ops.add_flatten(mut pipe, input, rgb)?,
         .Grayscale => heme.ops.add_grayscale(mut pipe, input)?,
         .Negate => heme.ops.add_negate(mut pipe, input, false)?,
         .Threshold(t) => heme.ops.add_threshold(mut pipe, input, t, false)?,
@@ -140,20 +152,62 @@ priv fn apply_step(
     }
 }
 
+priv fn srgb_transform(icc: [u8]) -> heme.ops.IccTransform fails { heme.core.HemeError } {
+    heme.ops.build_icc_transform(heme.ops.parse_icc_profile(icc)?, heme.ops.IccProfile.srgb(),
+        heme.ops.IccTransformOptions {})?
+}
+
+// Apply the source profile before operations such as resize assume a transfer
+// curve. Untagged CMYK uses the standard four-ink conversion in the DAG.
+priv fn prepare_image(move image: heme.core.RasterImage, mut metadata: heme.codecs.ImageMetadata, job: Job)
+    -> heme.core.RasterImage needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    if !job.to_srgb { return move image }
+    if !metadata.icc.is_empty() {
+        let transform = srgb_transform(metadata.icc)?
+        let out = heme.ops.apply_icc_transform_parallel(image, transform)?
+        metadata.icc.clear()
+        out.meta.icc = .None
+        return move out
+    }
+    if image.meta.color_space != .Cmyk { return move image }
+    let pipe = heme.core.Pipeline.new()
+    let input = pipe.add_raster(move image)?
+    let root = pipe.add_convert_color(input, .Srgb)?
+    let result = heme.core.render_full(heme.ops.FullBackend.new(), pipe, root, render_config(job))?
+    result.0.meta.icc = .None
+    move result.0
+}
+
+priv fn keep_animation(data: [u8], src: Option<heme.codecs.CodecFormat>, dst: Option<heme.codecs.CodecFormat>,
+    job: Job) -> bool {
+    job.page is .None && (src == .Some(.Gif) || src == .Some(.Webp))
+        && (dst == .Some(.Gif) || dst == .Some(.Webp)) && heme.codecs.is_animated(data)
+}
+
 // Keep the encoded input, source raster and rendered raster in separate
 // scopes so each is released before the next full-size allocation.
 priv fn decode_owned(
     move data: Vec<u8>, job: Job,
 ) -> (heme.codecs.DecodedImage, Option<Size>) needs { std.tasks.Tasks } fails { heme.core.HemeError } {
     let plan = shrink_plan(data, job.steps)
-    let options = heme.codecs.DecodeOptions {
-        shrink_factor: plan.0, max_pixels: job.max_pixels,
-    }
-    let decoded = if heme.codecs.sniff_format(data) == .Some(.Png) {
+    let options = decode_options(job, plan.0)
+    let detected = heme.codecs.sniff_format(data)
+    let page = options.page ?? 0u32
+    // GIF's still decoder already stops at the first displayed canvas.
+    // WebP animation and later GIF frames need disposal-aware compositing.
+    let decoded = if (detected == .Some(.Gif) && page > 0)
+        || (detected == .Some(.Webp) && heme.codecs.is_animated(data)) {
+        let anim = heme.codecs.decode_animated(data, options)?
+        let frame = anim.frames.swap_remove(page.to_u64()) ?? fail .InvalidParameter { detail: "frame out of range" }
+        heme.codecs.DecodedImage { image: move frame.image, metadata: move anim.metadata, format: anim.format }
+    } else if page != 0 && detected != .Some(.Tiff) {
+        fail .InvalidParameter { detail: "page out of range for a still image" }
+    } else if detected == .Some(.Png) {
         heme.codecs.decode_png_owned(move data, options)?
     } else {
         heme.codecs.decode_image_parallel(data, options)?
     }
+    decoded.image = prepare_image(move decoded.image, mut decoded.metadata, job)?
     (move decoded, plan.1)
 }
 
@@ -172,7 +226,7 @@ priv fn render_stage(
     let config = render_config(job)
     let meta = pipe.meta_of(id)?
     let original = pipe.meta_of(source)?
-    if original.format == .U8 && meta.format == .U8 && meta.total_samples() <= original.total_samples()
+    if pipe.sources.len() == 1 && original.format == .U8 && meta.format == .U8 && meta.total_samples() <= original.total_samples()
         && meta.total_bytes() >= 8388608 && can_reuse_raster(pipe, source, id, config)? {
         return render_reusing_raster(mut pipe, id, config)?
     }
@@ -249,7 +303,25 @@ priv fn render_animated_frame(move frame: heme.core.RasterImage, job: Job)
 
 priv fn transform_animated(move data: Vec<u8>, format: heme.codecs.CodecFormat, job: Job)
     -> Product needs { std.tasks.Tasks } fails { heme.core.HemeError } {
-    let options = heme.codecs.DecodeOptions { max_pixels: job.max_pixels }
+    let options = decode_options(job)
+    // The streaming animation callback has no container metadata. For
+    // profiled WebP, build one transform and retire its ICC after mapping.
+    if job.to_srgb && heme.codecs.sniff_format(data) == .Some(.Webp) {
+        let anim = heme.codecs.decode_animated(data, options)?
+        let profile: Option<heme.ops.IccTransform> = if anim.metadata.icc.is_empty() { .None }
+            else { .Some(srgb_transform(anim.metadata.icc)?) }
+        let out = heme.codecs.map_animated_frames(anim, { frame =>
+            let image = match profile {
+                .Some(x) => heme.ops.apply_icc_transform_parallel(frame, x)?,
+                .None => frame.clone(),
+            }
+            image.meta.icc = .None
+            render_animated_frame(move image, job)?
+        })?
+        out.metadata.icc.clear()
+        let bytes = heme.codecs.encode_animated(out, format, job.encode)?
+        return Product { bytes, format, width: out.width, height: out.height }
+    }
     let (bytes, w, h) = heme.codecs.transcode_animated(data, options, format, job.encode, { move frame =>
         render_animated_frame(move frame, job)?
     })?
@@ -259,10 +331,7 @@ priv fn transform_animated(move data: Vec<u8>, format: heme.codecs.CodecFormat, 
 priv fn transform(move data: Vec<u8>, job: Job) -> Product needs { std.tasks.Tasks } fails { heme.core.HemeError } {
     let detected = heme.codecs.sniff_format(data)
     let target_fmt: Option<heme.codecs.CodecFormat> = match job.format { .Some(f) => .Some(f), .None => detected }
-    if (detected == .Some(.Gif) || detected == .Some(.Webp))
-        && (target_fmt == .Some(.Gif) || target_fmt == .Some(.Webp))
-        && heme.codecs.is_animated(data)
-    {
+    if keep_animation(data, detected, target_fmt, job) {
         if target_fmt is .Some(fmt) {
             return transform_animated(move data, fmt, job)?
         }
@@ -282,6 +351,9 @@ priv fn append_step(
     mut metadata: heme.codecs.ImageMetadata, limit: u64,
 ) -> heme.core.NodeId fails { heme.core.HemeError } {
     let id = apply_step(mut pipe, input, step, first, limit)?
+    if step is .Flatten && pipe.meta_of(input)?.layout == .GrayAlpha && pipe.meta_of(id)?.layout == .Rgb {
+        metadata.icc.clear()
+    }
     if step is .Scale { first = .None }
     if step is .Orient && metadata.orientation != .Normal {
         metadata.orientation = .Normal
@@ -319,7 +391,54 @@ priv struct FileGraph {
     layout: Option<heme.codecs.TiffStreamLayout>,
     jpeg: Option<heme.codecs.JpegStreamReader> = .None,
     png: Option<heme.codecs.PngStreamReader> = .None,
+    color: Option<WindowColor> = .None,
+    png_prior: Option<heme.core.TileBuffer> = .None,
     metadata: heme.codecs.ImageMetadata,
+}
+
+priv struct WindowColor {
+    source: heme.core.ImageMeta,
+    transform: heme.ops.IccTransform,
+}
+
+// A windowed source exposes converted pixels to the pipeline while the
+// reader continues to use the original channel layout and bit depth.
+priv fn windowed_graph(move pipe: heme.core.Pipeline, meta: heme.core.ImageMeta,
+    move metadata: heme.codecs.ImageMetadata, job: Job) -> FileGraph fails { heme.core.HemeError } {
+    let color: Option<WindowColor> = .None
+    let out = meta
+    if job.to_srgb && !metadata.icc.is_empty() {
+        color = .Some(WindowColor { source: meta, transform: srgb_transform(metadata.icc)? })
+        metadata.icc.clear()
+        out = meta.with_layout(if meta.layout.has_alpha() { .Rgba } else { .Rgb }).with_color_space(.Srgb)
+        out.icc = .None
+    }
+    let source = pipe.add_windowed_source(out)?
+    FileGraph { pipe: move pipe, source, root: source, metadata: move metadata, layout: .None, color: move color }
+}
+
+priv fn FileGraph.set_window(mut g: FileGraph, move tile: heme.core.TileBuffer)
+    needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    if g.color is .Some(c) {
+        let rect = tile.rect
+        if rect.is_empty() {
+            let out = g.pipe.meta_of(g.source)?
+            return g.pipe.set_window(g.source, heme.core.TileBuffer.zeros(rect, out.format, out.channels())?)?
+        }
+        let meta = c.source.with_size(rect.w, rect.h)?
+        tile.rect = meta.bounds()
+        let local = heme.core.RasterImage { meta, tile: move tile }
+        let result = heme.ops.apply_icc_transform_parallel(local, c.transform)?
+        // The PNG reader reuses overlapping rows, which must still be in
+        // its original color space on the next request.
+        if g.png is .Some {
+            local.tile.rect = rect
+            g.png_prior = .Some(move local.tile)
+        }
+        tile = move result.tile
+        tile.rect = rect
+    }
+    g.pipe.set_window(g.source, move tile)?
 }
 
 priv fn finish_sources(mut g: FileGraph, fd: std.os.Fd)
@@ -330,7 +449,10 @@ priv fn finish_sources(mut g: FileGraph, fd: std.os.Fd)
     }
     let png_opt = std.mem.replace(mut g.png, .None)
     if move png_opt is .Some(reader) {
-        g.metadata = heme.codecs.PngStreamReader.finish(move reader, fd)?
+        // Only EXIF can follow IDAT. Keep the ICC decision made at setup.
+        let tail = heme.codecs.PngStreamReader.finish(move reader, fd)?
+        g.metadata.exif = move tail.exif
+        g.metadata.orientation = tail.orientation
     }
 }
 
@@ -347,7 +469,7 @@ priv fn FileGraph.pull(mut g: FileGraph, fd: std.os.Fd, mut stream: heme.core.St
         }
         let prior = g.pipe.take_window(g.source)?
         let tile = heme.codecs.read_tiff_rect_fd(fd, tiff, rect, move prior.u8_data)?
-        g.pipe.set_window(g.source, move tile)?
+        g.set_window(move tile)?
     } else if g.jpeg is .Some {
         let rect = g.pipe.source_demand(g.root, g.source, window)?
         let prior = g.pipe.take_window(g.source)?
@@ -359,7 +481,7 @@ priv fn FileGraph.pull(mut g: FileGraph, fd: std.os.Fd, mut stream: heme.core.St
                 .Ok(t) => move t,
                 .Err(e) => fail e,
             }
-            g.pipe.set_window(g.source, move tile)?
+            g.set_window(move tile)?
         }
     } else if g.png is .Some {
         let rect = g.pipe.source_demand(g.root, g.source, window)?
@@ -368,12 +490,15 @@ priv fn FileGraph.pull(mut g: FileGraph, fd: std.os.Fd, mut stream: heme.core.St
             rect.x = 0i64
             rect.w = src_meta.width
         }
-        let prior = g.pipe.take_window(g.source)?
+        let prior = match std.mem.replace(mut g.png_prior, .None) {
+            .Some(raw) => move raw,
+            .None => g.pipe.take_window(g.source)?,
+        }
         let reader_opt = std.mem.replace(mut g.png, .None)
         if move reader_opt is .Some(reader) {
             let tile = reader.read_window(fd, rect, move prior)?
             g.png = .Some(move reader)
-            g.pipe.set_window(g.source, move tile)?
+            g.set_window(move tile)?
         }
     }
     stream.pull(heme.ops.FullBackend.new(), g.pipe)?

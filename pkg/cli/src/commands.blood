@@ -59,6 +59,7 @@ priv fn run(args: Vec<str>) -> str needs {
         output = argument(args, mut i)?
     }
     let batch = false
+    let flatten: Option<[u8; 3]> = .None
     let w = 0u32
     let h = 0u32
     let fit = "contain"
@@ -68,6 +69,22 @@ priv fn run(args: Vec<str>) -> str needs {
         let flag = args[i]
         i += 1
         match flag {
+            "--flatten" => flatten = .Some(heme.ops.parse_hex_color(argument(args, mut i)?)?),
+            "--first-frame" | "--page" => {
+                let page = if flag == "--first-frame" { 0u32 }
+                    else { number(argument(args, mut i)?, 0, std.u32.MAX.to_u64())?.to_u32() }
+                if job.page is .Some(prior) && prior != page {
+                    fail .InvalidParameter { detail: "conflicting frame or page selections" }
+                }
+                job.page = .Some(page)
+            },
+            "--max-pixels" => {
+                job.max_pixels = number(argument(args, mut i)?, 1, std.u64.MAX)?
+                // A one-row image can be as wide as the entire pixel budget.
+                job.max_dimension = std.num.min(job.max_pixels, heme.core.MAX_DIMENSION.to_u64()).to_u32()
+            },
+            "--to-srgb" => job.to_srgb = true,
+            "--lenient" => job.lenient = true,
             "--format" => job.format = .Some(format_name(argument(args, mut i)?)?),
             "--quality" => job.encode.quality = quality(argument(args, mut i)?)?,
             "--compression" => job.encode.compression_level = number(argument(args, mut i)?, 0, 9)?.to_u8(),
@@ -118,6 +135,8 @@ priv fn run(args: Vec<str>) -> str needs {
         }
     }
     if cmd == "pipeline" && job.steps.len() == 0 { fail .InvalidParameter { detail: "expected --ops STEPS" } }
+    // A flag always composites the final pixels, regardless of option order.
+    if flatten is .Some(rgb) { job.steps.push(.Flatten(rgb)) }
     if batch { return process_batch(input, output, job)? }
     if job.format is .None {
         job.format = heme.codecs.format_from_path(output)
@@ -132,7 +151,7 @@ priv fn write_image(input: str, output: str, job: Job) needs { std.sys.Fs, std.t
     let fd = std.sys.Fs.open(input, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
     let probe: Option<heme.codecs.TiffFileProbe> = if !has_smartcrop(job.steps) {
-        heme.codecs.probe_uncompressed_tiff_fd(fd, heme.codecs.DecodeOptions { max_pixels: job.max_pixels })?
+        heme.codecs.probe_uncompressed_tiff_fd(fd, decode_options(job))?
     } else {
         .None
     }
@@ -141,15 +160,13 @@ priv fn write_image(input: str, output: str, job: Job) needs { std.sys.Fs, std.t
     let format = job.format ?? heme.codecs.CodecFormat.Tiff
     let graph = match move probe {
         .Some(tiff) => {
-            let source = pipe.add_windowed_source(tiff.layout.meta())?
-            FileGraph {
-                pipe: move pipe, source, root: source, metadata: move tiff.metadata,
-                layout: .Some(move tiff.layout), jpeg: .None,
-            }
+            let g = windowed_graph(move pipe, tiff.layout.meta(), move tiff.metadata, job)?
+            g.layout = .Some(move tiff.layout)
+            move g
         },
         .None => {
-            let png_probe: Option<heme.codecs.PngStreamReader> = if can_stream_jpeg_steps(job.steps) {
-                heme.codecs.PngStreamReader.probe_fd(fd, heme.codecs.DecodeOptions { max_pixels: job.max_pixels })?
+            let png_probe: Option<heme.codecs.PngStreamReader> = if (job.page ?? 0u32) == 0 && can_stream_jpeg_steps(job.steps) {
+                heme.codecs.PngStreamReader.probe_fd(fd, decode_options(job))?
             } else {
                 .None
             }
@@ -157,21 +174,16 @@ priv fn write_image(input: str, output: str, job: Job) needs { std.sys.Fs, std.t
                 .Some(png) => {
                     let meta = png.meta()
                     let metadata = png.metadata()
-                    let source = pipe.add_windowed_source(meta)?
                     if job.format is .None { format = .Png }
-                    FileGraph {
-                        pipe: move pipe, source, root: source, metadata: move metadata,
-                        layout: .None, jpeg: .None, png: .Some(move png),
-                    }
+                    let g = windowed_graph(move pipe, meta, move metadata, job)?
+                    g.png = .Some(move png)
+                    move g
                 },
                 .None => {
                     let data = read_input(fd)?
                     let detected = heme.codecs.sniff_format(data)
                     let destination = if job.format is .Some { job.format } else { detected }
-                    if (detected == .Some(.Gif) || detected == .Some(.Webp))
-                        && (destination == .Some(.Gif) || destination == .Some(.Webp))
-                        && heme.codecs.is_animated(data)
-                    {
+                    if keep_animation(data, detected, destination, job) {
                         let product = transform(move data, job)?
                         return std.sys.Fs.write_atomic(output, product.bytes)?
                     }
@@ -188,30 +200,26 @@ priv fn write_image(input: str, output: str, job: Job) needs { std.sys.Fs, std.t
                         let sh = ((s.h + plan.0 - 1u32) / plan.0).to_u64()
                         sw * sh * 3u64
                     } else { 0u64 }
-                    let want_stream_jpeg = detected == .Some(.Jpeg) && stream_dest
+                    let want_stream_jpeg = detected == .Some(.Jpeg) && stream_dest && (job.page ?? 0u32) == 0
                         && est_bytes >= 4194304u64 && can_stream_jpeg_steps(job.steps)
                     if want_stream_jpeg {
-                        let opened = heme.codecs.JpegStreamReader.open(move data, heme.codecs.DecodeOptions {
-                            shrink_factor: plan.0, max_pixels: job.max_pixels,
-                        })?
+                        let opened = heme.codecs.JpegStreamReader.open(move data, decode_options(job, plan.0))?
                         match move opened {
                             .Ok(reader) => {
                                 let meta = reader.meta()
                                 if meta.total_bytes() >= 4194304u64 {
                                     target = plan.1
-                                    let source = pipe.add_windowed_source(meta)?
-                                    let metadata = reader.metadata()
                                     if job.format is .None { format = .Jpeg }
-                                    FileGraph {
-                                        pipe: move pipe, source, root: source, metadata: move metadata,
-                                        layout: .None, jpeg: .Some(move reader),
-                                    }
+                                    let g = windowed_graph(move pipe, meta, reader.metadata(), job)?
+                                    g.jpeg = .Some(move reader)
+                                    move g
                                 } else {
                                     let metadata = reader.metadata()
                                     let full_tile = reader.read_window(meta.bounds())?
                                     heme.codecs.JpegStreamReader.finish(move reader)?
                                     target = plan.1
-                                    let source = pipe.add_raster(heme.core.RasterImage { meta, tile: move full_tile })?
+                                    let image = heme.core.RasterImage { meta, tile: move full_tile }
+                                    let source = pipe.add_raster(prepare_image(move image, mut metadata, job)?)?
                                     if job.format is .None { format = .Jpeg }
                                     FileGraph {
                                         pipe: move pipe, source, root: source, metadata: move metadata,

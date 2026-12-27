@@ -638,6 +638,24 @@ priv fn zlib_decode_slow(
     0u32
 }
 
+// Prefix recovery feeds the entire remaining input, so NeedInput means EOF.
+// Keep the bytes preceding an invalid symbol or trailer, but never accept
+// an invalid zlib header, an output overrun or a resource-limit error.
+priv fn zlib_inflate_prefix(mut z: ZlibStream, input: [u8], mut pos: u64, want: u64)
+    fails { heme.core.HemeError } {
+    try {
+        let _ = z.inflate(input, mut pos, want)?
+    } catch {
+        heme.core.HemeError.MalformedInput { detail } => {
+            if z.total_out == 0 || z.total_out > z.max_out {
+                fail .MalformedInput { detail: detail.clone() }
+            }
+            z.state = .Done
+        },
+        _ => ?,
+    }
+}
+
 /// Incrementally inflate from `input[in_pos..]` until either `want_avail`
 /// unread bytes are available in `z.peek()`, `input` is exhausted, or the
 /// zlib stream completes (including Adler-32 verification).

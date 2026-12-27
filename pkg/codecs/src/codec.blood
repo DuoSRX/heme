@@ -25,6 +25,10 @@ pub struct DecodeOptions {
     pub max_height: u32 = 65536u32,
     pub max_pixels: u64 = 268435456u64,
     pub preserve_metadata: bool = true,
+    /// Recover available JPEG blocks or PNG scanlines after truncation.
+    pub lenient: bool = false,
+    /// Zero-based page or displayed frame. None keeps the default behavior.
+    pub page: Option<u32> = .None,
 }
 
 pub fn DecodeOptions.default() -> DecodeOptions {

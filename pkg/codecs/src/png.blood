@@ -36,7 +36,7 @@ priv fn png_header(d: [u8], options: DecodeOptions) -> PngHeader fails { heme.co
     validate_decode_dims(width, height, options, "PNG")?
     let w = width.to_u64()
     let h = height.to_u64()
-    if width > heme.core.MAX_DIMENSION || height > heme.core.MAX_DIMENSION || w * h > heme.core.MAX_BUFFER_SAMPLES {
+    if width > heme.core.MAX_DIMENSION || height > heme.core.MAX_DIMENSION {
         fail .LimitExceeded { detail: "PNG raster exceeds core limits" }
     }
     let depth = d[8].to_u64()
@@ -208,6 +208,7 @@ priv fn png_decode_row(mut tile: heme.core.TileBuffer, hdr: PngHeader, pass: Png
 priv struct PngChunks {
     hdr: PngHeader,
     idat_start: u64,
+    // Logical end including the four CRC bytes, even on a short last IDAT.
     idat_end: u64,
     idat_size: u64,
     palette: Vec<u8>,
@@ -215,7 +216,41 @@ priv struct PngChunks {
     metadata: ImageMetadata,
 }
 
-priv fn png_pixels(move chunks: PngChunks, compressed: [u8]) -> DecodedImage fails { heme.core.HemeError } {
+// Decode each pass into its own coordinates. Never unfilter invented bytes:
+// Up and Paeth would carry the previous row into the missing part of the image.
+priv fn png_partial(mut tile: heme.core.TileBuffer, hdr: PngHeader, passes: Vec<PngPass>,
+    compressed: [u8], expected: u64, palette: [u8], trns: [u8]) fails { heme.core.HemeError } {
+    let z = ZlibStream.new(expected)
+    let pos = 0u64
+    let bits = hdr.depth * png_channels(hdr.color)
+    let bpp = (bits + 7) / 8
+    for pass in passes {
+        let prev = Vec.filled<u8>(pass.bytes, 0)
+        let row = Vec.filled<u8>(pass.bytes, 0)
+        for j in 0..pass.height {
+            let stride = pass.bytes + 1
+            zlib_inflate_prefix(mut z, compressed, mut pos, stride)?
+            let n = std.num.min(stride, z.avail())
+            if n <= 1 { return }
+            let raw = z.peek()
+            if raw[0] > 4 { fail .MalformedInput { detail: "invalid PNG filter" } }
+            let bytes = n - 1
+            png_unfilter_direct(raw[1..n], prev.view_of(), mut row.view_of_mut(),
+                bytes, std.num.min(bytes, bpp), raw[0], j == 0)
+            let visible = pass
+            if bytes < pass.bytes {
+                std.slice.fill(mut row[bytes..], 0u8)
+                visible.width = std.num.min(pass.width, (bytes * 8 + bits - 1) / bits)
+            }
+            png_decode_row(mut tile, hdr, visible, pass.y + j * pass.dy, row, palette, trns)?
+            if n < stride { return }
+            z.consume(n)
+            std.mem.swap(mut prev, mut row)
+        }
+    }
+}
+
+priv fn png_pixels(move chunks: PngChunks, compressed: [u8], lenient: bool) -> DecodedImage fails { heme.core.HemeError } {
     let hdr = chunks.hdr
     let metadata = move chunks.metadata
     let palette = move chunks.palette
@@ -235,6 +270,11 @@ priv fn png_pixels(move chunks: PngChunks, compressed: [u8]) -> DecodedImage fai
     let passes = png_passes(hdr)
     let expected = 0u64
     for pass in passes { expected += (pass.bytes + 1) * pass.height }
+    if lenient {
+        let image = heme.core.RasterImage.zeros(meta)?
+        png_partial(mut image.tile, hdr, passes, compressed, expected, palette, trns)?
+        return DecodedImage { image, metadata, format: .Png }
+    }
     // A 258-byte match costs at least two bits. Avoid eagerly reserving
     // an enormous raster for an impossibly small, truncated IDAT.
     let capacity = if (expected + 1031) / 1032 <= compressed.len() { expected } else { 0u64 }
@@ -274,14 +314,21 @@ priv fn png_parse(data: [u8], options: DecodeOptions) -> PngChunks fails { heme.
     let closed = false
     let iccp = false
     let exif = false
-    while p + 12 <= data.len() {
+    while p + 8 <= data.len() {
         let n = data.load_u32_be(p).to_u64()
-        let end = p + 8 + n
-        if n > 0x7fffffff || end + 4 > data.len() { fail .MalformedInput { detail: "PNG chunk length" } }
-        if data.load_u32_be(end) != std.hash.crc32(data[p + 4..end]) {
-            fail .MalformedInput { detail: "PNG CRC mismatch" }
-        }
         let kind = data.load_u32_be(p + 4)
+        let end = p + 8 + n
+        if n > 0x7fffffff { fail .MalformedInput { detail: "PNG chunk length" } }
+        if end + 4 > data.len() {
+            if !options.lenient { fail .MalformedInput { detail: "PNG chunk length" } }
+            if kind != 0x49444154 { break }
+            end = std.num.min(end, data.len())
+        } else if data.load_u32_be(end) != std.hash.crc32(data[p + 4..end]) {
+            if !options.lenient || (idat_start == 0 && kind != 0x49444154) {
+                fail .MalformedInput { detail: "PNG CRC mismatch" }
+            }
+            if kind != 0x49444154 { break }
+        }
         let d = data[p + 8..end]
         if p == 8 && kind != 0x49484452 { fail .MalformedInput { detail: "missing PNG IHDR" } }
         let idat = idat_start != 0
@@ -325,7 +372,7 @@ priv fn png_parse(data: [u8], options: DecodeOptions) -> PngChunks fails { heme.
                 if closed || (hdr.color == 3 && palette.len() == 0) { fail .MalformedInput { detail: "misplaced PNG IDAT" } }
                 if !idat { idat_start = p }
                 idat_end = end + 4
-                idat_size += n
+                idat_size += end - (p + 8)
             },
             0x49454e44 => { // IEND
                 if !idat || n != 0 || end + 4 != data.len() { fail .MalformedInput { detail: "invalid PNG IEND" } }
@@ -337,6 +384,9 @@ priv fn png_parse(data: [u8], options: DecodeOptions) -> PngChunks fails { heme.
         }
         p = end + 4
     }
+    if options.lenient && idat_start != 0 {
+        return PngChunks { hdr, idat_start, idat_end, idat_size, palette, trns, metadata }
+    }
     fail .MalformedInput { detail: "missing PNG IEND" }
 }
 
@@ -345,17 +395,17 @@ pub fn decode_png(data: [u8], options: DecodeOptions) -> DecodedImage fails { he
     let pos = chunks.idat_start
     let end = chunks.idat_end
     if end - pos == chunks.idat_size + 12 {
-        return png_pixels(move chunks, data[pos + 8..end - 4])?
+        return png_pixels(move chunks, data[pos + 8..end - 4], options.lenient)?
     }
     // Parsing checked lengths, CRCs and adjacency. Only split streams
     // need storage, sized to the sum of payload lengths alone.
     let compressed = Vec.with_capacity<u8>(chunks.idat_size)
     while pos < end {
-        let n = data.load_u32_be(pos).to_u64()
+        let n = std.num.min(data.load_u32_be(pos).to_u64(), chunks.idat_size - compressed.len())
         compressed.push_bytes(data[pos + 8..pos + 8 + n])
         pos += 12 + n
     }
-    png_pixels(move chunks, compressed)?
+    png_pixels(move chunks, compressed, options.lenient)?
 }
 
 /// Decode a consumed file, compacting consecutive IDAT payloads inside
@@ -363,15 +413,15 @@ pub fn decode_png(data: [u8], options: DecodeOptions) -> DecodedImage fails { he
 pub fn decode_png_owned(move data: Vec<u8>, options: DecodeOptions) -> DecodedImage fails { heme.core.HemeError } {
     let chunks = png_parse(data, options)?
     let start = chunks.idat_start + 8
-    let dst = start + data.view_of().load_u32_be(chunks.idat_start).to_u64()
+    let dst = start + std.num.min(data.view_of().load_u32_be(chunks.idat_start).to_u64(), chunks.idat_size)
     let pos = dst + 4
     while pos < chunks.idat_end {
-        let n = data.view_of().load_u32_be(pos).to_u64()
+        let n = std.num.min(data.view_of().load_u32_be(pos).to_u64(), chunks.idat_size - (dst - start))
         data.copy_within(dst, pos + 8, n)
         dst += n
         pos += 12 + n
     }
-    png_pixels(move chunks, data.view_of()[start..dst])?
+    png_pixels(move chunks, data.view_of()[start..dst], options.lenient)?
 }
 
 priv const PNG_IO_CHUNK: u64 = 65536u64
@@ -564,6 +614,7 @@ priv fn png_io_skip_chunk_crc(
 /// fall back to in-memory decoding cleanly.
 pub fn PngStreamReader.probe_fd(fd: std.os.Fd, options: DecodeOptions) -> Option<PngStreamReader>
     needs { std.sys.Fs } fails { std.sys.IoError, heme.core.HemeError } {
+    if options.lenient { return .None }
     let stat = std.sys.Fs.stat_fd(fd)?
     if stat.kind != .File || stat.len < 8u64 { return .None }
     let io_buf = std.bytes.Bytes.with_capacity(PNG_IO_CHUNK)
@@ -664,9 +715,6 @@ pub fn PngStreamReader.probe_fd(fd: std.os.Fd, options: DecodeOptions) -> Option
                 let cs: heme.core.ColorSpace = if gray { .GraySrgb } else { .Srgb }
                 let format: heme.core.PixelFormat = if hdr.depth == 16u64 { .U16 } else { .U8 }
                 let meta = heme.core.ImageMeta.new(hdr.w.to_u32(), hdr.h.to_u32(), format, cs, layout)?
-                if meta.total_samples() > heme.core.MAX_BUFFER_SAMPLES {
-                    fail .LimitExceeded { detail: "PNG sample count" }
-                }
                 attach_profile(mut meta, mut metadata)
                 let row_bytes = (hdr.w * png_channels(hdr.color) * hdr.depth + 7u64) / 8u64
                 let bpp = (hdr.depth * png_channels(hdr.color) + 7u64) / 8u64
@@ -865,6 +913,9 @@ pub fn PngStreamReader.read_window(
     let ch = m.channels().to_u64()
     let dst_row_elems = rect.w.to_u64() * ch
     let total_elems = dst_row_elems * rect.h.to_u64()
+    if total_elems > heme.core.MAX_BUFFER_SAMPLES {
+        fail .LimitExceeded { detail: "PNG window too large" }
+    }
 
     let overlap_rows = 0u64
     if y0 < r.decoded_y {

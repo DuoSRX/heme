@@ -26,6 +26,7 @@ priv enum Step {
     Gamma(f32),
     Modulate(f32, f32, f32),
     Grayscale,
+    Flatten([u8; 3]),
     Negate,
     Threshold(f32),
     Normalize,
@@ -189,6 +190,7 @@ priv fn parse_step(s: str) -> Step fails { heme.core.HemeError } {
                 "levels" => {
                     if a.len() == 2 { return .Levels(real(a[0])?, real(a[1])?) }
                 },
+                "flatten" => return .Flatten(heme.ops.parse_hex_color(p[1])?),
                 "rotate" => return .Rotate(real(p[1])?),
                 "blur" => return .Blur(real(p[1])?),
                 "gamma" => return .Gamma(real(p[1])?),

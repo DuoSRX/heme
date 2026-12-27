@@ -1,0 +1,195 @@
+namespace heme.codecs
+
+// Incompressible, nonzero samples make it possible to distinguish recovery
+// from zero fill even in the sparse early Adam7 passes.
+priv fn recovery_pattern(layout: heme.core.ChannelLayout) -> heme.core.RasterImage fails { heme.core.HemeError } {
+    let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.new(256, 384, .U8, .Srgb, layout)?)?
+    let state = 12345u64
+    for i in 0..image.meta.total_samples() {
+        state = (1664525 * state + 1013904223) & 0xffffffff
+        image.tile.u8_data[i] = (1 + (state >> 8) % 255).to_u8()
+    }
+    image
+}
+
+test "lenient JPEG preserves baseline MCUs and progressive scans through EOF" {
+    provide { std.tasks.PoolTasks } {
+        let src = recovery_pattern(.Rgb)?
+        let row = src.meta.row_bytes()
+        // Constant blocks with an even DC are final after the initial DC
+        // pass. The textured remainder still needs the refinement scans.
+        std.slice.fill(mut src.tile.u8_data[0..16 * row], 192u8)
+        for progressive in [false, true] {
+            let bytes = encode_jpeg(src, ImageMetadata.empty(), EncodeOptions { quality: 100, progressive })?
+            let full = decode_jpeg(bytes, DecodeOptions {})?
+            let opts = DecodeOptions { lenient: true }
+            assert full == decode_jpeg(bytes, opts)?
+            let sos = std.bytes.find(bytes, 0, bytes.len(), b"\xff\xda")
+            let entropy = sos + 2 + bytes.view_of().load_u16_be(sos + 2).to_u64()
+            assert (try decode_jpeg(bytes.view_of()[..entropy - 1], opts)).is_err()
+            let empty = decode_jpeg(bytes.view_of()[..entropy], opts)?
+            for v in empty.image.tile.u8_data { assert v == 128 }
+            for percent in [20u64, 40, 60, 80, 95, 100] {
+                let end = if percent == 100 { bytes.len() - 2 } else { bytes.len() * percent / 100 }
+                let short = bytes.view_of()[..end]
+                assert (try decode_jpeg(short, DecodeOptions {})).is_err()
+                assert (try decode_jpeg_parallel(short, DecodeOptions {})).is_err()
+                let partial = decode_jpeg(short, opts)?
+                assert partial == decode_jpeg_parallel(short, opts)?
+                assert partial.image.meta == full.image.meta
+                let got = partial.image.tile.u8_data.view_of()
+                assert got[..8 * row] == full.image.tile.u8_data.view_of()[..8 * row]
+                if percent == 100 { assert partial == full }
+                else if !progressive {
+                    for v in got[got.len() - row..] { assert v == 128 }
+                } else {
+                    // Previous scans remain visible even at the bottom.
+                    assert got[got.len() - row..] != empty.image.tile.u8_data.view_of()[got.len() - row..]
+                }
+            }
+            assert (try decode_jpeg(bytes, DecodeOptions { lenient: true, max_pixels: 1 })).is_err()
+        }
+    }
+}
+
+test "lenient JPEG stops on bad restart and still rejects invalid headers" {
+    let bytes = audit_dc_jpeg(Vec.filled<i32>(32, 16), 8)
+    let sof = std.bytes.find(bytes, 0, bytes.len(), b"\xff\xc0")
+    bytes.put_u16_be(sof + 5, 4 * 8)
+    bytes.put_u16_be(sof + 7, 8 * 8)
+    let rst = std.bytes.find(bytes, 0, bytes.len(), b"\xff\xd0")
+    assert rst < bytes.len()
+    let full = decode_jpeg(bytes, DecodeOptions {})?
+    bytes[rst + 1] = 0xd3
+    assert (try decode_jpeg(bytes, DecodeOptions {})).is_err()
+    let options = DecodeOptions { lenient: true }
+    let partial = decode_jpeg(bytes, options)?
+    let row = full.image.meta.row_bytes()
+    assert partial.image.tile.u8_data.view_of()[..row] == full.image.tile.u8_data.view_of()[..row]
+    assert partial.image.tile.u8_data[full.image.meta.total_samples() - 1] == 128
+    bytes[sof + 1] = 0xc1
+    assert decode_jpeg(bytes, options)? == partial
+    assert (try decode_jpeg(b"not jpeg", options)).is_err()
+    assert (try decode_jpeg(b"\xff\xd8\xff\xd9", options)).is_err()
+}
+
+test "lenient PNG retains exact RGB and RGBA samples across Adam7 and ordinary rows" {
+    let options = DecodeOptions { lenient: true }
+    for layout in [heme.core.ChannelLayout.Rgb, .Rgba] {
+        let src = recovery_pattern(layout)?
+        for progressive in [false, true] {
+            let bytes = encode_png(src, ImageMetadata.empty(), EncodeOptions { progressive })?
+            let chunks = png_parse(bytes, DecodeOptions {})?
+            assert chunks.hdr.interlace == progressive
+            assert decode_png(bytes, options)?.image == src
+            for percent in [20u64, 40, 60, 80, 95] {
+                let end = bytes.len() * percent / 100
+                let short = bytes.view_of()[..end]
+                assert (try decode_png(short, DecodeOptions {})).is_err()
+                let image = decode_png(short, options)?.image
+                assert image == decode_png_owned(bytes.slice(0, end), options)?.image
+                assert image.meta == src.meta
+                let samples = image.tile.u8_data.view_of()
+                let recovered = 0u64
+                for i in 0..samples.len() {
+                    if samples[i] != 0 {
+                        assert samples[i] == src.tile.u8_data[i]
+                        recovered += 1
+                    }
+                }
+                assert recovered > samples.len() * (percent - 2) / 100
+                assert recovered < samples.len() * (percent + 2) / 100
+                if !progressive || percent >= 60 {
+                    let row = src.meta.row_bytes()
+                    assert samples[..row] == src.tile.u8_data.view_of()[..row]
+                }
+                for v in samples[samples.len() - src.meta.row_bytes()..] { assert v == 0 }
+            }
+            for end in [chunks.idat_end - 8, chunks.idat_end - 4, bytes.len() - 12] {
+                let short = bytes.view_of()[..end]
+                assert (try decode_png(short, DecodeOptions {})).is_err()
+                assert decode_png(short, options)?.image == src
+            }
+            for at in [chunks.idat_end - 1, bytes.len() - 1] {
+                bytes[at] ^= 1
+                assert (try decode_png(bytes, DecodeOptions {})).is_err()
+                assert decode_png(bytes, options)?.image == src
+                bytes[at] ^= 1
+            }
+            assert (try decode_png(bytes, DecodeOptions { lenient: true, max_pixels: 1 })).is_err()
+            bytes[29] ^= 1
+            assert (try decode_png(bytes, options)).is_err()
+        }
+    }
+}
+
+test "lenient PNG handles a split IDAT ending inside a pixel" {
+    let src = recovery_pattern(.Rgba)?
+    let bytes = encode_png(src, ImageMetadata.empty(), EncodeOptions { compression_level: 0 })?
+    let chunks = png_parse(bytes, DecodeOptions {})?
+    let at = chunks.idat_start + 8
+    let split = bytes.slice(0, chunks.idat_start)
+    png_chunk(mut split, b"IDAT", bytes.view_of()[at..at + 10])
+    png_chunk(mut split, b"IDAT", bytes.view_of()[at + 10..chunks.idat_end - 4])
+    png_chunk(mut split, b"IEND", b"")
+    assert decode_png(split, DecodeOptions {})?.image == src
+    for n in 0..12u64 {
+        let end = at + 10 + 12 + n
+        let options = DecodeOptions { lenient: true }
+        let image = decode_png_owned(split.slice(0, end), options)?.image
+        assert image == decode_png(bytes.view_of()[..at + 10 + n], options)?.image
+        // zlib header, one stored block header and one filter byte.
+        let count = 2 + n
+        assert image.tile.u8_data.view_of()[..count] == src.tile.u8_data.view_of()[..count]
+        assert image.tile.u8_data[count] == 0
+    }
+}
+
+test "lenient Adam7 preserves packed palette and 16-bit samples, including tiny passes" {
+    let md = ImageMetadata.empty()
+    let opts = DecodeOptions { lenient: true }
+    for layout in [heme.core.ChannelLayout.Gray, .GrayAlpha, .Rgb, .Rgba] {
+        let original = sample_raster(layout, .U16)?
+        let data = encode_png(original, md, EncodeOptions { progressive: true })?
+        assert decode_png(data.view_of()[..data.len() - 12], opts)?.image == original
+        let chunks = png_parse(data, DecodeOptions {})?
+        for n in 0..16u64 {
+            let end = chunks.idat_start + 8 + n
+            assert decode_png(data.view_of()[..end], opts)?.image.meta == original.meta
+        }
+    }
+    let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgba_u8(3, 5)?)?
+    for i in 0..15u64 {
+        image.tile.u8_data[i * 4] = 51
+        image.tile.u8_data[i * 4 + 3] = if i % 2 == 0 { 255u8 } else { 0u8 }
+    }
+    let bytes = encode_png(image, md, EncodeOptions { progressive: true })?
+    assert bytes[25] == 3 && bytes[24] == 1
+    assert decode_png(bytes.view_of()[..bytes.len() - 12], opts)?.image == image
+}
+
+test "TIFF page selection follows the IFD chain and rejects cycles" {
+    let m = heme.core.ImageMeta.new(2, 1, .U8, .GraySrgb, .Gray)?
+    let first = heme.core.RasterImage.from_u8(m, [1, 2])?
+    let raw = EncodeOptions { compression_level: 0 }
+    let data = encode_tiff(first, ImageMetadata.empty(), raw)?
+    let ifd = tif_long(data, 4, true)
+    let next = data.len() - 4
+    let second = data.len()
+    data.push_bytes(b"\x03\x04")
+    let copy = data.slice(ifd, next + 4)
+    data.put_u32_le(next, data.len().to_u32())
+    data.append_copy(copy)
+    // StripOffsets is the sixth tag in Heme's uncompressed gray IFD.
+    data.put_u32_le(second + 2 + 2 + 5 * 12 + 8, second.to_u32())
+    assert decode_tiff(data, DecodeOptions {})?.image == first
+    for page in 0u32..2u32 {
+        let opts = DecodeOptions { page: .Some(page) }
+        let image = decode_tiff(data, opts)?.image
+        assert image.tile.u8_data[0] == 1 + 2 * page.to_u8()
+    }
+    let missing = DecodeOptions { page: .Some(2) }
+    assert (try decode_tiff(data, missing)).is_err()
+    data.put_u32_le(data.len() - 4, ifd.to_u32())
+    assert (try decode_tiff(data, missing)).is_err()
+}
