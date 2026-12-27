@@ -1,0 +1,745 @@
+namespace heme.codecs
+
+/// Timing is in media ticks per second. Loop count is the total number of
+/// plays, with zero denoting indefinite playback or an absent edit list.
+@derive(Copy, Eq, Show)
+pub struct AvifSequenceInfo {
+    pub width: u32,
+    pub height: u32,
+    pub frame_count: u64,
+    pub timescale: u32,
+    pub loop_count: u16,
+    pub has_alpha: bool,
+}
+
+@derive(Copy)
+priv struct AvisSample {
+    start: u64 = 0,
+    end: u64 = 0,
+    ticks: u64 = 0,
+    delay_ms: u32 = 0,
+    sync: bool = true,
+}
+
+priv struct AvisTrack {
+    id: u64,
+    aux_for: u64,
+    scale: u64,
+    loops: u16,
+    table: AvBox,
+    config: AvItems,
+}
+
+priv struct AvisIndex {
+    info: AvifSequenceInfo,
+    config: AvItems,
+    color: Vec<AvisSample>,
+    alpha: Vec<AvisSample>,
+}
+
+priv fn avis_skip(mut b: AvBox, n: u64) fails { heme.core.HemeError } {
+    if n > b.end - b.p { fail .MalformedInput { detail: "truncated AVIF sequence box" } }
+    b.p += n
+}
+
+priv fn avis_read(mut b: AvBox, d: [u8], n: u64) -> u64 fails { heme.core.HemeError } {
+    let at = b.p
+    avis_skip(mut b, n)?
+    match n {
+        2 => d.load_u16_be(at).to_u64(),
+        4 => d.load_u32_be(at).to_u64(),
+        8 => d.load_u64_be(at),
+        _ => fail .MalformedInput { detail: "AVIF field width" },
+    }
+}
+
+priv fn avis_is(box: AvBox, tag: [u8]) -> bool { box.tag == tag.load_u32_be(0).to_u64() }
+
+priv fn avis_next(mut parent: AvBox, d: [u8]) -> AvBox fails { heme.core.HemeError } {
+    let start = parent.p
+    let size = avis_read(mut parent, d, 4)?
+    let tag = avis_read(mut parent, d, 4)?
+    if size == 1 { size = avis_read(mut parent, d, 8)? }
+    else if size == 0 { size = parent.end - start }
+    if size < parent.p - start || size > parent.end - start {
+        fail .MalformedInput { detail: "invalid AVIF sequence box size" }
+    }
+    let child = AvBox { tag, p: parent.p, end: start + size }
+    parent.p = child.end
+    child
+}
+
+// Both creation and modification times, and the duration, widen in v1.
+priv fn avis_time_header(d: [u8], mut b: AvBox) -> u64 fails { heme.core.HemeError } {
+    let version = avis_read(mut b, d, 4)? >> 24
+    if version > 1 { fail .UnsupportedFormat { detail: "AVIF time header version" } }
+    let size = 4 + 4 * version
+    avis_skip(mut b, 2 * size)?
+    size
+}
+
+priv fn avis_timescale(d: [u8], box: AvBox) -> u64 fails { heme.core.HemeError } {
+    let b = box
+    let size = avis_time_header(d, mut b)?
+    let scale = avis_read(mut b, d, 4)?
+    avis_skip(mut b, size + if avis_is(b, b"mvhd") { 80u64 } else { 4u64 })?
+    if scale == 0 { fail .MalformedInput { detail: "zero AVIF timescale" } }
+    scale
+}
+
+// tkhd.duration and elst.segment_duration are both in movie ticks, even
+// when the media clock differs. A repeat flag repeats the entire edit.
+priv fn avis_loops(d: [u8], trak: AvBox, duration: u64) -> u16 fails { heme.core.HemeError } {
+    let edits = av_find(d, trak, b"edts")?
+    if edits.end == 0 { return 0 }
+    let list = av_find(d, edits, b"elst")?
+    let flags = avis_read(mut list, d, 4)?
+    if flags >> 24 > 1 || (flags & 0xfffffe) != 0 || avis_read(mut list, d, 4)? != 1 {
+        fail .UnsupportedFormat { detail: "AVIF edit list" }
+    }
+    let size = 4 + 4 * (flags >> 24)
+    let segment = avis_read(mut list, d, size)?
+    if avis_read(mut list, d, size)? != 0 || avis_read(mut list, d, 4)? != 65536 || list.p != list.end {
+        fail .UnsupportedFormat { detail: "AVIF edit offset or rate" }
+    }
+    if flags & 1 == 0 { return 1 }
+    if segment == 0 || duration == 0 { fail .MalformedInput { detail: "empty AVIF repeat edit" } }
+    if duration == std.u64.MAX { return 0 }
+    let plays = 1 + (duration - 1) / segment
+    if plays > 65535 { fail .LimitExceeded { detail: "AVIF loop count" } }
+    plays.to_u16()
+}
+
+priv fn avis_track(d: [u8], trak: AvBox) -> Option<AvisTrack> fails { heme.core.HemeError } {
+    let media = av_find(d, trak, b"mdia")?
+    let hdlr = av_find(d, media, b"hdlr")?
+    avis_skip(mut hdlr, 8)?
+    let handler = AvBox { tag: avis_read(mut hdlr, d, 4)? }
+    avis_skip(mut hdlr, 12)?
+    if !avis_is(handler, b"pict") && !avis_is(handler, b"vide") && !avis_is(handler, b"auxv") { return .None }
+    let header = av_find(d, trak, b"tkhd")?
+    let size = avis_time_header(d, mut header)?
+    let id = avis_read(mut header, d, 4)?
+    if id == 0 { fail .MalformedInput { detail: "zero AVIF track ID" } }
+    avis_read(mut header, d, 4)?
+    let duration = avis_read(mut header, d, size)?
+    if size == 4 && duration == 0xffffffff { duration = std.u64.MAX }
+    avis_skip(mut header, 52)?
+    let width = avis_read(mut header, d, 4)?
+    let height = avis_read(mut header, d, 4)?
+    let scale = avis_timescale(d, av_find(d, media, b"mdhd")?)?
+    let minf = av_find(d, media, b"minf")?
+    let table = av_find(d, minf, b"stbl")?
+    let desc = av_find(d, table, b"stsd")?
+    if avis_read(mut desc, d, 4)? != 0 || avis_read(mut desc, d, 4)? != 1 {
+        fail .UnsupportedFormat { detail: "AVIF sample descriptions" }
+    }
+    let entry = avis_next(mut desc, d)?
+    if !avis_is(entry, b"av01") { return .None }
+    if desc.p != desc.end || avis_read(mut entry, d, 8)? != 1 {
+        fail .MalformedInput { detail: "AVIF visual sample entry" }
+    }
+    // Only data reference 1 in this file can be addressed by our slices.
+    let dinf = av_find(d, minf, b"dinf")?
+    let dref = av_find(d, dinf, b"dref")?
+    if avis_read(mut dref, d, 8)? != 1 { fail .UnsupportedFormat { detail: "AVIF data references" } }
+    let url = avis_next(mut dref, d)?
+    if !avis_is(url, b"url ") || avis_read(mut url, d, 4)? != 1 || url.p != url.end || dref.p != dref.end {
+        fail .UnsupportedFormat { detail: "external AVIF sample data" }
+    }
+    avis_skip(mut entry, 16)?
+    let w = avis_read(mut entry, d, 2)?
+    let h = avis_read(mut entry, d, 2)?
+    if w == 0 || h == 0 || w << 16 != width || h << 16 != height {
+        fail .MalformedInput { detail: "AVIF track and sample dimensions differ" }
+    }
+    avis_skip(mut entry, 50)?
+    let config = AvItems { width: w.to_u32(), height: h.to_u32(), main: [], alpha: [], metadata: ImageMetadata.empty() }
+    let av1 = av_find(d, entry, b"av1C")?
+    if av1.end == 0 { fail .MalformedInput { detail: "missing AVIF track av1C" } }
+    av_property(d, av1, mut config, false, true)?
+    let alpha = false
+    let auxiliary = false
+    while entry.p < entry.end {
+        let prop = avis_next(mut entry, d)?
+        if avis_is(prop, b"colr") {
+            av_property(d, prop, mut config, false, false)?
+        } else if avis_is(prop, b"auxi") || avis_is(prop, b"auxC") {
+            avis_read(mut prop, d, 4)?
+            auxiliary = true
+            alpha = alpha || d[prop.p..prop.end].starts_with(b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha\x00")
+        }
+    }
+    let refs = av_find(d, trak, b"tref")?
+    let aux = av_find(d, refs, b"auxl")?
+    let aux_for = 0u64
+    if aux.end != 0 {
+        aux_for = avis_read(mut aux, d, 4)?
+        if aux_for == 0 || aux_for == id || aux.p != aux.end {
+            fail .MalformedInput { detail: "AVIF auxiliary reference" }
+        }
+    }
+    if auxiliary && !alpha { return .None }
+    if alpha || avis_is(handler, b"auxv") || aux_for != 0 {
+        if aux_for == 0 || !config.mono { fail .MalformedInput { detail: "invalid AVIF alpha track" } }
+    }
+    let loops = avis_loops(d, trak, duration)?
+    .Some(AvisTrack { id, aux_for, scale, loops, table, config: move config })
+}
+
+// Validate counts against both the parent box and the frame budget before
+// expanding any run. All the tables here are version-zero full boxes.
+priv fn avis_table(d: [u8], mut b: AvBox, stride: u64, limit: u64) -> u64 fails { heme.core.HemeError } {
+    if avis_read(mut b, d, 4)? != 0 { fail .MalformedInput { detail: "AVIF sample table flags" } }
+    let n = avis_read(mut b, d, 4)?
+    if n > limit || n * stride != b.end - b.p { fail .MalformedInput { detail: "AVIF sample table length" } }
+    n
+}
+
+priv fn avis_timing(d: [u8], track: AvisTrack, mut samples: [AvisSample]) fails { heme.core.HemeError } {
+    let times = av_find(d, track.table, b"stts")?
+    let runs = avis_table(d, mut times, 8, samples.len())?
+    let at = 0u64
+    // Round boundaries, not the individual deltas, to avoid accumulating
+    // drift at e.g. 24 fps. The maximum sum is 4096 * (2^32 - 1) * 1000.
+    let time = track.scale / 2
+    for _ in 0..runs {
+        let count = avis_read(mut times, d, 4)?
+        let delta = avis_read(mut times, d, 4)?
+        if count == 0 || count > samples.len() - at { fail .MalformedInput { detail: "AVIF stts run" } }
+        for _ in 0..count {
+            let next = time + delta * 1000
+            let ms = next / track.scale - time / track.scale
+            if ms > 0xffffffff { fail .LimitExceeded { detail: "AVIF frame delay" } }
+            samples[at].ticks = delta
+            samples[at].delay_ms = ms.to_u32()
+            time = next
+            at += 1
+        }
+    }
+    if at != samples.len() { fail .MalformedInput { detail: "AVIF stts coverage" } }
+    // cslg describes composition time bounds, not repetitions.
+    let shift = av_find(d, track.table, b"cslg")?
+    if shift.end != 0 {
+        let v = avis_read(mut shift, d, 4)? >> 24
+        if v > 1 || shift.end - shift.p != 20 * (v + 1) { fail .MalformedInput { detail: "AVIF cslg" } }
+    }
+    let sync = av_find(d, track.table, b"stss")?
+    if sync.end != 0 {
+        let n = avis_table(d, mut sync, 4, samples.len())?
+        for sample in mut samples { sample.sync = false }
+        let prev = 0u64
+        for _ in 0..n {
+            let index = avis_read(mut sync, d, 4)?
+            if index <= prev || index > samples.len() { fail .MalformedInput { detail: "AVIF sync sample index" } }
+            samples[index - 1].sync = true
+            prev = index
+        }
+    }
+}
+
+// mdat boxes are ordered by file position. Chunk offsets need not be.
+priv fn avis_payload_end(mdats: [AvBox], pos: u64) -> u64 fails { heme.core.HemeError } {
+    let lo = 0u64
+    let hi = mdats.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if pos < mdats[mid].p { hi = mid }
+        else if pos >= mdats[mid].end { lo = mid + 1 }
+        else { return mdats[mid].end }
+    }
+    fail .MalformedInput { detail: "AVIF chunk outside mdat" }
+}
+
+priv fn avis_samples(d: [u8], track: AvisTrack, mdats: [AvBox], options: DecodeOptions)
+    -> Vec<AvisSample> fails { heme.core.HemeError } {
+    let sizes = av_find(d, track.table, b"stsz")?
+    if avis_read(mut sizes, d, 4)? != 0 { fail .MalformedInput { detail: "AVIF stsz flags" } }
+    let fixed = avis_read(mut sizes, d, 4)?
+    let count = avis_read(mut sizes, d, 4)?
+    anim_budget(track.config.width, track.config.height, count, options.max_pixels)?
+    if sizes.end - sizes.p != (if fixed == 0 { 4 * count } else { 0u64 }) {
+        fail .MalformedInput { detail: "AVIF stsz length" }
+    }
+    let offsets = av_find(d, track.table, b"stco")?
+    let wide = av_find(d, track.table, b"co64")?
+    if (offsets.end == 0) == (wide.end == 0) { fail .MalformedInput { detail: "AVIF chunk offset table" } }
+    let stride = 4u64
+    if wide.end != 0 {
+        offsets = wide
+        stride = 8
+    }
+    let chunks = avis_table(d, mut offsets, stride, count)?
+    let map = av_find(d, track.table, b"stsc")?
+    let runs = avis_table(d, mut map, 12, chunks)?
+    if runs == 0 || avis_read(mut map, d, 4)? != 1 { fail .MalformedInput { detail: "AVIF first chunk" } }
+    let samples = Vec.with_capacity<AvisSample>(count)
+    let first = 1u64
+    let remaining = d.len()
+    for run in 0..runs {
+        let per_chunk = avis_read(mut map, d, 4)?
+        let description = avis_read(mut map, d, 4)?
+        let next = if run + 1 < runs { avis_read(mut map, d, 4)? } else { chunks + 1 }
+        if per_chunk == 0 || description != 1 || next <= first || next > chunks + 1
+            || per_chunk > (count - samples.len()) / (next - first) {
+            fail .MalformedInput { detail: "AVIF stsc run" }
+        }
+        for _ in first..next {
+            let pos = avis_read(mut offsets, d, stride)?
+            let end = avis_payload_end(mdats, pos)?
+            for _ in 0..per_chunk {
+                let len = if fixed == 0 { avis_read(mut sizes, d, 4)? } else { fixed }
+                if len == 0 || len > end - pos || len > remaining { fail .MalformedInput { detail: "AVIF sample extent" } }
+                samples.push(AvisSample { start: pos, end: pos + len })
+                pos += len
+                remaining -= len
+            }
+        }
+        first = next
+    }
+    if samples.len() != count { fail .MalformedInput { detail: "AVIF stsc coverage" } }
+    avis_timing(d, track, mut samples.view_of_mut())?
+    samples
+}
+
+priv fn avis_index(d: [u8], options: DecodeOptions) -> AvisIndex fails { heme.core.HemeError } {
+    let file = AvBox { end: d.len() }
+    let brands = avis_next(mut file, d)?
+    if !avis_is(brands, b"ftyp") || brands.end - brands.p < 8 || (brands.end - brands.p) % 4 != 0 {
+        fail .MalformedInput { detail: "AVIF sequence file type" }
+    }
+    let minor = brands.p + 4
+    let found = false
+    while brands.p < brands.end {
+        if brands.p == minor {
+            brands.p += 4
+            continue
+        }
+        let brand = AvBox { tag: avis_read(mut brands, d, 4)? }
+        if avis_is(brand, b"avis") || avis_is(brand, b"msf1") {
+            found = true
+            break
+        }
+    }
+    if !found { fail .UnsupportedFormat { detail: "expected AVIF sequence brand" } }
+    let movie = AvBox {}
+    let mdats: Vec<AvBox> = []
+    while file.p < file.end {
+        let box = avis_next(mut file, d)?
+        if avis_is(box, b"moov") {
+            if movie.end != 0 { fail .MalformedInput { detail: "duplicate AVIF movie" } }
+            movie = box
+        } else if avis_is(box, b"mdat") {
+            if mdats.len() >= 2 * ANIM_MAX_FRAMES + 1 { fail .LimitExceeded { detail: "AVIF media data box count" } }
+            mdats.push(box)
+        }
+    }
+    let _ = avis_timescale(d, av_find(d, movie, b"mvhd")?)?
+    let tracks: Vec<AvisTrack> = []
+    let primary = 0u64
+    let count = 0u64
+    while movie.p < movie.end {
+        let trak = avis_next(mut movie, d)?
+        if !avis_is(trak, b"trak") { continue }
+        count += 1
+        if count > 64 { fail .LimitExceeded { detail: "AVIF track count" } }
+        if avis_track(d, trak)? is .Some(track) {
+            for other in tracks.view_of() {
+                if other.id == track.id { fail .MalformedInput { detail: "duplicate AVIF track ID" } }
+            }
+            if track.aux_for == 0 && primary == 0 { primary = tracks.len() + 1 }
+            tracks.push(track)
+        }
+    }
+    if primary == 0 { fail .MalformedInput { detail: "missing AVIF picture track" } }
+    let main = tracks[primary - 1]
+    let width = main.config.width
+    let height = main.config.height
+    validate_decode_dims(width, height, options, "AVIF sequence")?
+    let color = avis_samples(d, main, mdats.view_of(), options)?
+    let alpha: Vec<AvisSample> = []
+    for track in tracks.view_of() {
+        if track.aux_for == 0 { continue }
+        if track.aux_for != main.id {
+            let linked = false
+            for other in tracks.view_of() {
+                if other.id == track.aux_for && other.aux_for == 0 { linked = true }
+            }
+            if !linked { fail .MalformedInput { detail: "dangling AVIF auxiliary reference" } }
+            continue
+        }
+        if alpha.len() != 0 || track.config.width != width || track.config.height != height
+            || track.config.depth != main.config.depth {
+            fail .MalformedInput { detail: "incompatible AVIF alpha track" }
+        }
+        alpha = avis_samples(d, track, mdats.view_of(), options)?
+        if color.len() != alpha.len() { fail .MalformedInput { detail: "AVIF alpha frame count" } }
+        for i in 0..color.len() {
+            // Both factors come from 32-bit fields.
+            if color[i].ticks * track.scale != alpha[i].ticks * main.scale {
+                fail .MalformedInput { detail: "AVIF alpha timing" }
+            }
+        }
+    }
+    let info = AvifSequenceInfo { width, height, frame_count: color.len(), timescale: main.scale.to_u32(),
+        loop_count: main.loops, has_alpha: alpha.len() != 0 }
+    AvisIndex { info, config: main.config.clone(), color: move color, alpha: move alpha }
+}
+
+/// True for a valid sequence track, including an explicitly timed single frame.
+pub fn is_animated_avif(data: [u8]) -> bool {
+    (try probe_avif_animated(data)).is_ok()
+}
+
+/// Validate track references, timings and byte ranges without allocating pixels.
+pub fn probe_avif_animated(data: [u8]) -> AvifSequenceInfo fails { heme.core.HemeError } {
+    avis_index(data, DecodeOptions {})?.info
+}
+
+priv fn avis_frame(data: [u8], index: AvisIndex, i: u64) -> AnimatedFrame fails { heme.core.HemeError } {
+    let sample = index.color[i]
+    if !sample.sync || (index.info.has_alpha && !index.alpha[i].sync) {
+        fail .UnsupportedFormat { detail: "AVIF sequence requires independent AV1 key frames" }
+    }
+    let meta = av_image_meta(index.config)?
+    let opaque_rgb = meta.layout == .Rgb && meta.format == .U8 && !index.info.has_alpha
+    if index.info.has_alpha || opaque_rgb {
+        meta = heme.core.ImageMeta.new(meta.width, meta.height, meta.format, meta.color_space,
+            if index.config.mono { .GrayAlpha } else { .Rgba })?
+    }
+    // av_render writes only the color channels for a primary sample.
+    let image = if opaque_rgb { heme.core.RasterImage.from_u8(meta, Vec.filled<u8>(meta.total_samples(), 255))? }
+        else { heme.core.RasterImage.zeros(meta)? }
+    provide { AvSerial } {
+        av_decode_obus(data[sample.start..sample.end], index.config, mut image, false)?
+        if index.info.has_alpha {
+            let a = index.alpha[i]
+            av_decode_obus(data[a.start..a.end], index.config, mut image, true)?
+        }
+    }
+    if !anim_is_rgba(image) { image = anim_rgba(image)? }
+    AnimatedFrame { image: move image, delay_ms: sample.delay_ms, offset_x: 0, offset_y: 0 }
+}
+
+/// Decode independently coded AV1 key frames into straight RGBA canvases.
+pub fn decode_avif_animated(data: [u8], options: DecodeOptions) -> Vec<AnimatedFrame> fails { heme.core.HemeError } {
+    let index = avis_index(data, options)?
+    let frames = Vec.with_capacity<AnimatedFrame>(index.color.len())
+    for i in 0..index.color.len() { frames.push(avis_frame(data, index, i)?) }
+    frames
+}
+
+/// Decode across frames. Each worker borrows the same file and sample index.
+pub fn decode_avif_animated_parallel(data: [u8], options: DecodeOptions) -> Vec<AnimatedFrame>
+    needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let index = avis_index(data, options)?
+    std.tasks.all_n(index.color.len(), std.tasks.Tasks.width(), { i => try avis_frame(data, index, i) })?
+}
+
+// All samples share one description and sequence header per track. Select
+// chroma and alpha for the entire sequence before starting any workers.
+@derive(Copy)
+priv struct AvisPlan {
+    width: u32,
+    height: u32,
+    duration: u64,
+    q: u64,
+    mono: bool,
+    rgb: bool,
+    alpha: bool,
+}
+
+priv struct AvisEncoded {
+    color: Vec<u8>,
+    alpha: Vec<u8>,
+    delay_ms: u32,
+}
+
+priv fn avis_plan(frames: [AnimatedFrame], options: EncodeOptions) -> AvisPlan fails { heme.core.HemeError } {
+    if frames.len() == 0 { fail .InvalidParameter { detail: "empty AVIF sequence" } }
+    let width = frames[0].image.meta.width
+    let height = frames[0].image.meta.height
+    anim_budget(width, height, frames.len(), std.u64.MAX)?
+    if width > 65535 || height > 65535 { fail .LimitExceeded { detail: "AVIF sequence dimensions" } }
+    let alpha = false
+    let mono = true
+    let duration = 0u64
+    for frame in frames {
+        let m = frame.image.meta
+        if m.width != width || m.height != height || frame.offset_x != 0 || frame.offset_y != 0 {
+            fail .InvalidParameter { detail: "expected full AVIF animation canvas at (0, 0)" }
+        }
+        check_raster(frame.image)?
+        duration += frame.delay_ms.to_u64()
+        if m.channels() >= 3 { mono = false }
+        if !alpha && m.layout.has_alpha() {
+            for y in 0..height.to_u64() {
+                for x in 0..width.to_u64() {
+                    if raster_rgba(frame.image.tile, x, y)[3] != 255 {
+                        alpha = true
+                        break
+                    }
+                }
+                if alpha { break }
+            }
+        }
+    }
+    // Match the still encoder's quantizer curve and reversible GBR mode.
+    let quality = std.num.clamp(options.quality.to_u64(), 1u64, 100u64)
+    let rgb = !mono && (options.lossless || quality >= 55)
+    let q = if options.lossless { 0u64 }
+        else if quality >= 85 { 2 + (100 - quality) * 74 / 15 }
+        else if quality >= 55 { 76 + (85 - quality) * 2 }
+        else if quality >= 40 && !mono { 158 - (quality - 40) * 2 }
+        else { 136 + (55 - quality) * 3 / 2 }
+    AvisPlan { width, height, duration, q, mono, rgb, alpha }
+}
+
+priv fn avis_encode_frame(frame: AnimatedFrame, plan: AvisPlan) -> AvisEncoded fails { heme.core.HemeError } {
+    provide { AvSerial } {
+        let color = av_encode_obus(frame.image, plan.q, plan.mono, false, plan.rgb)?
+        let alpha = if plan.alpha { av_encode_obus(frame.image, 0, true, true, false)? } else { Vec.new<u8>() }
+        AvisEncoded { color: move color, alpha: move alpha, delay_ms: frame.delay_ms }
+    }
+}
+
+// Reuse the still writer's complete item and property associations. Only
+// the meta box is copied. Its single-extent iloc entries are relocated to
+// the actual first samples when mdat is written, without duplicating OBUs.
+priv fn avis_meta(mut d: Vec<u8>, plan: AvisPlan) -> u64 fails { heme.core.HemeError } {
+    let items = AvItems { width: plan.width, height: plan.height, mono: plan.mono, matrix: if plan.rgb { 0u64 } else { 6u64 },
+        main: [0], alpha: [], metadata: ImageMetadata.empty() }
+    if plan.alpha { items.alpha.push(0) }
+    let still = av_file(items)
+    let meta = av_find(still.view_of(), AvBox { end: still.len() }, b"meta")?
+    let start = meta.p - 8
+    let at = d.len()
+    d.push_bytes(still.view_of()[start..meta.end])
+    meta.p += 4
+    let loc = av_find(still.view_of(), meta, b"iloc")?
+    // v0, 32-bit offsets and lengths, no base offset, one extent per item.
+    let n = 1 + av_flag(plan.alpha)
+    if avis_read(mut loc, still.view_of(), 4)? != 0 || avis_read(mut loc, still.view_of(), 2)? != 0x4400
+        || avis_read(mut loc, still.view_of(), 2)? != n || loc.end - loc.p != 14 * n {
+        fail .UnsupportedFormat { detail: "AVIF poster location layout" }
+    }
+    at + (loc.p - start) + 6
+}
+
+priv fn avis_matrix(mut d: Vec<u8>) {
+    for v in [0x10000u32, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000] { d.push_u32_be(v) }
+}
+
+// v1 time fields keep the full sum of 32-bit millisecond delays.
+priv fn avis_clock(mut d: Vec<u8>, duration: u64) {
+    d.push_u32_be(0x01000000)
+    d.push_u64_be(0)
+    d.push_u64_be(0)
+    d.push_u32_be(1000)
+    d.push_u64_be(duration)
+}
+
+priv fn avis_description(mut d: Vec<u8>, plan: AvisPlan, alpha: bool) {
+    let desc = av_begin(mut d, b"stsd")
+    d.push_u32_be(0)
+    d.push_u32_be(1)
+    let entry = av_begin(mut d, b"av01")
+    d.push_u64_be(1) // Self-contained data reference.
+    d.push_u64_be(0)
+    d.push_u64_be(0)
+    d.push_u16_be(plan.width.to_u16())
+    d.push_u16_be(plan.height.to_u16())
+    d.push_u32_be(0x00480000)
+    d.push_u32_be(0x00480000)
+    d.push_u32_be(0)
+    d.push_u16_be(1)
+    d.push_bytes([0u8; 32])
+    d.push_u16_be(24)
+    d.push_u16_be(0xffff)
+    av_config(mut d, av_level(plan.width.to_u64(), plan.height.to_u64()), plan.mono || alpha, plan.rgb && !alpha)
+    let ccst = av_begin(mut d, b"ccst")
+    d.push_u32_be(0)
+    d.push_u32_be(0xc0000000) // Intra prediction, no reference pictures.
+    av_end(mut d, ccst)
+    if alpha {
+        // auxi is the HEIF track type. Also signal auxC for readers
+        // looking for the corresponding item property in an av01 entry.
+        for tag in [b"auxi", b"auxC"] {
+            let aux = av_begin(mut d, tag)
+            d.push_u32_be(0)
+            d.push_bytes(b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha\x00")
+            av_end(mut d, aux)
+        }
+    } else {
+        let color = av_begin(mut d, b"colr")
+        d.push_bytes(b"nclx")
+        d.push_u16_be(1)
+        d.push_u16_be(13)
+        d.push_u16_be(if plan.rgb { 0u16 } else { 6u16 })
+        d.push(128)
+        av_end(mut d, color)
+    }
+    av_end(mut d, entry)
+    av_end(mut d, desc)
+}
+
+priv fn avis_write_table(mut d: Vec<u8>, plan: AvisPlan, samples: [AvisEncoded], alpha: bool) -> u64 {
+    let table = av_begin(mut d, b"stbl")
+    avis_description(mut d, plan, alpha)
+    let times = av_begin(mut d, b"stts")
+    d.push_u32_be(0)
+    d.push_u32_be(0)
+    let i = 0u64
+    let runs = 0u32
+    while i < samples.len() {
+        let first = i
+        let delta = samples[i].delay_ms
+        while i < samples.len() && samples[i].delay_ms == delta { i += 1 }
+        d.push_u32_be((i - first).to_u32())
+        d.push_u32_be(delta)
+        runs += 1
+    }
+    d.put_u32_be(times + 12, runs)
+    av_end(mut d, times)
+    // Interleave color and alpha, with one sample in each chunk.
+    let map = av_begin(mut d, b"stsc")
+    d.push_u32_be(0)
+    for _ in 0..4u64 { d.push_u32_be(1) }
+    av_end(mut d, map)
+    let sizes = av_begin(mut d, b"stsz")
+    d.push_u64_be(0)
+    d.push_u32_be(samples.len().to_u32())
+    for sample in samples {
+        d.push_u32_be(if alpha { sample.alpha.len().to_u32() } else { sample.color.len().to_u32() })
+    }
+    av_end(mut d, sizes)
+    let offsets = av_begin(mut d, b"stco")
+    d.push_u32_be(0)
+    d.push_u32_be(samples.len().to_u32())
+    let at = d.len()
+    for _ in 0..samples.len() { d.push_u32_be(0) }
+    av_end(mut d, offsets)
+    let sync = av_begin(mut d, b"stss")
+    d.push_u32_be(0)
+    d.push_u32_be(samples.len().to_u32())
+    for k in 1..=samples.len() { d.push_u32_be(k.to_u32()) }
+    av_end(mut d, sync)
+    av_end(mut d, table)
+    at
+}
+
+priv fn avis_write_track(mut d: Vec<u8>, plan: AvisPlan, samples: [AvisEncoded], alpha: bool) -> u64 {
+    let trak = av_begin(mut d, b"trak")
+    let tkhd = av_begin(mut d, b"tkhd")
+    d.push_u32_be(0x01000003)
+    d.push_u64_be(0)
+    d.push_u64_be(0)
+    d.push_u32_be(if alpha { 2u32 } else { 1u32 })
+    d.push_u32_be(0)
+    d.push_u64_be(plan.duration)
+    d.push_u64_be(0)
+    d.push_u64_be(0)
+    avis_matrix(mut d)
+    d.push_u32_be(plan.width << 16)
+    d.push_u32_be(plan.height << 16)
+    av_end(mut d, tkhd)
+    if alpha {
+        let refs = av_begin(mut d, b"tref")
+        let link = av_begin(mut d, b"auxl")
+        d.push_u32_be(1)
+        av_end(mut d, link)
+        av_end(mut d, refs)
+    }
+    let media = av_begin(mut d, b"mdia")
+    let mdhd = av_begin(mut d, b"mdhd")
+    avis_clock(mut d, plan.duration)
+    d.push_u32_be(0x55c40000) // und
+    av_end(mut d, mdhd)
+    let handler = av_begin(mut d, b"hdlr")
+    d.push_u64_be(0)
+    if alpha { d.push_bytes(b"auxv") } else { d.push_bytes(b"pict") }
+    d.push_bytes([0u8; 13])
+    av_end(mut d, handler)
+    let minf = av_begin(mut d, b"minf")
+    let vmhd = av_begin(mut d, b"vmhd")
+    d.push_u32_be(1)
+    d.push_u64_be(0)
+    av_end(mut d, vmhd)
+    let info = av_begin(mut d, b"dinf")
+    let refs = av_begin(mut d, b"dref")
+    d.push_u32_be(0)
+    d.push_u32_be(1)
+    let url = av_begin(mut d, b"url ")
+    d.push_u32_be(1)
+    av_end(mut d, url)
+    av_end(mut d, refs)
+    av_end(mut d, info)
+    let at = avis_write_table(mut d, plan, samples, alpha)
+    av_end(mut d, minf)
+    av_end(mut d, media)
+    av_end(mut d, trak)
+    at
+}
+
+priv fn avis_mux(plan: AvisPlan, samples: [AvisEncoded]) -> Vec<u8> fails { heme.core.HemeError } {
+    let d: Vec<u8> = []
+    let ftyp = av_begin(mut d, b"ftyp")
+    d.push_bytes(b"avis\x00\x00\x00\x00avifavismsf1miaf")
+    // MA1B only covers Main Profile. Full-resolution GBR uses High.
+    if av_level(plan.width.to_u64(), plan.height.to_u64()) <= 13 {
+        if plan.rgb { d.push_bytes(b"MA1A") } else { d.push_bytes(b"MA1B") }
+    }
+    av_end(mut d, ftyp)
+    let loc = avis_meta(mut d, plan)?
+    let movie = av_begin(mut d, b"moov")
+    let header = av_begin(mut d, b"mvhd")
+    avis_clock(mut d, plan.duration)
+    d.push_u32_be(65536)
+    d.push_u32_be(0x01000000)
+    d.push_u64_be(0)
+    avis_matrix(mut d)
+    d.push_bytes([0u8; 24])
+    d.push_u32_be(if plan.alpha { 3u32 } else { 2u32 })
+    av_end(mut d, header)
+    let color = avis_write_track(mut d, plan, samples, false)
+    let alpha = if plan.alpha { avis_write_track(mut d, plan, samples, true) } else { 0u64 }
+    av_end(mut d, movie)
+    let mdat = av_begin(mut d, b"mdat")
+    let total = d.len()
+    for sample in samples {
+        total += sample.color.len() + sample.alpha.len()
+        if total > 0xffffffff { fail .LimitExceeded { detail: "AVIF sequence exceeds 32-bit offsets" } }
+    }
+    d.reserve(total - d.len())
+    for i in 0..samples.len() {
+        for j in 0..1 + av_flag(plan.alpha) {
+            let payload = if j == 0 { samples[i].color.view_of() } else { samples[i].alpha.view_of() }
+            let at = if j == 0 { color } else { alpha }
+            let pos = d.len().to_u32()
+            d.put_u32_be(at + 4 * i, pos)
+            if i == 0 {
+                d.put_u32_be(loc + 14 * j, pos)
+                d.put_u32_be(loc + 14 * j + 4, payload.len().to_u32())
+            }
+            d.push_bytes(payload)
+        }
+    }
+    av_end(mut d, mdat)
+    d
+}
+
+/// Encode a timed sequence of full canvases, sharing sample zero with the poster.
+pub fn encode_avif_animated(frames: Vec<AnimatedFrame>, options: EncodeOptions) -> Vec<u8> fails { heme.core.HemeError } {
+    let plan = avis_plan(frames.view_of(), options)?
+    let samples = Vec.with_capacity<AvisEncoded>(frames.len())
+    for frame in frames.view_of() { samples.push(avis_encode_frame(frame, plan)?) }
+    avis_mux(plan, samples.view_of())?
+}
+
+/// Encode independent samples in parallel and mux them in presentation order.
+pub fn encode_avif_animated_parallel(frames: Vec<AnimatedFrame>, options: EncodeOptions) -> Vec<u8>
+    needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let plan = avis_plan(frames.view_of(), options)?
+    let samples = std.tasks.all_n(frames.len(), std.tasks.Tasks.width(), { i => try avis_encode_frame(frames[i], plan) })?
+    avis_mux(plan, samples.view_of())?
+}

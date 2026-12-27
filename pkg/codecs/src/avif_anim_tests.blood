@@ -1,0 +1,337 @@
+namespace heme.codecs
+
+// heif-enc 1.23.7 -A -S --gop-structure intra-only, with black and white
+// 16x16 PNG inputs. These use separate still and sequence mdats, a single
+// chunk of constant-size samples per track, and no explicit stss.
+test "AVIF sequence libheif intra tracks, finite repeats and auxiliary alpha" {
+    for entry in [
+        ("eNqNUjtvE0EQ3nvgGHSJrDgIE1zYKIIImrsoRQoXQbxiIRokXCGk4x7K4tvc6XZzcqgSiriFP0Bc8gMoKKkooIA6Eg1CVmooEJWZ3dt7YELI6kYzN/vdzDffHEJo2Wc7kZ1giuAQ7FsQ+wTbPqG+hWlI0ju1T8IwAUhAkk0X/XkaYAZSEH+Ko0yhpt7X0YlHhQ9+stjuQ/yI9UXPmWOqGX+1OE3fmjSkhMTFNgQt4h47l/7wo4jbm24QZxcRdth0lysEb/kQLLmpb7qx55coGNtx0JLxmLInAfjnlFG3hIntxLT+IR8nXEMb4DcyhH6j171zkoiNyYR3thPr5l6qVM1xqKD+TiIoY7TUUZXWBGZOKZ/dcb8Ad8/k3VWZh5wTFnj9Nc8lREhanmTJc0W/phcIHlltvbS/68RjtsT/T3a0ioNQEL21DkREAe193vKyIIe0ozzzFmwNpytKqZ+HF0+V7bMFZEmFQ24PsIDPRZiRnOhTHMUR+Hs4EqOXZa47YRBvOcEAkLOossvVwDTy8k1Ki/AAC4LVahXcBRwRO1dR0fdUjQuziItfac5xYTF8Us7hK3FtNo/OnW0Yk8NWe/R5d6V+8e5wvz18tTOGrtv79w/HDw74h93uNcR7VNC8ouW6LypnhO+BXZLxY7BlieG61NUCj4e68BmdNdD+SCt8BaEXM2Kb5oplKi/TWIEKaCTzlmkqo7Qi/z3VUVqR66GVYnl6csJZXubg1+R7OuVCDX3odCyj8+PTaj7maWDf3nz5DV7tptE=", false),
+        ("eNq1VE1ME0EUnv2hVCxNAyVBJAjGKPHUbTyQpgcUQTgQE4OcDMm6PzKyw6672w31BCbSxJMmXpV6MvHsQT2ReNODJF4MiRc1xKPRg/FgypvZ6XYt5ScEJ52+N++9fX/fm0EIDZt+2VED7CFYBJsK8CbBqkk8U8GeTUKdbBLbDsDEIsG8jv5dRdgiEhD9NZbQZNV0HkV7Lgk++Oi76gLwN/wFFrO9hTdxR4iDxM3wjQSb6FgFZpDoreu6/p7xQ/O65dYVDtb85ihnCV40gTmjh7Rfdw0zlkKq5FqDnN/y/JsW0Hue7+kxG1cNcsou7aMJZ9Ak0Mm6hXxxdmpiryb21mo0shooYysoxXxomsdSX+cWnu97sYgip/2QmRaTx3VZ0N3lunNcDjLNbti307SyAWEtjVUintoDUvGIIH1+GEjV0lLQHGXu4JAKAxzSN02QvvifkPa3gnQESsGUKbmLBeIYt9jfpYKGNafglT3fIF6B2lhYdcsF1XLm1aMYhb5dRuFx61FAWT/sZgpysXgXXxPDV7l+vxuHJrBls8Quj8JzwVwnrkYhTodzlLgTSXroowKS1UjyCvY0DsFlTw7qgYMh8tTr0DWE4k6hQL8bX8LMR9rBPok69RY7rgP0CXZYR+IXsVuzLXdRs5bAshMllmlDsOcY0WDw7eAQTCmZTDYBn67rhCSHfewQsA9gh6jRzRPkFVGSkSjflxIVkAzjxsinGVD0oafFpTUdxkLip99EV/0u1HGsN1XbHByqbiznu09cqawOVZ6Wt6C40ur05ta1NbBoA4tPM/mOXjT8DAl/b3+hHUJTU+cRrSKBugQpGrM+oY3RWdgnOT9Hs+I2FJNusWGPKzKj9YxHYDy+Sw2aQOhhO5JBk8srOeFRyAvgAVW5XMnlhGrokd40sRp6pFhIMZ6vB7zsTupm7U/tZ1h6NoPeFYtKqvjrw4V47fuafXv5mTaRm/2YyR/PoHVhPMn6tIvG+LqxDcbjGo8=", true),
+    ] {
+        let packed = std.enc.base64_decode_vec(entry.0, .Standard)?
+        let file = std.compress.deflate.inflate_zlib(packed.view_of(), std.compress.deflate.Options { max_out: 4096 })?
+        let info = probe_avif_animated(file.view_of())?
+        assert info.width == 16 && info.height == 16 && info.frame_count == 2 && info.has_alpha == entry.1
+        assert info.timescale == if entry.1 { 60u32 } else { 24u32 }
+        assert info.loop_count == if entry.1 { 0u16 } else { 3u16 }
+        if !entry.1 {
+            let track = avis_test_track(file.view_of(), 0)?
+            let header = av_find(file.view_of(), track, b"tkhd")?
+            let edits = av_find(file.view_of(), track, b"edts")?
+            let list = av_find(file.view_of(), edits, b"elst")?
+            let changed = file.clone()
+            changed.put_u32_be(header.p + 20, 0xffffffff)
+            assert probe_avif_animated(changed.view_of())?.loop_count == 0
+            changed.put_u32_be(list.p, 0)
+            assert probe_avif_animated(changed.view_of())?.loop_count == 1
+        }
+        let frames = decode_avif_animated(file.view_of(), DecodeOptions {})?
+        assert frames.len() == 2
+        assert frames[0].delay_ms == if entry.1 { 17u32 } else { 83u32 }
+        assert frames[1].delay_ms == if entry.1 { 16u32 } else { 84u32 }
+        for i in 0..256u64 {
+            assert frames[0].image.tile.u8_data.view_of().load_u32_be(4 * i) == if entry.1 { 0u32 } else { 255u32 }
+            assert frames[1].image.tile.u8_data.view_of().load_u32_be(4 * i) == 0xffffffff
+        }
+    }
+}
+
+priv fn avis_test_frames(channels: u8) -> Vec<AnimatedFrame> fails { heme.core.HemeError } {
+    let frames: Vec<AnimatedFrame> = []
+    for delay in [17u32, 83, 83, 251] {
+        let image = webp_pattern(17, 13, channels)?
+        let n = channels.to_u64()
+        for i in 0..17u64 * 13 {
+            image.tile.u8_data[i * n] += (frames.len() * 24).to_u8()
+            if n == 4 && frames.len() == 1 { image.tile.u8_data[i * n + 3] = 255 }
+        }
+        frames.push(AnimatedFrame { image: move image, delay_ms: delay, offset_x: 0, offset_y: 0 })
+    }
+    frames
+}
+
+test "AVIF sequence exact RGB and RGBA, variable delays, parallel order and poster" {
+    provide { std.tasks.PoolTasks } {
+        for channels in [3u8, 4] {
+            let frames = avis_test_frames(channels)?
+            let options = EncodeOptions { lossless: true }
+            let file = encode_avif_animated(frames, options)?
+            // heif-dec -S 1.23.7 reproduced all four frames byte for byte.
+            // heif-dec in still mode and vips 8.19.0 agreed on the poster.
+            assert std.hash.crc32(file.view_of()) == if channels == 3 { 3146148234u32 } else { 2109796752u32 }
+            assert encode_avif_animated_parallel(frames, options)? == file
+            assert is_animated_avif(file.view_of())
+            let info = probe_avif_animated(file.view_of())?
+            assert info == AvifSequenceInfo { width: 17, height: 13, frame_count: 4, timescale: 1000,
+                loop_count: 0, has_alpha: channels == 4 }
+            let decoded = decode_avif_animated(file.view_of(), DecodeOptions {})?
+            assert decoded.len() == 4
+            assert decode_avif_animated_parallel(file.view_of(), DecodeOptions {})? == decoded
+            for i in 0..4u64 {
+                let frame = decoded[i]
+                assert frame.offset_x == 0 && frame.offset_y == 0 && frame.delay_ms == frames[i].delay_ms
+                assert frame.image == anim_rgba(frames[i].image)?
+            }
+            let poster = decode_avif(file.view_of(), DecodeOptions {})?
+            assert poster.image == frames[0].image
+        }
+    }
+}
+
+test "AVIF sequence lossy quality, opaque leading sample and lossless alpha" {
+    let frames = avis_test_frames(4)?
+    for i in 0..17u64 * 13 { frames[0].image.tile.u8_data[4 * i + 3] = 255 }
+    let previous = std.u64.MAX
+    for quality in [40u8, 80, 95] {
+        let file = encode_avif_animated(frames, EncodeOptions { quality })?
+        let info = probe_avif_animated(file.view_of())?
+        assert info.has_alpha && info.frame_count == 4
+        let decoded = decode_avif_animated(file.view_of(), DecodeOptions {})?
+        assert decoded.len() == frames.len()
+        assert decode_avif(file.view_of(), DecodeOptions {})?.image == decoded[0].image
+        let sse = 0u64
+        for i in 0..4u64 {
+            let image = decoded[i].image
+            assert image.meta == frames[i].image.meta && decoded[i].delay_ms == frames[i].delay_ms
+            for j in 0..image.meta.total_samples() {
+                let diff = image.tile.u8_data[j].to_i64() - frames[i].image.tile.u8_data[j].to_i64()
+                if j % 4 == 3 { assert diff == 0 }
+                else { sse += (diff * diff).to_u64() }
+            }
+        }
+        assert sse < previous
+        previous = sse
+        // RGB PSNR above 30 dB at Q40 and 40 dB at Q95.
+        assert sse <= 17 * 13 * 4 * 3 * (if quality == 95 { 6u64 } else { 65u64 })
+    }
+}
+
+test "AVIF sequence single frame, still detection, wide durations and canvas limits" {
+    let frames = avis_test_frames(3)?
+    let options = EncodeOptions { lossless: true }
+    let still = encode_avif(frames[0].image, ImageMetadata.empty(), options)?
+    assert !is_animated_avif(still.view_of())
+    assert !is_animated_avif(b"\x00\x00\x00\x10ftypavis\x00\x00\x00\x00")
+    let single = encode_avif_animated([frames[0].clone()], options)?
+    assert is_animated_avif(single.view_of())
+    let info = probe_avif_animated(single.view_of())?
+    assert info.frame_count == 1 && !info.has_alpha
+    let out = decode_avif_animated(single.view_of(), DecodeOptions {})?
+    assert out.len() == 1 && out[0].delay_ms == 17 && out[0].image == anim_rgba(frames[0].image)?
+    frames[0].delay_ms = std.u32.MAX
+    frames[1].delay_ms = 0
+    let bytes = encode_avif_animated(frames, options)?
+    let decoded = decode_avif_animated(bytes.view_of(), DecodeOptions { max_pixels: 884 })?
+    assert decoded[0].delay_ms == std.u32.MAX && decoded[1].delay_ms == 0
+    for limits in [DecodeOptions { max_pixels: 883 }, DecodeOptions { max_width: 16 }, DecodeOptions { max_height: 12 }] {
+        assert (try decode_avif_animated(bytes.view_of(), limits)) is .Err(.LimitExceeded { .. })
+    }
+    assert (try encode_avif_animated([], options)).is_err()
+    frames[2].offset_x = 1
+    assert (try encode_avif_animated(frames, options)).is_err()
+    frames[2].offset_x = 0
+    frames[2].image = webp_pattern(1, 1, 3)?
+    assert (try encode_avif_animated(frames, options)).is_err()
+    let many = Vec.filled<AnimatedFrame>(ANIM_MAX_FRAMES + 1, frames[2].clone())
+    assert (try encode_avif_animated(many, options)) is .Err(.LimitExceeded { .. })
+}
+
+test "AVIF sequence drops opaque alpha and accepts gray or mixed input layouts" {
+    let a = anim_sample(13, 7, 0x123456ff, 3)?
+    let options = EncodeOptions { lossless: true }
+    let bytes = encode_avif_animated(a.frames, options)?
+    assert !probe_avif_animated(bytes.view_of())?.has_alpha
+    assert decode_avif_animated(bytes.view_of(), DecodeOptions {})? == a.frames
+    for ch in [1u8, 2, 3] {
+        for i in 0..a.frames.len() {
+            a.frames[i].image = webp_pattern(13, 7, if i == 2 && ch == 3 { 2u8 } else { ch })?
+        }
+        let file = encode_avif_animated(a.frames, options)?
+        let decoded = decode_avif_animated(file.view_of(), DecodeOptions {})?
+        assert decoded.len() == 3
+        for i in 0..3u64 { assert decoded[i].image == anim_rgba(a.frames[i].image)? }
+    }
+}
+
+priv fn avis_test_track(d: [u8], n: u64) -> AvBox fails { heme.core.HemeError } {
+    let movie = av_find(d, AvBox { end: d.len() }, b"moov")?
+    let track = 0u64
+    while movie.p < movie.end {
+        let box = avis_next(mut movie, d)?
+        if avis_is(box, b"trak") {
+            if track == n { return box }
+            track += 1
+        }
+    }
+    fail .MalformedInput { detail: "missing test track" }
+}
+
+priv fn avis_test_table(d: [u8], track: AvBox) -> AvBox fails { heme.core.HemeError } {
+    let media = av_find(d, track, b"mdia")?
+    let minf = av_find(d, media, b"minf")?
+    av_find(d, minf, b"stbl")?
+}
+
+test "AVIF sequence co64 and two stsc runs with nonuniform chunks" {
+    let frames = avis_test_frames(3)?
+    let bytes = encode_avif_animated(frames, EncodeOptions { lossless: true })?
+    let d = bytes.view_of()
+    let trak = avis_test_track(d, 0)?
+    let table = avis_test_table(d, trak)?
+    let map = av_find(d, table, b"stsc")?
+    let sizes = av_find(d, table, b"stsz")?
+    let offsets = av_find(d, table, b"stco")?
+    let sync = av_find(d, table, b"stss")?
+    // Replace four one-sample chunks with one sample and then three.
+    // The space freed by dropping stss keeps all mdat offsets unchanged.
+    let out = bytes.slice(0, map.p - 8)
+    let runs = av_begin(mut out, b"stsc")
+    for v in [0u32, 2, 1, 1, 1, 2, 3, 1] { out.push_u32_be(v) }
+    av_end(mut out, runs)
+    out.push_bytes(d[sizes.p - 8..sizes.end])
+    let wide = av_begin(mut out, b"co64")
+    out.push_u32_be(0)
+    out.push_u32_be(2)
+    for i in 0..2u64 { out.push_u64_be(d.load_u32_be(offsets.p + 8 + 4 * i).to_u64()) }
+    av_end(mut out, wide)
+    let free = av_begin(mut out, b"free")
+    out.push_bytes([0u8; 12])
+    av_end(mut out, free)
+    assert out.len() == sync.end
+    out.push_bytes(d[sync.end..])
+    let handler = av_find(d, av_find(d, trak, b"mdia")?, b"hdlr")?
+    out.put_u32_be(handler.p + 8, std.bytes.load_u32_be(b"vide", 0))
+    // Keep only msf1 as a compatible sequence brand.
+    out.put_u32_be(8, std.bytes.load_u32_be(b"avif", 0))
+    out.put_u32_be(20, std.bytes.load_u32_be(b"avif", 0))
+    assert is_animated_avif(out.view_of())
+    assert decode_avif_animated(out.view_of(), DecodeOptions {})? == decode_avif_animated(d, DecodeOptions {})?
+    let bad = out.clone()
+    bad.put_u32_be(12, std.bytes.load_u32_be(b"avis", 0))
+    bad.put_u32_be(24, 0)
+    assert !is_animated_avif(bad.view_of())
+    for pos in [wide + 16, wide + 24] {
+        bad = out.clone()
+        bad.put_u32_be(pos, 0xffffffff)
+        bad.put_u32_be(pos + 4, 0xffffffff)
+        assert (try decode_avif_animated(bad.view_of(), AUDIT_LIMITS)).is_err()
+    }
+    for next in [0u32, 1, 3, 0xffffffff] {
+        bad = out.clone()
+        bad.put_u32_be(runs + 28, next)
+        assert (try probe_avif_animated(bad.view_of())).is_err()
+    }
+}
+
+test "AVIF sequence finds alpha by track ID in either order and checks its clock" {
+    let frames = avis_test_frames(4)?
+    let bytes = encode_avif_animated(frames, EncodeOptions { lossless: true })?
+    let d = bytes.view_of()
+    let color = avis_test_track(d, 0)?
+    let alpha = avis_test_track(d, 1)?
+    let swapped = bytes.slice(0, color.p - 8)
+    swapped.push_bytes(d[alpha.p - 8..alpha.end])
+    swapped.push_bytes(d[color.p - 8..color.end])
+    swapped.push_bytes(d[alpha.end..])
+    assert decode_avif_animated(swapped.view_of(), DecodeOptions {})? == frames
+    let link = av_find(d, av_find(d, alpha, b"tref")?, b"auxl")?
+    let times = av_find(d, avis_test_table(d, alpha)?, b"stts")?
+    for pos in [link.p, times.p + 12] {
+        let bad = bytes.clone()
+        bad.put_u32_be(pos, 99)
+        assert (try decode_avif_animated(bad.view_of(), AUDIT_LIMITS)).is_err()
+    }
+}
+
+test "AVIF sequence rejects truncated files and malformed sample tables before decoding" {
+    let bytes = encode_avif_animated(avis_test_frames(3)?, EncodeOptions {})?
+    let d = bytes.view_of()
+    for i in 0..d.len() { assert (try decode_avif_animated(d[..i], AUDIT_LIMITS)).is_err() }
+    let movie = av_find(d, AvBox { end: d.len() }, b"moov")?
+    let trak = avis_test_track(d, 0)?
+    let table = avis_test_table(d, trak)?
+    let map = av_find(d, table, b"stsc")?
+    let sizes = av_find(d, table, b"stsz")?
+    let offsets = av_find(d, table, b"stco")?
+    let times = av_find(d, table, b"stts")?
+    let sync = av_find(d, table, b"stss")?
+    let mdhd = av_find(d, av_find(d, trak, b"mdia")?, b"mdhd")?
+    let mvhd = av_find(d, movie, b"mvhd")?
+    let minf = av_find(d, av_find(d, trak, b"mdia")?, b"minf")?
+    let dref = av_find(d, av_find(d, minf, b"dinf")?, b"dref")?
+    for entry in [(movie.p - 8, 7u32), (table.p - 8, 0xffffffff), (mdhd.p + 20, 0), (mvhd.p + 20, 0),
+        (dref.p + 16, 0),
+        (map.p + 4, 0xffffffff), (map.p + 8, 2), (map.p + 12, 0), (map.p + 12, 0xffffffff), (map.p + 16, 2),
+        (sizes.p + 8, 4097), (sizes.p + 8, 0xffffffff), (sizes.p + 12, 0), (sizes.p + 12, 0xffffffff),
+        (offsets.p + 4, 0xffffffff), (offsets.p + 8, 0), (offsets.p + 8, movie.p.to_u32()),
+        (offsets.p + 8, d.len().to_u32() - 1), (offsets.p + 8, 0xffffffff),
+        (times.p + 8, 0), (times.p + 8, 0xffffffff), (sync.p + 8, 0), (sync.p + 12, 1), (sync.p + 20, 5)] {
+        let bad = bytes.clone()
+        bad.put_u32_be(entry.0, entry.1)
+        assert !is_animated_avif(bad.view_of())
+        assert (try decode_avif_animated(bad.view_of(), AUDIT_LIMITS)).is_err()
+    }
+    // A valid v0 cslg occupies the same space as four stss entries.
+    let shift = bytes.clone()
+    shift.put_u32_be(sync.p - 4, std.bytes.load_u32_be(b"cslg", 0))
+    for i in 0..6u64 { shift.put_u32_be(sync.p + 4 * i, 0) }
+    assert probe_avif_animated(shift.view_of())?.loop_count == 0
+    // Only sample one is marked as sync. Probing remains possible, but
+    // the independent-key-frame decoder must not guess reference state.
+    let dependent = bytes.clone()
+    dependent.put_u32_be(sync.p - 8, 20)
+    dependent.put_u32_be(sync.p + 4, 1)
+    dependent.put_u32_be(sync.p + 12, 12)
+    dependent.put_u32_be(sync.p + 16, std.bytes.load_u32_be(b"free", 0))
+    assert is_animated_avif(dependent.view_of())
+    assert (try decode_avif_animated(dependent.view_of(), AUDIT_LIMITS)) is .Err(.UnsupportedFormat { .. })
+    let broken = bytes.clone()
+    broken[d.load_u32_be(offsets.p + 12).to_u64()] = 255
+    assert is_animated_avif(broken.view_of())
+    assert (try decode_avif_animated(broken.view_of(), AUDIT_LIMITS)).is_err()
+    provide { std.tasks.PoolTasks } {
+        assert (try decode_avif_animated_parallel(broken.view_of(), AUDIT_LIMITS)).is_err()
+    }
+}
+
+test "AVIF sequence bounded hostile movie and sample table mutations" {
+    let a = anim_sample(5, 3, 0x783299a0, 3)?
+    let bytes = encode_avif_animated(a.frames, EncodeOptions { lossless: true })?
+    let d = bytes.view_of()
+    let movie = av_find(d, AvBox { end: d.len() }, b"moov")?
+    let spans: Vec<AvBox> = [movie]
+    for i in 0..2u64 {
+        let table = avis_test_table(d, avis_test_track(d, i)?)?
+        spans.push(table)
+        for tag in [b"stsd", b"stts", b"stsc", b"stsz", b"stco", b"stss"] {
+            spans.push(av_find(d, table, tag)?)
+        }
+    }
+    verify.property(seed: 0x61766973, trials: 2500, name: "AVIF sequence offsets and counts") { mut t =>
+        let file = bytes.clone()
+        let box = spans[t.pick(spans.len())]
+        let start = box.p - 8
+        for _ in 0..1 + t.pick(4) {
+            let at = start + t.pick(box.end - start - 3)
+            match t.pick(4) {
+                0 => { file.put_u32_be(at, std.u32.MAX) },
+                1 => { file.put_u32_be(at, 0) },
+                2 => { file[at] ^= 1u8 << t.pick(8).to_u8() },
+                _ => { file.put_u32_be(at, t.pick_any().to_u32()) },
+            }
+        }
+        if t.pick(8) == 0 { file.truncate(t.pick(file.len())) }
+        let detected = is_animated_avif(file.view_of())
+        let valid = true
+        if (try decode_avif_animated(file.view_of(), AUDIT_LIMITS)) is .Ok(frames) {
+            valid = detected && frames.len() > 0 && frames.len() <= ANIM_MAX_FRAMES
+            let pixels = 0u64
+            for frame in frames.view_of() {
+                valid = valid && audit_consistent(frame.image) && anim_is_rgba(frame.image)
+                pixels += frame.image.meta.total_samples() / 4
+            }
+            valid = valid && pixels <= AUDIT_LIMITS.max_pixels
+        }
+        valid
+    }
+}
