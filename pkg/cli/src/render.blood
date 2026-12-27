@@ -180,8 +180,9 @@ priv fn prepare_image(move image: heme.core.RasterImage, mut metadata: heme.code
 
 priv fn keep_animation(data: [u8], src: Option<heme.codecs.CodecFormat>, dst: Option<heme.codecs.CodecFormat>,
     job: Job) -> bool {
-    job.page is .None && (src == .Some(.Gif) || src == .Some(.Webp))
-        && (dst == .Some(.Gif) || dst == .Some(.Webp)) && heme.codecs.is_animated(data)
+    let src_ok = src == .Some(.Gif) || src == .Some(.Webp) || src == .Some(.Avif)
+    let dst_ok = dst == .Some(.Gif) || dst == .Some(.Webp) || dst == .Some(.Avif)
+    job.page is .None && src_ok && dst_ok && heme.codecs.is_animated(data)
 }
 
 // Keep the encoded input, source raster and rendered raster in separate
@@ -196,11 +197,21 @@ priv fn decode_owned(
     // GIF's still decoder already stops at the first displayed canvas.
     // WebP animation and later GIF frames need disposal-aware compositing.
     let decoded = if (detected == .Some(.Gif) && page > 0)
-        || (detected == .Some(.Webp) && heme.codecs.is_animated(data)) {
-        let anim = heme.codecs.decode_animated(data, options)?
+        || ((detected == .Some(.Webp) || detected == .Some(.Avif)) && heme.codecs.is_animated(data)) {
+        let anim = if detected == .Some(.Avif) {
+            let info = heme.codecs.probe_avif_animated(data)?
+            let frames = heme.codecs.decode_avif_animated_parallel(data, options)?
+            heme.codecs.AnimatedImage {
+                width: info.width, height: info.height, loop_count: info.loop_count,
+                background_rgba: [0, 0, 0, 0], frames: move frames, format: .Avif,
+                metadata: heme.codecs.ImageMetadata.empty(),
+            }
+        } else {
+            heme.codecs.decode_animated(data, options)?
+        }
         let frame = anim.frames.swap_remove(page.to_u64()) ?? fail .InvalidParameter { detail: "frame out of range" }
         heme.codecs.DecodedImage { image: move frame.image, metadata: move anim.metadata, format: anim.format }
-    } else if page != 0 && detected != .Some(.Tiff) {
+    } else if page != 0 && detected != .Some(.Tiff) && detected != .Some(.Ico) {
         fail .InvalidParameter { detail: "page out of range for a still image" }
     } else if detected == .Some(.Png) {
         heme.codecs.decode_png_owned(move data, options)?
@@ -304,9 +315,32 @@ priv fn render_animated_frame(move frame: heme.core.RasterImage, job: Job)
 priv fn transform_animated(move data: Vec<u8>, format: heme.codecs.CodecFormat, job: Job)
     -> Product needs { std.tasks.Tasks } fails { heme.core.HemeError } {
     let options = decode_options(job)
+    let src_fmt = heme.codecs.sniff_format(data)
+    if src_fmt == .Some(.Avif) || format == .Avif {
+        let anim = if src_fmt == .Some(.Avif) {
+            let info = heme.codecs.probe_avif_animated(data)?
+            let frames = heme.codecs.decode_avif_animated_parallel(data, options)?
+            heme.codecs.AnimatedImage {
+                width: info.width, height: info.height, loop_count: info.loop_count,
+                background_rgba: [0, 0, 0, 0], frames: move frames, format: .Avif,
+                metadata: heme.codecs.ImageMetadata.empty(),
+            }
+        } else {
+            heme.codecs.decode_animated(data, options)?
+        }
+        let out = heme.codecs.map_animated_frames(anim, { frame =>
+            render_animated_frame(frame.clone(), job)?
+        })?
+        let bytes = if format == .Avif {
+            heme.codecs.encode_avif_animated_parallel(out.frames, job.encode)?
+        } else {
+            heme.codecs.encode_animated(out, format, job.encode)?
+        }
+        return Product { bytes, format, width: out.width, height: out.height }
+    }
     // The streaming animation callback has no container metadata. For
     // profiled WebP, build one transform and retire its ICC after mapping.
-    if job.to_srgb && heme.codecs.sniff_format(data) == .Some(.Webp) {
+    if job.to_srgb && src_fmt == .Some(.Webp) {
         let anim = heme.codecs.decode_animated(data, options)?
         let profile: Option<heme.ops.IccTransform> = if anim.metadata.icc.is_empty() { .None }
             else { .Some(srgb_transform(anim.metadata.icc)?) }

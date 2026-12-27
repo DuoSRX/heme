@@ -68,6 +68,7 @@ pub fn is_animated(data: [u8]) -> bool {
             }
             false
         },
+        .Some(.Avif) => is_animated_avif(data),
         _ => false,
     }
 }
@@ -128,7 +129,20 @@ pub fn decode_animated(data: [u8], options: DecodeOptions) -> AnimatedImage fail
     match sniff_format(data) {
         .Some(.Gif) => decode_gif_animated_full(data, options)?,
         .Some(.Webp) => decode_webp_animated(data, options)?,
-        _ => fail .UnsupportedFormat { detail: "expected GIF or WebP animation" },
+        .Some(.Avif) => {
+            let info = probe_avif_animated(data)?
+            let frames = decode_avif_animated(data, options)?
+            AnimatedImage {
+                width: info.width,
+                height: info.height,
+                loop_count: info.loop_count,
+                background_rgba: [0, 0, 0, 0],
+                frames: move frames,
+                format: .Avif,
+                metadata: ImageMetadata.empty(),
+            }
+        },
+        _ => fail .UnsupportedFormat { detail: "expected GIF, WebP or AVIF animation" },
     }
 }
 
@@ -932,7 +946,8 @@ pub fn encode_animated(anim: AnimatedImage, format: CodecFormat, options: Encode
     match format {
         .Gif => encode_gif_animated_full(anim, options)?,
         .Webp => encode_webp_animated(anim, options)?,
-        _ => fail .UnsupportedFormat { detail: "animation output requires GIF or WebP" },
+        .Avif => encode_avif_animated(anim.frames, options)?,
+        _ => fail .UnsupportedFormat { detail: "animation output requires GIF, WebP or AVIF" },
     }
 }
 
