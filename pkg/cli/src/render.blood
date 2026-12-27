@@ -232,13 +232,7 @@ priv fn decode_owned(
     let decoded = if (detected == .Some(.Gif) && page > 0)
         || ((detected == .Some(.Webp) || detected == .Some(.Avif)) && heme.codecs.is_animated(data)) {
         let anim = if detected == .Some(.Avif) {
-            let info = heme.codecs.probe_avif_animated(data)?
-            let frames = heme.codecs.decode_avif_animated_parallel(data, options)?
-            heme.codecs.AnimatedImage {
-                width: info.width, height: info.height, loop_count: info.loop_count,
-                background_rgba: [0, 0, 0, 0], frames: move frames, format: .Avif,
-                metadata: heme.codecs.ImageMetadata.empty(),
-            }
+            heme.codecs.decode_avif_animated_full_parallel(data, options)?
         } else {
             heme.codecs.decode_animated(data, options)?
         }
@@ -359,13 +353,7 @@ priv fn transform_animated(move data: Vec<u8>, format: heme.codecs.CodecFormat, 
         && data.view_of().find(0, data.len(), b"ICCP") < data.len()
     if src_fmt == .Some(.Avif) || format == .Avif || manage_profile {
         let anim = if src_fmt == .Some(.Avif) {
-            let info = heme.codecs.probe_avif_animated(data)?
-            let frames = heme.codecs.decode_avif_animated_parallel(data, options)?
-            heme.codecs.AnimatedImage {
-                width: info.width, height: info.height, loop_count: info.loop_count,
-                background_rgba: [0, 0, 0, 0], frames: move frames, format: .Avif,
-                metadata: heme.codecs.ImageMetadata.empty(),
-            }
+            heme.codecs.decode_avif_animated_full_parallel(data, options)?
         } else {
             heme.codecs.decode_animated(data, options)?
         }
@@ -381,7 +369,7 @@ priv fn transform_animated(move data: Vec<u8>, format: heme.codecs.CodecFormat, 
         })?
         if profile is .Some || grayscale { out.metadata.icc.clear() }
         let bytes = if format == .Avif {
-            heme.codecs.encode_avif_animated_parallel(out.frames, job.encode)?
+            heme.codecs.encode_avif_animated_full_parallel(out, job.encode)?
         } else {
             heme.codecs.encode_animated(out, format, job.encode)?
         }
