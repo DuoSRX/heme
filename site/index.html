@@ -40,7 +40,7 @@
     <h1><img src="assets/logo-208.png" width="104" height="104" alt=""><span>Heme</span></h1>
     <p class="hero-line">Image processing, one strip at a time.</p>
     <p class="hero-lede">Heme is a demand-driven streaming image processor in pure Blood <code>0.0.23</code>. Zero <code>std.Unsafe</code>, zero C or FFI dependencies, no garbage collector. Use it as a CLI, an <code>imgproxy</code>-style HTTP server, a library or a WebAssembly module.</p>
-    <p class="hero-status"><strong>Heme is at 0.2.1.</strong> Blood itself is early pre-alpha.</p>
+    <p class="hero-status"><strong>Heme is at 0.2.2.</strong> Blood itself is early pre-alpha.</p>
   </div>
 
   <div class="hero-start" data-tabs>
@@ -289,7 +289,7 @@ members: ["heme/pkg/core", "heme/pkg/ops", "heme/pkg/codecs", "app"]</code></pre
 <section class="split wrap" id="examples" aria-labelledby="ex-h">
   <div class="rail">
     <h2 id="ex-h">Examples</h2>
-    <p>The CLI and HTTP commands were run against <code>heme 0.2.1</code>. The library sample compiles and runs on Blood <code>0.0.23</code>.</p>
+    <p>The CLI and HTTP commands were run against <code>heme 0.2.2</code>. The library sample compiles and runs on Blood <code>0.0.23</code>.</p>
   </div>
   <div class="body" data-tabs>
     <div class="tabs" role="tablist" aria-label="Interface">
@@ -425,7 +425,7 @@ const url = URL.createObjectURL(new Blob([bytes], { type: mime }));</code></pre>
   </div>
   <div class="body">
     <dl class="ledger">
-      <div><dt>521/521</dt><dd>tests pass in <code>--release</code> mode across 8 packages + C, Node, Python, Rust and Go bindings</dd></div>
+      <div><dt>559/559</dt><dd>tests pass in <code>--release</code> mode across 8 packages + C, Node, Python, Rust and Go bindings</dd></div>
       <div><dt>540M+</dt><dd>malformed PNG, JPEG, QOI, BMP and EXIF inputs fuzzed, with 0 traps</dd></div>
       <div><dt>0</dt><dd>uses of <code>std.Unsafe</code>, 0 C sources and 0 <code>blood lint</code> findings</dd></div>
       <div><dt>22</dt><dd><code>pkg/verify</code> properties check tile seams and borders, 100,480 trials a run</dd></div>
@@ -462,7 +462,7 @@ const url = URL.createObjectURL(new Blob([bytes], { type: mime }));</code></pre>
 
 <footer class="foot">
   <div class="wrap">
-    <p class="foot-brand"><img src="assets/logo-208.png" width="40" height="40" alt="">Heme 0.2.1, <a href="https://github.com/DuoSRX/heme/blob/main/LICENSE">MIT licensed</a></p>
+    <p class="foot-brand"><img src="assets/logo-208.png" width="40" height="40" alt="">Heme 0.2.2, <a href="https://github.com/DuoSRX/heme/blob/main/LICENSE">MIT licensed</a></p>
     <p class="foot-links">
       <a href="https://github.com/DuoSRX/heme">GitHub</a>
       <a href="https://github.com/DuoSRX/heme/blob/main/CHANGELOG.md">Changelog</a>

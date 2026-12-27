@@ -30,7 +30,7 @@ Or grab prebuilt archives (`macos-arm64`, `linux-x86_64`, `linux-arm64`, `window
 
 ### Quick Start
 
-Inspect metadata, resize, convert formats, watermark, composite, run multi-stage pipelines, or batch-process directories (`info`, `convert`, `resize`, `pipeline`, `composite`, `watermark`, `bench`, `serve`):
+Inspect metadata, image stats/ThumbHash/BlurHash, resize, convert formats, watermark, composite, run multi-stage pipelines, or batch-process directories (`info`, `stats`, `convert`, `resize`, `pipeline`, `composite`, `watermark`, `bench`, `serve`):
 
 ```sh
 heme info photo.jpg --json
@@ -107,8 +107,8 @@ Methodology notes:
 - `heme` resizes in linear light by default while `libvips` and ImageMagick resize in encoded sRGB, so PSNR rankings flip depending on the reference space. On Yosemite `PNG → WebP q85`, `heme` scores 40.40 dB vs `libvips` 37.15 dB against a linear-light Lanczos3 reference, and 37.67 dB vs 39.30 dB against an sRGB reference.
 - On matched 4:2:0 non-trellis synthetic JPEG, `libvips` (`mozjpeg 4.1.5`) produces smaller files (3.73 vs 4.53 MB baseline; 3.46 vs 4.16 MB progressive); on Yosemite progressive JPEG and trellis JPEG, `heme` writes smaller files (6.01 vs 6.25 MB progressive; 874 vs 959 KiB trellis) and runs 3.9×–9.0× faster.
 - On synthetic SmartCrop, `libvips` uses 2.0 MiB less peak RSS (40.2 vs 42.2 MiB); on Yosemite SmartCrop, `heme` uses less (38.6 vs 40.6 MiB). On lossy Q85 animated GIF → WebP, `libvips` writes slightly smaller files (111.2 vs 114.0 KiB synthetic; 253.8 vs 265.7 KiB Yosemite), while `heme` writes smaller lossless animated WebP files (2,034 vs 2,628 KiB synthetic; 2,325 vs 2,342 KiB Yosemite) at 9.8×–18.1× the speed.
-- `*` On the SVG workload, `heme` matches `librsvg` (`libvips`) at 43.66 dB RGB PSNR and 0.9989 SSIM. ImageMagick's built-in `MSVG` renderer diverged on this scene at 9.15 dB (14k unique colors vs 82k–87k), producing the 828 KiB file. Unsupported SVG elements (`<clipPath>`, `<use>`, `<mask>`, `<filter>`, `<pattern>`, `<image>`) fail explicitly with `UnsupportedFormat`; `<text>` is omitted.
-- Animated AVIF is not yet implemented.
+- `*` On the SVG workload, `heme` matches `librsvg` (`libvips`) at 43.66 dB RGB PSNR and 0.9989 SSIM. ImageMagick's built-in `MSVG` renderer diverged on this scene at 9.15 dB (14k unique colors vs 82k–87k), producing the 828 KiB file.
+- Animated AVIF (`avis` keyframe tracks) and Ultra HDR / ISO 21496-1 Gain Maps are supported as of `v0.2.2`.
 
 ### x86-64 AVX2 (AMD Ryzen 7 5800X3D, Linux / WSL2)
 
@@ -175,9 +175,9 @@ Pipelines compile into an arena-indexed lazy DAG (`heme.core.Pipeline`, includin
 
 | Format | Implementation |
 |---|---|
-| PNG | Streaming `Fd` reader via incremental RFC 1950/1951 zlib inflater; parallel SIMD `PngStreamWriter` / `ZlibWriter`; PNG-8 perceptual palette quantizer; Adam7, 1/2/4/8/16-bit, palette/`tRNS`, `iCCP`/`eXIf` |
-| JPEG | Streaming MCU-row reader; parallel `DRI` strip writer; ITU-T T.81 progressive `SOF2` with 2-pass optimal Huffman, Viterbi trellis quantization, overshoot deringing, and selectable 4:2:0/4:2:2/4:4:4/Gray subsampling; 1/2, 1/4, and 1/8 DCT shrink-on-load; EXIF/ICC |
-| AVIF | Built-in ISOBMFF container parser/muxer and AV1 intra codec: 8/10-bit decode, parallel 8-bit tile encode with RDO and CfL |
+| PNG | Streaming `Fd` reader via incremental RFC 1950/1951 zlib inflater; parallel SIMD 8/16-bit `PngStreamWriter` / `ZlibWriter` with full adaptive filter effort tuning (`None`–`Brute`); PNG-8 perceptual palette quantizer; Adam7, 1/2/4/8/16-bit, palette/`tRNS`, `iCCP`/`eXIf` |
+| JPEG | Streaming MCU-row reader; parallel `DRI` strip writer; ITU-T T.81 progressive `SOF2` with 2-pass optimal Huffman, Viterbi trellis quantization, overshoot deringing, and selectable 4:2:0/4:2:2/4:4:4/Gray subsampling; 1/2, 1/4, and 1/8 DCT shrink-on-load; Ultra HDR / ISO 21496-1 Gain Maps; EXIF/ICC |
+| AVIF | Built-in ISOBMFF container parser/muxer and AV1 intra codec: 8/10-bit still & animated (`avis`) decode/encode with parallel tiles, RDO, CfL, auxiliary alpha, and ISO 21496-1 `tmap` HDR gain maps |
 | JPEG XL | ISO/IEC 18181 bare codestream & ISOBMFF container: Modular lossless and VarDCT lossy decode & encode, 8/16-bit, multi-group parallel, Brotli EXIF/ICC |
 | HEIC / HEIF | ISOBMFF `hvc1` and tiled `grid` decoder (`irot`/`imir`/`clap`, auxiliary alpha, EXIF/ICC) with 8/10-bit HEVC Intra (CABAC, 35 intra modes, DST/IDCT, deblock, SAO) |
 | WebP | VP8 lossy with 4×4 RDO; VP8L lossless (adaptive predictors, LZ77, canonical Huffman); `ALPH` chunk; animated WebP (`ANIM`/`ANMF`) |
@@ -190,7 +190,7 @@ Pipelines compile into an arena-indexed lazy DAG (`heme.core.Pipeline`, includin
 ## Building and Testing
 
 ```sh
-# Fetch locked packages, typecheck, run all 521 release tests (including 100k+ pkg/verify seam trials), and lint
+# Fetch locked packages, typecheck, run all 559 release tests (including 100k+ pkg/verify seam trials), and lint
 blood pkg fetch && blood check && blood test --release && blood lint
 
 # Build and run the native Split-Wipe Workbench (or render a headless frame)
@@ -204,7 +204,7 @@ python3 -m http.server 8000
 # Open http://localhost:8000/pkg/workbench/web/
 ```
 
-All 8 workspace packages compile with zero `std.Unsafe`, zero C sources, and 0 `blood lint` findings. `521/521` tests pass in `--release` mode, including 22 `pkg/verify` differential tile-seam and boundary properties (100,480 trials per run; 1.88M trials in the release sweep; ThreadSanitizer clean).
+All 8 workspace packages compile with zero `std.Unsafe`, zero C sources, and 0 `blood lint` findings. `559/559` tests pass in `--release` mode, including 22 `pkg/verify` differential tile-seam and boundary properties (100,480 trials per run; 1.88M trials in the release sweep; ThreadSanitizer clean).
 
 Decoders have been fuzzed against 540M+ malformed inputs across PNG, JPEG, QOI, BMP, and EXIF plus hundreds of thousands of mutation inputs across WebP, GIF, TIFF, AVIF, JXL, HEIC, metadata, and TrueType fonts with 0 traps. Codec interoperability is verified against `libpng` (624/624), `libwebp` (3,000/3,000), `libtiff`, `libjpeg-turbo` (702/702 within ±3 across 1/2, 1/4, and 1/8 DCT shrink-on-load), `heif-enc`/`aomenc` AVIF (1,342/1,342 within ±1), `cjxl`/`djxl` JPEG XL (90/90), and `x265`/`heif-dec` HEIC (224/224 within ±1).
 

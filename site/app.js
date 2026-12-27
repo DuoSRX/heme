@@ -61,7 +61,7 @@ const WAVE = [
       ["File size", "", "KB", [["heme", "heme", 235.4], ["vips", "libvips", 271.9]], "−13%"],
     ],
     numbers: [["Heme RGB PSNR", "37.37", "dB"], ["libvips RGB PSNR", "37.00", "dB"], ["Bytes at equal PSNR (BD-rate)", "−12.4", "%"], ["Heme files read by libheif, libvips and dav1d", "220/220", ""]],
-    note: "BD-rate covers q65 to q85 on this one crop. Inbound decoding passes 1,342/1,342 external heif-enc, libvips and aomenc cases within ±1 sample value. There is no animated AVIF yet.",
+    note: "BD-rate covers q65 to q85 on this one crop. Inbound decoding passes 1,342/1,342 external heif-enc, libvips and aomenc cases within ±1 sample value. Animated AVIF (avis) and ISO 21496-1 gain maps are supported as of 0.2.2.",
   },
   {
     id: "png8", tab: "PNG-8 palette",
@@ -107,9 +107,9 @@ const WAVE = [
 
 const CODECS = [
   // name, read, write, alpha, animation, row streaming, notes
-  ["PNG", 1, 1, 1, 0, 1, "1 to 16-bit, Adam7, PNG-8 perceptual palette, iCCP and eXIf"],
-  ["JPEG", 1, 1, 0, 0, 1, "Baseline and progressive, trellis, deringing, four subsampling modes, 1/2, 1/4 and 1/8 shrink-on-load"],
-  ["AVIF", 1, 1, 1, 0, 0, "AV1 intra: 8 and 10-bit decode, parallel 8-bit tile encode"],
+  ["PNG", 1, 1, 1, 0, 1, "1 to 16-bit streaming, adaptive filter effort tuning, Adam7, PNG-8 palette, iCCP and eXIf"],
+  ["JPEG", 1, 1, 0, 0, 1, "Baseline/progressive, trellis, deringing, Ultra HDR ISO 21496-1 gain maps, 1/2–1/8 shrink-on-load"],
+  ["AVIF", 1, 1, 1, 1, 0, "AV1 intra & animated avis tracks: 8/10-bit decode, parallel encode, alpha, ISO 21496-1 gain maps"],
   ["JPEG XL", 1, 1, 1, 0, 0, "ISO/IEC 18181 bare codestream & ISOBMFF, Modular lossless & VarDCT lossy, 8/16-bit"],
   ["HEIC / HEIF", 1, 0, 1, 0, 0, "ISOBMFF hvc1 & tiled grid, 8/10-bit HEVC Intra (CABAC, deblock, SAO), irot/imir/clap"],
   ["WebP", 1, 1, 1, 1, 0, "VP8 lossy with 4×4 RDO, VP8L lossless"],

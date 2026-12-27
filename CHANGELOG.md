@@ -6,6 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-26
+
+### Added
+- **Ultra HDR / ISO 21496-1 HDR Gain Maps (`pkg/codecs`):**
+  - Full ISO 21496-1 binary `APP2`/`tmap` & Adobe `hdrgm`/GContainer XMP metadata parsing and serialization.
+  - Gain map extraction across Ultra HDR JPEG (CIPA MPF `APP2` + GContainer), AVIF (`tmap`), and HEIC (Apple `auxC`), synchronized gain map + base resizing, HDR linear reconstruction at arbitrary display headroom, ACES/Reinhard tone mapping, and Ultra HDR JPEG & AVIF re-embedding (verified with Apple ImageIO and `libultrahdr`, 102,400 mutation trials clean).
+- **Image Statistics, Dominant Color & Placeholders (`pkg/ops`, `pkg/cli`):**
+  - Single-pass per-channel `min`/`max`/`mean`/`stddev`/`entropy`/256-bin histograms, Laplacian sharpness, and alpha-weighted dominant color & palette extraction.
+  - Spec-compliant **ThumbHash** and **BlurHash** encode/decode (verified against Evan Wallace's ThumbHash and Wolt's BlurHash reference vectors; 32,000 randomized decoder trials clean) and `heme stats` CLI subcommand (`--json`, `--palette`, `--thumbhash`, `--blurhash`, `--histogram`).
+- **Animated AVIF (`avis` sequence tracks, `pkg/codecs`, `pkg/cli`):**
+  - Spec-compliant ISOBMFF `avis`/`moov`/`trak`/`stbl` sequence muxer & parser with frame-zero `meta` still posters, optional auxiliary alpha tracks (`auxi`/`auxC`), serial & parallel multi-frame decode/encode, and full CLI/animation transcoding (`GIF`/`WebP`/`AVIF` ↔ animated `AVIF` + `--page`/`--first-frame`; byte-exact lossless interop verified against `heif-dec 1.23.7` and `libvips 8.19`).
+- **PNG 16-bit Streaming Writer & Adaptive Filter Effort Tuning (`pkg/codecs`):**
+  - Nine `PngFilterStrategy` variants (`Auto`, `None`, `Sub`, `Up`, `Average`, `Paeth`, `MinSum`, `Bigram`, `Brute`) with SIMD-specialized MinSum + bounded Paeth, entropy/bigram scoring at levels 7–8, and real DEFLATE trial selection at level 9 across serial, parallel, Adam7, and streaming `PngStreamWriter`.
+  - Fused 16-bit big-endian packing & unpremultiplication across all 4 layouts (`Gray`, `GrayAlpha`, `Rgb`, `Rgba`), cutting 2048² Yosemite level-1 encode time by ~15% (`5.79 ms → 4.93 ms`) and verified byte-exact across all 12 streamed 16-bit combinations with `libpng 1.6.59` and ImageMagick.
+
 ## [0.2.1] - 2026-12-26
 
 ### Added
