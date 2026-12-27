@@ -1,18 +1,18 @@
 namespace heme.cli
 
 @derive(Copy, Eq)
-priv enum Fit { Contain, Cover, Force }
+pub enum Fit { Contain, Cover, Force }
 
 @derive(Copy)
-priv struct Resize {
-    width: u32,
-    height: u32,
-    fit: Fit,
-    kernel: heme.core.ResizeKernel,
+pub struct Resize {
+    pub width: u32,
+    pub height: u32,
+    pub fit: Fit,
+    pub kernel: heme.core.ResizeKernel,
 }
 
 @derive(Copy, Eq)
-priv enum LutPreset { WarmFilm, TealOrange, BleachBypass, Noir, VintageFade }
+pub enum LutPreset { WarmFilm, TealOrange, BleachBypass, Noir, VintageFade }
 
 priv fn lut_preset_name(p: LutPreset) -> str {
     match p {
@@ -36,7 +36,7 @@ priv fn parse_lut_preset(s: str) -> LutPreset fails { heme.core.HemeError } {
 }
 
 @derive(Copy)
-priv enum Step {
+pub enum Step {
     Scale(Resize),
     Crop(heme.core.TileRect),
     Rotate(f32),
@@ -60,7 +60,7 @@ priv enum Step {
     LutPreset(LutPreset, f32),
 }
 
-priv fn number(s: str, low: u64, high: u64) -> u64 fails { heme.core.HemeError } {
+pub fn number(s: str, low: u64, high: u64) -> u64 fails { heme.core.HemeError } {
     let n = std.num.parse_u64(s) ?? fail .InvalidParameter { detail: "invalid integer '$s'" }
     if n < low || n > high { fail .InvalidParameter { detail: "expected $low..$high, got $n" } }
     n
@@ -76,7 +76,7 @@ priv fn real(s: str) -> f32 fails { heme.core.HemeError } {
     v
 }
 
-priv fn resize_spec(w: u32, h: u32, mode: str, filter: str) -> Resize fails { heme.core.HemeError } {
+pub fn resize_spec(w: u32, h: u32, mode: str, filter: str) -> Resize fails { heme.core.HemeError } {
     if w == 0 && h == 0 { fail .InvalidParameter { detail: "missing resize dimensions" } }
     let fit: Fit = match mode {
         "fit" | "contain" => .Contain,
@@ -155,7 +155,7 @@ priv fn parse_smartcrop(p: Vec<str>) -> Step fails { heme.core.HemeError } {
     fail .InvalidParameter { detail: "expected smartcrop:WxH[:attention|entropy|centre][:kernel]" }
 }
 
-priv fn parse_step(s: str) -> Step fails { heme.core.HemeError } {
+pub fn parse_step(s: str) -> Step fails { heme.core.HemeError } {
     let p = s.split(":")
     let n = p.len()
     if n == 1 {
@@ -241,7 +241,7 @@ priv fn parse_step(s: str) -> Step fails { heme.core.HemeError } {
 }
 
 // Only four operations consume additional comma-delimited fields.
-priv fn parse_ops(s: str) -> Vec<Step> fails { heme.core.HemeError } {
+pub fn parse_ops(s: str) -> Vec<Step> fails { heme.core.HemeError } {
     let parts = s.split(",")
     let steps: Vec<Step> = []
     let i = 0u64

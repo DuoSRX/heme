@@ -1,4 +1,4 @@
-namespace heme.cli
+namespace heme.server
 
 // Fixed-size keys keep both hashing and retained metadata independent of URL length.
 @derive(Copy, Eq, Hash)
@@ -20,7 +20,7 @@ priv const NO_SLOT: u64 = std.u64.MAX
 
 priv struct CacheSlot {
     key: CacheKey,
-    value: std.sync.Shared<Product>,
+    value: std.sync.Shared<heme.cli.Product>,
     size: u64,
     prev: u64 = NO_SLOT,
     next: u64 = NO_SLOT,
@@ -98,7 +98,7 @@ priv fn evict_tail(mut state: CacheState) {
 
 // A hit borrows only long enough to promote and take a reference. Copying to
 // http.Response's owned Vec, filesystem I/O and rendering all run unlocked.
-priv fn cache_lookup(cache: ResponseCache, key: CacheKey) -> Option<std.sync.Shared<Product>> {
+priv fn cache_lookup(cache: ResponseCache, key: CacheKey) -> Option<std.sync.Shared<heme.cli.Product>> {
     cache.state.with { mut state =>
         if state.index.lookup(key) is .Some(i) {
             promote(mut state, i)
@@ -106,7 +106,7 @@ priv fn cache_lookup(cache: ResponseCache, key: CacheKey) -> Option<std.sync.Sha
             Option.Some(state.slots[i].value.share())
         } else {
             state.stats.misses += 1
-            Option<std.sync.Shared<Product>>.None
+            Option<std.sync.Shared<heme.cli.Product>>.None
         }
     }
 }
@@ -116,13 +116,13 @@ priv fn cache_lookup(cache: ResponseCache, key: CacheKey) -> Option<std.sync.Sha
 // the budget on slots. Evictions keep the backing buffers for subsequent use.
 priv const SLOT_BYTES: u64 = 512
 
-priv fn cache_insert(cache: ResponseCache, key: CacheKey, product: Product) -> bool {
+priv fn cache_insert(cache: ResponseCache, key: CacheKey, product: heme.cli.Product) -> bool {
     let size = product.bytes.len()
     let budget = cache.max_bytes
     let max_slots = budget / (2 * SLOT_BYTES)
     if max_slots < 4 || size > budget / 4 { return false }
     // Keep only the encoded length, never an encoder's unused scratch capacity.
-    let copy = std.sync.Shared.new(Product {
+    let copy = std.sync.Shared.new(heme.cli.Product {
         bytes: product.bytes.view_of().to_vec(), format: product.format,
         width: product.width, height: product.height,
     })

@@ -5,7 +5,7 @@ priv struct Metrics {
     size: u32, iters: u64, format: str, latency_ms: f64, throughput_mps: f64, peak_rss_bytes: Option<u64>,
 }
 
-priv fn pattern(size: u32) -> heme.core.RasterImage fails { heme.core.HemeError } {
+pub fn pattern(size: u32) -> heme.core.RasterImage fails { heme.core.HemeError } {
     let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(size, size)?)?
     let side = size.to_u64()
     for y in 0..side {

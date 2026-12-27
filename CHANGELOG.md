@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-27
+
+### Changed
+- **Split standalone `heme-server` binary (`pkg/server`) from the `heme` CLI (`pkg/cli`) — 41% smaller CLI:**
+  - Moved the HTTP CDN (`server.blood`, `cache.blood`, `signed_url.blood`, `origin_proxy.blood`) into its own `pkg/server` package (`heme-server` binary) so `heme` no longer links `http`, `tls`, or TLS/X.509 crypto dependencies.
+  - **`heme` CLI** dropped from **6.04 MB → 3.58 MB** uncompressed (**1.95 MB** gzipped) at full `--opt 2 --lto full` speed.
+  - **`heme-server`** ships as its own **4.56 MB** uncompressed (**2.44 MB** gzipped) standalone binary (with `heme-server --root ...`, `heme-server serve ...`, and `heme-server sign-url ...`), with separate GitHub Release archives, Homebrew formula (`brew install DuoSRX/heme/heme-server`), and opt-in installer flags (`install.sh --server`, `$env:HEME_SERVER="1"`).
+  - Running `heme serve` or `heme sign-url` now exits with a clear pointer to `heme-server`.
+- **Binary & Wasm size optimization (`pkg/codecs`):** Replaced 916 sequential `push_bytes` base64 calls in `jxl_dictionary.blood` and `av1_cdf.blood` with single raw-zlib byte literals (~130 KB smaller across native binaries and `heme.wasm`) and switched release builds to `--opt 2 --lto full`.
+- **Custom domain (`https://heme.cc`):** Migrated site, installers (`https://heme.cc/install.sh`, `https://heme.cc/install.ps1`), Wasm playground (`https://heme.cc/playground/`), and Homebrew formulas to `heme.cc` (`721/721` `--release` tests passing across Linux, macOS, Windows & Wasm).
+
 ## [0.3.0] - 2026-12-27
 
 ### Added

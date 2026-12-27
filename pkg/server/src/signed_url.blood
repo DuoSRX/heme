@@ -1,4 +1,4 @@
-namespace heme.cli
+namespace heme.server
 
 pub struct SigningConfig {
     pub key: Vec<u8>,
@@ -70,9 +70,9 @@ pub fn sign_url_command(args: Vec<str>) -> str fails { heme.core.HemeError } {
         let flag = args[i]
         i += 1
         match flag {
-            "--key" => config.key = decode_hex_key(argument(args, mut i)?)?,
-            "--salt" => config.salt = decode_hex_key(argument(args, mut i)?)?,
-            "--signature-size" => config.signature_bytes = number(argument(args, mut i)?, 1, 32)?,
+            "--key" => config.key = decode_hex_key(heme.cli.argument(args, mut i)?)?,
+            "--salt" => config.salt = decode_hex_key(heme.cli.argument(args, mut i)?)?,
+            "--signature-size" => config.signature_bytes = heme.cli.number(heme.cli.argument(args, mut i)?, 1, 32)?,
             _ => {
                 if !flag.starts_with("/") || path != "" {
                     fail .InvalidParameter { detail: "expected one URL path starting with '/'" }

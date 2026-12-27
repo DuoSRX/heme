@@ -1,17 +1,17 @@
 namespace heme.cli
 
-priv struct Job {
-    steps: Vec<Step>,
-    format: Option<heme.codecs.CodecFormat> = .None,
-    encode: heme.codecs.EncodeOptions = heme.codecs.EncodeOptions {},
-    strips: Option<u32> = .None,
-    max_pixels: u64 = 268435456,
-    max_dimension: u32 = 65536,
-    page: Option<u32> = .None,
-    lenient: bool = false,
-    to_srgb: bool = false,
-    lut: Option<heme.ops.CubeLut> = .None,
-    lut_intensity: f32 = 1.0f32,
+pub struct Job {
+    pub steps: Vec<Step>,
+    pub format: Option<heme.codecs.CodecFormat> = .None,
+    pub encode: heme.codecs.EncodeOptions = heme.codecs.EncodeOptions {},
+    pub strips: Option<u32> = .None,
+    pub max_pixels: u64 = 268435456,
+    pub max_dimension: u32 = 65536,
+    pub page: Option<u32> = .None,
+    pub lenient: bool = false,
+    pub to_srgb: bool = false,
+    pub lut: Option<heme.ops.CubeLut> = .None,
+    pub lut_intensity: f32 = 1.0f32,
 }
 
 priv fn decode_options(job: Job, shrink_factor: u32 = 1) -> heme.codecs.DecodeOptions {
@@ -21,11 +21,11 @@ priv fn decode_options(job: Job, shrink_factor: u32 = 1) -> heme.codecs.DecodeOp
     }
 }
 
-priv struct Product {
-    bytes: Vec<u8>,
-    format: heme.codecs.CodecFormat,
-    width: u32,
-    height: u32,
+pub struct Product {
+    pub bytes: Vec<u8>,
+    pub format: heme.codecs.CodecFormat,
+    pub width: u32,
+    pub height: u32,
 }
 
 @derive(Copy)
@@ -400,7 +400,7 @@ priv fn transform_animated(move data: Vec<u8>, format: heme.codecs.CodecFormat, 
     Product { bytes, format, width: w, height: h }
 }
 
-priv fn transform(move data: Vec<u8>, job: Job) -> Product needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+pub fn transform(move data: Vec<u8>, job: Job) -> Product needs { std.tasks.Tasks } fails { heme.core.HemeError } {
     let detected = heme.codecs.sniff_format(data)
     let target_fmt: Option<heme.codecs.CodecFormat> = match job.format { .Some(f) => .Some(f), .None => detected }
     if keep_animation(data, detected, target_fmt, job) {

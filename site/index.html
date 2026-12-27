@@ -7,7 +7,7 @@
   <title>Heme — Stupidly fast image processing</title>
   <meta name="description" content="Resize, convert and serve images with Heme. 15 codecs in pure Blood. Zero crashes across 12 real-world test corpora and ~3,500 files.">
   <meta property="og:title" content="Heme — Stupidly fast image processing">
-  <meta property="og:description" content="15 codecs in a ~4.8 MB standalone binary. Zero crashes across 12 real-world corpora. 3.4×–13.5× faster than libvips 8.19 with ~45% lower peak memory.">
+  <meta property="og:description" content="15 codecs in a ~3.6 MB standalone binary. Zero crashes across 12 real-world corpora. 3.4×–13.5× faster than libvips 8.19 with ~45% lower peak memory.">
   <meta property="og:image" content="assets/logo.png">
   <link rel="icon" href="assets/favicon.png">
   <link rel="preload" href="assets/fonts/d-din-condensed-bold.woff2" as="font" type="font/woff2" crossorigin>
@@ -116,7 +116,7 @@
         <p>15 codecs in one demand-driven streaming engine written in <strong>100% pure, safe Blood</strong>. No C libraries, <code>std.Unsafe</code> or GC. Run it as a CLI or <code>imgproxy</code>-style HTTP server, or embed it via five language bindings and zero-import Wasm.</p>
         <div class="actions">
           <a class="cta" data-live href="./playground/"><svg aria-hidden="true"><use href="#play"/></svg>Try Live Wasm Playground</a>
-          <a class="cta secondary" href="https://github.com/DuoSRX/heme"><svg aria-hidden="true"><use href="#github"/></svg>GitHub <span>· v0.3.0</span></a>
+          <a class="cta secondary" href="https://github.com/DuoSRX/heme"><svg aria-hidden="true"><use href="#github"/></svg>GitHub <span>· v0.4.0</span></a>
         </div>
       </div>
       <div class="terminal">
@@ -177,7 +177,7 @@
       </div>
       <div>
         <svg aria-hidden="true"><use href="#box"/></svg>
-        <strong>~4.8 MB</strong>
+        <strong>~3.6 MB</strong>
         <h3>One binary · 0 deps</h3>
         <p>No shared libraries to install<br> vs 60 .dylibs (34.3 MB) for libvips</p>
       </div>
@@ -197,10 +197,10 @@
   </section>
 
   <section class="wrap section" id="conformance" aria-labelledby="conformance-title">
-    <div class="eyebrow">Conformance &amp; testing · v0.3.0</div>
+    <div class="eyebrow">Conformance &amp; testing · v0.4.0</div>
     <h2 id="conformance-title">Real files. <em>Hostile inputs.</em></h2>
     <div class="proof">
-      <div><strong>719/719</strong>Release tests</div>
+      <div><strong>721/721</strong>Release tests</div>
       <div><strong>12</strong>Real-world corpora</div>
       <div><strong>~3,500</strong>Files tested</div>
       <div><strong>0</strong>Crashes</div>
@@ -272,7 +272,7 @@
     <div class="footprint">
       <div>
         <div class="mono-block" aria-hidden="true"><svg><use href="#box"/></svg></div>
-        <div><h3>Heme <mark>~4.8 MB</mark></h3><p>1 binary · ~2 MB compressed</p></div>
+        <div><h3>Heme <mark>~3.6 MB</mark></h3><p>1 binary · ~1.95 MB compressed</p></div>
       </div>
       <div>
         <div class="dependencies" aria-hidden="true"></div>
@@ -321,7 +321,7 @@
     </details>
     <noscript>See the <a href="https://github.com/DuoSRX/heme#benchmarks">complete benchmark tables</a> on GitHub.</noscript>
     <div class="throughput">
-      <div><h3>heme serve</h3><p>8 clients · Apple M4</p></div>
+      <div><h3>heme-server</h3><p>8 clients · Apple M4 · ~4.6 MB</p></div>
       <div><strong>18,534 <small>req/s</small></strong><p>Warm LRU cache · 0.38 ms p50</p></div>
       <div><strong>25 <small>ms/img</small></strong><p>Uncached 12 MP DSLR → thumbnail</p></div>
       <div><strong>15.7 <small>MiB</small></strong><p>Peak RSS under load</p></div>
@@ -384,8 +384,8 @@
       <article>
         <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="1" y="3" width="22" height="18" rx="2"/><path d="m5 8 4 4-4 4m6 0h7"/></svg>
         <h3>Run it anywhere</h3>
-        <p>Use <code>heme</code> at the command line or run <code>heme serve</code> as an imgproxy-style image CDN with a bounded LRU cache.</p>
-        <p>Embed <code>libheme</code> with verified bindings for C, Node.js, Python, Rust and Go. In the browser, load <code>heme.wasm</code> with zero host imports to process images locally.</p>
+        <p>Use <code>heme</code> (~3.6 MB) at the command line — including drop-in <code>vips</code> shims — or run the standalone <code>heme-server</code> (~4.6 MB) HTTP CDN.</p>
+        <p>Embed <code>libheme</code> with verified bindings for C, Node.js (<code>@heme/sharp</code>), Python, Rust and Go. In the browser, load <code>heme.wasm</code> with zero host imports.</p>
         <a href="https://github.com/DuoSRX/heme/tree/main/bindings">Explore bindings <span>↗</span></a>
       </article>
     </div>

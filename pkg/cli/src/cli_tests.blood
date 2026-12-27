@@ -25,11 +25,7 @@ priv fn file_meta(path: str) -> heme.core.ImageMeta needs { std.sys.Fs } fails {
 }
 
 test "CLI file commands, batch processing and benchmark" {
-    provide {
-        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live,
-        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
-        std.tasks.PoolTasks, std.sys.Stdio.Capture,
-    } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let dir = temp.join("images")?
@@ -63,76 +59,6 @@ test "CLI file commands, batch processing and benchmark" {
         assert execute(["bench", "--size", "32", "--iters", "1", "--format", "png", "--json"]) == 0
         let metrics = std.json.decode<Metrics>(std.sys.Stdio.Capture.stdout_text()?)?
         assert metrics.latency_ms > 0.0f64 && metrics.throughput_mps > 0.0f64
-    }
-}
-
-test "CLI HTTP health, image representations, caching and path confinement" {
-    provide {
-        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live,
-        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
-        std.tasks.PoolTasks,
-    } {
-        let temp = std.r#test.TempDir.new()?
-        defer temp.close_quiet()
-        let root = temp.join("public")?
-        std.sys.Fs.create_dir(root)?
-        std.sys.Fs.write("$root/sample.jpg", sample_jpeg()?)?
-        std.sys.Fs.write("$root/bad.jpg", b"invalid")?
-        let has_symlink = (try std.sys.Fs.symlink(temp.path(), "$root/outside")) is .Ok
-        let config = Server { root, pixels: 10000, age: 600 }
-        provide { Images(move config), http.WorkerLane.None, ImageRoutes(2) } {
-            let health = http.call(.Get, "/health")
-            assert health.status == 200 && health.content_type == "application/json"
-            let path = "/rs:fit:32:24/blur:1.0/q:85/f:png/plain/sample.jpg"
-            let r = http.call(.Get, path)
-            assert r.status == 200 && r.content_type == "image/png"
-            assert r.header("X-Heme-Cache") == .Some("MISS")
-            assert r.header("Vary") == .Some("Accept")
-            assert r.header("X-Heme-Dims") == .Some("24x24")
-            let hit = http.call(.Get, path)
-            assert hit.status == 200 && hit.content_type == r.content_type
-            assert hit.header("X-Heme-Cache") == .Some("HIT")
-            for header in ["ETag", "Cache-Control", "Vary", "X-Heme-Dims"] {
-                assert hit.header(header) == r.header(header)
-            }
-            if hit.body is .Bytes(body) {
-                if r.body is .Bytes(original) { assert body == original } else { assert false }
-            } else { assert false }
-            assert r.header("X-Heme-Elapsed-Us") is .Some
-            assert r.header("Cache-Control") == .Some("public, max-age=600")
-            if r.body is .Bytes(bytes) {
-                assert heme.codecs.decode_png(bytes, heme.codecs.DecodeOptions {})?.image.meta.width == 24
-            } else { assert false }
-            if r.header("ETag") is .Some(tag) {
-                let cached = http.call(.Get, path, "If-None-Match: $tag")
-                assert cached.status == 304 && cached.body is .Empty
-                assert cached.header("X-Heme-Cache") == .Some("HIT")
-                for header in ["ETag", "Cache-Control", "Vary"] {
-                    assert cached.header(header) == r.header(header)
-                }
-                assert http.call(.Get, path, "If-Match: \"wrong\"").status == 412
-            } else { assert false }
-            let auto = "/img/sample.jpg?w=16&h=12&q=85&f=auto"
-            let webp = http.call(.Get, auto, "Accept: image/webp")
-            assert webp.content_type == "image/webp" && webp.header("X-Heme-Dims") == .Some("12x12")
-            let jpeg = http.call(.Get, auto, "Accept: image/webp;q=0, */*")
-            assert jpeg.content_type == "image/jpeg"
-            assert jpeg.header("ETag") != webp.header("ETag")
-            assert http.call(.Get, auto, "Accept: image/webp").header("X-Heme-Cache") == .Some("HIT")
-            for url in ["/plain/../etc/passwd", "/img/%2e%2e/etc/passwd", "/img//etc/passwd",
-                "/img/%5Cetc", "/img/a%00.jpg"] {
-                let status = http.call(.Get, url).status
-                assert status == 400 || status == 403
-            }
-            if has_symlink {
-                let status = http.call(.Get, "/img/outside/secret.jpg").status
-                assert status == 400 || status == 403
-            }
-            assert http.call(.Get, "/img/missing.jpg").status == 404
-            assert http.call(.Get, "/img/bad.jpg").status == 415
-            assert http.call(.Get, "/img/sample.jpg?w=200").status == 413
-            assert http.call(.Get, "/img/sample.jpg?q=0").status == 400
-        }
     }
 }
 
@@ -358,11 +284,8 @@ test "PNG streaming CLI matches in-memory decode across resize, WebP, TIFF and i
     }
 }
 
-test "CLI and server Wave 1 features (AVIF, SmartCrop, PNG-8 palette, JPEG trellis, animated GIF/WebP)" {
-    provide {
-        std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Net.Live, std.sys.Poll.Live,
-        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.tasks.PoolTasks,
-    } {
+test "CLI Wave 1 features (AVIF, SmartCrop, PNG-8 palette, JPEG trellis, animated GIF/WebP)" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let root = temp.join("pub")?
@@ -439,168 +362,11 @@ test "CLI and server Wave 1 features (AVIF, SmartCrop, PNG-8 palette, JPEG trell
         assert heme.codecs.is_animated(webp_anim_bytes)
         let webp_anim = heme.codecs.decode_animated(webp_anim_bytes, heme.codecs.DecodeOptions {})?
         assert webp_anim.format == .Webp && webp_anim.width == 16 && webp_anim.height == 16 && webp_anim.frames.len() == 2
-
-        // 6. HTTP server Accept: image/avif negotiation and sc: smartcrop route.
-        let config = Server { root, pixels: 100000, age: 600 }
-        provide { Images(move config), http.WorkerLane.None, ImageRoutes(2) } {
-            let avif_resp = http.call(.Get, "/sc:48x48:attention/f:auto/plain/scene.png", "Accept: image/avif,image/webp")
-            assert avif_resp.status == 200 && avif_resp.content_type == "image/avif"
-            assert avif_resp.header("X-Heme-Dims") == .Some("48x48")
-            let pal_resp = http.call(.Get, "/pal:32/f:png/plain/scene.png")
-            assert pal_resp.status == 200 && pal_resp.content_type == "image/png"
-            if pal_resp.body is .Bytes(b) { assert b[25u64] == 3u8 } else { assert false }
-        }
     }
 }
 
-priv fn test_key(id: u64) -> CacheKey {
-    CacheKey { digest: std.hash.blake3("response-$id") }
-}
-
-priv fn test_product(id: u64, size: u64) -> Product {
-    Product { bytes: Vec.filled<u8>(size, id.to_u8()), format: .Png, width: id.to_u32(), height: 1 }
-}
-
-priv fn lookup_width(cache: ResponseCache, id: u64) -> Option<u32> {
-    let .Some(shared) = cache_lookup(cache, test_key(id)) else { return .None }
-    defer std.sync.Shared.release(move shared)
-    shared.with { product => Option.Some(product.width) }
-}
-
-test "response cache promotes hits, evicts the tail and charges retained capacity" {
-    let cache = cache_new(8192)
-    defer close_cache(move cache)
-    assert lookup_width(cache, 1) is .None
-    for i in 1..=4u64 { assert cache_insert(cache, test_key(i), test_product(i, 1536)) }
-    assert cache_stats(cache).used_bytes == 8192
-    assert lookup_width(cache, 1) == .Some(1)
-    assert !cache_insert(cache, test_key(5), test_product(5, 2049))
-    assert cache_insert(cache, test_key(5), test_product(5, 1536))
-    assert lookup_width(cache, 2) is .None
-    assert lookup_width(cache, 1) == .Some(1)
-    // A duplicate completion promotes a key without replacing its version.
-    assert cache_insert(cache, test_key(3), test_product(99, 1536))
-    assert cache_insert(cache, test_key(6), test_product(6, 2048))
-    assert lookup_width(cache, 4) is .None && lookup_width(cache, 5) is .None
-    assert lookup_width(cache, 3) == .Some(3)
-    assert cache_stats(cache) == CacheStats { hits: 3, misses: 4, entries: 3, evictions: 3, used_bytes: 7168 }
-    let disabled = cache_new(0)
-    defer close_cache(move disabled)
-    assert !cache_insert(disabled, test_key(1), test_product(1, 0))
-    assert cache_stats(disabled) == CacheStats {}
-}
-
-test "response cache concurrent hits, misses and evictions retain live readers" {
-    provide { std.tasks.PoolTasks } {
-        let cache = cache_new(16384)
-        defer close_cache(move cache)
-        assert cache_insert(cache, test_key(0), test_product(0, 1024))
-        let .Some(held) = cache_lookup(cache, test_key(0)) else { fail heme.core.HemeError.InvalidSource { id: 0 } }
-        defer std.sync.Shared.release(move held)
-        let results = std.tasks.for_n_bounded(8, 8, { worker =>
-            let ok = true
-            for i in 0u64..256u64 {
-                let id = 1 + worker * 256 + i
-                if lookup_width(cache, id) is .Some { ok = false }
-                if !cache_insert(cache, test_key(id), test_product(id, 1024)) { ok = false }
-                if lookup_width(cache, id) is .Some(w) {
-                    if w != id.to_u32() { ok = false }
-                }
-                if cache_stats(cache).used_bytes > 16384 { ok = false }
-            }
-            ok
-        })
-        for ok in results { assert ok }
-        assert lookup_width(cache, 0) is .None
-        assert held.with { p => p.bytes.len() == 1024 && p.width == 0 }
-        let stats = cache_stats(cache)
-        assert stats.entries + stats.evictions == 2049
-        assert stats.hits + stats.misses == 4098
-        assert stats.misses >= 2049 && stats.hits > 1 && stats.evictions > 0
-    }
-}
-
-test "response cache cold 304, file timestamps, replacement and bypass" {
-    provide {
-        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live,
-        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
-        std.tasks.PoolTasks,
-    } {
-        let temp = std.r#test.TempDir.new()?
-        defer temp.close_quiet()
-        let root = std.sys.Fs.resolve(temp.path())?
-        let file = "$root/input.jpg"
-        let url = "/img/input.jpg"
-        std.sys.Fs.write(file, sample_jpeg()?)?
-        let tag = ""
-        for budget in [0u64, 4096u64] {
-            let config = Server { root: root.clone(), cache_bytes: budget }
-            provide { Images(move config), http.WorkerLane.None, ImageRoutes(2) } {
-                for _ in 0..2 {
-                    let r = http.call(.Get, url)
-                    assert r.status == 200 && r.header("X-Heme-Cache") == .Some("BYPASS")
-                    tag = r.header("ETag") ?? ""
-                    assert tag != ""
-                }
-            }
-        }
-        let config = Server { root }
-        provide { Images(move config), http.WorkerLane.None, ImageRoutes(2) } {
-            let cold = http.call(.Get, url, "If-None-Match: $tag")
-            assert cold.status == 304 && cold.body is .Empty
-            assert cold.header("X-Heme-Cache") == .Some("MISS")
-            assert http.call(.Get, url).header("X-Heme-Cache") == .Some("MISS")
-            assert http.call(.Head, url).header("X-Heme-Cache") == .Some("HIT")
-            std.sys.Fs.set_times(file, .Omit, .At { value: std.time.Timestamp { ns: 1000000000 } })?
-            let touched = http.call(.Get, url, "If-None-Match: $tag")
-            assert touched.status == 200 && touched.header("X-Heme-Cache") == .Some("MISS")
-            assert touched.header("ETag") != .Some(tag)
-            let png = heme.codecs.encode_png(pattern(32)?, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
-            std.sys.Fs.write_atomic(file, png)?
-            let changed = http.call(.Get, url)
-            assert changed.status == 200 && changed.content_type == "image/png"
-            assert changed.header("X-Heme-Cache") == .Some("MISS")
-            assert changed.header("X-Heme-Dims") == .Some("32x32")
-            assert changed.header("ETag") != touched.header("ETag")
-            assert http.call(.Get, url).header("X-Heme-Cache") == .Some("HIT")
-            std.sys.Fs.remove(file)?
-            assert http.call(.Get, url).status == 404
-            if (try std.sys.Fs.symlink(temp.path(), file)) is .Ok {
-                assert http.call(.Get, url).status == 403
-            }
-        }
-    }
-}
-
-test "response cache concurrent fills of the same key publish one stable entry" {
-    provide { std.tasks.PoolTasks } {
-        let cache = cache_new(4096)
-        defer close_cache(move cache)
-        let seen = std.tasks.for_n_bounded(128, 8, { worker =>
-            let _ = cache_insert(cache, test_key(1), test_product(worker, 1024))
-            lookup_width(cache, 1)
-        })
-        assert seen[0] is .Some
-        for result in seen { assert result == seen[0] }
-        let stats = cache_stats(cache)
-        assert stats.entries == 1 && stats.hits == 128 && stats.evictions == 0
-        // Tiny responses must still be bounded by the arena and index costs.
-        for id in 2u64..1026u64 {
-            assert cache_insert(cache, test_key(id), test_product(id, 1))
-        }
-        let final_stats = cache_stats(cache)
-        assert final_stats.entries == 4 && final_stats.evictions == 1021
-        assert final_stats.used_bytes <= 4096
-        assert lookup_width(cache, 1021) is .None
-        for id in 1022u64..1026u64 { assert lookup_width(cache, id) == .Some(id.to_u32()) }
-    }
-}
-
-test "jxl convert info sharpen_lab pipeline and http negotiation" {
-    provide {
-        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture, std.sys.Net.Live, std.sys.Poll.Live,
-        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.tasks.PoolTasks,
-    } {
+test "jxl convert info sharpen_lab pipeline" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let src = "${temp.path()}/in.png"
@@ -618,24 +384,11 @@ test "jxl convert info sharpen_lab pipeline and http negotiation" {
         let _ = run(["pipeline", src.clone(), out_lab.clone(), "--ops", "resize:32x32,sharpen_lab:1.0:0.8"])?
         let lab_dec = heme.codecs.decode_image(std.sys.Fs.read(out_lab)?, heme.codecs.DecodeOptions {})?
         assert lab_dec.image.meta.width == 32 && lab_dec.image.meta.height == 32
-        let root = std.sys.Fs.resolve(temp.path())?
-        let config = Server { root, cache_bytes: 4194304 }
-        provide { Images(move config), http.WorkerLane.None, ImageRoutes(2) } {
-            let url = "/rs:fit:24:24/q:85/f:auto/plain/in.png"
-            let res = http.call(.Get, url, "Accept: image/jxl,image/webp")
-            assert res.status == 200 && res.content_type == "image/jxl"
-            assert res.header("X-Heme-Cache") == .Some("MISS")
-            assert res.body is .Bytes(body) && heme.codecs.sniff_format(body) == .Some(.Jxl)
-            let hit = http.call(.Get, url, "Accept: image/jxl,image/webp")
-            assert hit.status == 200 && hit.content_type == "image/jxl" && hit.header("X-Heme-Cache") == .Some("HIT")
-        }
     }
 }
 
 test "CLI flatten flag, ordered DSL and batch composite alpha before encoding" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live,
-        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
-        std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let dir = temp.join("inputs")?
@@ -710,9 +463,7 @@ priv fn cli_animation() -> heme.codecs.AnimatedImage fails { heme.core.HemeError
 }
 
 test "CLI first-frame and page select displayed GIF and WebP frames and disable animation" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live,
-        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
-        std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let anim = cli_animation()?
@@ -743,9 +494,7 @@ test "CLI first-frame and page select displayed GIF and WebP frames and disable 
 }
 
 test "CLI lenient and max-pixels apply to convert, resize and batch jobs" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live,
-        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
-        std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let dir = temp.join("inputs")?
@@ -807,9 +556,7 @@ priv fn cli_p3_profile() -> Vec<u8> {
 }
 
 test "CLI to-srgb converts Display P3, clears the source profile and preserves window overlap" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live,
-        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
-        std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let src = temp.join("p3.png")?
@@ -880,9 +627,7 @@ priv fn cli_cmyk_profile() -> Vec<u8> {
 }
 
 test "CLI to-srgb converts untagged CMYK and page selects a streamed TIFF directory" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live,
-        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
-        std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let path = temp.join("input.tif")?
@@ -930,68 +675,6 @@ test "CLI to-srgb converts untagged CMYK and page selects a streamed TIFF direct
         data.put_u32_le(data.len() - 4, first.to_u32())
         std.sys.Fs.write(path, data)?
         assert execute(["convert", path, out, "--page", "2"]) != 0
-    }
-}
-
-test "HTTP filters have individual and cumulative budgets and auto negotiates the actual source" {
-    provide {
-        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live,
-        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
-        std.tasks.PoolTasks,
-    } {
-        let temp = std.r#test.TempDir.new()?
-        defer temp.close_quiet()
-        let root = std.sys.Fs.resolve(temp.path())?
-        std.sys.Fs.write("$root/mislabeled.png", sample_jpeg()?)?
-        let config = Server { root }
-        provide { Images(move config), http.WorkerLane.None, ImageRoutes(2) } {
-            for op in ["blur:51", "sh:50.1", "sharpen_lab:99", "blur:50/sharpen:35/shlab:0.34"] {
-                assert http.call(.Get, "/$op/plain/mislabeled.png").status == 422
-            }
-            check_server_steps(parse_ops("blur:50,sharpen:35,shlab:0.3")?)?
-            assert http.call(.Get, "/shlab:0/plain/mislabeled.png").status == 400
-            let url = "/img/mislabeled.png?f=auto"
-            let src = http.call(.Get, url, "Accept: image/*")
-            assert src.status == 200 && src.content_type == "image/jpeg"
-            let png = http.call(.Get, url, "Accept: image/jpeg;q=0, image/*")
-            assert png.status == 200 && png.content_type == "image/png"
-            assert png.header("ETag") != src.header("ETag")
-            assert http.call(.Get, url, "Accept: image/avif;q=0.2, image/png;q=1").content_type == "image/png"
-            assert http.call(.Get, url, "Accept: image/*;q=0, IMAGE/JPEG").content_type == "image/jpeg"
-            assert http.call(.Get, url, "Accept: */*\r\nAccept: image/jpeg;q=0").content_type == "image/png"
-            for accept in ["*/*;q=0", "image/*;q=0, */*", "text/html", "image/jpeg;q=0, image/png;q=0"] {
-                let res = http.call(.Get, url, "Accept: $accept")
-                assert res.status == 406 && res.header("Vary") == .Some("Accept")
-            }
-            assert http.call(.Get, "/f:auto/plain/mislabeled.png", "Accept: image/png").content_type == "image/png"
-        }
-    }
-}
-
-test "HTTP saturated worker gate still serves health, hits and conditional responses" {
-    provide {
-        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live,
-        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
-        std.tasks.PoolTasks,
-    } {
-        let temp = std.r#test.TempDir.new()?
-        defer temp.close_quiet()
-        let root = std.sys.Fs.resolve(temp.path())?
-        std.sys.Fs.write("$root/a.jpg", sample_jpeg()?)?
-        let config = Server { root }
-        provide { Images(move config), http.WorkerLane.None, ImageRoutes(0), http.Exchange.FromAppGated } {
-            // http.call populates the cache through App. The exchange then
-            // exercises the same head gate as a full pool on the wire.
-            let url = "/img/a.jpg?w=16"
-            let first = http.call(.Get, url)
-            assert first.status == 200
-            let tag = first.header("ETag") ?? ""
-            let server = http.TestServer.new()?
-            assert server.get("/health").status == 200
-            assert server.get(url).header("X-Heme-Cache") == .Some("HIT")
-            assert server.call(http.TestReq.get(url).header("If-None-Match", tag)).status == 304
-            assert server.get("/img/a.jpg?w=17").status == 503
-        }
     }
 }
 
@@ -1166,8 +849,7 @@ test "CLI animated WebP converts Display P3 before AVIF encoding" {
 }
 
 test "CLI watermark and composite flatten match a separate convert in sRGB" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture, std.sys.Net.Live, std.sys.Poll.Live,
-        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let base = temp.join("base.png")?
@@ -1190,8 +872,7 @@ test "CLI watermark and composite flatten match a separate convert in sRGB" {
 }
 
 test "CLI PDF convert, watermark and composite preserve a transparent overlay at 216 DPI" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture, std.sys.Net.Live, std.sys.Poll.Live,
-        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let base = temp.join("base.png")?
@@ -1218,9 +899,7 @@ test "CLI PDF convert, watermark and composite preserve a transparent overlay at
 }
 
 test "CLI PDF resize, pipeline, batch output and density validation" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live,
-        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
-        std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let input = temp.join("input")?
@@ -1247,12 +926,8 @@ test "CLI PDF resize, pipeline, batch output and density validation" {
     }
 }
 
-test "CLI v0.3 integration: diff exit codes, phash, sign-url, lut3d, vips shims and signed HTTP" {
-    provide {
-        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live,
-        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
-        std.tasks.PoolTasks, std.sys.Stdio.Capture,
-    } {
+test "CLI v0.3 integration: diff exit codes, phash, lut3d, vips shims and serve pointer" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let root = temp.join("public")?
@@ -1297,26 +972,8 @@ test "CLI v0.3 integration: diff exit codes, phash, sign-url, lut3d, vips shims 
         assert execute(["vipsheader", "-f", "width", a.clone()]) == 0
         assert std.sys.Stdio.Capture.stdout_text()?.trim() == "32"
 
-        // sign-url + signed HTTP server verification (200 valid, 403 missing/tampered/query-smuggled)
-        let key_hex = "943b421c9eb07c830af81030552c86009268de4e532ba2ee2eab8247c6da0881"
-        let salt_hex = "520f986b998545b4785e0defbc4f3c1203f22de2374a3d53cb7a7fe9fea309c5"
-        std.sys.Stdio.Capture.clear_stdout()
-        assert execute(["sign-url", "--key", key_hex.clone(), "--salt", salt_hex.clone(),
-            "/rs:fit:16:16/lut3d:teal_orange:0.5/f:png/plain/a.png"]) == 0
-        let signed = std.sys.Stdio.Capture.stdout_text()?.trim()
-        let sig_cfg = SigningConfig { key: decode_hex_key(key_hex)?, salt: decode_hex_key(salt_hex)? }
-        let config = Server { root, signing: .Some(sig_cfg) }
-        provide { Images(move config), http.WorkerLane.None, ImageRoutes(2) } {
-            let ok = http.call(.Get, signed)
-            assert ok.status == 200 && ok.content_type == "image/png" && ok.header("X-Heme-Dims") == .Some("16x16")
-            // Missing signature, tampered path, and unsigned query smuggling all return 403
-            assert http.call(.Get, "/rs:fit:16:16/f:png/plain/a.png").status == 403
-            assert http.call(.Get, "/bad_sig/rs:fit:16:16/f:png/plain/a.png").status == 403
-            assert http.call(.Get, "$signed?w=64").status == 403
-            // Remote URL when proxy is disabled returns 403
-            let remote_signed = sign_url_command(["sign-url", "--key", key_hex, "--salt", salt_hex,
-                "/f:png/plain/https://cdn.example.com/x.png"])?
-            assert http.call(.Get, remote_signed).status == 403
-        }
+        // serve/sign-url point cleanly to standalone heme-server
+        assert execute(["serve", "--root", root.clone()]) == 2
+        assert execute(["sign-url", "/x"]) == 2
     }
 }

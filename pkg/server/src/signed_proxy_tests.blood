@@ -1,4 +1,4 @@
-namespace heme.cli
+namespace heme.server
 
 test "signed proxy SHA-256 NIST one and two block examples and RFC 4231 HMAC cases 1, 2, 6" {
     assert std.enc.hex_32(sha256(b"abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"

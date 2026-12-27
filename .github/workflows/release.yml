@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Archive version label (e.g. v0.3.0)'
+        description: 'Archive version label (e.g. v0.4.0)'
         required: false
-        default: 'v0.3.0'
+        default: 'v0.4.0'
 
 permissions:
   contents: write
@@ -84,17 +84,19 @@ jobs:
             sleep 5
           done
 
-      - name: Build release CLI binary and libheme C ABI
+      - name: Build release CLI, server, and libheme C ABI
         shell: bash
         run: |
           blood build heme.cli.main --opt 2 --lto full -o "heme${{ matrix.ext }}"
           "./heme${{ matrix.ext }}" --version
+          blood build heme.server.main --opt 2 --lto full -o "heme-server${{ matrix.ext }}"
+          "./heme-server${{ matrix.ext }}" --version
           blood build heme.ffi --emit cdylib --opt 3 -o "${{ matrix.cdylib }}"
           if [ -n "${{ matrix.staticlib }}" ]; then
             blood build heme.ffi --emit staticlib --opt 3 -o "${{ matrix.staticlib }}"
           fi
 
-      - name: Package CLI & libheme release archives
+      - name: Package CLI, server & libheme release archives
         shell: bash
         run: |
           TAG="${GITHUB_REF_NAME}"
@@ -106,6 +108,10 @@ jobs:
           STAGE="heme-${TAG}-${{ matrix.target }}"
           mkdir -p "$STAGE"
           cp "heme${{ matrix.ext }}" README.md LICENSE CHANGELOG.md "$STAGE/"
+
+          SRV_STAGE="heme-server-${TAG}-${{ matrix.target }}"
+          mkdir -p "$SRV_STAGE"
+          cp "heme-server${{ matrix.ext }}" README.md LICENSE CHANGELOG.md "$SRV_STAGE/"
 
           LIB_STAGE="libheme-${TAG}-${{ matrix.target }}"
           mkdir -p "$LIB_STAGE/include" "$LIB_STAGE/lib"
@@ -122,9 +128,11 @@ jobs:
 
           if [ "${{ matrix.archive }}" = "zip" ]; then
             7z a -tzip "dist/${STAGE}.zip" "$STAGE"
+            7z a -tzip "dist/${SRV_STAGE}.zip" "$SRV_STAGE"
             7z a -tzip "dist/${LIB_STAGE}.zip" "$LIB_STAGE"
           else
             tar -czf "dist/${STAGE}.tar.gz" "$STAGE"
+            tar -czf "dist/${SRV_STAGE}.tar.gz" "$SRV_STAGE"
             tar -czf "dist/${LIB_STAGE}.tar.gz" "$LIB_STAGE"
           fi
           ls -lh dist/
@@ -211,44 +219,51 @@ jobs:
           SHA_MAC="$(awk -v f="heme-${TAG}-macos-arm64.tar.gz" '$2==f {print $1; exit}' SHA256SUMS.txt)"
           SHA_LX64="$(awk -v f="heme-${TAG}-linux-x86_64.tar.gz" '$2==f {print $1; exit}' SHA256SUMS.txt)"
           SHA_LARM="$(awk -v f="heme-${TAG}-linux-arm64.tar.gz" '$2==f {print $1; exit}' SHA256SUMS.txt)"
-          python3 - "$VER" "$TAG" "$SHA_MAC" "$SHA_LX64" "$SHA_LARM" <<'PY'
+          SRV_MAC="$(awk -v f="heme-server-${TAG}-macos-arm64.tar.gz" '$2==f {print $1; exit}' SHA256SUMS.txt)"
+          SRV_LX64="$(awk -v f="heme-server-${TAG}-linux-x86_64.tar.gz" '$2==f {print $1; exit}' SHA256SUMS.txt)"
+          SRV_LARM="$(awk -v f="heme-server-${TAG}-linux-arm64.tar.gz" '$2==f {print $1; exit}' SHA256SUMS.txt)"
+          python3 - "$VER" "$TAG" "$SHA_MAC" "$SHA_LX64" "$SHA_LARM" "$SRV_MAC" "$SRV_LX64" "$SRV_LARM" <<'PY'
           import sys
-          ver, tag, mac, lx64, larm = sys.argv[1:6]
-          formula = f'''class Heme < Formula
-            desc "Demand-driven streaming image engine and 15 built-in codecs in pure Blood"
+          ver, tag, mac, lx64, larm, smac, slx64, slarm = sys.argv[1:9]
+          def write_formula(out, cls, bin_name, desc, m, x, a):
+              formula = f'''class {cls} < Formula
+            desc "{desc}"
             homepage "https://heme.cc/"
             version "{ver}"
             license "MIT"
 
             on_macos do
               if Hardware::CPU.arm?
-                url "https://github.com/DuoSRX/heme/releases/download/{tag}/heme-{tag}-macos-arm64.tar.gz"
-                sha256 "{mac}"
+                url "https://github.com/DuoSRX/heme/releases/download/{tag}/{bin_name}-{tag}-macos-arm64.tar.gz"
+                sha256 "{m}"
               end
             end
 
             on_linux do
               if Hardware::CPU.arm?
-                url "https://github.com/DuoSRX/heme/releases/download/{tag}/heme-{tag}-linux-arm64.tar.gz"
-                sha256 "{larm}"
+                url "https://github.com/DuoSRX/heme/releases/download/{tag}/{bin_name}-{tag}-linux-arm64.tar.gz"
+                sha256 "{a}"
               else
-                url "https://github.com/DuoSRX/heme/releases/download/{tag}/heme-{tag}-linux-x86_64.tar.gz"
-                sha256 "{lx64}"
+                url "https://github.com/DuoSRX/heme/releases/download/{tag}/{bin_name}-{tag}-linux-x86_64.tar.gz"
+                sha256 "{x}"
               end
             end
 
             def install
-              bin.install "heme"
+              bin.install "{bin_name}"
               doc.install "README.md", "CHANGELOG.md", "LICENSE"
             end
 
             test do
-              assert_match "heme #{{version}}", shell_output("#{{bin}}/heme --version")
+              assert_match "{bin_name} #{{version}}", shell_output("#{{bin}}/{bin_name} --version")
             end
           end
           '''
-          lines = [ln[10:] if ln.startswith("          ") else ln for ln in formula.splitlines()]
-          open("heme.rb", "w").write("\n".join(lines) + "\n")
+              lines = [ln[10:] if ln.startswith("          ") else ln for ln in formula.splitlines()]
+              open(out, "w").write("\n".join(lines) + "\n")
+
+          write_formula("heme.rb", "Heme", "heme", "Demand-driven streaming image engine and 15 built-in codecs in pure Blood", mac, lx64, larm)
+          write_formula("heme-server.rb", "HemeServer", "heme-server", "Standalone imgproxy-style HTTP image CDN powered by Heme", smac, slx64, slarm)
           PY
 
       - name: Upload bundled release artifact (workflow_dispatch)

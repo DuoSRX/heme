@@ -79,7 +79,7 @@ Measured on the 2048² Yosemite crop against Blood's first-party `pkg/image` (`i
 | WebP VP8 decode | **40.97 ms** | 51.35 ms | **1.25×** |
 | WebP VP8L lossless encode | **12.11 ms** (5.67 MB) | 19.27 ms (5.95 MB) | **1.59×** |
 
-## HTTP Server Throughput (`heme serve`)
+## HTTP Server Throughput (`heme-server`)
 
 Under 8 concurrent clients (`c=8`) on Apple M4 serving the 4000×3000 Yosemite JPEG:
 

@@ -1,4 +1,4 @@
-namespace heme.cli
+namespace heme.server
 
 priv struct Server {
     root: str,
@@ -14,7 +14,7 @@ priv fn ipv4(host: str) -> u32 fails { heme.core.HemeError } {
     let octets = host.split(".")
     if octets.len() != 4 { fail .InvalidParameter { detail: "expected IPv4 address" } }
     let addr = 0u32
-    for part in octets { addr = addr * 256 + number(part, 0, 255)?.to_u32() }
+    for part in octets { addr = addr * 256 + heme.cli.number(part, 0, 255)?.to_u32() }
     addr
 }
 
@@ -32,24 +32,24 @@ priv fn serve(args: Vec<str>) needs {
     while i < args.len() {
         let flag = args[i]
         i += 1
-        let value = argument(args, mut i)?
+        let value = heme.cli.argument(args, mut i)?
         match flag {
             "--root" => config.root = value,
             "--host" => addr = ipv4(value)?,
-            "--port" => port = number(value, 1, 65535)?.to_u16(),
-            "--max-pixels" => config.pixels = number(value, 1, std.u64.MAX)?,
-            "--cache-max-age" => config.age = number(value, 0, std.u64.MAX)?,
-            "--cache-mb" => config.cache_bytes = number(value, 0, 16384)? * 1024u64 * 1024u64,
+            "--port" => port = heme.cli.number(value, 1, 65535)?.to_u16(),
+            "--max-pixels" => config.pixels = heme.cli.number(value, 1, std.u64.MAX)?,
+            "--cache-max-age" => config.age = heme.cli.number(value, 0, std.u64.MAX)?,
+            "--cache-mb" => config.cache_bytes = heme.cli.number(value, 0, 16384)? * 1024u64 * 1024u64,
             "--key" => key_hex = value,
             "--salt" => salt_hex = value,
-            "--signature-size" => sig_size = number(value, 1, 32)?,
+            "--signature-size" => sig_size = heme.cli.number(value, 1, 32)?,
             "--allow-origin" => {
                 for item in value.split(",") {
                     let rule = item.trim()
                     if rule != "" { config.proxy.allowed_origins.push(rule) }
                 }
             },
-            "--max-remote-bytes" => config.proxy.max_bytes = number(value, 1, 536870912)?,
+            "--max-remote-bytes" => config.proxy.max_bytes = heme.cli.number(value, 1, 536870912)?,
             _ => fail .InvalidParameter { detail: "invalid serve option '$flag'" },
         }
     }
@@ -140,7 +140,7 @@ priv layer ImageRoutes(limit: u64): http.App, http.HeadGate needs { ImageService
     fn handle(mut req: http.Request) -> http.Response {
         if req.method() != .Get && req.method() != .Head { return http.Response.wrong_method_json("GET, HEAD") }
         if req.route_id() == 1 {
-            return http.Response.text(200, "{\"status\":\"ok\",\"engine\":\"heme\",\"version\":\"$VERSION\"}").with_content_type("application/json")
+            return http.Response.text(200, "{\"status\":\"ok\",\"engine\":\"heme\",\"version\":\"${heme.cli.VERSION}\"}").with_content_type("application/json")
         }
         if req.route_id() != 2 { return http.Response.status_json(400) }
         ImageService.get(req, !http.WorkerLane.is_active())
@@ -234,7 +234,7 @@ priv fn accepted_formats(accept: str) -> Vec<heme.codecs.CodecFormat> {
 priv const MAX_SERVER_SIGMA: f32 = 50.0f32
 priv const MAX_SERVER_HALO: u32 = 256
 
-priv fn check_server_steps(steps: Vec<Step>) fails { heme.core.HemeError } {
+priv fn check_server_steps(steps: Vec<heme.cli.Step>) fails { heme.core.HemeError } {
     if steps.len() > 32 { fail .LimitExceeded { detail: "too many operations" } }
     let radius = 0u32
     for step in steps {
@@ -249,20 +249,20 @@ priv fn check_server_steps(steps: Vec<Step>) fails { heme.core.HemeError } {
     }
 }
 
-priv fn url_options(mut job: Job, prefix: str, query: str) -> bool fails { heme.core.HemeError } {
+priv fn url_options(mut job: heme.cli.Job, prefix: str, query: str) -> bool fails { heme.core.HemeError } {
     let format = "source"
     if prefix != "" {
         for token in prefix.split("/") {
             if token.starts_with("f:") { format = token[2..].clone() }
-            else if token.starts_with("q:") { job.encode.quality = quality(token[2..])? }
+            else if token.starts_with("q:") { job.encode.quality = heme.cli.quality(token[2..])? }
             else if token == "pal:1" { job.encode.palette = true }
             else if token.starts_with("pal:") {
                 job.encode.palette = true
-                job.encode.palette_colors = number(token[4..], 2, 256)?.to_u16()
+                job.encode.palette_colors = heme.cli.number(token[4..], 2, 256)?.to_u16()
             } else if token == "trellis:1" { job.encode.trellis = true }
             else if token == "dering:1" { job.encode.overshoot_deringing = true }
-            else if token.starts_with("sub:") { job.encode.subsampling = .Some(subsampling_name(token[4..])?) }
-            else { job.steps.push(parse_step(token)?) }
+            else if token.starts_with("sub:") { job.encode.subsampling = .Some(heme.cli.subsampling_name(token[4..])?) }
+            else { job.steps.push(heme.cli.parse_step(token)?) }
         }
     }
     let w = 0u32
@@ -272,16 +272,16 @@ priv fn url_options(mut job: Job, prefix: str, query: str) -> bool fails { heme.
             let p = pair.split("=")
             if p.len() != 2 { fail .InvalidParameter { detail: "expected key=value" } }
             match p[0] {
-                "w" => w = number(p[1], 1, heme.core.MAX_DIMENSION.to_u64())?.to_u32(),
-                "h" => h = number(p[1], 1, heme.core.MAX_DIMENSION.to_u64())?.to_u32(),
-                "q" => job.encode.quality = quality(p[1])?,
+                "w" => w = heme.cli.number(p[1], 1, heme.core.MAX_DIMENSION.to_u64())?.to_u32(),
+                "h" => h = heme.cli.number(p[1], 1, heme.core.MAX_DIMENSION.to_u64())?.to_u32(),
+                "q" => job.encode.quality = heme.cli.quality(p[1])?,
                 "f" => format = p[1].clone(),
                 _ => fail .InvalidParameter { detail: "unknown query parameter" },
             }
         }
     }
-    if w > 0 || h > 0 { job.steps.push(.Scale(resize_spec(w, h, "fit", "lanczos3")?)) }
-    if format != "auto" && format != "source" { job.format = .Some(format_name(format)?) }
+    if w > 0 || h > 0 { job.steps.push(.Scale(heme.cli.resize_spec(w, h, "fit", "lanczos3")?)) }
+    if format != "auto" && format != "source" { job.format = .Some(heme.cli.format_name(format)?) }
     check_server_steps(job.steps)?
     format == "auto"
 }
@@ -316,25 +316,25 @@ priv fn source_path(root: str, rel: str) -> (str, str) needs { std.sys.Fs }
 
 // Include both identity and nanosecond timestamps so replacement and edits
 // invalidate the entry. Length framing keeps delimiters in URLs unambiguous.
-priv fn response_key(stat: std.sys.Stat, rel: str, prefix: str, query: str, job: Job,
+priv fn response_key(stat: std.sys.Stat, rel: str, prefix: str, query: str, job: heme.cli.Job,
     choices: Vec<heme.codecs.CodecFormat>) -> CacheKey {
     let fmt = match job.format {
         .Some(f) => f.extension(),
         .None => "src",
     }
-    let key = "$VERSION|${stat.dev}|${stat.inode_hi}|${stat.inode}|${stat.modified.ns}|${stat.changed.ns}|${stat.len}|"
+    let key = "${heme.cli.VERSION}|${stat.dev}|${stat.inode_hi}|${stat.inode}|${stat.modified.ns}|${stat.changed.ns}|${stat.len}|"
     key.push("$fmt|${job.encode.quality}|${rel.len()}:$rel${prefix.len()}:$prefix${query.len()}:$query")
     for choice in choices { key.push("|${choice.extension()}") }
     CacheKey { digest: std.hash.blake3(key) }
 }
 
-priv fn remote_response_key(rel: str, prefix: str, query: str, job: Job,
+priv fn remote_response_key(rel: str, prefix: str, query: str, job: heme.cli.Job,
     choices: Vec<heme.codecs.CodecFormat>) -> CacheKey {
     let fmt = match job.format {
         .Some(f) => f.extension(),
         .None => "src",
     }
-    let key = "$VERSION|remote|$fmt|${job.encode.quality}|${rel.len()}:$rel${prefix.len()}:$prefix${query.len()}:$query"
+    let key = "${heme.cli.VERSION}|remote|$fmt|${job.encode.quality}|${rel.len()}:$rel${prefix.len()}:$prefix${query.len()}:$query"
     for choice in choices { key.push("|${choice.extension()}") }
     CacheKey { digest: std.hash.blake3(key) }
 }
@@ -348,7 +348,7 @@ priv fn response_headers(move response: http.Response, config: Server, tag: str,
         .with_header("X-Heme-Elapsed-Us", "$us")
 }
 
-priv fn product_response(move product: Product) -> http.Response {
+priv fn product_response(move product: heme.cli.Product) -> http.Response {
     http.Response.bytes(200, move product.bytes)
         .with_content_type(product.format.mime_type())
         .with_header("X-Heme-Dims", "${product.width}x${product.height}")
@@ -381,7 +381,7 @@ priv fn respond(config: Server, cache: ResponseCache, req: http.Request, allow_t
     }
     let url = url_decode(path_for_decode)?
     let query = url_decode(req.query())?
-    let job = Job { steps: [], max_pixels: config.pixels }
+    let job = heme.cli.Job { steps: [], max_pixels: config.pixels }
     let rel = ""
     let prefix = ""
     if url.starts_with("/img/") {
@@ -441,7 +441,7 @@ priv fn respond(config: Server, cache: ResponseCache, req: http.Request, allow_t
                 job.format = .Some(source)
             }
         }
-        let product = transform(move data, job)?
+        let product = heme.cli.transform(move data, job)?
         if !cache_insert(cache, key, product) { status = "BYPASS" }
         return response_headers(product_response(move product), config, tag, status, start)
     }
@@ -498,7 +498,7 @@ priv fn respond(config: Server, cache: ResponseCache, req: http.Request, allow_t
             job.format = .Some(source)
         }
     }
-    let product = transform(std.bytes.Bytes.into_vec(move data), job)?
+    let product = heme.cli.transform(std.bytes.Bytes.into_vec(move data), job)?
     if !cache_insert(cache, key, product) { status = "BYPASS" }
     response_headers(product_response(move product), config, tag, status, start)
 }
