@@ -10,6 +10,8 @@ priv struct Job {
     page: Option<u32> = .None,
     lenient: bool = false,
     to_srgb: bool = false,
+    lut: Option<heme.ops.CubeLut> = .None,
+    lut_intensity: f32 = 1.0f32,
 }
 
 priv fn decode_options(job: Job, shrink_factor: u32 = 1) -> heme.codecs.DecodeOptions {
@@ -182,6 +184,7 @@ priv fn apply_step(
         .Levels(lo, hi) => heme.ops.add_levels(mut pipe, input, lo, hi, 1.0f32)?,
         .SmartCrop(_, _, _, _) => fail .InvalidParameter { detail: "smartcrop requires materialized frame stage" },
         .SharpenLab(_, _, _) => fail .InvalidParameter { detail: "sharpen_lab requires materialized frame stage" },
+        .LutPreset(_, _) => fail .InvalidParameter { detail: "lut3d requires materialized frame stage" },
     }
 }
 
@@ -274,7 +277,7 @@ priv fn render_stage(
 
 priv fn has_smartcrop(steps: Vec<Step>) -> bool {
     for step in steps {
-        if step is .SmartCrop | .SharpenLab { return true }
+        if step is .SmartCrop | .SharpenLab | .LutPreset { return true }
     }
     false
 }
@@ -282,44 +285,60 @@ priv fn has_smartcrop(steps: Vec<Step>) -> bool {
 priv fn render_image(
     move image: heme.core.RasterImage, mut metadata: heme.codecs.ImageMetadata, target: Option<Size>, job: Job,
 ) -> heme.core.RasterImage needs { std.tasks.Tasks } fails { heme.core.HemeError } {
-    if job.steps.is_empty() { return move image }
-    if !has_smartcrop(job.steps) {
-        return render_stage(move image, mut metadata, target, job.steps, job)?
-    }
-    let cur = move image
-    let pending: Vec<Step> = []
-    let first = target
-    for step in job.steps {
-        if step is .SmartCrop(w, h, mode, kernel) {
-            if !pending.is_empty() {
-                cur = render_stage(move cur, mut metadata, first, pending, job)?
-                pending = []
+    if job.steps.is_empty() && job.lut is .None { return move image }
+    let out = if job.steps.is_empty() {
+        move image
+    } else if !has_smartcrop(job.steps) {
+        render_stage(move image, mut metadata, target, job.steps, job)?
+    } else {
+        let cur = move image
+        let pending: Vec<Step> = []
+        let first = target
+        for step in job.steps {
+            if step is .SmartCrop(w, h, mode, kernel) {
+                if !pending.is_empty() {
+                    cur = render_stage(move cur, mut metadata, first, pending, job)?
+                    pending = []
+                    first = .None
+                }
+                check_pixels(w, h, job.max_pixels)?
+                let sc = heme.ops.compute_smartcrop_aspect(cur, w, h, mode)?
+                let sc_steps: Vec<Step> = [.Crop(sc.rect)]
+                if sc.rect.w != w || sc.rect.h != h {
+                    sc_steps.push(.Scale(Resize { width: w, height: h, fit: .Force, kernel }))
+                }
+                cur = render_stage(move cur, mut metadata, .None, sc_steps, job)?
                 first = .None
-            }
-            check_pixels(w, h, job.max_pixels)?
-            let sc = heme.ops.compute_smartcrop_aspect(cur, w, h, mode)?
-            let sc_steps: Vec<Step> = [.Crop(sc.rect)]
-            if sc.rect.w != w || sc.rect.h != h {
-                sc_steps.push(.Scale(Resize { width: w, height: h, fit: .Force, kernel }))
-            }
-            cur = render_stage(move cur, mut metadata, .None, sc_steps, job)?
-            first = .None
-        } else if step is .SharpenLab(sigma, amount, threshold) {
-            if !pending.is_empty() {
-                cur = render_stage(move cur, mut metadata, first, pending, job)?
-                pending = []
+            } else if step is .SharpenLab(sigma, amount, threshold) {
+                if !pending.is_empty() {
+                    cur = render_stage(move cur, mut metadata, first, pending, job)?
+                    pending = []
+                    first = .None
+                }
+                cur = heme.ops.sharpen_lab_parallel(cur, sigma, amount, threshold)
                 first = .None
+            } else if step is .LutPreset(preset, intensity) {
+                if !pending.is_empty() {
+                    cur = render_stage(move cur, mut metadata, first, pending, job)?
+                    pending = []
+                    first = .None
+                }
+                let cube = heme.ops.CubeLut.preset(lut_preset_name(preset), 33)?
+                cur = heme.ops.apply_cube_lut_parallel(cur, cube, intensity)?
+                first = .None
+            } else {
+                pending.push(step)
             }
-            cur = heme.ops.sharpen_lab_parallel(cur, sigma, amount, threshold)
-            first = .None
-        } else {
-            pending.push(step)
         }
+        if !pending.is_empty() {
+            cur = render_stage(move cur, mut metadata, first, pending, job)?
+        }
+        move cur
     }
-    if !pending.is_empty() {
-        cur = render_stage(move cur, mut metadata, first, pending, job)?
+    if job.lut is .Some(lut) {
+        out = heme.ops.apply_cube_lut_parallel(out, lut, job.lut_intensity)?
     }
-    move cur
+    move out
 }
 
 // Small tiles keep the linear RGBA intermediates of animated resizes
@@ -327,7 +346,7 @@ priv fn render_image(
 // multi-stage renderer for pipelines and smart crops.
 priv fn render_animated_frame(move frame: heme.core.RasterImage, job: Job)
     -> heme.core.RasterImage needs { std.tasks.Tasks } fails { heme.core.HemeError } {
-    if job.steps.len() == 1 && job.strips is .None && job.steps[0] is .Scale {
+    if job.steps.len() == 1 && job.strips is .None && job.lut is .None && job.steps[0] is .Scale {
         let pipe = heme.core.Pipeline.new()
         let src = pipe.add_raster(move frame)?
         let id = apply_step(mut pipe, src, job.steps[0], .None, job.max_pixels)?
@@ -432,7 +451,7 @@ priv fn can_stream_jpeg_steps(steps: Vec<Step>) -> bool {
             .Extend(pad, border) => {
                 if (border is .Mirror | .Wrap) && (pad.top > 0 || pad.bottom > 0) { return false }
             },
-            .Flip | .Rotate(_) | .Orient | .Trim(_) | .Normalize | .SmartCrop(_, _, _, _) | .SharpenLab(_, _, _) => return false,
+            .Flip | .Rotate(_) | .Orient | .Trim(_) | .Normalize | .SmartCrop(_, _, _, _) | .SharpenLab(_, _, _) | .LutPreset(_, _) => return false,
             _ => {},
         }
     }

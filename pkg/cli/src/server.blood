@@ -5,6 +5,8 @@ priv struct Server {
     age: u64 = 31536000,
     pixels: u64 = 67108864,
     cache_bytes: u64 = 67108864,
+    signing: Option<SigningConfig> = .None,
+    proxy: RemoteProxyConfig = RemoteProxyConfig {},
 }
 
 priv fn ipv4(host: str) -> u32 fails { heme.core.HemeError } {
@@ -17,11 +19,15 @@ priv fn ipv4(host: str) -> u32 fails { heme.core.HemeError } {
 }
 
 priv fn serve(args: Vec<str>) needs {
-    std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks,
+    std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks,
 } fails { heme.core.HemeError, std.sys.IoError } {
     let config = Server { root: "" }
     let addr = http.LOOPBACK
     let port = 8080u16
+    let key_hex = ""
+    let salt_hex = ""
+    let sig_size = 32u64
     let i = 1u64
     while i < args.len() {
         let flag = args[i]
@@ -34,12 +40,36 @@ priv fn serve(args: Vec<str>) needs {
             "--max-pixels" => config.pixels = number(value, 1, std.u64.MAX)?,
             "--cache-max-age" => config.age = number(value, 0, std.u64.MAX)?,
             "--cache-mb" => config.cache_bytes = number(value, 0, 16384)? * 1024u64 * 1024u64,
+            "--key" => key_hex = value,
+            "--salt" => salt_hex = value,
+            "--signature-size" => sig_size = number(value, 1, 32)?,
+            "--allow-origin" => {
+                for item in value.split(",") {
+                    let rule = item.trim()
+                    if rule != "" { config.proxy.allowed_origins.push(rule) }
+                }
+            },
+            "--max-remote-bytes" => config.proxy.max_bytes = number(value, 1, 536870912)?,
             _ => fail .InvalidParameter { detail: "invalid serve option '$flag'" },
         }
     }
-    if config.root == "" { fail .InvalidParameter { detail: "expected --root DIR" } }
-    config.root = std.sys.Fs.resolve(config.root)?
-    if std.sys.Fs.stat(config.root)?.kind != .Dir { fail .InvalidParameter { detail: "expected directory" } }
+    if (key_hex != "") != (salt_hex != "") {
+        fail .InvalidParameter { detail: "--key and --salt must be provided together" }
+    }
+    if key_hex != "" {
+        config.signing = .Some(SigningConfig {
+            key: decode_hex_key(key_hex)?,
+            salt: decode_hex_key(salt_hex)?,
+            signature_bytes: sig_size,
+        })
+    }
+    if config.root == "" && config.proxy.allowed_origins.is_empty() {
+        fail .InvalidParameter { detail: "expected --root DIR or --allow-origin ORIGINS" }
+    }
+    if config.root != "" {
+        config.root = std.sys.Fs.resolve(config.root)?
+        if std.sys.Fs.stat(config.root)?.kind != .Dir { fail .InvalidParameter { detail: "expected directory" } }
+    }
     // serve_with handles requests synchronously. Give each admitted
     // transform its own worker, with no waiting queue behind the workers.
     let limit = std.num.min(2u64, http.WorkerPool.max_workers())
@@ -74,7 +104,10 @@ priv shareable service ImageService {
     fn get(req: http.Request, allow_transform: bool) -> http.Response
 }
 
-priv layer Images(move config: Server): ImageService needs { std.sys.Fs, std.tasks.Tasks } {
+priv layer Images(move config: Server): ImageService needs {
+    std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks,
+} {
     let cache: ResponseCache = server_cache(config)
     defer close_cache(move cache)
 
@@ -115,7 +148,10 @@ priv layer ImageRoutes(limit: u64): http.App, http.HeadGate needs { ImageService
 }
 
 priv fn image_response(config: Server, cache: ResponseCache, req: http.Request, allow_transform: bool)
-    -> http.Response needs { std.sys.Fs, std.tasks.Tasks } {
+    -> http.Response needs {
+    std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks,
+} {
     try {
         respond(config, cache, req, allow_transform)?
     } catch {
@@ -291,6 +327,17 @@ priv fn response_key(stat: std.sys.Stat, rel: str, prefix: str, query: str, job:
     CacheKey { digest: std.hash.blake3(key) }
 }
 
+priv fn remote_response_key(rel: str, prefix: str, query: str, job: Job,
+    choices: Vec<heme.codecs.CodecFormat>) -> CacheKey {
+    let fmt = match job.format {
+        .Some(f) => f.extension(),
+        .None => "src",
+    }
+    let key = "$VERSION|remote|$fmt|${job.encode.quality}|${rel.len()}:$rel${prefix.len()}:$prefix${query.len()}:$query"
+    for choice in choices { key.push("|${choice.extension()}") }
+    CacheKey { digest: std.hash.blake3(key) }
+}
+
 priv fn response_headers(move response: http.Response, config: Server, tag: str, status: str, start: u64) -> http.Response {
     let us = (std.perf.now_ns() - start) / 1000
     response.with_header("ETag", tag)
@@ -307,10 +354,31 @@ priv fn product_response(move product: Product) -> http.Response {
 }
 
 priv fn respond(config: Server, cache: ResponseCache, req: http.Request, allow_transform: bool)
-    -> http.Response needs { std.sys.Fs, std.tasks.Tasks }
-    fails { std.sys.IoError, heme.core.HemeError } {
+    -> http.Response needs {
+    std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks,
+} fails { std.sys.IoError, heme.core.HemeError } {
     let start = std.perf.now_ns()
-    let url = url_decode(req.path())?
+    let raw_path = std.text.from_utf8_slice(req.path()) ?? fail .InvalidParameter { detail: "invalid UTF-8" }
+    let raw_query = std.text.from_utf8_slice(req.query()) ?? fail .InvalidParameter { detail: "invalid UTF-8" }
+    let path_for_decode = if config.signing is .Some(sig) {
+        let signed_target = if raw_query != "" { "$raw_path?$raw_query" } else { raw_path.clone() }
+        let verified = try {
+            verify_signed_request_path(sig, signed_target)?
+        } catch {
+            heme.core.HemeError.InvalidParameter { .. } =>
+                return http.Response.error_json(403, "invalid_signature", "invalid or missing URL signature"),
+            _ => ?,
+        }
+        if raw_query != "" {
+            verified.strip_suffix("?$raw_query") ?? verified
+        } else {
+            verified
+        }
+    } else {
+        raw_path
+    }
+    let url = url_decode(path_for_decode)?
     let query = url_decode(req.query())?
     let job = Job { steps: [], max_pixels: config.pixels }
     let rel = ""
@@ -334,6 +402,49 @@ priv fn respond(config: Server, cache: ResponseCache, req: http.Request, allow_t
         choices = accepted_formats(accept_header(req))
         if choices.is_empty() { return http.Response.status_json(406).with_header("Vary", "Accept") }
     }
+    if rel.starts_with("http://") || rel.starts_with("https://") {
+        if config.proxy.allowed_origins.is_empty() {
+            return http.Response.error_json(403, "remote_disabled", "remote origin proxying is not enabled")
+        }
+        let _ = try { validate_remote_url(rel, config.proxy)? } catch {
+            heme.core.HemeError.InvalidParameter { detail } =>
+                return http.Response.error_json(403, "origin_not_allowed", detail),
+            _ => ?,
+        }
+        let key = remote_response_key(rel, prefix, query, job, choices)
+        let tag = "\""
+        std.enc.push_hex(mut tag, key.digest, 32)
+        tag.push("\"")
+        let condition = http.check_conditions(req.wire(), req.rx.view_of(), .None, .Some(tag.clone()))
+        if condition is .PreconditionFailed { return http.Response.status_json(412) }
+        let status = if config.cache_bytes == 0 { "BYPASS" } else { "MISS" }
+        if config.cache_bytes > 0 {
+            if cache_lookup(cache, key) is .Some(shared) {
+                defer std.sync.Shared.release(move shared)
+                let response = if condition is .NotModified {
+                    http.Response.empty(304)
+                } else {
+                    shared.with { product => product_response(product.clone()) }
+                }
+                return response_headers(move response, config, tag, "HIT", start)
+            }
+        }
+        if condition is .NotModified {
+            return response_headers(http.Response.empty(304), config, tag, status, start)
+        }
+        if !allow_transform { return http.Response.status_json(503).with_header("Retry-After", "1") }
+        let data = fetch_remote_image_with_tls(rel, config.proxy)?
+        if auto {
+            job.format = .Some(choices[0])
+            if heme.codecs.sniff_format(data) is .Some(source) && choices.contains(source) {
+                job.format = .Some(source)
+            }
+        }
+        let product = transform(move data, job)?
+        if !cache_insert(cache, key, product) { status = "BYPASS" }
+        return response_headers(product_response(move product), config, tag, status, start)
+    }
+    if config.root == "" { return http.Response.status_json(404) }
     let path = source_path(config.root, rel)?
     let expected = std.sys.Fs.stat(path)?
     if expected.kind != .File { fail std.sys.io(.NotFound, path) }

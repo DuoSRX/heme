@@ -27,7 +27,8 @@ priv fn file_meta(path: str) -> heme.core.ImageMeta needs { std.sys.Fs } fails {
 test "CLI file commands, batch processing and benchmark" {
     provide {
         std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live,
-        std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture,
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks, std.sys.Stdio.Capture,
     } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
@@ -66,7 +67,11 @@ test "CLI file commands, batch processing and benchmark" {
 }
 
 test "CLI HTTP health, image representations, caching and path confinement" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+    } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let root = temp.join("public")?
@@ -350,7 +355,10 @@ test "PNG streaming CLI matches in-memory decode across resize, WebP, TIFF and i
 }
 
 test "CLI and server Wave 1 features (AVIF, SmartCrop, PNG-8 palette, JPEG trellis, animated GIF/WebP)" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+    provide {
+        std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Net.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.tasks.PoolTasks,
+    } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let root = temp.join("pub")?
@@ -509,7 +517,11 @@ test "response cache concurrent hits, misses and evictions retain live readers" 
 }
 
 test "response cache cold 304, file timestamps, replacement and bypass" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+    } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let root = std.sys.Fs.resolve(temp.path())?
@@ -580,7 +592,10 @@ test "response cache concurrent fills of the same key publish one stable entry" 
 }
 
 test "jxl convert info sharpen_lab pipeline and http negotiation" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture, std.sys.Net.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.tasks.PoolTasks,
+    } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let src = "${temp.path()}/in.png"
@@ -614,7 +629,8 @@ test "jxl convert info sharpen_lab pipeline and http negotiation" {
 
 test "CLI flatten flag, ordered DSL and batch composite alpha before encoding" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live,
-        std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks, std.sys.Stdio.Capture } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let dir = temp.join("inputs")?
@@ -690,7 +706,8 @@ priv fn cli_animation() -> heme.codecs.AnimatedImage fails { heme.core.HemeError
 
 test "CLI first-frame and page select displayed GIF and WebP frames and disable animation" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live,
-        std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks, std.sys.Stdio.Capture } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let anim = cli_animation()?
@@ -722,7 +739,8 @@ test "CLI first-frame and page select displayed GIF and WebP frames and disable 
 
 test "CLI lenient and max-pixels apply to convert, resize and batch jobs" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live,
-        std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks, std.sys.Stdio.Capture } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let dir = temp.join("inputs")?
@@ -785,7 +803,8 @@ priv fn cli_p3_profile() -> Vec<u8> {
 
 test "CLI to-srgb converts Display P3, clears the source profile and preserves window overlap" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live,
-        std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks, std.sys.Stdio.Capture } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let src = temp.join("p3.png")?
@@ -857,7 +876,8 @@ priv fn cli_cmyk_profile() -> Vec<u8> {
 
 test "CLI to-srgb converts untagged CMYK and page selects a streamed TIFF directory" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live,
-        std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks, std.sys.Stdio.Capture } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let path = temp.join("input.tif")?
@@ -909,7 +929,11 @@ test "CLI to-srgb converts untagged CMYK and page selects a streamed TIFF direct
 }
 
 test "HTTP filters have individual and cumulative budgets and auto negotiates the actual source" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+    } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let root = std.sys.Fs.resolve(temp.path())?
@@ -940,7 +964,11 @@ test "HTTP filters have individual and cumulative budgets and auto negotiates th
 }
 
 test "HTTP saturated worker gate still serves health, hits and conditional responses" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+    } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let root = std.sys.Fs.resolve(temp.path())?
@@ -1133,8 +1161,8 @@ test "CLI animated WebP converts Display P3 before AVIF encoding" {
 }
 
 test "CLI watermark and composite flatten match a separate convert in sRGB" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live,
-        std.sys.Clock.Live, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture, std.sys.Net.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.tasks.PoolTasks } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let base = temp.join("base.png")?
@@ -1157,8 +1185,8 @@ test "CLI watermark and composite flatten match a separate convert in sRGB" {
 }
 
 test "CLI PDF convert, watermark and composite preserve a transparent overlay at 216 DPI" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live,
-        std.sys.Clock.Live, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture, std.sys.Net.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.tasks.PoolTasks } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let base = temp.join("base.png")?
@@ -1186,7 +1214,8 @@ test "CLI PDF convert, watermark and composite preserve a transparent overlay at
 
 test "CLI PDF resize, pipeline, batch output and density validation" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live,
-        std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks, std.sys.Stdio.Capture } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let input = temp.join("input")?
@@ -1210,5 +1239,79 @@ test "CLI PDF resize, pipeline, batch output and density validation" {
         }
         assert execute(["convert", src, out.clone(), "--density"]) == 2
         assert std.sys.Fs.read(out)? == flipped
+    }
+}
+
+test "CLI v0.3 integration: diff exit codes, phash, sign-url, lut3d, vips shims and signed HTTP" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks, std.sys.Stdio.Capture,
+    } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let root = temp.join("public")?
+        std.sys.Fs.create_dir(root)?
+        let a = "$root/a.png"
+        let b = "$root/b.png"
+        let graded = temp.join("graded.png")?
+        let lut_out = temp.join("lut_out.png")?
+        let heatmap = temp.join("heat.png")?
+        let cube_path = temp.join("warm.cube")?
+        let vips_out = temp.join("vips_out.png")?
+
+        let png = heme.codecs.encode_png(pattern(32)?, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
+        std.sys.Fs.write(a, png)?
+        assert execute(["pipeline", a.clone(), graded.clone(), "--ops", "lut3d:warm_film:0.8"]) == 0
+        assert file_meta(graded)?.width == 32
+
+        // Custom .cube file via --lut3d and --lut3d-intensity
+        let cube = heme.ops.CubeLut.preset("noir", 17)?
+        let cube_bytes: Vec<u8> = []
+        cube_bytes.push_bytes(cube.to_cube())
+        std.sys.Fs.write(cube_path, cube_bytes)?
+        assert execute(["convert", a.clone(), lut_out.clone(), "--lut3d", cube_path.clone(), "--lut3d-intensity", "0.75"]) == 0
+        assert file_meta(lut_out)?.width == 32
+
+        // diff: identical passes with exit 0; different exceeds --threshold 0.01 with exit 1
+        std.sys.Fs.write(b, png)?
+        assert execute(["diff", a.clone(), b.clone(), "--threshold", "0.0", "--json"]) == 0
+        assert execute(["diff", a.clone(), graded.clone(), "--threshold", "0.001", "--out", heatmap.clone(), "--json"]) == 1
+        assert file_meta(heatmap)?.width == 32
+
+        // phash comparison via execute
+        std.sys.Stdio.Capture.clear_stdout()
+        assert execute(["phash", a.clone(), "--compare", b.clone(), "--json"]) == 0
+        let phash_out = std.sys.Stdio.Capture.stdout_text()?
+        assert phash_out.contains("\"phash_distance\":0")
+
+        // vips & vipsheader via execute
+        assert execute(["vips", "copy", a.clone(), vips_out.clone()]) == 0
+        assert file_meta(vips_out)?.width == 32
+        std.sys.Stdio.Capture.clear_stdout()
+        assert execute(["vipsheader", "-f", "width", a.clone()]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.trim() == "32"
+
+        // sign-url + signed HTTP server verification (200 valid, 403 missing/tampered/query-smuggled)
+        let key_hex = "943b421c9eb07c830af81030552c86009268de4e532ba2ee2eab8247c6da0881"
+        let salt_hex = "520f986b998545b4785e0defbc4f3c1203f22de2374a3d53cb7a7fe9fea309c5"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert execute(["sign-url", "--key", key_hex.clone(), "--salt", salt_hex.clone(),
+            "/rs:fit:16:16/lut3d:teal_orange:0.5/f:png/plain/a.png"]) == 0
+        let signed = std.sys.Stdio.Capture.stdout_text()?.trim()
+        let sig_cfg = SigningConfig { key: decode_hex_key(key_hex)?, salt: decode_hex_key(salt_hex)? }
+        let config = Server { root, signing: .Some(sig_cfg) }
+        provide { Images(move config), http.WorkerLane.None, ImageRoutes(2) } {
+            let ok = http.call(.Get, signed)
+            assert ok.status == 200 && ok.content_type == "image/png" && ok.header("X-Heme-Dims") == .Some("16x16")
+            // Missing signature, tampered path, and unsigned query smuggling all return 403
+            assert http.call(.Get, "/rs:fit:16:16/f:png/plain/a.png").status == 403
+            assert http.call(.Get, "/bad_sig/rs:fit:16:16/f:png/plain/a.png").status == 403
+            assert http.call(.Get, "$signed?w=64").status == 403
+            // Remote URL when proxy is disabled returns 403
+            let remote_signed = sign_url_command(["sign-url", "--key", key_hex, "--salt", salt_hex,
+                "/f:png/plain/https://cdn.example.com/x.png"])?
+            assert http.call(.Get, remote_signed).status == 403
+        }
     }
 }

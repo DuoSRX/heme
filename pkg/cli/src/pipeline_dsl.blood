@@ -11,6 +11,30 @@ priv struct Resize {
     kernel: heme.core.ResizeKernel,
 }
 
+@derive(Copy, Eq)
+priv enum LutPreset { WarmFilm, TealOrange, BleachBypass, Noir, VintageFade }
+
+priv fn lut_preset_name(p: LutPreset) -> str {
+    match p {
+        .WarmFilm => "warm_film",
+        .TealOrange => "teal_orange",
+        .BleachBypass => "bleach_bypass",
+        .Noir => "noir",
+        .VintageFade => "vintage_fade",
+    }
+}
+
+priv fn parse_lut_preset(s: str) -> LutPreset fails { heme.core.HemeError } {
+    match s {
+        "warm_film" => .WarmFilm,
+        "teal_orange" => .TealOrange,
+        "bleach_bypass" => .BleachBypass,
+        "noir" => .Noir,
+        "vintage_fade" => .VintageFade,
+        _ => fail .InvalidParameter { detail: "unknown lut3d preset '$s' (expected warm_film|teal_orange|bleach_bypass|noir|vintage_fade)" },
+    }
+}
+
 @derive(Copy)
 priv enum Step {
     Scale(Resize),
@@ -33,6 +57,7 @@ priv enum Step {
     Trim(f32),
     Levels(f32, f32),
     SmartCrop(u32, u32, heme.ops.SmartCropMode, heme.core.ResizeKernel),
+    LutPreset(LutPreset, f32),
 }
 
 priv fn number(s: str, low: u64, high: u64) -> u64 fails { heme.core.HemeError } {
@@ -149,6 +174,14 @@ priv fn parse_step(s: str) -> Step fails { heme.core.HemeError } {
         let name = p[0]
         if name == "resize" || name == "rs" { return .Scale(parse_resize(p)?) }
         if name == "smartcrop" || name == "sc" { return parse_smartcrop(p)? }
+        if name == "lut3d" && (n == 2 || n == 3) {
+            let preset = parse_lut_preset(p[1])?
+            let intensity = if n == 3 { real(p[2])? } else { 1.0f32 }
+            if intensity < 0.0f32 || intensity > 1.0f32 {
+                fail .InvalidParameter { detail: "lut3d intensity must be in 0..1" }
+            }
+            return .LutPreset(preset, intensity)
+        }
         if (name == "sharpen" || name == "sh") && n <= 4 {
             let amount = if n > 2 { real(p[2])? } else { 1.0f32 }
             let threshold = if n > 3 { real(p[3])? } else { 0.0f32 }

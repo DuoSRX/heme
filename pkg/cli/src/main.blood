@@ -6,38 +6,50 @@ priv fn usage() -> str {
     let s = "heme $VERSION  |  Image processing and HTTP delivery\n\n"
     s.push("  heme info INPUT [--json]\n")
     s.push("  heme stats INPUT [--json] [--palette N] [--thumbhash] [--blurhash [X,Y]] [--histogram]\n")
-    s.push("  heme convert INPUT OUTPUT [encoding options]\n")
+    s.push("  heme diff A B [--out HEATMAP.png] [--delta-e N] [--threshold RATIO] [--ignore-alpha] [--json]\n")
+    s.push("  heme phash INPUT [--compare OTHER] [--json]\n")
+    s.push("  heme convert INPUT OUTPUT [encoding options]   (use '-' for stdin/stdout piping)\n")
     s.push("  heme resize INPUT OUTPUT --width W [--height H] [--fit contain|cover|fill] [--smartcrop attention|entropy|centre] [--kernel K]\n")
     s.push("  heme pipeline INPUT OUTPUT --ops STEPS [--strips H]\n")
     s.push("  heme pipeline --batch IN_DIR OUT_DIR --ops STEPS [--strips H]\n")
     s.push("  heme composite BASE OVERLAY OUTPUT [--gravity G] [--x N] [--y N] [--blend MODE] [--opacity F] [--tile]\n")
     s.push("  heme watermark INPUT OUTPUT (--text STR | --image LOGO) [--font PATH] [--size PX | --fit-width W] [--shadow-blur S] [--gravity G]\n")
+    s.push("  heme vips OP ...  |  heme vipsthumbnail ...  |  heme vipsheader ...   (also via symlinked argv[0])\n")
+    s.push("  heme sign-url --key HEX --salt HEX [--signature-size N] /PATH\n")
     s.push("  heme bench [--size 1024] [--iters 5] [--format jpg|tiff|png] [--json]\n")
-    s.push("  heme serve --root DIR [--host 127.0.0.1] [--port 8080] [--cache-mb 64] [--cache-max-age 31536000] [--max-pixels 67108864]\n\n")
+    s.push("  heme serve [--root DIR] [--allow-origin ORIGINS] [--key HEX --salt HEX] [--host 127.0.0.1] [--port 8080]\n\n")
     s.push("Options for convert, resize and pipeline (including --batch)\n")
-    s.push("  --flatten COLOR  Composite alpha before encoding, e.g. '#fff', FFFFFF, white or black\n")
-    s.push("  --first-frame    Output only the first GIF/WebP frame or TIFF page\n")
-    s.push("  --page N         Output a single GIF/WebP frame or TIFF page, numbered from zero\n")
-    s.push("  --max-pixels N   Set the pixel limit (default 268435456)\n")
-    s.push("  --to-srgb        Convert embedded ICC or CMYK colors to sRGB and remove the source profile\n")
-    s.push("  --lenient        Recover available pixels from truncated JPEG and PNG files\n")
+    s.push("  --flatten COLOR      Composite alpha before encoding, e.g. '#fff', FFFFFF, white or black\n")
+    s.push("  --first-frame        Output only the first GIF/WebP frame or TIFF page\n")
+    s.push("  --page N             Output a single GIF/WebP frame or TIFF page, numbered from zero\n")
+    s.push("  --max-pixels N       Set the pixel limit (default 268435456)\n")
+    s.push("  --to-srgb            Convert embedded ICC or CMYK colors to sRGB and remove the source profile\n")
+    s.push("  --lenient            Recover available pixels from truncated JPEG and PNG files\n")
+    s.push("  --lut3d FILE         Apply an Adobe/Resolve .cube 1D or 3D LUT (--lut3d-intensity 0..1)\n")
     s.push("Encoding options\n")
     s.push("  --format png|jpg|webp|avif|jxl|gif|tiff|qoi|bmp|ico|tga|pdf  --quality 1..100  --lossless  --progressive  --strip\n")
-    s.push("  --density DPI    Set PDF page size from pixels per inch (1..10000, default 72)\n")
+    s.push("  --density DPI        Set PDF page size from pixels per inch (1..10000, default 72)\n")
     s.push("  --palette [--colors 2..256]  --trellis  --deringing  --subsampling 420|422|444|gray\n")
     s.push("Kernels  lanczos3 (default), lanczos2, mitchell, bicubic, bilinear, nearest, box\n\n")
-    s.push("Comma-separated steps, e.g. --ops 'orient,smartcrop:800x600:attention,sharpen:1:0.8,gamma:1'\n")
+    s.push("Comma-separated steps, e.g. --ops 'orient,smartcrop:800x600:attention,lut3d:warm_film:0.8,sharpen:1:0.8'\n")
     s.push("  resize:WxH[:fit|fill|force][:K], smartcrop:WxH[:attention|entropy|centre][:K], crop:X,Y,W,H, rotate:DEG, flip, flop, orient,\n")
     s.push("  extend:L,T,R,B[:clamp|mirror|wrap|const], blur:S, sharpen:S[:AMOUNT[:THRESH]], sharpen_lab:S[:AMOUNT[:THRESH]],\n")
-    s.push("  gamma:G, modulate:BRIGHT,SAT,HUE, grayscale, flatten:COLOR, negate, threshold:T, normalize, trim[:T], levels:LO,HI\n")
-    s.push("HTTP  /health  /rs:fit:800:600/q:85/f:auto/plain/photo.jpg  /img/photo.jpg?w=800&h=600")
+    s.push("  gamma:G, modulate:BRIGHT,SAT,HUE, grayscale, flatten:COLOR, negate, threshold:T, normalize, trim[:T], levels:LO,HI,\n")
+    s.push("  lut3d:warm_film|teal_orange|bleach_bypass|noir|vintage_fade[:INTENSITY]\n")
+    s.push("HTTP  /health  /[SIG]/rs:fit:800:600/q:85/f:auto/plain/photo.jpg  /img/photo.jpg?w=800&h=600")
     s
 }
 
 priv fn execute(args: Vec<str>) -> u8 needs {
-    std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks,
+    std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks,
 } {
     try {
+        if args.len() > 0 && args[0] == "diff" {
+            let (report, code) = diff_command_with_exit(args)?
+            if report.len() > 0 { std.sys.Stdio.write_out("$report\n")? }
+            return code
+        }
         let report = run(args)?
         if report.len() > 0 { std.sys.Stdio.write_out("$report\n")? }
         0u8
@@ -67,8 +79,10 @@ priv fn execute(args: Vec<str>) -> u8 needs {
 pub fn main() -> u8 {
     provide {
         std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemFs,
-        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks,
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        std.sys.Dns.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
     } {
-        execute(std.os.args())
+        execute(vips_multicall_args())
     }
 }
