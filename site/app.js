@@ -115,7 +115,11 @@ const CODECS = [
   ["WebP", 1, 1, 1, 1, 0, "VP8 lossy with 4×4 RDO, VP8L lossless"],
   ["GIF", 1, 1, 1, 1, 0, "Variance-weighted palette with Lloyd refinement, frame-diff encoding"],
   ["TIFF", 1, 1, 1, 0, 1, "8 and 16-bit, strips and tiles, LZW, Deflate, PackBits. Streams when uncompressed"],
-  ["SVG", 1, 0, 1, 0, 0, "SVG 1.1 paths, arcs, gradients and transforms, antialiased"],
+  ["SVG", 1, 0, 1, 0, 0, "SVG 1.1/2 paths, gradients, clipPath, use, mask, filter, pattern, data-URI image, vector text"],
+  ["ICO", 1, 1, 1, 0, 0, "Multi-frame PNG and BMP/DIB (1–32-bit XOR+AND masks), encoder"],
+  ["TGA", 1, 1, 1, 0, 0, "Uncompressed and RLE colormapped, truecolor (15–32-bit) and gray, encoder"],
+  ["PSD", 1, 0, 1, 0, 0, "PSD v1 / PSB v2 merged composite preview (Raw & PackBits, 8/16-bit RGB/Gray/Indexed/CMYK, ICC)"],
+  ["Camera RAW", 1, 0, 0, 0, 0, "CR2, NEF, ARW, DNG, ORF, RW2 embedded full-res JPEG preview extractor with shrink-on-load"],
   ["QOI", 1, 1, 1, 0, 0, "Reader and writer"],
   ["BMP", 1, 1, 1, 0, 0, "Reader and writer"],
 ];

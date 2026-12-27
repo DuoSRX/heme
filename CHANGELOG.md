@@ -6,6 +6,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-26
+
+### Added
+- **Four new pure-Blood codecs (`pkg/codecs`):**
+  - **ICO (`image/vnd.microsoft.icon`):** Multi-frame PNG and BMP/DIB (1/4/8/24/32-bit XOR + AND masks) decoding with automatic largest-frame or `--page` selection, plus ICO encoding.
+  - **TGA (`image/x-tga`):** Uncompressed and RLE colormapped, truecolor (15/16/24/32-bit), and grayscale decoding (all origin orientations) plus TGA encoding.
+  - **PSD (`image/vnd.adobe.photoshop`):** PSD v1 / PSB v2 merged composite preview decoder (Raw and PackBits RLE, 8/16-bit Grayscale, Indexed, RGB/RGBA, and inverted CMYK) with `8BIM` ICC/EXIF extraction.
+  - **Camera RAW preview extractor (`CR2`, `NEF`, `ARW`, `DNG`, `ORF`, `RW2`):** TIFF-IFD/SubIFD/Panasonic-`0x002E` embedded full-resolution JPEG preview decoder with DCT shrink-on-load, parallel decode, and IFD0 EXIF orientation & ICC preservation.
+- **Expanded SVG 1.1 / SVG 2 rasterizer (`pkg/codecs`):** Added `<clipPath>`, `<use>`/`<symbol>`, `<mask>` (luminance & alpha), `<filter>` (`feGaussianBlur`, `feDropShadow`, `feOffset`, `feFlood`, `feColorMatrix`, `feComposite`, `feBlend`, `feMerge`), `<pattern>`, inline data-URI `<image>`, and `<text>`/`<tspan>` with a self-contained proportional vector font and strict recursion/expansion budgets (46.1–55.4 dB RGB PSNR and >0.9992 SSIM vs `librsvg`).
+- **`heme composite` & `heme watermark` CLI commands + advanced text layout (`pkg/ops`, `pkg/cli`):**
+  - `FontChain` multi-font fallback, word wrapping, auto-size-to-fit (`--fit-width`/`--fit-height`), Gaussian-blurred drop shadows (`--shadow-blur`), optional 2× supersampling, Unicode BiDi RTL reordering with bracket mirroring, and Arabic contextual shaping (Presentation Forms-B + Lam-Alef ligatures).
+  - `heme composite` and `heme watermark` (text or logo, all 20 blend modes, 9-point gravity anchoring, rotation, tiling, opacity).
+- **Production CLI controls & lenient partial decoding (`pkg/cli`, `pkg/codecs`, `pkg/ops`):**
+  - `--flatten COLOR` (and `flatten:COLOR` pipeline op) for alpha compositing before opaque JPEG/preview output.
+  - `--first-frame` and `--page N` for single-frame/page extraction from animated GIF/WebP, multi-page TIFF, and multi-entry ICO.
+  - `--max-pixels N` to override the default 256 MP decode ceiling (verified streaming >268 MP PNG/JPEG/TIFF crops).
+  - `--to-srgb` to convert Display P3, Adobe RGB, custom ICC, and CMYK sources to sRGB via Heme's ICC 3D CLUT engine and strip the source profile.
+  - `--lenient` (`DecodeOptions.lenient`) for partial pixel recovery on truncated baseline/progressive JPEGs and PNGs, matching `libvips` default `fail-on=none`.
+
 ## [0.2.0] - 2026-12-26
 
 ### Added

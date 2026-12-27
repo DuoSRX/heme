@@ -2,9 +2,9 @@
 
 # Heme
 
-**A streaming image engine and eleven built-in codecs in pure, safe Blood — zero C dependencies, zero `std.Unsafe`, no GC.**
+**A streaming image engine and fifteen built-in codecs in pure, safe Blood — zero C dependencies, zero `std.Unsafe`, no GC.**
 
-Heme builds a demand-driven tile pipeline from decoder to encoder: AVIF/AV1 intra, JPEG XL, HEIC/HEVC intra, progressive trellis JPEG, PNG/PNG-8, animated WebP and GIF, TIFF, SVG, QOI, and BMP, paired with ~45 linear-light & perceptual operators including attention/entropy SmartCrop, full ICC v2/v4 3D CLUT transforms, and pure-Blood TrueType text/canvas drawing.
+Heme builds a demand-driven tile pipeline from decoder to encoder: AVIF/AV1 intra, JPEG XL, HEIC/HEVC intra, progressive trellis JPEG, PNG/PNG-8, animated WebP and GIF, TIFF, expanded SVG 1.1/2, ICO, TGA, PSD, camera RAW previews (`CR2`/`NEF`/`ARW`/`DNG`/`ORF`/`RW2`), QOI, and BMP, paired with ~45 linear-light & perceptual operators including attention/entropy SmartCrop, full ICC v2/v4 3D CLUT transforms, and pure-Blood TrueType text/watermarking with BiDi/Arabic shaping.
 
 One codebase ships as a **~3 MiB self-contained CLI binary** (`heme`, ~1.5 MiB compressed, zero shared libraries — vs 60 transitive `.dylib`s / 34.3 MiB for Homebrew `libvips`), an `imgproxy`-style HTTP image server with bounded LRU cache (`heme serve`), a `libheme` C ABI with in-tree C, Node.js, Python, Rust, and Go bindings, a browser WebAssembly module (`heme.wasm`), and a desktop/web split-wipe visual workbench.
 
@@ -30,7 +30,7 @@ Or grab prebuilt archives (`macos-arm64`, `linux-x86_64`, `linux-arm64`, `window
 
 ### Quick Start
 
-Inspect metadata, resize, convert formats, run multi-stage pipelines, or batch-process directories (`info`, `convert`, `resize`, `pipeline`, `bench`, `serve`):
+Inspect metadata, resize, convert formats, watermark, composite, run multi-stage pipelines, or batch-process directories (`info`, `convert`, `resize`, `pipeline`, `composite`, `watermark`, `bench`, `serve`):
 
 ```sh
 heme info photo.jpg --json
@@ -164,7 +164,7 @@ Pipelines compile into an arena-indexed lazy DAG (`heme.core.Pipeline`, includin
 |---|---|---|
 | `heme.core` | `pkg/core/` | `PixelFormat` (`U8`/`U16`/`F32`), `ColorSpace`, `TileRect`/`Halo`, `BorderMode`, bounded sequential streams (`BufferedByteSource`/`BufferedByteSink`), arena-indexed lazy `Pipeline` DAG, parallel `par_for_chunks_mut` strip/tile scheduler |
 | `heme.ops` | `pkg/ops/` | ~45 `sharp`-parity streaming operators: linear-light separable resize (`BoxShrink`, `Lanczos3`, `Lanczos2`, `Mitchell`, `Bicubic`, `Bilinear`, `Box`, `Nearest`), attention/entropy SmartCrop, crop, extend, flip/flop, 90° and affine rotate, trim, Gaussian blur (`blur_linear`), unsharp mask (`sharpen` + `sharpen_lab`), 20 Porter-Duff/photo blend modes, levels/gamma/modulate/grayscale/threshold/negate/normalize, EXIF auto-orient, full ICC v2/v4 3D CLUT & perceptual color spaces (`Oklab`/`Oklch`/`CIELAB`/`LCh`/`XYZ`/`HSV`/`scRGB`/CMYK→sRGB), pure-Blood TrueType text & antialiased canvas drawing, plus 22 `pkg/verify` differential seam properties |
-| `heme.codecs` | `pkg/codecs/` | 11 pure-Blood image codecs (PNG/PNG-8, JPEG, AVIF, JPEG XL, HEIC/HEIF, WebP, GIF, TIFF, SVG, QOI, BMP) plus rich EXIF/XMP/IPTC/PNG-text metadata |
+| `heme.codecs` | `pkg/codecs/` | 15 pure-Blood image codecs (PNG/PNG-8, JPEG, AVIF, JPEG XL, HEIC/HEIF, WebP, GIF, TIFF, expanded SVG 1.1/2, ICO, TGA, PSD, Camera RAW previews, QOI, BMP) plus lenient partial JPEG/PNG decode and rich EXIF/XMP/IPTC/PNG-text metadata |
 | `heme.ffi` | `pkg/ffi/` | Pure-Blood zero-`std.Unsafe` C ABI (`libheme`, shared `cdylib` & static `staticlib`) with in-tree C, Node.js, Python, Rust, and Go bindings (`bindings/`) |
 | `heme.cli` | `pkg/cli/` | `heme` CLI (`info`, `convert`, `resize`, `pipeline`, `bench`, `serve`), batch processing, automatic JPEG DCT shrink-on-load, and `imgproxy`-style HTTP CDN with O(1) memory-capped LRU cache via Blood's `pkg/http` |
 | `heme.wasm` | `pkg/wasm/` | ~1.6 MiB `wasm32-unknown-unknown` `--emit cdylib` module (zero host imports), PSNR/SSIM telemetry, zero-dependency ES module bridge (`pkg/wasm/web/heme-wasm.js`) |
@@ -183,13 +183,14 @@ Pipelines compile into an arena-indexed lazy DAG (`heme.core.Pipeline`, includin
 | WebP | VP8 lossy with 4×4 RDO; VP8L lossless (adaptive predictors, LZ77, canonical Huffman); `ALPH` chunk; animated WebP (`ANIM`/`ANMF`) |
 | GIF | Variance-weighted quantization with Lloyd refinement; O(1)-reset hash LZW; animated frames with compositing/disposal and frame-diff encoding |
 | TIFF | Streaming `pread` scanline reader and strip writer; `II`/`MM` byte order, strips/tiles, LZW/Deflate/PackBits, `Predictor=2`, 8/16-bit |
-| SVG | Parallel antialiased SVG 1.1 rasterizer supporting paths, cubic/quadratic Beziers, arcs, linear/radial gradients, and transforms |
+| SVG | Parallel antialiased SVG 1.1/2 rasterizer supporting paths, cubic/quadratic Beziers, arcs, linear/radial gradients, transforms, `<clipPath>`, `<use>`/`<symbol>`, `<mask>`, `<filter>`, `<pattern>`, data-URI `<image>`, and `<text>`/`<tspan>` |
+| ICO / TGA / PSD / RAW | Pure-Blood ICO (PNG/BMP frames + writer), TGA (raw/RLE + writer), PSD/PSB merged-composite preview (8/16-bit RGB/Gray/Indexed/CMYK + ICC), and TIFF-IFD embedded-JPEG camera RAW preview extractor (`CR2`/`NEF`/`ARW`/`DNG`/`ORF`/`RW2`) |
 | QOI / BMP | Pure-Blood readers and writers |
 
 ## Building and Testing
 
 ```sh
-# Fetch locked packages, typecheck, run all 465 release tests (including 100k+ pkg/verify seam trials), and lint
+# Fetch locked packages, typecheck, run all 521 release tests (including 100k+ pkg/verify seam trials), and lint
 blood pkg fetch && blood check && blood test --release && blood lint
 
 # Build and run the native Split-Wipe Workbench (or render a headless frame)
@@ -203,7 +204,7 @@ python3 -m http.server 8000
 # Open http://localhost:8000/pkg/workbench/web/
 ```
 
-All 8 workspace packages compile with zero `std.Unsafe`, zero C sources, and 0 `blood lint` findings. `465/465` tests pass in `--release` mode, including 22 `pkg/verify` differential tile-seam and boundary properties (100,480 trials per run; 1.88M trials in the release sweep; ThreadSanitizer clean).
+All 8 workspace packages compile with zero `std.Unsafe`, zero C sources, and 0 `blood lint` findings. `521/521` tests pass in `--release` mode, including 22 `pkg/verify` differential tile-seam and boundary properties (100,480 trials per run; 1.88M trials in the release sweep; ThreadSanitizer clean).
 
 Decoders have been fuzzed against 540M+ malformed inputs across PNG, JPEG, QOI, BMP, and EXIF plus hundreds of thousands of mutation inputs across WebP, GIF, TIFF, AVIF, JXL, HEIC, metadata, and TrueType fonts with 0 traps. Codec interoperability is verified against `libpng` (624/624), `libwebp` (3,000/3,000), `libtiff`, `libjpeg-turbo` (702/702 within ±3 across 1/2, 1/4, and 1/8 DCT shrink-on-load), `heif-enc`/`aomenc` AVIF (1,342/1,342 within ±1), `cjxl`/`djxl` JPEG XL (90/90), and `x265`/`heif-dec` HEIC (224/224 within ±1).
 

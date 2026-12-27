@@ -8,7 +8,7 @@
 <title>Heme: streaming image processing in pure Blood</title>
 <meta name="description" content="Heme is a demand-driven streaming image processor in pure Blood: CLI, imgproxy-style HTTP server, library and WebAssembly module. No C, no FFI, no garbage collector.">
 <meta property="og:title" content="Heme: streaming image processing in pure Blood">
-<meta property="og:description" content="A streaming image engine and eleven built-in codecs in pure Blood. ~3 MiB single binary, zero C dependencies. First on 17 of 17 benchmark workloads on DSLR photography for both wall-clock time and peak memory against libvips 8.19.">
+<meta property="og:description" content="A streaming image engine and fifteen built-in codecs in pure Blood. ~3 MiB single binary, zero C dependencies. First on 17 of 17 benchmark workloads on DSLR photography for both wall-clock time and peak memory against libvips 8.19.">
 <meta property="og:image" content="assets/logo.png">
 <link rel="icon" type="image/png" href="assets/favicon.png">
 <link rel="preload" href="assets/fonts/openmono-regular.woff2" as="font" type="font/woff2" crossorigin>
@@ -40,7 +40,7 @@
     <h1><img src="assets/logo-208.png" width="104" height="104" alt=""><span>Heme</span></h1>
     <p class="hero-line">Image processing, one strip at a time.</p>
     <p class="hero-lede">Heme is a demand-driven streaming image processor in pure Blood <code>0.0.23</code>. Zero <code>std.Unsafe</code>, zero C or FFI dependencies, no garbage collector. Use it as a CLI, an <code>imgproxy</code>-style HTTP server, a library or a WebAssembly module.</p>
-    <p class="hero-status"><strong>Heme is at 0.2.0.</strong> Blood itself is early pre-alpha.</p>
+    <p class="hero-status"><strong>Heme is at 0.2.1.</strong> Blood itself is early pre-alpha.</p>
   </div>
 
   <div class="hero-start" data-tabs>
@@ -290,7 +290,7 @@ members: ["heme/pkg/core", "heme/pkg/ops", "heme/pkg/codecs", "app"]</code></pre
 <section class="split wrap" id="examples" aria-labelledby="ex-h">
   <div class="rail">
     <h2 id="ex-h">Examples</h2>
-    <p>The CLI and HTTP commands were run against <code>heme 0.2.0</code>. The library sample compiles and runs on Blood <code>0.0.23</code>.</p>
+    <p>The CLI and HTTP commands were run against <code>heme 0.2.1</code>. The library sample compiles and runs on Blood <code>0.0.23</code>.</p>
   </div>
   <div class="body" data-tabs>
     <div class="tabs" role="tablist" aria-label="Interface">
@@ -405,8 +405,8 @@ const url = URL.createObjectURL(new Blob([bytes], { type: mime }));</code></pre>
 
 <section class="split wrap" id="codecs" aria-labelledby="codec-h">
   <div class="rail">
-    <h2 id="codec-h">Eleven codecs, all Blood</h2>
-    <p>No libjpeg, libpng, libwebp, libaom, libjxl, libheif or librsvg underneath.</p>
+    <h2 id="codec-h">Fifteen codecs, all Blood</h2>
+    <p>No libjpeg, libpng, libwebp, libaom, libjxl, libheif, librsvg or libraw underneath.</p>
   </div>
   <div class="body">
     <div class="scroller" tabindex="0" role="region" aria-labelledby="codec-h">
@@ -415,7 +415,7 @@ const url = URL.createObjectURL(new Blob([bytes], { type: mime }));</code></pre>
         <tbody></tbody>
       </table>
     </div>
-    <p class="note">SVG files that use <code>&lt;clipPath&gt;</code>, <code>&lt;use&gt;</code>, <code>&lt;mask&gt;</code>, <code>&lt;filter&gt;</code>, <code>&lt;pattern&gt;</code> or <code>&lt;image&gt;</code> fail with <code>UnsupportedFormat</code>. <code>&lt;text&gt;</code> is skipped.</p>
+    <p class="note">SVG supports paths, gradients, transforms, <code>&lt;clipPath&gt;</code>, <code>&lt;use&gt;</code>, <code>&lt;mask&gt;</code>, <code>&lt;filter&gt;</code>, <code>&lt;pattern&gt;</code>, inline data-URI <code>&lt;image&gt;</code>, and <code>&lt;text&gt;</code>/<code>&lt;tspan&gt;</code>.</p>
   </div>
 </section>
 
@@ -426,7 +426,7 @@ const url = URL.createObjectURL(new Blob([bytes], { type: mime }));</code></pre>
   </div>
   <div class="body">
     <dl class="ledger">
-      <div><dt>465/465</dt><dd>tests pass in <code>--release</code> mode across 8 packages + C, Node, Python, Rust and Go bindings</dd></div>
+      <div><dt>521/521</dt><dd>tests pass in <code>--release</code> mode across 8 packages + C, Node, Python, Rust and Go bindings</dd></div>
       <div><dt>540M+</dt><dd>malformed PNG, JPEG, QOI, BMP and EXIF inputs fuzzed, with 0 traps</dd></div>
       <div><dt>0</dt><dd>uses of <code>std.Unsafe</code>, 0 C sources and 0 <code>blood lint</code> findings</dd></div>
       <div><dt>22</dt><dd><code>pkg/verify</code> properties check tile seams and borders, 100,480 trials a run</dd></div>
@@ -463,7 +463,7 @@ const url = URL.createObjectURL(new Blob([bytes], { type: mime }));</code></pre>
 
 <footer class="foot">
   <div class="wrap">
-    <p class="foot-brand"><img src="assets/logo-208.png" width="40" height="40" alt="">Heme 0.2.0, <a href="https://github.com/DuoSRX/heme/blob/main/LICENSE">MIT licensed</a></p>
+    <p class="foot-brand"><img src="assets/logo-208.png" width="40" height="40" alt="">Heme 0.2.1, <a href="https://github.com/DuoSRX/heme/blob/main/LICENSE">MIT licensed</a></p>
     <p class="foot-links">
       <a href="https://github.com/DuoSRX/heme">GitHub</a>
       <a href="https://github.com/DuoSRX/heme/blob/main/CHANGELOG.md">Changelog</a>
