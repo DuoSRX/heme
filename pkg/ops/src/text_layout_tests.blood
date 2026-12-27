@@ -115,3 +115,68 @@ test "text layout gravity anchors, asymmetric margins, signed offsets and fracti
         assert canvas_alpha(image, xs[i % 3] + 3, ys[i / 3] + 2) == 128
     }
 }
+
+test "text layout RTL dates, telephone numbers, currencies and Arabic number separators" {
+    assert reorder_bidi_line("אב 12/25/2026 03-1234567 $50 50%") == "50% $50 03-1234567 12/25/2026 בא"
+    assert reorder_bidi_line("אב €£¥#50°±% +42 -30") == "-30 +42 €£¥#50°±% בא"
+    assert reorder_bidi_line("ب 12/25/2026 ١٢٫٣٤ ۵۶٬۷۸") == "۵۶٬۷۸ ١٢٫٣٤ 12/25/2026 ب"
+    assert reorder_bidi_line("ب A 03-1234567 $50 50%") == "A 03-1234567 $50 50% ب"
+    // W2 makes the ASCII digits after the Arabic letter AN, so the
+    // hyphen is neutral there, just as it is between Arabic-Indic digits.
+    assert reorder_bidi_line("ب 12-34 ١٢-٣٤") == "٣٤-١٢ 34-12 ب"
+    assert reorder_bidi_line("אב 12/٣٤ 1 000") == "1 000 ٣٤/12 בא"
+}
+
+test "text layout wrapped fit finds the largest size across line breaks" {
+    let chain = sample_chain()?
+    let style = TextStyle { max_width: .Some(60.0f32) }
+    assert fit_font_size(chain, "AA", style, 45, 200, 1, 100)? == 75
+    assert fit_font_size(chain, "AA", style, 45, 200, 40, heme.core.MAX_DIMENSION)? == 75
+    assert fit_font_size(chain, "AA", style, 45, 90, 1, 100)? == 37
+    for text in ["AA", "AV A V", "AA AV V", "A\nAV V"] {
+        for spacing in [-1.0f32, 0.0f32, 3.5f32] {
+            style.letter_spacing = spacing
+            let best = 0u32
+            for px in 1u32..=100u32 {
+                style.size_px = px.to_f32()
+                let m = measure_text_chain(chain, text, style)
+                if m.width <= 45.0f32 && m.height <= 140.0f32 { best = px }
+            }
+            assert fit_font_size(chain, text, style, 45, 140, 1, 100)? == best
+        }
+    }
+}
+
+test "text layout MacRoman format zero maps Unicode and leaves missing scalars for fallback" {
+    let bytes = fixture_ttf(false)
+    let cmap = sf32(bytes, 36)
+    std.bytes.store_u16_be_slice(mut bytes[..], cmap + 2, 1)
+    let map = cmap + 134 + 6
+    bytes[map + 0x8e] = 2
+    bytes[map + 0xe9] = 3
+    bytes[map + 0xdb] = 4
+    let font = Font.parse(bytes)?
+    assert font.glyph_index(63) == 3
+    assert font.glyph_index(0xe9) == 2 && font.glyph_index(0xc8) == 3
+    assert font.glyph_index(0x20ac) == 4 && font.glyph_index(0x8e) == 0
+    assert font.glyph_index(0x2602) == 0
+    std.bytes.store_u16_be_slice(mut bytes[..], cmap + 6, 1)
+    let other = Font.parse(bytes)?
+    assert other.glyph_index(63) == 3 && other.glyph_index(0xe9) == 0
+    let chain = FontChain.from_fonts([move other, move font])
+    assert chain.font_index(0xe9) == 1 && chain.font_index(0x20ac) == 1
+}
+
+test "text layout reuses scanline across clipped and alternating fallback runs" {
+    let chain = sample_chain()?
+    let style = TextStyle { size_px: 20.0f32, color: CANVAS_RED }
+    let meta = heme.core.ImageMeta.rgba_u8(81, 20)?
+    let dst = heme.core.RasterImage.zeros(meta)?
+    let reference = heme.core.RasterImage.zeros(meta)?
+    draw_text_chain(mut dst, chain, "AVAVAVAV", -5.0f32, 0.0f32, style)?
+    for i in 0..8u64 {
+        let glyph = if i % 2 == 0 { "A" } else { "V" }
+        draw_text(mut reference, chain.fonts[i % 2], glyph, i.to_f32() * 12.0f32 - 5.0f32, 0.0f32, style)?
+    }
+    assert dst == reference
+}

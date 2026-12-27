@@ -306,7 +306,7 @@ priv fn push_node(mut p: Pipeline, meta: ImageMeta, op: OpKind) -> NodeId fails 
 /// Register an owned `RasterImage` as a lazy source node.
 pub fn Pipeline.add_raster(mut p: Pipeline, move img: RasterImage) -> NodeId fails { HemeError } {
     let meta = img.meta
-    meta.validate()?
+    img.validate_storage()?
     let sid = SourceId { id: p.sources.len().to_u32() }
     p.sources.push(.Raster(move img))
     push_node(mut p, meta, .Source { source: sid })?
@@ -362,10 +362,15 @@ pub fn Pipeline.source_demand(p: Pipeline, root: NodeId, source: NodeId, rect: T
     }
     if !(p.get_node(source)?.op is .Source { .. }) { fail .InvalidNode { id: source.id } }
     if source.id > root.id { return TileRect.empty() }
+    node_demands(p, root, source, rect)?[source.id.to_u64()]
+}
+
+priv fn node_demands(p: Pipeline, root: NodeId, first: NodeId, rect: TileRect)
+    -> Vec<TileRect> fails { HemeError } {
     let end = root.id.to_u64()
     let need = Vec.filled<TileRect>(end + 1, TileRect.empty())
     need[end] = rect
-    for back in 0..(end - source.id.to_u64()) {
+    for back in 0..(end - first.id.to_u64()) {
         let at = end - back
         if need[at].is_empty() { continue }
         for d in p.input_demands(NodeId { id: at.to_u32() }, need[at])? {
@@ -373,7 +378,7 @@ pub fn Pipeline.source_demand(p: Pipeline, root: NodeId, source: NodeId, rect: T
             need[i] = need[i].union_bounds(d.rect)
         }
     }
-    need[source.id.to_u64()]
+    move need
 }
 
 /// Register an O(1)-memory solid-color source node.
@@ -681,6 +686,14 @@ pub fn Pipeline.add_custom_op(mut p: Pipeline, meta: ImageMeta, op: OpKind) -> N
     push_node(mut p, meta, op)?
 }
 
+// floor((2 * at + 1) * s / (2 * t)). Cancel the factor of two before
+// multiplying so even arbitrary u32 extents fit in the u64 numerator.
+priv fn nearest_center(at: i64, s: u32, t: u32) -> i64 {
+    if at < 0 { return 0 }
+    if at >= t.to_i64() { return s.to_i64() - 1 }
+    ((at.to_u64() * s.to_u64() + s.to_u64() / 2) / t.to_u64()).to_i64()
+}
+
 /// Compute the exact 1D upstream index range `[lo, hi]` needed to compute output range `[out_lo, out_hi)`
 /// for a 1D separable resampling pass of `in_len -> out_len` using `kernel`.
 pub fn resample_input_span(
@@ -692,6 +705,14 @@ pub fn resample_input_span(
 ) -> (i64, u32) {
     if out_len_req == 0u32 || in_size == 0u32 || out_size == 0u32 {
         return (0i64, 0u32)
+    }
+    if kernel is .Nearest {
+        // The sampled centers are monotone. Use the same exact tie rule
+        // as make_span, without expanding either end by the filter support.
+        let last = std.i64.saturating_add(out_lo, out_len_req.to_i64() - 1)
+        let lo = nearest_center(out_lo, in_size, out_size)
+        let hi = nearest_center(last, in_size, out_size)
+        return (lo, (hi - lo + 1).to_u32())
     }
     let scale = in_size.to_f64() / out_size.to_f64()
     let filter_scale = if scale > 1.0f64 { scale } else { 1.0f64 }

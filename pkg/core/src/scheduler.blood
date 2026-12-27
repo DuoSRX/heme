@@ -152,6 +152,10 @@ pub fn eval_default_into(
         },
         .Extend { input, pad, border, bg } => {
             let in_bounds = pipe.meta_of(input)?.bounds()
+            let inner = TileRect { x: out_rect.x - pad.left.to_i64(), y: out_rect.y - pad.top.to_i64(), ..out_rect }
+            if in_bounds.contains_rect(inner) && dst.format == inputs[0].format && ch == inputs[0].channels {
+                return copy_rect_from(mut dst, inputs[0], out_rect, inner.x, inner.y)?
+            }
             for y in out_rect.y..out_rect.bottom() {
                 for x in out_rect.x..out_rect.right() {
                     let sx = x - pad.left.to_i64()
@@ -245,6 +249,14 @@ pub fn eval_default_into(
             let src = inputs[0u64]
             let fx = factor_x.to_i64()
             let fy = factor_y.to_i64()
+            if src.format is .F32 && dst.format is .F32 && ch == src.channels
+                && src.stride_elems == src.rect.w.to_u64() * ch.to_u64()
+                && src.rect.w.to_i64() == out_rect.w.to_i64() * fx
+                && src.rect.h.to_i64() == out_rect.h.to_i64() * fy {
+                shrink_f32(src.f32_data.view_of(), mut dst.f32_data[..], out_rect, ch.to_u64(),
+                    factor_x.to_u64(), factor_y.to_u64())
+                return
+            }
             for y in out_rect.y..out_rect.bottom() {
                 let sy0 = y * fy
                 let sy1 = std.num.min(sy0 + fy, in_bounds.bottom())
@@ -295,6 +307,29 @@ pub fn eval_default_into(
             }
         },
         _ => fail .UnsupportedOp { op: "op requires heme.ops backend" },
+    }
+}
+
+// A complete box demand starts on a cell boundary. Walk the compact
+// input directly, preserving the scalar f64 accumulation order per channel.
+@overflow(wrap)
+priv fn shrink_f32(src: [f32], mut dst: [f32], rect: TileRect, ch: u64, fx: u64, fy: u64) {
+    let width = rect.w.to_u64()
+    let stride = width * ch * fx
+    let count = (fx * fy).to_f64()
+    for y in 0..rect.h.to_u64() {
+        for x in 0..width {
+            let base = y * fy * stride + x * fx * ch
+            let out = (y * width + x) * ch
+            for c in 0..ch {
+                let sum = 0.0f64
+                for j in 0..fy {
+                    let row = base + j * stride + c
+                    for i in 0..fx { sum += src[row + i * ch].to_f64() }
+                }
+                dst[out + c] = (sum / count).to_f32()
+            }
+        }
     }
 }
 
@@ -491,6 +526,49 @@ priv fn consumer_counts(pipe: Pipeline, root: NodeId) -> Vec<u64> {
     uses
 }
 
+// Share the reduced level of a blur pyramid across all tiles in this
+// render (or this stream window). Without this, even a tiny blur kernel
+// on the reduced grid re-decodes a full-resolution halo for every tile.
+priv struct PullPlan {
+    counts: Vec<u64>,
+    levels: Vec<(NodeId, TileBuffer)>,
+}
+
+priv fn prepare_pull<B: OpBackend>(backend: B, pipe: Pipeline, root: NodeId, rect: TileRect)
+    -> PullPlan fails { HemeError } {
+    let work = PullPlan { counts: consumer_counts(pipe, root), levels: [] }
+    let budget = 16u64 * 1024 * 1024
+    let need: Vec<TileRect> = []
+    for at in 0..root.id.to_u64() {
+        if work.counts[at] == 0 { continue }
+        let .ConvV { input: h, .. } = pipe.nodes[at].op else { continue }
+        let .ConvH { input: level, .. } = pipe.get_node(h)?.op else { continue }
+        let node = pipe.get_node(level)?
+        let .BoxShrink { factor_x, factor_y, .. } = node.op else { continue }
+        if factor_x < 4 || factor_x > 128 || factor_y != factor_x || !(node.meta.format is .F32) { continue }
+        if need.is_empty() { need = node_demands(pipe, root, NodeId { id: 0 }, rect)? }
+        let r = need[level.id.to_u64()]
+        let bytes = std.num.max(r.area() * node.meta.bytes_per_pixel(), need[at].area() * pipe.nodes[at].meta.bytes_per_pixel())
+        if need[at].is_empty() || r.is_empty() || bytes > budget { continue }
+        // Bound the input scratch independently of the scale and of the
+        // caller's output partition. Keep only the filtered level afterwards.
+        let tiles = StripPlan.tiles(r, std.num.max(512u32 / factor_x, 1u32), std.num.max(128u32 / factor_y, 1u32))?
+        let reduced = TileBuffer.zeros(r, node.meta.format, node.meta.channels())?
+        for i in 0u32..tiles.total_chunks {
+            let tile = tiles.rect_at(i)
+            pull_chunk(backend, pipe, level, work, tile, mut reduced.writer())?
+        }
+        let index = work.levels.len()
+        work.levels.push((level, move reduced))
+        let v = NodeId { id: at.to_u32() }
+        let cache = Map.new<PullKey, TileBuffer>()
+        let blurred = pull_tile_cached(backend, pipe, v, need[at], work, mut cache)?
+        work.levels[index] = (v, move blurred)
+        budget -= bytes
+    }
+    move work
+}
+
 /// Pull a single demand-driven tile recursively from `root` for `out_rect`.
 /// Only nodes with multiple consumers need per-pull memoization.
 pub fn pull_tile<B: OpBackend>(
@@ -499,13 +577,13 @@ pub fn pull_tile<B: OpBackend>(
     if !pipe.meta_of(root)?.bounds().contains_rect(out_rect) {
         fail .InvalidRect { x: out_rect.x, y: out_rect.y, w: out_rect.w, h: out_rect.h }
     }
-    let uses = consumer_counts(pipe, root)
+    let uses = prepare_pull(backend, pipe, root, out_rect)?
     let cache = Map.new<PullKey, TileBuffer>()
-    pull_tile_cached(backend, pipe, root, out_rect, uses.view_of(), mut cache)?
+    pull_tile_cached(backend, pipe, root, out_rect, uses, mut cache)?
 }
 
 priv fn pull_inputs<B: OpBackend>(
-    backend: B, pipe: Pipeline, node_id: NodeId, out_rect: TileRect, uses: [u64],
+    backend: B, pipe: Pipeline, node_id: NodeId, out_rect: TileRect, uses: PullPlan,
     mut cache: Map<PullKey, TileBuffer>,
 ) -> Vec<TileBuffer> fails { HemeError } {
     let demands = pipe.input_demands(node_id, out_rect)?
@@ -527,10 +605,17 @@ priv fn pull_inputs<B: OpBackend>(
 }
 
 priv fn pull_tile_cached<B: OpBackend>(
-    backend: B, pipe: Pipeline, node_id: NodeId, out_rect: TileRect, uses: [u64],
+    backend: B, pipe: Pipeline, node_id: NodeId, out_rect: TileRect, uses: PullPlan,
     mut cache: Map<PullKey, TileBuffer>,
 ) -> TileBuffer fails { HemeError } {
-    let shared = uses[node_id.id.to_u64()] > 1u64
+    for level in uses.levels {
+        if level.0 == node_id && level.1.rect.contains_rect(out_rect) {
+            let part = TileBuffer.zeros(out_rect, level.1.format, level.1.channels)?
+            part.blit_from(level.1, out_rect)?
+            return move part
+        }
+    }
+    let shared = uses.counts[node_id.id.to_u64()] > 1u64
     let key = PullKey { node: node_id, rect: out_rect }
     if shared {
         if cache.get_view(key) is .Some(hit) { return hit.to_owned() }
@@ -553,7 +638,7 @@ priv fn pull_tile_cached<B: OpBackend>(
 }
 
 priv fn pull_into<B: OpBackend>(
-    backend: B, pipe: Pipeline, root: NodeId, uses: [u64], mut dst: TileWriter,
+    backend: B, pipe: Pipeline, root: NodeId, uses: PullPlan, mut dst: TileWriter,
 ) fails { HemeError } {
     let cache = Map.new<PullKey, TileBuffer>()
     let inputs = pull_inputs(backend, pipe, root, dst.rect, uses, mut cache)?
@@ -576,14 +661,14 @@ pub fn render_sequential<B: OpBackend>(
     }
     let dst = TileBuffer.zeros(target_rect, root_meta.format, root_meta.channels())?
     let plan = StripPlan.new(target_rect, config.partition)?
-    let uses = consumer_counts(pipe, root)
+    let uses = prepare_pull(backend, pipe, root, target_rect)?
     let peak_bytes: u64 = 0u64
     let trace: Vec<TileTraceEntry> = []
     for i in 0..plan.total_chunks.to_u64() {
         let r = plan.rect_at(i.to_u32())
         let ct0 = std.perf.now_ns()
         let writer = strip_writer(mut dst, TileRect { x: target_rect.x, w: target_rect.w, ..r })
-        pull_chunk(backend, pipe, root, uses.view_of(), r, mut writer)?
+        pull_chunk(backend, pipe, root, uses, r, mut writer)?
         let ct1 = std.perf.now_ns()
         let cb = r.area() * root_meta.bytes_per_pixel()
         if cb > peak_bytes {
@@ -612,7 +697,7 @@ priv struct StripResults {
 }
 
 priv fn pull_chunk<B: OpBackend>(
-    backend: B, pipe: Pipeline, root: NodeId, uses: [u64], rect: TileRect, mut dst: TileWriter,
+    backend: B, pipe: Pipeline, root: NodeId, uses: PullPlan, rect: TileRect, mut dst: TileWriter,
 ) fails { HemeError } {
     if rect == dst.rect { return pull_into(backend, pipe, root, uses, mut dst)? }
     let cache = Map.new<PullKey, TileBuffer>()
@@ -621,7 +706,7 @@ priv fn pull_chunk<B: OpBackend>(
 }
 
 priv fn render_band<B: OpBackend>(
-    backend: B, pipe: Pipeline, root: NodeId, uses: [u64], plan: StripPlan, row: u64, trace: bool,
+    backend: B, pipe: Pipeline, root: NodeId, uses: PullPlan, plan: StripPlan, row: u64, trace: bool,
     results: std.sync.Mutex<StripResults>, mut dst: TileWriter,
 ) {
     let cols = plan.cols.to_u64()
@@ -648,7 +733,7 @@ priv fn render_band<B: OpBackend>(
 }
 
 priv fn pull_batch<B: OpBackend + std.Shareable>(
-    backend: B, pipe: Pipeline, root: NodeId, uses: [u64], plan: StripPlan,
+    backend: B, pipe: Pipeline, root: NodeId, uses: PullPlan, plan: StripPlan,
     first: u64, count: u64, workers: u64, trace: bool,
 ) -> Vec<(TileBuffer, TileTraceEntry)> needs { std.tasks.Tasks } fails { HemeError } {
     let res = std.tasks.all_n<(TileBuffer, TileTraceEntry), HemeError>(count, workers, { i =>
@@ -695,7 +780,7 @@ pub fn render_rect<B: OpBackend + std.Shareable>(
         fail .InvalidRect { x: target_rect.x, y: target_rect.y, w: target_rect.w, h: target_rect.h }
     }
     let n = plan.rows.to_u64()
-    let uses = consumer_counts(pipe, root)
+    let uses = prepare_pull(backend, pipe, root, target_rect)?
     let dst = TileBuffer.zeros(target_rect, root_meta.format, root_meta.channels())?
     if plan.cols == 1u32 || n >= workers {
         let strip_height = plan.rect_at(0u32).h
@@ -723,7 +808,7 @@ pub fn render_rect<B: OpBackend + std.Shareable>(
                         rect: bands.rect_at(idx.to_u32()), format: .U8, channels, stride_elems,
                         u8_data: chunk, u16_data: empty_u16.view_of_mut(), f32_data: empty_f32.view_of_mut(),
                     }
-                    render_band(backend, pipe, root, uses.view_of(), plan, idx, config.trace_tiles, results, mut writer)
+                    render_band(backend, pipe, root, uses, plan, idx, config.trace_tiles, results, mut writer)
                 }),
                 .U16 => std.tasks.par_for_chunks_mut(mut dst.u16_data.slice_mut(lo, hi), len, { i, mut chunk =>
                     let idx = first + i
@@ -733,7 +818,7 @@ pub fn render_rect<B: OpBackend + std.Shareable>(
                         rect: bands.rect_at(idx.to_u32()), format: .U16, channels, stride_elems,
                         u16_data: chunk, u8_data: empty_u8.view_of_mut(), f32_data: empty_f32.view_of_mut(),
                     }
-                    render_band(backend, pipe, root, uses.view_of(), plan, idx, config.trace_tiles, results, mut writer)
+                    render_band(backend, pipe, root, uses, plan, idx, config.trace_tiles, results, mut writer)
                 }),
                 .F32 => std.tasks.par_for_chunks_mut(mut dst.f32_data.slice_mut(lo, hi), len, { i, mut chunk =>
                     let idx = first + i
@@ -743,7 +828,7 @@ pub fn render_rect<B: OpBackend + std.Shareable>(
                         rect: bands.rect_at(idx.to_u32()), format: .F32, channels, stride_elems,
                         f32_data: chunk, u8_data: empty_u8.view_of_mut(), u16_data: empty_u16.view_of_mut(),
                     }
-                    render_band(backend, pipe, root, uses.view_of(), plan, idx, config.trace_tiles, results, mut writer)
+                    render_band(backend, pipe, root, uses, plan, idx, config.trace_tiles, results, mut writer)
                 }),
             }
             first = last
@@ -764,7 +849,7 @@ pub fn render_rect<B: OpBackend + std.Shareable>(
     let first = 0u64
     while first < total {
         let count = std.num.min(total - first, workers)
-        let items = pull_batch(backend, pipe, root, uses.view_of(), plan, first, count, workers, config.trace_tiles)?
+        let items = pull_batch(backend, pipe, root, uses, plan, first, count, workers, config.trace_tiles)?
         for item in move items {
             dst.blit_from(item.0, item.1.rect)?
             if config.trace_tiles { trace.push(item.1) }
@@ -834,12 +919,13 @@ pub fn StripStream.pull<B: OpBackend + std.Shareable>(
     let start = std.perf.now_ns()
     let meta = pipe.meta_of(s.root)?
     if meta.bounds() != s.plan.bounds { fail .InvalidNode { id: s.root.id } }
-    let uses = consumer_counts(pipe, s.root)
+    let .Some(window) = s.window() else { return [] }
+    let uses = prepare_pull(backend, pipe, s.root, window)?
     let count = std.num.min(s.strips.rows.to_u64() - s.first, s.workers)
     let cols = s.plan.cols.to_u64()
     // Distribute individual tiles across the pool so a slow worker need
     // not hold up an entire window. all_n returns them in image order.
-    let items = pull_batch(backend, pipe, s.root, uses.view_of(), s.plan, s.first * cols,
+    let items = pull_batch(backend, pipe, s.root, uses, s.plan, s.first * cols,
         count * cols, s.workers, s.trace)?
     let output = Vec.with_capacity<TileBuffer>(count)
     for item in move items {

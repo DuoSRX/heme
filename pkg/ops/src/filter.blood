@@ -1,13 +1,76 @@
 namespace heme.ops
 
+priv const EXACT_BLUR_SIGMA: f32 = 16.0f32
+
+// A single power-of-two cell average is equivalent to repeated 2x2
+// reductions, without intermediate planes or intermediate rounding.
+@derive(Copy)
+priv struct BlurGrid {
+    factor: u32,
+    sigma: f32,
+    pad: heme.core.Halo,
+    width: u32,
+    height: u32,
+}
+
+priv fn blur_grid(meta: heme.core.ImageMeta, sigma: f32, border: heme.core.BorderMode) -> BlurGrid {
+    let factor = 1u32
+    while sigma > 8.0f32 * factor.to_f32() { factor *= 2 }
+    // Reserve two cells for cubic reconstruction. For clamp and constant
+    // borders this also puts a true exterior sample on the reduced grid.
+    let guard = if border is .ClampEdge | .Constant { 2 * factor } else { 0u32 }
+    let pad = heme.core.Halo {
+        left: guard, right: guard + (factor - meta.width % factor) % factor,
+        top: guard, bottom: guard + (factor - meta.height % factor) % factor,
+    }
+    let width = meta.width + pad.left + pad.right
+    let height = meta.height + pad.top + pad.bottom
+    // Subtract the variance contributed by the uniform cell average.
+    let f = factor.to_f32()
+    let reduced = std.f32.sqrt((sigma * sigma - (f * f - 1.0f32) / 12.0f32) / (f * f))
+    BlurGrid { factor, sigma: reduced, pad, width, height }
+}
+
+priv fn linear_gaussian(mut pipe: heme.core.Pipeline, input: heme.core.NodeId,
+    sigma: f32, border: heme.core.BorderMode) -> heme.core.NodeId fails { heme.core.HemeError } {
+    if !(sigma > EXACT_BLUR_SIGMA && sigma <= heme.core.MAX_GAUSSIAN_SIGMA) {
+        return pipe.add_gaussian_blur(input, sigma, border)?
+    }
+    let meta = pipe.meta_of(input)?
+    let grid = blur_grid(meta, sigma, border)
+    // Periodic borders must retain their period through the convolution.
+    // Supply their exterior bicubic taps only once the blur is complete.
+    let extra = if border is .Wrap | .Mirror { 2u32 } else { 0u32 }
+    let margin = extra * grid.factor
+    let width = grid.width + 2 * margin
+    let height = grid.height + 2 * margin
+    if width > heme.core.MAX_DIMENSION || height > heme.core.MAX_DIMENSION {
+        // A legal image may have no room for exterior cells.
+        let w = (meta.width + grid.factor - 1) / grid.factor
+        let h = (meta.height + grid.factor - 1) / grid.factor
+        let tiny = pipe.add_resize(input, w, h, .Box)?
+        let soft = pipe.add_gaussian_blur(tiny, grid.sigma, border)?
+        return pipe.add_resize(soft, meta.width, meta.height, .Bicubic)?
+    }
+    let padded = pipe.add_extend(input, grid.pad, border, [0.0f32; 4])?
+    let tiny = pipe.add_box_shrink(padded, grid.factor, grid.factor)?
+    let soft = pipe.add_gaussian_blur(tiny, grid.sigma, border)?
+    let taps = pipe.add_extend(soft, heme.core.Halo.uniform(extra), border, [0.0f32; 4])?
+    let full = pipe.add_resize(taps, width, height, .Bicubic)?
+    pipe.add_crop(full, heme.core.TileRect {
+        x: (grid.pad.left + margin).to_i64(), y: (grid.pad.top + margin).to_i64(), w: meta.width, h: meta.height,
+    })?
+}
+
 /// Gaussian blur in premultiplied linear light, preserving the input gamut,
-/// storage format and alpha convention.
+/// storage format and alpha convention. Above sigma 16 the Gaussian is
+/// approximated on a reduced grid with bicubic reconstruction.
 pub fn blur_linear(
     mut pipe: heme.core.Pipeline, input: heme.core.NodeId, sigma: f32, border: heme.core.BorderMode,
 ) -> heme.core.NodeId fails { heme.core.HemeError } {
     let meta = pipe.meta_of(input)?
     let linear = begin_linear(mut pipe, input)?
-    let blurred = pipe.add_gaussian_blur(linear, sigma, border)?
+    let blurred = linear_gaussian(mut pipe, linear, sigma, border)?
     end_linear(mut pipe, blurred, meta)?
 }
 
@@ -31,7 +94,11 @@ pub fn add_sharpen(
 ) -> heme.core.NodeId fails { heme.core.HemeError } {
     let meta = pipe.meta_of(input)?
     let linear = begin_linear(mut pipe, input)?
-    let sharp = pipe.add_unsharp_mask(linear, sigma, amount, threshold)?
+    if !std.f32.is_finite(amount) || !std.f32.is_finite(threshold) || threshold < 0.0f32 {
+        fail .InvalidParameter { detail: "invalid unsharp mask parameters" }
+    }
+    let blurred = linear_gaussian(mut pipe, linear, sigma, .ClampEdge)?
+    let sharp = pipe.add_custom_op(pipe.meta_of(linear)?, .UnsharpMask { input: linear, blurred, amount, threshold })?
     end_linear(mut pipe, sharp, meta)?
 }
 
@@ -61,6 +128,7 @@ pub fn add_grayscale(
     let meta = pipe.meta_of(input)?
     let space = if meta.color_space.is_linear() { heme.core.ColorSpace.GrayLinear } else { heme.core.ColorSpace.GraySrgb }
     let out = meta.with_color_space(space).with_layout(if meta.layout.has_alpha() { .GrayAlpha } else { .Gray })
+    if !(meta.layout is .Gray | .GrayAlpha) { out.icc = .None }
     pipe.add_custom_op(out, .Grayscale { input })?
 }
 

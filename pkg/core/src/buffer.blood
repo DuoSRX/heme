@@ -308,6 +308,20 @@ pub struct RasterImage {
     pub tile: TileBuffer,
 }
 
+/// Validate public raster fields, allowing row padding even when the last
+/// row has no trailing padding. Divide the available space to avoid overflow.
+pub fn RasterImage.validate_storage(img: RasterImage) fails { HemeError } {
+    let m = img.meta
+    m.validate()?
+    let row = m.row_elems()
+    let stride = img.tile.stride_elems
+    let len = img.tile.sample_len()
+    if img.tile.format != m.format || img.tile.channels != m.channels() || img.tile.rect != m.bounds()
+        || stride < row || len < row || m.height.to_u64() - 1 > (len - row) / stride {
+        fail .InvalidParameter { detail: "inconsistent raster storage" }
+    }
+}
+
 pub fn RasterImage.zeros(meta: ImageMeta) -> RasterImage fails { HemeError } {
     meta.validate()?
     let tile = TileBuffer.zeros(meta.bounds(), meta.format, meta.channels())?

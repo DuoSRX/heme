@@ -492,3 +492,148 @@ test "SIMD sRGB transfer agrees with the double precision curve through the toe 
         assert y[3] == transfer(1.25f32, .Srgb, false)
     }
 }
+
+test "nearest downscale demands only the sampled centers, including exact ties" {
+    let pipe = heme.core.Pipeline.new()
+    let src = pipe.add_windowed_source(heme.core.ImageMeta.rgb_u8(8192, 8192)?)?
+    let dst = pipe.add_resize(src, 1, 1, .Nearest)?
+    let rect = heme.core.TileRect { x: 4096, y: 4096, w: 1, h: 1 }
+    assert pipe.source_demand(dst, src, pipe.meta_of(dst)?.bounds())? == rect
+    pipe.set_window(src, heme.core.TileBuffer.from_u8(rect, 3, [43u8, 100, 199])?)?
+    assert frame(pipe, dst)?.u8_data == [43u8, 100, 199]
+    assert heme.core.resample_input_span(24, 1, 2, 49, .Nearest) == (1i64, 1u32)
+    assert heme.core.resample_input_span(1, 2, 16, 4, .Nearest) == (6i64, 5u32)
+    assert heme.core.resample_input_span(1, 0, 16, 4, .Nearest) == (0i64, 0u32)
+}
+
+test "raster registration checks geometry, stride and backing storage before mutation" {
+    let p = heme.core.Pipeline.new()
+    let meta = heme.core.ImageMeta.rgb_u8(2, 2)?
+    for i in 0..7u64 {
+        let img = heme.core.RasterImage.zeros(meta)?
+        match i {
+            0 => img.tile.u8_data.truncate(11),
+            1 => img.tile.channels = 4,
+            2 => img.tile.rect.x = 1,
+            3 => img.tile.format = .U16,
+            4 => img.tile.stride_elems = 5,
+            5 => img.tile.stride_elems = 7,
+            _ => img.tile.stride_elems = std.u64.MAX,
+        }
+        assert (try p.add_raster(move img)) is .Err(.InvalidParameter { .. })
+        assert p.sources.is_empty() && p.node_count() == 0
+    }
+    let img = heme.core.RasterImage.zeros(meta)?
+    img.tile.stride_elems = 7
+    img.tile.u8_data.push(231)
+    let src = p.add_raster(move img)?
+    assert frame(p, src)?.u8_data[11] == 231
+}
+
+test "grayscale drops RGB and CMYK profiles and preserves alpha layout" {
+    let p = heme.core.Pipeline.new()
+    for layout in [heme.core.ChannelLayout.Rgb, .Rgba, .Cmyk] {
+        let space: heme.core.ColorSpace = if layout is .Cmyk { .Cmyk } else { .DisplayP3 }
+        let m = heme.core.ImageMeta.new(3, 1, .U8, space, layout)?
+        m.icc = if layout is .Cmyk { .Cmyk } else { .DisplayP3 }
+        let src = p.add_solid(m, [0.5f32; 4])?
+        let gray = add_grayscale(mut p, src)?
+        let out = p.meta_of(gray)?
+        assert out.icc == .None && out.color_space == .GraySrgb
+        assert out.layout == (if layout is .Rgba { heme.core.ChannelLayout.GrayAlpha } else { .Gray })
+        assert p.meta_of(src)? == m
+    }
+}
+
+// Counting source pixels makes this performance regression independent
+// of wall-clock speed, worker count and optimization level.
+priv struct CountReads { pixels: std.sync.Atomic<u64> }
+
+impl heme.core.OpBackend for CountReads {
+    fn eval_node(b: CountReads, pipe: heme.core.Pipeline, node_id: heme.core.NodeId, out_rect: heme.core.TileRect,
+        inputs: [heme.core.TileBuffer], mut dst: heme.core.TileBuffer) fails { heme.core.HemeError } {
+        if pipe.get_node(node_id)?.op is .Source { .. } {
+            let _ = b.pixels.fetch_add(out_rect.area(), .Relaxed)
+        }
+        FullBackend.new().eval_node(pipe, node_id, out_rect, inputs, mut dst)?
+    }
+}
+
+test "large Gaussian sigma 100 reads each source tile once across output partitions" {
+    let pipe = heme.core.Pipeline.new()
+    let m = heme.core.ImageMeta.rgb_u8(1025, 641)?
+    let pixels = Vec.filled<u8>(m.total_samples(), 128)
+    let src = pipe.add_raster(heme.core.RasterImage.from_u8(m, move pixels)?)?
+    let blurred = blur_linear(mut pipe, src, 100.0f32, .ClampEdge)?
+    assert pipe.meta_of(blurred)? == m
+    assert pipe.kernels.len() == 1 && pipe.kernels[0].len() <= 49
+    let backend = CountReads { pixels: std.sync.Atomic.new(0u64) }
+    let result = heme.core.render_sequential(backend, pipe, blurred, m.bounds(), heme.core.RenderConfig.tiles(192, 64))?
+    let reads = backend.pixels.load(.Relaxed)
+    assert reads >= m.bounds().area() && reads <= m.bounds().area() * 2
+    for b in result.0.u8_data { assert b == 128 }
+}
+
+test "large Gaussian agrees with a full resolution smooth edge and is partition independent" {
+    let pipe = heme.core.Pipeline.new()
+    let m = heme.core.ImageMeta.new(1027, 1, .F32, .GrayLinear, .Gray)?
+    let pixels = [std.f32.clamp((i.to_f32() - 451.0f32) / 123.0f32, 0.0f32, 1.0f32) for i in 0..1027u64]
+    let src = pipe.add_raster(heme.core.RasterImage.from_f32(m, move pixels)?)?
+    for sigma in [16.0f32, 17.0f32, 100.0f32, 200.0f32] {
+        let exact = pipe.add_gaussian_blur(src, sigma, .ClampEdge)?
+        let approx = blur_linear(mut pipe, src, sigma, .ClampEdge)?
+        let want = frame(pipe, exact)?
+        let got = frame(pipe, approx)?
+        if sigma <= 16.0f32 { assert got == want }
+        for i in 0..m.width.to_u64() {
+            assert std.f32.abs(got.f32_data[i] - want.f32_data[i]) < 1.0f32 / 255.0f32
+        }
+        let tiled = heme.core.render_sequential(FullBackend.new(), pipe, approx, m.bounds(), heme.core.RenderConfig.tiles(31, 1))?
+        assert tiled.0 == got
+    }
+    assert (try blur_linear(mut pipe, src, 1001.0f32, .ClampEdge)).is_err()
+    assert (try blur_linear(mut pipe, src, std.f32.INFINITY, .ClampEdge)).is_err()
+    let sharp = add_sharpen(mut pipe, src, 200.0f32, 0.5f32, 0.0f32)?
+    let out = frame(pipe, sharp)?
+    assert out.f32_data[450] < 0.0f32 && out.f32_data[575] > 1.0f32
+}
+
+test "large Gaussian windowed strips match an independent full pull on odd RGBA extents" {
+    let m = heme.core.ImageMeta.rgba_u8(143, 231)?
+    let pixels = [(i * 47 + i / 7).to_u8() for i in 0..m.total_samples()]
+    let img = heme.core.RasterImage.from_u8(m, move pixels)?
+    provide { std.tasks.PoolTasks } {
+        let backend = FullBackend.new()
+        for border in [heme.core.BorderMode.ClampEdge, .Constant, .Mirror, .Wrap] {
+            let reference = heme.core.Pipeline.new()
+            let input = reference.add_raster(img.clone())?
+            let id = blur_linear(mut reference, input, 17.0f32, border)?
+            let want = frame(reference, id)?
+            let pipe = heme.core.Pipeline.new()
+            let source = pipe.add_windowed_source(m)?
+            let root = blur_linear(mut pipe, source, 17.0f32, border)?
+            let config = heme.core.RenderConfig { partition: .Tiles { tile_w: 37, tile_h: 23 }, max_concurrency: 2 }
+            let stream = heme.core.StripStream.new(pipe, root, config)?
+            let out = heme.core.TileBuffer.zeros(m.bounds(), .U8, 4)?
+            while stream.window() is .Some(window) {
+                let r = pipe.source_demand(root, source, window)?
+                let tile = heme.core.TileBuffer.zeros(r, .U8, 4)?
+                tile.blit_from(img.tile, r)?
+                pipe.set_window(source, move tile)?
+                for strip in stream.pull(backend, pipe)? { out.blit_from(strip, strip.rect)? }
+            }
+            assert out == want
+        }
+    }
+}
+
+test "large Gaussian reconstructs a smooth periodic edge across the wrap boundary" {
+    let p = heme.core.Pipeline.new()
+    let m = heme.core.ImageMeta.new(1024, 1, .F32, .GrayLinear, .Gray)?
+    let values = [0.5f32 + 0.5f32 * std.f32.sin(std.f32.TAU * x.to_f32() / 1024.0f32) for x in 0..1024u64]
+    let input = p.add_raster(heme.core.RasterImage.from_f32(m, move values)?)?
+    let dst = blur_linear(mut p, input, 100.0f32, .Wrap)?
+    let v = frame(p, dst)?.f32_data
+    assert std.f32.abs(v[0] - 0.5f32) < 1.0f32 / 255.0f32
+    assert std.f32.abs(v[1] + v[1023] - 1.0f32) < 1.0f32 / 255.0f32
+}

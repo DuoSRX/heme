@@ -235,15 +235,7 @@ priv fn triple_to_srgb(p: [f32; 3], space: PerceptualSpace) -> [f32; 3] {
 }
 
 priv fn validate_color_image(image: heme.core.RasterImage) fails { heme.core.HemeError } {
-    let m = image.meta
-    m.validate()?
-    let stride = image.tile.stride_elems
-    let len = image.tile.sample_len()
-    if image.tile.format != m.format || image.tile.channels != m.channels() || image.tile.rect != m.bounds()
-        || stride < m.row_elems() || len < m.row_elems()
-        || m.height.to_u64() - 1 > (len - m.row_elems()) / stride {
-        fail .InvalidParameter { detail: "inconsistent color raster" }
-    }
+    image.validate_storage()?
 }
 
 /// Straight color triples and unmodified alpha, with the source metadata
@@ -324,6 +316,30 @@ priv fn color_sample<T: heme.core.FilterSample>(src: [T], at: u64, meta: heme.co
     unpack(p, meta)
 }
 
+// Keep alpha weighting, thresholding and gamut conversion identical for
+// both resolutions. In particular, never reveal RGB hidden by zero alpha.
+@inline
+priv fn sharp_pixel<T: heme.core.FilterSample + std.Copy>(src: [T], mut dst: [T], meta: heme.core.ImageMeta,
+    from: u64, at: u64, p: [f32; 4], sum: f32, weight: f32, amount: f32, threshold: f32) {
+    let ch = meta.channels().to_u64()
+    let diff = if weight > 0.0f32 { p[0] - sum / weight } else { 0.0f32 }
+    if p[3] == 0.0f32 || std.f32.abs(diff) <= threshold {
+        for c in 0..ch { dst[at + c] = src[from + c] }
+        return
+    }
+    let light = std.f32.clamp(p[0] + amount * diff, 0.0f32, 100.0f32)
+    let xyz = xyz_d50_to_d65(lab_xyz([light, p[1], p[2]], WHITE_D50))
+    let rgb = color_product(from_xyz(.LinearSrgb), xyz)
+    if meta.format is .U8 && meta.color_space is .Srgb && meta.layout is .Rgb | .Rgba
+        && !(meta.alpha is .Premultiplied) {
+        for c in 0..3u64 { dst[at + c] = heme.core.FilterSample.quantized(srgb8(rgb[c]).normalized()) }
+        if ch == 4 { dst[at + 3] = src[from + 3] }
+        return
+    }
+    let q = pack(convert([rgb[0], rgb[1], rgb[2], p[3]], .LinearSrgb, meta.color_space), meta)
+    for c in 0..ch { dst[at + c] = heme.core.FilterSample.quantized(q[c]) }
+}
+
 priv fn sharp_strip<T: heme.core.FilterSample + std.Copy>(
     src: [T], mut dst: [T], meta: heme.core.ImageMeta, stride: u64, top: u64, kernel: [f32], amount: f32, threshold: f32,
 ) {
@@ -358,23 +374,83 @@ priv fn sharp_strip<T: heme.core.FilterSample + std.Copy>(
         for y in 0..rows {
             lightness_pass(temp.view_of()[y * step..], mut blur[0..step], step, kernel)
             for x in 0..w {
-                let p = lab[y * w + x]
-                let weight = blur[2 * x + 1]
-                let diff = if weight > 0.0f32 { p[0] - blur[2 * x] / weight } else { 0.0f32 }
-                let at = (y * width + left + x) * ch
-                if p[3] == 0.0f32 || std.f32.abs(diff) <= threshold {
-                    for c in 0..ch { dst[at + c] = src[(top + y) * stride + (left + x) * ch + c] }
-                    continue
-                }
-                let light = std.f32.clamp(p[0] + amount * diff, 0.0f32, 100.0f32)
-                let xyz = xyz_d50_to_d65(lab_xyz([light, p[1], p[2]], WHITE_D50))
-                let rgb = color_product(from_xyz(.LinearSrgb), xyz)
-                let q = pack(convert([rgb[0], rgb[1], rgb[2], p[3]], .LinearSrgb, meta.color_space), meta)
-                for c in 0..ch { dst[at + c] = heme.core.FilterSample.quantized(q[c]) }
+                sharp_pixel(src, mut dst, meta, (top + y) * stride + (left + x) * ch,
+                    (y * width + left + x) * ch, lab[y * w + x], blur[2 * x], blur[2 * x + 1], amount, threshold)
             }
         }
         left += w
     }
+}
+
+@inline
+priv fn sharp_linear<T: heme.core.FilterSample>(src: [T], at: u64, m: heme.core.ImageMeta) -> [f32; 4] {
+    let p = color_sample(src, at, m)
+    if m.format is .U8 && m.color_space is .Srgb && !(m.alpha is .Premultiplied) {
+        for c in 0..3u64 { p[c] = SRGB_DECODE[heme.core.f32_to_u8_round(p[c]).to_u64()] }
+        return p
+    }
+    convert(p, m.color_space, .LinearSrgb)
+}
+
+// Reduce only (alpha * L*, alpha). Chroma stays at full resolution, and
+// reconstruction needs just one vertical and one horizontal row per worker.
+priv fn wide_sharp_rows<T: heme.core.FilterSample + std.Copy + std.Portable + std.Shareable>(
+    src: [T], mut dst: [T], m: heme.core.ImageMeta, stride: u64, grid: BlurGrid, amount: f32, threshold: f32,
+) needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let w = grid.width / grid.factor
+    let h = grid.height / grid.factor
+    let ch = m.channels().to_u64()
+    let f = grid.factor.to_u64()
+    let left = grid.pad.left.to_u64()
+    let top = grid.pad.top.to_u64()
+    let small = heme.core.ImageMeta.new(w, h, .F32, .GrayLinear, .GrayAlpha)?.with_alpha(.Premultiplied)
+    let level = heme.core.RasterImage.zeros(small)?
+    std.tasks.par_for_chunks_mut(mut level.tile.f32_data[..], small.row_elems(), { y, mut row =>
+        for x in 0..w.to_u64() {
+            let sum = 0.0f64
+            let weight = 0.0f64
+            for j in 0..f {
+                let sy = std.num.clamp(y * f + j, top, top + m.height.to_u64() - 1) - top
+                for i in 0..f {
+                    let sx = std.num.clamp(x * f + i, left, left + m.width.to_u64() - 1) - left
+                    let p = sharp_linear(src, sy * stride + sx * ch, m)
+                    let xyz = xyz_d65_to_d50(color_product(to_xyz(.LinearSrgb), [p[0], p[1], p[2]]))
+                    let l = 116.0f32 * lab_f(xyz[1]) - 16.0f32
+                    sum += (l * p[3]).to_f64()
+                    weight += p[3].to_f64()
+                }
+            }
+            row[2 * x] = (sum / (f * f).to_f64()).to_f32()
+            row[2 * x + 1] = (weight / (f * f).to_f64()).to_f32()
+        }
+    })
+    let pipe = heme.core.Pipeline.new()
+    let input = pipe.add_raster(move level)?
+    let soft = pipe.add_gaussian_blur(input, grid.sigma, .ClampEdge)?
+    let reduced = heme.core.pull_tile(FullBackend.new(), pipe, soft, small.bounds())?
+    let weights = Vec.with_capacity<f32>(4 * m.width.to_u64())
+    let spans = [make_span(x + left.to_i64(), w, grid.width, 0, .Bicubic, mut weights) for x in 0..m.width.to_i64()]
+    let rows = 32u64
+    std.tasks.par_for_chunks_mut(mut dst, rows * m.row_elems(), { batch, mut chunk =>
+        let temp = Vec.filled<f32>(small.row_elems(), 0.0f32)
+        let blur = Vec.filled<f32>(2 * m.width.to_u64(), 0.0f32)
+        let taps = Vec.with_capacity<f32>(5)
+        for y in 0..chunk.len() / m.row_elems() {
+            let sy = batch * rows + y
+            taps.clear()
+            let span = make_span((sy + top).to_i64(), h, grid.height, 0, .Bicubic, mut taps)
+            resize_vertical(reduced.f32_data.view_of(), mut temp[..], taps.view_of(), [span], small.row_elems())
+            resize_horizontal(temp.view_of(), mut blur[..], weights.view_of(), spans.view_of(), small.row_elems(), 2, 1)
+            for x in 0..m.width.to_u64() {
+                let at = sy * stride + x * ch
+                let p = sharp_linear(src, at, m)
+                let xyz = xyz_d65_to_d50(color_product(to_xyz(.LinearSrgb), [p[0], p[1], p[2]]))
+                let l = xyz_lab(xyz, WHITE_D50)
+                sharp_pixel(src, mut chunk, m, at, y * m.row_elems() + x * ch, [l[0], l[1], l[2], p[3]],
+                    blur[2 * x], blur[2 * x + 1], amount, threshold)
+            }
+        }
+    })
 }
 
 priv fn sharp_rows<T: heme.core.FilterSample + std.Copy + std.Portable + std.Shareable>(
@@ -391,46 +467,42 @@ priv fn sharp_rows<T: heme.core.FilterSample + std.Copy + std.Portable + std.Sha
 pub fn sharpen_lab(
     image: heme.core.RasterImage, sigma: f32, amount: f32, threshold: f32,
 ) -> heme.core.RasterImage {
-    let m = image.meta
-    let kernel = sharp_kernel(image, sigma, amount, threshold)
-    if kernel.len() == 0 { return image.clone() }
-    let out = heme.core.RasterImage.zeros(m) ?? image.clone()
-    let k = kernel.view_of()
-    let top = 0u64
-    while top < m.height.to_u64() {
-        let lo = top * m.row_elems()
-        let hi = std.num.min(top + 32, m.height.to_u64()) * m.row_elems()
-        match m.format {
-            .U8 => sharp_strip(image.tile.u8_data.view_of(), mut out.tile.u8_data[lo..hi], m, image.tile.stride_elems, top, k, amount, threshold),
-            .U16 => sharp_strip(image.tile.u16_data.view_of(), mut out.tile.u16_data[lo..hi], m, image.tile.stride_elems, top, k, amount, threshold),
-            .F32 => sharp_strip(image.tile.f32_data.view_of(), mut out.tile.f32_data[lo..hi], m, image.tile.stride_elems, top, k, amount, threshold),
-        }
-        top += 32
+    provide { std.tasks.Tasks.Deterministic } {
+        sharpen_lab_parallel(image, sigma, amount, threshold)
     }
-    move out
 }
 
-priv fn sharp_kernel(image: heme.core.RasterImage, sigma: f32, amount: f32, threshold: f32) -> Vec<f32> {
+priv fn sharpen_checked(image: heme.core.RasterImage, sigma: f32, amount: f32, threshold: f32)
+    -> heme.core.RasterImage needs { std.tasks.Tasks } fails { heme.core.HemeError } {
     let m = image.meta
-    if (try validate_color_image(image)).is_err() || m.total_samples() > heme.core.MAX_BUFFER_SAMPLES
+    validate_color_image(image)?
+    if !(sigma > 0.0f32 && sigma <= heme.core.MAX_GAUSSIAN_SIGMA)
         || amount == 0.0f32 || !std.f32.is_finite(amount) || !std.f32.is_finite(threshold) || threshold < 0.0f32 {
-        return []
+        return image.clone()
     }
-    heme.core.build_gaussian_kernel_1d(sigma) ?? []
+    let stride = image.tile.stride_elems
+    let out = heme.core.RasterImage.zeros(m)?
+    if sigma > EXACT_BLUR_SIGMA {
+        let grid = blur_grid(m, sigma, .ClampEdge)
+        match m.format {
+            .U8 => wide_sharp_rows(image.tile.u8_data.view_of(), mut out.tile.u8_data[..], m, stride, grid, amount, threshold)?,
+            .U16 => wide_sharp_rows(image.tile.u16_data.view_of(), mut out.tile.u16_data[..], m, stride, grid, amount, threshold)?,
+            .F32 => wide_sharp_rows(image.tile.f32_data.view_of(), mut out.tile.f32_data[..], m, stride, grid, amount, threshold)?,
+        }
+    } else {
+        let kernel = heme.core.build_gaussian_kernel_1d(sigma)?
+        let k = kernel.view_of()
+        match m.format {
+            .U8 => sharp_rows(image.tile.u8_data.view_of(), mut out.tile.u8_data[..], m, stride, k, amount, threshold),
+            .U16 => sharp_rows(image.tile.u16_data.view_of(), mut out.tile.u16_data[..], m, stride, k, amount, threshold),
+            .F32 => sharp_rows(image.tile.f32_data.view_of(), mut out.tile.f32_data[..], m, stride, k, amount, threshold),
+        }
+    }
+    move out
 }
 
 pub fn sharpen_lab_parallel(
     image: heme.core.RasterImage, sigma: f32, amount: f32, threshold: f32,
 ) -> heme.core.RasterImage needs { std.tasks.Tasks } {
-    let m = image.meta
-    let kernel = sharp_kernel(image, sigma, amount, threshold)
-    if kernel.len() == 0 { return image.clone() }
-    let out = heme.core.RasterImage.zeros(m) ?? image.clone()
-    let k = kernel.view_of()
-    match m.format {
-        .U8 => sharp_rows(image.tile.u8_data.view_of(), mut out.tile.u8_data[..], m, image.tile.stride_elems, k, amount, threshold),
-        .U16 => sharp_rows(image.tile.u16_data.view_of(), mut out.tile.u16_data[..], m, image.tile.stride_elems, k, amount, threshold),
-        .F32 => sharp_rows(image.tile.f32_data.view_of(), mut out.tile.f32_data[..], m, image.tile.stride_elems, k, amount, threshold),
-    }
-    move out
+    sharpen_checked(image, sigma, amount, threshold) ?? image.clone()
 }

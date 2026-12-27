@@ -3,7 +3,7 @@ namespace heme.ops
 // Keep combining marks attached to their base through both ligature formation
 // and direction changes. Indices refer to the original logical scalar array.
 @derive(Copy, Eq)
-priv enum Direction { Left, Right, Number, Neutral }
+priv enum Direction { Left, Right, Arabic, EuropeanNumber, ArabicNumber, Neutral }
 
 @derive(Copy)
 priv struct TextCluster {
@@ -23,14 +23,16 @@ priv fn text_mark(c: u32) -> bool {
 }
 
 priv fn text_direction(c: u32) -> Direction {
-    if (c >= 48 && c <= 57) || (c >= 0x660 && c <= 0x669) || (c >= 0x6f0 && c <= 0x6f9) {
-        return .Number
-    }
-    if c == 0x200f || c == 0x061c { return .Right }
+    if c >= 48 && c <= 57 { return .EuropeanNumber }
+    if (c >= 0x660 && c <= 0x669) || (c >= 0x6f0 && c <= 0x6f9) { return .ArabicNumber }
+    if c == 0x061c { return .Arabic }
+    if c == 0x200f { return .Right }
     if c == 0x200e { return .Left }
     if c < 0x110000 && (c < 0xd800 || c > 0xdfff) && !text_mark(c) && std.text.is_alphabetic(std.text.Char(c)) {
-        if (c >= 0x0590 && c <= 0x06ff) || (c >= 0xfb1d && c <= 0xfdfd)
-            || (c >= 0xfe70 && c <= 0xfefc) { return .Right }
+        if (c >= 0x0590 && c <= 0x05ff) || (c >= 0xfb1d && c <= 0xfb4f) { return .Right }
+        if (c >= 0x0600 && c <= 0x06ff) || (c >= 0x0750 && c <= 0x077f)
+            || (c >= 0x0870 && c <= 0x08ff) || (c >= 0xfb50 && c <= 0xfdfd)
+            || (c >= 0xfe70 && c <= 0xfefc) { return .Arabic }
         return .Left
     }
     .Neutral
@@ -122,6 +124,7 @@ pub fn shape_arabic(text: str) -> str {
 
 priv fn paragraph_dir(line: [TextCluster]) -> Direction {
     for g in line {
+        if g.dir is .Arabic { return .Right }
         if g.dir is .Left | .Right { return g.dir }
     }
     .Left
@@ -136,7 +139,7 @@ priv fn mirror_bracket(c: u32) -> u32 {
 }
 
 priv fn neutral_context(dir: Direction) -> Direction {
-    if dir is .Number { .Right } else { dir }
+    if dir is .EuropeanNumber | .ArabicNumber { .Right } else { dir }
 }
 
 // Resolve paired brackets together so an embedded run cannot carry one
@@ -175,18 +178,54 @@ priv fn resolve_brackets(mut line: [TextCluster], base: Direction) {
     }
 }
 
-// Implicit levels for ordinary mixed-direction paragraphs (no explicit
-// embedding stack). Resolve numbers and neutrals before reversing by level.
-priv fn visual_order(mut line: [TextCluster], base: Direction) {
+priv fn european_terminator(c: u32) -> bool {
+    c is 0x25 | 0x24 | 0x20ac | 0xa3 | 0xa5 | 0x23 | 0xb0 | 0x2b | 0x2d | 0xb1
+}
+
+priv fn resolve_numbers(mut line: [TextCluster], base: Direction) {
+    // W2 and W3. Preserve the preceding strong type until EN has been
+    // resolved, even across intervening numbers and neutrals.
     let strong = base
-    for i in 0..line.len() {
-        let c = line[i].code
-        if (c == 44 || c == 46 || c == 58 || c == 0x066b || c == 0x066c)
-            && i > 0 && i + 1 < line.len() && text_direction(line[i - 1].code) is .Number
-            && line[i + 1].dir is .Number { line[i].dir = .Number }
-        if line[i].dir is .Right | .Left { strong = line[i].dir }
-        else if line[i].dir is .Number && strong is .Left && c < 128 { line[i].dir = .Left }
+    for g in mut line {
+        if g.dir is .Left | .Right | .Arabic { strong = g.dir }
+        if g.dir is .EuropeanNumber && strong is .Arabic { g.dir = .ArabicNumber }
+        if g.dir is .Arabic { g.dir = .Right }
     }
+    // W4. A single common separator joins matching numbers. A sign
+    // between two numbers joins European digits only.
+    for i in 1u64..line.len() {
+        if i + 1 >= line.len() || !(line[i].dir is .Neutral) { continue }
+        let prev = line[i - 1].dir
+        if prev != line[i + 1].dir || !(prev is .EuropeanNumber | .ArabicNumber) { continue }
+        let c = line[i].code
+        if c is 44 | 46 | 58 | 47 | 0xa0 | 0x066b | 0x066c
+            || (prev is .EuropeanNumber && (c == 43 || c == 45)) { line[i].dir = prev }
+    }
+    // W5. Resolve an entire terminator run from either end before W7
+    // folds European numbers following a left-to-right letter into L.
+    let i = 0u64
+    while i < line.len() {
+        let start = i
+        while i < line.len() && line[i].dir is .Neutral && european_terminator(line[i].code) { i += 1 }
+        if start == i {
+            i += 1
+            continue
+        }
+        if (start > 0 && line[start - 1].dir is .EuropeanNumber)
+            || (i < line.len() && line[i].dir is .EuropeanNumber) {
+            for j in start..i { line[j].dir = .EuropeanNumber }
+        }
+    }
+    strong = base
+    for g in mut line {
+        if g.dir is .Right | .Left { strong = g.dir }
+        else if g.dir is .EuropeanNumber && strong is .Left { g.dir = .Left }
+    }
+}
+
+// Numeric types have been resolved across the whole paragraph. Resolve
+// line-local brackets and neutrals before reversing by implicit level.
+priv fn visual_order(mut line: [TextCluster], base: Direction) {
     resolve_brackets(mut line, base)
     let prev = base
     let i = 0u64
@@ -205,7 +244,7 @@ priv fn visual_order(mut line: [TextCluster], base: Direction) {
         if g.dir is .Right {
             g.level = 1
             g.code = mirror_bracket(g.code)
-        } else if base is .Right || g.dir is .Number { g.level = 2 }
+        } else if base is .Right || g.dir is .EuropeanNumber | .ArabicNumber { g.level = 2 }
     }
     for level in [2u8, 1] {
         let start = 0u64
@@ -233,6 +272,7 @@ pub fn reorder_bidi_line(text: str) -> str {
     for c in text.chars() { codes.push(c) }
     let line = text_clusters(codes, false)
     let base = paragraph_dir(line)
+    resolve_numbers(mut line.view_of_mut(), base)
     visual_order(mut line.view_of_mut(), base)
     cluster_string(codes, line, false)
 }
@@ -286,21 +326,34 @@ priv fn text_control(c: u32) -> bool {
 
 // Choose a break in logical order. The two returned indices exclude only
 // space consumed by the wrap. An overlong word always advances one cluster.
-priv fn FontChain.line_break(chain: FontChain, line: [TextCluster], style: TextStyle) -> (u64, u64) {
+priv fn FontChain.line_break(chain: FontChain, line: [TextCluster], style: TextStyle,
+    mut next_wrap: f64) -> (u64, u64) {
     let .Some(limit) = style.max_width else { return (line.len(), line.len()) }
     let pen = 0.0f64
     let word = 0u64
     let last: Option<ChainGlyph> = .None
+    let gaps = 0u64
     for i in 0..line.len() {
         if text_control(line[i].code) { continue }
         if i > 0 && wrap_space(line[i].code) && !wrap_space(line[i - 1].code) { word = i }
         let g = chain.resolve(joined_code(line, i), style.size_px)
         if last is .Some(prev) {
+            gaps += 1
             pen += if line[i].dir is .Right { chain.space_between(g, prev, style) }
                 else { chain.space_between(prev, g, style) }
         }
         pen += g.advance
-        if pen > limit.to_f64() && last is .Some {
+        let overflow = pen > limit.to_f64()
+        if last is .Some {
+            // With these glyphs the advance is affine in size. A smaller
+            // size can change this decision only at the wrap threshold.
+            let fixed = gaps.to_f64() * style.letter_spacing.to_f64()
+            if (overflow && pen > fixed) || (!overflow && pen < fixed) {
+                let boundary = style.size_px.to_f64() * (limit.to_f64() - fixed) / (pen - fixed)
+                next_wrap = std.f64.max(next_wrap, boundary)
+            }
+        }
+        if overflow && last is .Some {
             let end = if word > 0 { word } else { i }
             let next = end
             while next < line.len() && wrap_space(line[next].code) { next += 1 }
@@ -325,6 +378,8 @@ priv struct ChainBuilder {
     metrics: TextMetrics,
     box_width: f64 = 0.0,
     advances_only: bool,
+    next_wrap: f64 = 0.0,
+    widest_spacing: f64 = 0.0,
 }
 
 // Contiguous spans are rasterized together by the existing TrueType engine,
@@ -357,18 +412,24 @@ priv fn ChainBuilder.paragraph(mut b: ChainBuilder, chain: FontChain, codes: [st
     fails { heme.core.HemeError } {
     let clusters = text_clusters(codes, true)
     let base = paragraph_dir(clusters)
+    // A soft wrap does not reset the preceding strong letter for W2 or W7.
+    resolve_numbers(mut clusters.view_of_mut(), base)
     let start = 0u64
     loop {
-        let (count, next) = chain.line_break(clusters.view_of()[start..], style)
+        let (count, next) = chain.line_break(clusters.view_of()[start..], style, mut b.next_wrap)
         shape_line(mut clusters.slice_mut(start, start + count), base)
         let line = clusters.view_of()[start..start + count]
         let first = b.runs.len()
         let pen = 0.0f64
+        let gaps = 0u64
         let last: Option<ChainGlyph> = .None
         for c in line {
             if text_control(c.code) { continue }
             let g = chain.resolve(c.code, style.size_px)
-            if last is .Some(prev) { pen += chain.space_between(prev, g, style) }
+            if last is .Some(prev) {
+                pen += chain.space_between(prev, g, style)
+                gaps += 1
+            }
             b.place(first, g, c.code, pen, false)?
             // Position marks at their base without advancing the pen.
             if !b.advances_only {
@@ -380,7 +441,10 @@ priv fn ChainBuilder.paragraph(mut b: ChainBuilder, chain: FontChain, codes: [st
             last = .Some(g)
         }
         b.lines.push(TextLine { first, end: b.runs.len(), width: pen })
-        b.box_width = std.f64.max(b.box_width, pen)
+        if pen > b.box_width {
+            b.box_width = pen
+            b.widest_spacing = gaps.to_f64() * style.letter_spacing.to_f64()
+        }
         start += next
         if start >= clusters.len() { break }
     }
@@ -405,7 +469,6 @@ priv fn chain_layout(chain: FontChain, text: str, style: TextStyle, advances_onl
     }
     b.paragraph(chain, line, style)?
     b.metrics.width = b.box_width.to_f32()
-    if style.max_width is .Some(w) { b.box_width = std.f64.max(b.box_width, w.to_f64()) }
     let font = chain.fonts[0]
     let scale = style.size_px.to_f64() / font.units.to_f64()
     let ascent = font.ascender.to_f64() * scale
@@ -417,6 +480,7 @@ priv fn chain_layout(chain: FontChain, text: str, style: TextStyle, advances_onl
     b.metrics.line_count = b.lines.len().to_u32()
     b.metrics.height = (ascent + descent + (b.lines.len() - 1).to_f64() * step).to_f32()
     if advances_only { return move b }
+    if style.max_width is .Some(w) { b.box_width = std.f64.max(b.box_width, w.to_f64()) }
     let run_style = TextStyle { max_width: .None, align: .Left, ..style }
     let ink = false
     let points = 0u64
@@ -450,8 +514,10 @@ priv fn chain_layout(chain: FontChain, text: str, style: TextStyle, advances_onl
 priv fn ChainBuilder.paint(b: ChainBuilder, mut image: heme.core.RasterImage, chain: FontChain,
     x: f32, y: f32, style: TextStyle) fails { heme.core.HemeError } {
     let single = TextStyle { max_width: .None, align: .Left, ..style }
+    let scan = canvas_scan(image.meta.width, style.antialias)
     for run in b.runs {
-        draw_text(mut image, chain.fonts[run.face], run.text, x + run.x.to_f32(), y + run.y.to_f32(), single)?
+        draw_text_with_scan(mut image, mut scan, chain.fonts[run.face], run.text,
+            x + run.x.to_f32(), y + run.y.to_f32(), single)?
     }
 }
 
@@ -467,6 +533,30 @@ pub fn fit_font_size(chain: FontChain, text: str, style: TextStyle, box_w: u32, 
     min_px: u32, max_px: u32) -> u32 fails { heme.core.HemeError } {
     if box_w == 0 || box_h == 0 || min_px == 0 || min_px > max_px || max_px > heme.core.MAX_DIMENSION {
         fail .InvalidParameter { detail: "invalid text box or font size range" }
+    }
+    if style.max_width is .Some {
+        // A line that is too wide may split at a larger size. Work down
+        // from the largest size, skipping only sizes that still have the
+        // same breaks and cannot satisfy the current width/height limits.
+        let size = max_px
+        while size >= min_px {
+            let probe = TextStyle { size_px: size.to_f32(), ..style }
+            let b = chain_layout(chain, text, probe, true)?
+            let m = b.metrics
+            if m.width <= box_w.to_f32() && m.height <= box_h.to_f32() { return size }
+            let bound = size.to_f64()
+            if m.height > box_h.to_f32() {
+                bound *= box_h.to_f64() / m.height.to_f64()
+            }
+            if m.width > box_w.to_f32() {
+                let scaled = b.box_width - b.widest_spacing
+                let width_limit = if scaled > 0.0 { size.to_f64() * (box_w.to_f64() - b.widest_spacing) / scaled }
+                    else { 0.0 }
+                bound = std.f64.min(bound, width_limit)
+            }
+            size = std.num.min(size - 1, std.f64.ceil(std.f64.max(bound, b.next_wrap)).to_u32())
+        }
+        fail .InvalidParameter { detail: "text does not fit at any allowed font size" }
     }
     let low = min_px
     let high = max_px + 1

@@ -509,3 +509,82 @@ test "perceptual image batch restores metadata and alpha from padded input rows"
     frame.tile.stride_elems = std.u64.MAX
     assert (try perceptual_from_image(frame, .LabD50)).is_err()
 }
+
+test "ICC sampled RGB inverse cache agrees with scalar endpoints and plateaus" {
+    let src = IccProfile.linear_srgb()
+    src.matrix = ICC_IDENTITY
+    let dst = src.clone()
+    let budget = 100u64
+    let flat = std.text.from_hex("63757276000000000000000300000000ffff")?
+    dst.trc[0] = parse_icc_curve(flat, mut budget)?.0
+    dst.trc[1] = IccCurve { table: [0.0f32, 0.4f32, 0.4f32, 1.0f32] }
+    dst.trc[2] = IccCurve { table: [0.0f32, 1.0f32, 1.0f32] }
+    let x = build_icc_transform(src, dst, IccTransformOptions {})?
+    assert x.encode[0] == 0 && x.encode[1] == 128
+    assert x.encode[65536 + 26214] == 85 && x.encode[3 * 65536 - 1] == 255
+    for y in [0.0f32, 1.0e-7f32, 0.3999999f32, 0.4f32, 0.4000001f32, 0.9999999f32, 1.0f32] {
+        let scalar = x.pixel([y; 4])
+        for c in 0..3u64 {
+            let want = heme.core.f32_to_u8_round(scalar[c])
+            assert std.i32.abs(encode_icc_byte(x, c, y).to_i32() - want.to_i32()) <= 1
+        }
+    }
+    let img = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgba_u8(256, 1)?)?
+    for i in 0..img.tile.u8_data.len() { img.tile.u8_data[i] = (i / 4).to_u8() }
+    let out = apply_icc_transform(img, x)?
+    provide { std.tasks.PoolTasks } {
+        assert apply_icc_transform_parallel(img, x)? == out
+    }
+    for i in 0..256u64 {
+        let q = x.pixel(color_sample(img.tile.u8_data.view_of(), 4 * i, img.meta))
+        for c in 0..4u64 {
+            let want = heme.core.f32_to_u8_round(q[c])
+            assert std.i32.abs(out.tile.u8_data[4 * i + c].to_i32() - want.to_i32()) <= 1
+        }
+    }
+}
+
+test "perceptual sharpen large sigma preserves transparency, alpha and Lab chroma" {
+    let m = heme.core.ImageMeta.new(521, 35, .F32, .Srgb, .Rgba)?
+    let img = heme.core.RasterImage.zeros(m)?
+    for i in 0..m.bounds().area() {
+        let l = if i % 521 < 260 { 40.0f32 } else { 60.0f32 }
+        let rgb = lab_to_srgb([l, 8.0f32, -9.0f32])
+        for c in 0..3u64 { img.tile.f32_data[4 * i + c] = rgb[c] }
+        img.tile.f32_data[4 * i + 3] = if i % 521 == 25 { 0.0f32 } else { 0.5f32 }
+    }
+    let result = sharpen_lab(img, 200.0f32, 1.0f32, 0.0f32)
+    provide { std.tasks.PoolTasks } {
+        assert sharpen_lab_parallel(img, 200.0f32, 1.0f32, 0.0f32) == result
+    }
+    assert sharpen_lab(img, 200.0f32, 1.0f32, 100.0f32) == img
+    assert sharpen_lab(img, 2000.0f32, 1.0f32, 0.0f32) == img
+    for i in 0..m.bounds().area() {
+        let p = color_sample(result.tile.f32_data.view_of(), 4 * i, m)
+        assert p[3] == img.tile.f32_data[4 * i + 3]
+        if p[3] == 0.0f32 {
+            assert p == color_sample(img.tile.f32_data.view_of(), 4 * i, m)
+            continue
+        }
+        let lab = srgb_to_lab([p[0], p[1], p[2]])
+        assert std.f32.abs(lab[1] - 8.0f32) < 0.002f32 && std.f32.abs(lab[2] + 9.0f32) < 0.002f32
+        if i % 521 == 259 { assert lab[0] < 31.0f32 }
+        if i % 521 == 260 { assert lab[0] > 69.0f32 }
+    }
+}
+
+test "ICC constant sampled inverses distinguish the endpoint from out-of-gamut values" {
+    let src = IccProfile.linear_srgb()
+    src.matrix = ICC_IDENTITY
+    let dst = src.clone()
+    dst.trc[0] = IccCurve { table: [1.0f32, 1.0f32] }
+    dst.trc[1] = IccCurve { table: [0.0f32, 0.0f32] }
+    dst.trc[2] = IccCurve { table: [0.4f32, 0.4f32] }
+    let x = build_icc_transform(src, dst, IccTransformOptions {})?
+    for v in [-0.1f32, 0.0f32, 0.0000001f32, 0.4f32, 0.4000001f32, 1.0f32, 1.01f32] {
+        let pixel = x.pixel([v; 4])
+        for c in 0..3u64 {
+            assert encode_icc_byte(x, c, v) == heme.core.f32_to_u8_round(pixel[c])
+        }
+    }
+}
