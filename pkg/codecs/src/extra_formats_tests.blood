@@ -1,0 +1,534 @@
+namespace heme.codecs
+
+// DIB row 0 (on disk) is blue then red. Row 1 is red then blue. The
+// left pixel of row 0 is masked out unless the 32-bit alpha plane wins.
+priv fn extra_dib(bits: u16, alpha: bool) -> Vec<u8> {
+    let d = Vec.filled<u8>(40, 0)
+    d.put_u32_le(0, 40)
+    d.put_u32_le(4, 2)
+    d.put_u32_le(8, 4)
+    d.put_u16_le(12, 1)
+    d.put_u16_le(14, bits)
+    if bits <= 8 {
+        d.put_u32_le(32, 2)
+        d.push_bytes(b"\x00\x00\xff\x00\xff\x00\x00\x00")
+        if bits == 1 { d.push_bytes(b"\x80\x00\x00\x00\x40\x00\x00\x00") }
+        if bits == 4 { d.push_bytes(b"\x10\x00\x00\x00\x01\x00\x00\x00") }
+        if bits == 8 { d.push_bytes(b"\x01\x00\x00\x00\x00\x01\x00\x00") }
+    } else if bits == 24 {
+        d.push_bytes(b"\xff\x00\x00\x00\x00\xff\x00\x00\x00\x00\xff\xff\x00\x00\x00\x00")
+    } else {
+        for v in [0xffu32, 0xff0000, 0xff0000, 0xff] {
+            d.push_u32_le(if alpha { v | 0x73000000 } else { v })
+        }
+    }
+    d.push_bytes(b"\x80\x00\x00\x00\x00\x00\x00\x00")
+    d
+}
+
+priv fn extra_icon(frames: Vec<Vec<u8>>) -> Vec<u8> {
+    let out = Vec.filled<u8>(6 + 16 * frames.len(), 0)
+    out[2] = 1
+    out.put_u16_le(4, frames.len().to_u16())
+    for i in 0..frames.len() {
+        let p = 6 + i * 16
+        let frame = frames[i].view_of()
+        out[p] = 2
+        out[p + 1] = 2
+        out[p + 4] = 1
+        out.put_u16_le(p + 6, frame.load_u16_le(14))
+        out.put_u32_le(p + 8, frame.len().to_u32())
+        let off = out.len()
+        out.put_u32_le(p + 12, off.to_u32())
+        out.push_bytes(frame)
+    }
+    out
+}
+
+test "extra ICO DIB palette packing, bottom-up mask, alpha and CUR" {
+    let expected: Vec<u8> = [255, 0, 0, 255, 0, 0, 255, 255, 0, 0, 255, 0, 255, 0, 0, 255]
+    for depth in [1u16, 4, 8, 24, 32] {
+        let d = extra_icon([extra_dib(depth, false)])
+        assert sniff_ico(d)
+        let got = decode_ico(d, DecodeOptions {})?
+        assert got.image.tile.u8_data == expected
+        assert probe_ico(d, DecodeOptions {})? == got.image.meta
+        d[2] = 2
+        d.put_u16_le(12, 1)
+        assert sniff_ico(d) && decode_ico(d, DecodeOptions {})?.image == got.image
+        d.put_u32_le(18, 0xffffffff)
+        assert !sniff_ico(d)
+    }
+    let dib = extra_dib(32, true)
+    dib.truncate(dib.len() - 8)
+    assert decode_ico(extra_icon([dib]), DecodeOptions {})?.image.tile.u8_data[11] == 115
+}
+
+test "extra ICO multiple resolutions, bpp tiebreak, explicit pages and PNG writer" {
+    let d = extra_icon([extra_dib(4, false), extra_dib(32, true)])
+    assert decode_ico(d, DecodeOptions {})?.image.tile.u8_data[11] == 115
+    assert decode_ico_page(d, .Some(0), DecodeOptions {})?.image.tile.u8_data[11] == 0
+    assert (try decode_ico_page(d, .Some(2), DecodeOptions {})).is_err()
+    let src = ext_gradient(256, 3, true)?
+    let icon = encode_ico(src)?
+    assert icon[6] == 0 && icon[7] == 3 && sniff_ico(icon)
+    assert probe_ico(icon, DecodeOptions {})? == src.meta
+    assert decode_ico(icon, DecodeOptions {})?.image == src
+    assert (try decode_ico(icon, DecodeOptions { max_width: 255 })).is_err()
+    assert (try encode_ico(ext_gradient(257, 1, false)?)).is_err()
+    let off = d.len()
+    d[22] = 0
+    d[23] = 3
+    d.put_u16_le(28, 1)
+    d.put_u32_le(30, (icon.len() - 22).to_u32())
+    d.put_u32_le(34, off.to_u32())
+    d.push_bytes(icon.view_of()[22..])
+    assert decode_ico(d, DecodeOptions {})?.image == src
+    d.put_u32_le(18, 0xffffffff)
+    assert sniff_ico(d)
+    assert (try decode_ico_page(d, .Some(0), DecodeOptions {})).is_err()
+}
+
+priv fn extra_tga(kind: u8, depth: u8, descriptor: u8, w: u16, h: u16, body: [u8]) -> Vec<u8> {
+    let d = Vec.filled<u8>(18, 0)
+    d[2] = kind
+    d.put_u16_le(12, w)
+    d.put_u16_le(14, h)
+    d[16] = depth
+    d[17] = descriptor
+    d.push_bytes(body)
+    d
+}
+
+test "extra TGA palette base, ID, 15/16/24/32 bit maps and mixed RLE" {
+    for depth in [15u8, 16, 24, 32] {
+        for kind in [1u8, 9] {
+            let attr = if depth == 16 { 1u8 } else { 0u8 }
+            let d = extra_tga(kind, 8, 32 + attr, 3, 1, b"id")
+            d[0] = 2
+            d[1] = 1
+            d[3] = 7
+            d[5] = 2
+            d[7] = depth
+            if depth < 24 { d.push_bytes(b"\x00\xfc\x1f\x00") }
+            if depth == 24 { d.push_bytes(b"\x00\x00\xff\xff\x00\x00") }
+            if depth == 32 { d.push_bytes(b"\x00\x00\xff\xff\xff\x00\x00\x00") }
+            if kind == 1 { d.push_bytes(b"\x07\x07\x08") } else { d.push_bytes(b"\x81\x07\x00\x08") }
+            assert sniff_tga(d)
+            let decoded = decode_tga(d, DecodeOptions {})?
+            let expected: Vec<u8> = if depth == 16 || depth == 32 {
+                [255, 0, 0, 255, 255, 0, 0, 255, 0, 0, 255, 0]
+            } else { [255, 0, 0, 255, 0, 0, 0, 0, 255] }
+            assert decoded.image.tile.u8_data == expected
+            assert probe_tga(d, DecodeOptions {})? == decoded.image.meta
+            let last = d.len() - 1
+            d[last] = 6
+            assert (try decode_tga(d, DecodeOptions {})).is_err()
+        }
+    }
+}
+
+test "extra TGA four origins, gray alpha, BGR555 and descriptor attributes" {
+    let origins: Vec<Vec<u8>> = [[3, 4, 1, 2], [4, 3, 2, 1], [1, 2, 3, 4], [2, 1, 4, 3]]
+    for i in 0..4u64 {
+        let d = extra_tga(3, 8, (i * 16).to_u8(), 2, 2, b"\x01\x02\x03\x04")
+        assert decode_tga(d, DecodeOptions {})?.image.tile.u8_data == origins[i]
+    }
+    let ga = extra_tga(11, 16, 40, 3, 1, b"\x81\x17\x11\x00\xff\x00")
+    let pairs: Vec<u8> = [23, 17, 23, 17, 255, 0]
+    assert decode_tga(ga, DecodeOptions {})?.image.tile.u8_data == pairs
+    let rgb: Vec<u8> = [255, 0, 0, 0, 255, 0]
+    let rgba: Vec<u8> = [255, 0, 0, 255, 0, 255, 0, 0]
+    for depth in [15u8, 16] {
+        let d = extra_tga(2, depth, 32, 2, 1, b"\x00\xfc\xe0\x03")
+        assert decode_tga(d, DecodeOptions {})?.image.tile.u8_data == rgb
+        if depth == 16 {
+            d[17] = 33
+            assert decode_tga(d, DecodeOptions {})?.image.tile.u8_data == rgba
+        }
+    }
+    let bgrx = extra_tga(2, 32, 32, 2, 1, b"\x00\x00\xff\x00\x00\xff\x00\x00")
+    assert decode_tga(bgrx, DecodeOptions {})?.image.tile.u8_data == rgb
+    assert !sniff_tga(extra_tga(10, 24, 32, 2, 1, b"\x82\x00\x00\x00"))
+    assert !sniff_tga(extra_tga(3, 8, 32, 1, 1, b"\x01\x02"))
+}
+
+test "extra TGA writer round trips both packet modes and long runs" {
+    for layout in [heme.core.ChannelLayout.Gray, heme.core.ChannelLayout.Rgb, heme.core.ChannelLayout.Rgba] {
+        let img = sample_raster(layout, .U8)?
+        for rle in [true, false] {
+            let d = encode_tga(img, rle)?
+            assert d.view_of()[d.len() - 18..].starts_with(b"TRUEVISION-XFILE.\x00")
+            assert sniff_tga(d)
+            assert decode_tga(d, DecodeOptions {})?.image == img
+            assert (try decode_tga(d, DecodeOptions { max_pixels: 1 })).is_err()
+            d.truncate(d.len() - 26)
+            assert sniff_tga(d) && decode_tga(d, DecodeOptions {})?.image == img
+        }
+    }
+    let src = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(301, 2)?)?
+    for i in 0..135u64 { src.tile.u8_data[3 * i] = i.to_u8() }
+    let d = encode_tga(src, true)?
+    assert decode_tga(d, DecodeOptions {})?.image == src
+}
+
+priv fn extra_resource(mut d: Vec<u8>, id: u16, body: [u8]) {
+    d.push_bytes(b"8BIM")
+    d.push_u16_be(id)
+    d.push_bytes(b"\x02ab\x00")
+    d.push_u32_be(body.len().to_u32())
+    d.push_bytes(body)
+    if body.len() % 2 == 1 { d.push(0) }
+}
+
+priv fn extra_psd(version: u16, mode: u16, planes: u16, depth: u16, rle: bool) -> Vec<u8> {
+    let d: Vec<u8> = b"8BPS"
+    d.push_u16_be(version)
+    d.push_bytes(b"\x00\x00\x00\x00\x00\x00")
+    d.push_u16_be(planes)
+    d.push_u32_be(2)
+    d.push_u32_be(3)
+    d.push_u16_be(depth)
+    d.push_u16_be(mode)
+    if mode == 2 {
+        d.push_u32_be(768)
+        for k in 0..3u64 {
+            for i in 0..256u64 { d.push((k * 40 + i).to_u8()) }
+        }
+    } else { d.push_u32_be(0) }
+    let resources: Vec<u8> = []
+    extra_resource(mut resources, 0x0404, b"skip")
+    extra_resource(mut resources, 0x040f, b"sRGB!")
+    extra_resource(mut resources, if version == 1 { 0x0422u16 } else { 0x0423u16 }, build_exif_orientation(.Rotate270))
+    d.push_u32_be(resources.len().to_u32())
+    d.append_move(move resources)
+    if version == 2 { d.push_u32_be(0) }
+    d.push_u32_be(4)
+    d.push_bytes(b"skip")
+    d.push_u16_be(if rle { 1u16 } else { 0u16 })
+    let pixels: Vec<u8> = []
+    for i in 0..planes.to_u64() * 2 {
+        let start = pixels.len()
+        if depth == 8 && i % 2 == 0 && rle {
+            pixels.push(254)
+            pixels.push(i.to_u8())
+        } else {
+            if rle { pixels.push(if depth == 8 { 2u8 } else { 5u8 }) }
+            for x in 0..3u64 {
+                if depth == 16 { pixels.push((x + 3).to_u8()) }
+                pixels.push((i + (i % 2) * x).to_u8())
+            }
+        }
+        if rle {
+            pixels.push(128)
+            let n = pixels.len() - start
+            if version == 1 { d.push_u16_be(n.to_u16()) } else { d.push_u32_be(n.to_u32()) }
+        }
+    }
+    d.append_move(move pixels)
+    d
+}
+
+test "extra PSD and PSB planar raw and PackBits, layouts, EXIF and ICC" {
+    for version in [1u16, 2] {
+        for mode in [1u16, 3, 4] {
+            let base = mode
+            for planes in base..=base + 1 {
+                for depth in [8u16, 16] {
+                    for rle in [false, true] {
+                        let d = extra_psd(version, mode, planes, depth, rle)
+                        assert sniff_psd(d)
+                        let decoded = decode_psd(d, DecodeOptions {})?
+                        let m = decoded.image.meta
+                        assert m == probe_psd(d, DecodeOptions {})?
+                        assert m.icc == .Srgb && m.orientation == .Rotate270 && decoded.metadata.orientation == .Rotate270
+                        assert decoded.metadata.exif == build_exif_orientation(.Rotate270)
+                        assert decoded.metadata.icc.view_of().starts_with(b"sRGB!")
+                        assert m.format.bits_per_sample().to_u16() == depth
+                        assert m.channels().to_u16() == std.num.min(4u16, planes)
+                        if mode == 4 { assert m.layout == .Cmyk && m.color_space == .Cmyk }
+                        if mode == 1 { assert m.color_space == .GraySrgb }
+                        for pixel in 0..6u64 {
+                            for k in 0..m.channels().to_u64() {
+                                let p = pixel * m.channels().to_u64() + k
+                                let v = 2 * k + (pixel / 3) * (1 + pixel % 3)
+                                if depth == 16 { v += (pixel % 3 + 3) * 256 }
+                                if mode == 4 { v = (if depth == 8 { 255u64 } else { 65535u64 }) - v }
+                                if depth == 8 { assert decoded.image.tile.u8_data[p] == v.to_u8() }
+                                else { assert decoded.image.tile.u16_data[p] == v.to_u16() }
+                            }
+                        }
+                        let clean = decode_psd(d, DecodeOptions { preserve_metadata: false })?
+                        assert clean.metadata == ImageMetadata.empty() && clean.image.meta.icc == .None
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "extra PSD indexed color and corrupt sections, PSB length and row bounds" {
+    for rle in [false, true] {
+        let d = extra_psd(1, 2, 1, 8, rle)
+        let expected: Vec<u8> = [0, 40, 80, 0, 40, 80, 0, 40, 80, 1, 41, 81, 2, 42, 82, 3, 43, 83]
+        assert decode_psd(d, DecodeOptions {})?.image.tile.u8_data == expected
+        assert (try decode_psd(d, DecodeOptions { max_height: 1 })).is_err()
+        d.put_u32_be(26, 767)
+        assert (try decode_psd(d, DecodeOptions {})).is_err()
+    }
+    let d = extra_psd(2, 3, 3, 8, true)
+    let resources_end = 34 + d.view_of().load_u32_be(30).to_u64()
+    let table = resources_end + 8 + 4 + 2
+    d[table + 24] = 253
+    assert (try decode_psd(d, DecodeOptions {})).is_err()
+    d.put_u32_be(table, 0xffffffff)
+    assert (try decode_psd(d, DecodeOptions {})).is_err()
+    d.put_u32_be(resources_end, 0xffffffff)
+    d.put_u32_be(resources_end + 4, 0xffffffff)
+    assert (try probe_psd(d, DecodeOptions {})).is_err()
+}
+
+priv fn extra_tag(mut d: Vec<u8>, pos: u64, le: bool, id: u16, kind: u16, count: u64, v: u64) {
+    exif_put_u16(mut d.view_of_mut(), pos, le, id)
+    exif_put_u16(mut d.view_of_mut(), pos + 2, le, kind)
+    exif_put_u32(mut d.view_of_mut(), pos + 4, le, count.to_u32())
+    if kind == 3 && count == 1 { exif_put_u16(mut d.view_of_mut(), pos + 8, le, v.to_u16()) }
+    else { exif_put_u32(mut d.view_of_mut(), pos + 8, le, v.to_u32()) }
+}
+
+// IFD0 always contains a small thumbnail. Reach the second JPEG through
+// a different link/field combination for each camera, including back edges.
+priv fn extra_raw(brand: str, small: [u8], large: [u8]) -> Vec<u8> {
+    let le = brand != "orf" && brand != "dng"
+    let d = Vec.filled<u8>(256, 0)
+    d[0] = if le { 73u8 } else { 77u8 }
+    d[1] = d[0]
+    let magic: u16 = match brand { "orf" => 0x4f52, "rw2" => 0x55, _ => 42 }
+    exif_put_u16(mut d.view_of_mut(), 2, le, magic)
+    exif_put_u32(mut d.view_of_mut(), 4, le, 16)
+    if brand == "cr2" { d.put_u32_be(8, 0x43520200) }
+    exif_put_u16(mut d.view_of_mut(), 16, le, 6)
+    let make = if brand == "nef" { "NIKON CORPORATION\x00" } else { "SONY\x00" }
+    for i in 0..make.len() {
+        let b: [u8] = make
+        d[96 + i] = b[i]
+    }
+    if brand == "dng" { extra_tag(mut d, 18, le, 0xc612, 1, 4, 0x01040000) }
+    else { extra_tag(mut d, 18, le, 0x010f, 2, make.len(), 96) }
+    extra_tag(mut d, 30, le, 0x0112, 3, 1, 6)
+    extra_tag(mut d, 42, le, 0x8773, 7, 5, 116)
+    d.put_u32_be(116, 0x73524742)
+    d[120] = 33
+    extra_tag(mut d, 54, le, 0x0201, 4, 1, 256)
+    extra_tag(mut d, 66, le, 0x0202, 4, 1, small.len())
+    if brand == "nef" || brand == "dng" {
+        extra_tag(mut d, 78, le, 0x014a, 13, 2, 128)
+        exif_put_u32(mut d.view_of_mut(), 128, le, 16)
+        exif_put_u32(mut d.view_of_mut(), 132, le, 144)
+    } else if brand == "arw" {
+        extra_tag(mut d, 78, le, 0x8769, 4, 1, 144)
+    } else {
+        extra_tag(mut d, 78, le, 0x0103, 3, 1, 6)
+        exif_put_u32(mut d.view_of_mut(), 90, le, 144)
+    }
+    let off = 256 + small.len()
+    exif_put_u16(mut d.view_of_mut(), 144, le, 3)
+    if brand == "rw2" {
+        extra_tag(mut d, 146, le, 0x002e, 7, large.len(), off)
+    } else if brand == "cr2" || brand == "arw" || brand == "dng" {
+        extra_tag(mut d, 146, le, 0x0103, 3, 1, if brand == "arw" { 1u64 } else { 7u64 })
+        extra_tag(mut d, 158, le, 0x0111, 4, 2, 196)
+        extra_tag(mut d, 170, le, 0x0117, 4, 2, 204)
+        exif_put_u32(mut d.view_of_mut(), 196, le, 0xfffffff0)
+        exif_put_u32(mut d.view_of_mut(), 200, le, off.to_u32())
+        exif_put_u32(mut d.view_of_mut(), 204, le, 1024)
+        exif_put_u32(mut d.view_of_mut(), 208, le, large.len().to_u32())
+    } else {
+        extra_tag(mut d, 146, le, 0x0201, 4, 1, off)
+        extra_tag(mut d, 158, le, 0x0202, 4, 1, large.len())
+        extra_tag(mut d, 170, le, 0x014a, 4, 1, 144)
+    }
+    exif_put_u32(mut d.view_of_mut(), 182, le, 16)
+    d.push_bytes(small)
+    d.push_bytes(large)
+    d
+}
+
+priv fn extra_jpeg(w: u32, h: u32, md: ImageMetadata) -> Vec<u8> fails { heme.core.HemeError } {
+    encode_jpeg(ext_gradient(w, h, false)?, md, EncodeOptions {})?
+}
+
+test "extra RAW six camera families, nested previews, orientation, ICC, DCT shrink and cycles" {
+    let small = extra_jpeg(3, 2, ImageMetadata.empty())?
+    let large = extra_jpeg(37, 23, ImageMetadata.empty())?
+    for brand in ["cr2", "nef", "arw", "dng", "orf", "rw2"] {
+        let d = extra_raw(brand, small, large)
+        assert sniff_raw(d) && detect_raw_brand(d) == .Some(brand.clone())
+        for factor in [1u32, 2, 4, 8] {
+            let options = DecodeOptions { shrink_factor: factor }
+            let probe = probe_raw(d, options)?
+            assert probe.width == (37 + factor - 1) / factor && probe.height == (23 + factor - 1) / factor
+            let decoded = decode_raw(d, options)?
+            assert decoded.image.meta == probe
+            assert decoded.image.tile == decode_jpeg(large, options)?.image.tile
+            assert decoded.metadata.orientation == .Rotate90 && probe.orientation == .Rotate90
+            assert probe.icc == .Srgb && decoded.metadata.icc.view_of().starts_with(b"sRGB!")
+        }
+        let clean = decode_raw(d, DecodeOptions { preserve_metadata: false })?
+        assert clean.metadata == ImageMetadata.empty() && clean.image.meta.orientation == .Normal
+        assert clean.image.meta.icc == .None
+        let limited = DecodeOptions { max_width: 12, shrink_factor: 8 }
+        assert (try decode_raw(d, limited)) is .Err(.LimitExceeded { .. })
+        assert (try probe_raw(d, limited)) is .Err(.LimitExceeded { .. })
+        assert (try decode_raw(d, DecodeOptions { shrink_factor: 3 })) is .Err(.InvalidParameter { .. })
+        let truncated = extra_raw(brand, small, large.view_of()[..large.len() - 2])
+        assert decode_raw(truncated, DecodeOptions {})?.image.meta.width == 3
+        let cycle = extra_raw(brand, b"", b"")
+        assert (try decode_raw(cycle, DecodeOptions {})).is_err()
+    }
+}
+
+test "extra RAW preview metadata wins, including explicit normal orientation, and parallel decode" {
+    provide { std.tasks.PoolTasks } {
+        let small = extra_jpeg(2, 1, ImageMetadata.empty())?
+        for o in [heme.core.ExifOrientation.Normal, heme.core.ExifOrientation.Rotate180] {
+            let md = ImageMetadata { exif: build_exif_orientation(o), icc: [7, 8, 9], orientation: o }
+            let large = extra_jpeg(321, 205, md)?
+            let d = extra_raw("nef", small, large)
+            let got = decode_raw_parallel(d, DecodeOptions {})?
+            assert got.image.meta == probe_raw(d, DecodeOptions {})?
+            assert got.metadata == md
+            assert got.image == decode_jpeg(large, DecodeOptions {})?.image
+        }
+    }
+}
+
+test "extra RAW guard keeps standard TIFF strips, tiles and common camera Make tags with TIFF" {
+    let samples: Vec<u16> = [1, 2, 3, 4, 5, 6]
+    for compression in [1u64, 5, 8, 32946, 32773] {
+        for tw in [0u64, 4] {
+            let d = audit_tiff(AuditTiff { w: 2, h: 1, channels: 3, deep: false, tw, th: 1, compression }, samples)
+            assert !sniff_raw(d)
+            let p = d.view_of().load_u32_le(4).to_u64()
+            let count = d.view_of().load_u16_le(p)
+            d.put_u16_le(p, count + 2)
+            d.truncate(p + 2 + count.to_u64() * 12)
+            let make = d.len() + 28
+            tif_tag(mut d, 0x010f, 2, 6, make)
+            tif_tag(mut d, 0x014a, 4, 1, p)
+            d.push_u32_le(0)
+            d.push_bytes(b"NIKON\x00")
+            assert !sniff_raw(d) && !sniff_tga(d)
+        }
+    }
+    let d = extra_raw("arw", b"\xff\xd8\xff", b"")
+    extra_tag(mut d, 78, true, 0x0103, 3, 1, 7)
+    assert !sniff_raw(d)
+    extra_tag(mut d, 78, true, 0x00fe, 4, 1, 1)
+    assert sniff_raw(d)
+    d[96] = 65
+    assert !sniff_raw(d)
+}
+
+test "extra TGA never steals common formats or icon and cursor directories" {
+    let src = ext_gradient(5, 7, false)?
+    let md = ImageMetadata.empty()
+    let opt = EncodeOptions {}
+    let corpus: Vec<Vec<u8>> = [
+        encode_png(src, md, opt)?, encode_jpeg(src, md, opt)?, encode_gif(src, opt)?,
+        encode_webp(src, md, EncodeOptions { lossless: true })?, encode_bmp(src)?,
+        encode_tiff(src, md, opt)?, encode_qoi(src)?, extra_psd(1, 3, 3, 8, false), encode_ico(src)?,
+        b"<svg width=\"1\" height=\"1\"></svg>",
+    ]
+    for d in corpus {
+        assert !sniff_tga(d) && !sniff_raw(d)
+    }
+    let cur = extra_icon([extra_dib(32, true)])
+    cur[2] = 2
+    assert !sniff_tga(cur)
+}
+
+priv fn extra_safe(d: [u8]) -> bool {
+    let _ = sniff_ico(d)
+    let _ = sniff_tga(d)
+    let _ = sniff_psd(d)
+    let _ = sniff_raw(d)
+    let _ = try probe_ico(d, AUDIT_LIMITS)
+    let _ = try probe_tga(d, AUDIT_LIMITS)
+    let _ = try probe_psd(d, AUDIT_LIMITS)
+    let _ = try probe_raw(d, AUDIT_LIMITS)
+    if (try decode_ico(d, AUDIT_LIMITS)) is .Ok(r) {
+        if !audit_consistent(r.image) { return false }
+    }
+    if (try decode_tga(d, AUDIT_LIMITS)) is .Ok(r) {
+        if !audit_consistent(r.image) { return false }
+    }
+    if (try decode_psd(d, AUDIT_LIMITS)) is .Ok(r) {
+        if !audit_consistent(r.image) { return false }
+    }
+    if (try decode_raw(d, AUDIT_LIMITS)) is .Ok(r) {
+        if !audit_consistent(r.image) { return false }
+    }
+    true
+}
+
+test "extra formats deterministic mutations and every truncated prefix stay bounded" {
+    let img = ext_gradient(9, 5, true)?
+    let small = extra_jpeg(2, 1, ImageMetadata.empty())?
+    let large = extra_jpeg(13, 7, ImageMetadata.empty())?
+    let seeds: Vec<Vec<u8>> = [
+        extra_icon([extra_dib(1, false), extra_dib(32, true)]), encode_ico(img)?,
+        extra_icon([extra_dib(8, false)]), encode_tga(img, true)?, encode_tga(img, false)?,
+        extra_tga(9, 8, 32, 3, 1, b"\x00\x00\xff\xff\x00\x00\x81\x00\x00\x01"),
+        extra_psd(1, 2, 1, 8, true), extra_psd(2, 3, 4, 16, true), extra_psd(1, 4, 4, 16, false),
+        extra_raw("nef", small, large), extra_raw("rw2", small, large), extra_raw("dng", small, large),
+    ]
+    seeds[5][1] = 1
+    seeds[5][5] = 2
+    seeds[5][7] = 24
+    for seed in seeds {
+        for n in 0..=seed.len() { assert extra_safe(seed.view_of()[..n]) }
+    }
+    verify.property(seed: 0x1c07a6, trials: 6000, name: "ICO TGA PSD RAW bounded decode") { mut t =>
+        let d = seeds[t.pick(seeds.len())].clone()
+        ext_audit_mutate(mut t, mut d)
+        if t.pick(4) == 0 { d.truncate(t.pick(d.len() + 1)) }
+        extra_safe(d)
+    }
+}
+
+// ImageMagick 7.1.2-38, 3x2 at depth 8. Palette ICO and RLE PaletteAlpha
+// TGA use gradient:red-blue. The raw PSD uses cmyk(10%,20%,30%,40%).
+test "extra ImageMagick reference pixels including PSD ink polarity" {
+    let ico = std.text.from_hex("00000100010003020200010001004000000016000000280000000300000004000000010001000000")?
+    ico.append_move(std.text.from_hex("000008000000000000000000000002000000020000000000ff00ff000000e0000000000000000000")?)
+    ico.append_move(std.text.from_hex("000000000000")?)
+    let ico_pixels = std.text.from_hex("ff0000ffff0000ffff0000ff0000ffff0000ffff0000ffff")?
+    assert decode_ico(ico, DecodeOptions {})?.image.tile.u8_data == ico_pixels
+    let tga = std.text.from_hex("0001090000020020000000000300020008200000ffb3ff0000b382008201")?
+    let tga_pixels = std.text.from_hex("ff0000b3ff0000b3ff0000b30000ffb30000ffb30000ffb3")?
+    assert decode_tga(tga, DecodeOptions {})?.image.tile.u8_data == tga_pixels
+    let psd = std.text.from_hex("38425053000100000000000000040000000200000003000800040000000000000000000000700000")?
+    psd.append_move(std.text.from_hex("00680001000000000000000000000002000000030004000000000008000100000008000200000008")?)
+    psd.append_move(std.text.from_hex("0003000000083842494d6e6f726dff0000000000000c0000000000000000024c31000000e5e5e5e5")?)
+    psd.append_move(std.text.from_hex("e5e50000cccccccccccc0000b2b2b2b2b2b20000999999999999000000000000e5e5e5e5e5e5cccc")?)
+    psd.append_move(std.text.from_hex("ccccccccb2b2b2b2b2b2999999999999")?)
+    let psd_pixels = std.text.from_hex("1a334d661a334d661a334d661a334d661a334d661a334d66")?
+    assert decode_psd(psd, DecodeOptions {})?.image.tile.u8_data == psd_pixels
+}
+
+test "extra RAW ranks by full-resolution area and recovers from bad JPEG entropy" {
+    // Both previews shrink to 2x2. The smaller one has more bytes.
+    let small = extra_jpeg(9, 9, ImageMetadata { exif: [], icc: Vec.filled<u8>(2048, 1) })?
+    let large = extra_jpeg(16, 15, ImageMetadata.empty())?
+    assert small.len() > large.len()
+    let d = extra_raw("cr2", small, large)
+    let options = DecodeOptions { shrink_factor: 8 }
+    assert decode_raw(d, options)?.image.tile == decode_jpeg(large, options)?.image.tile
+    assert probe_raw(d, DecodeOptions {})?.width == 16
+    let sos = large.view_of().find(0, large.len(), b"\xff\xda")
+    let entropy = sos + 2 + large.view_of().load_u16_be(sos + 2).to_u64()
+    large.put_u16_be(entropy, 0xffd9)
+    let broken = extra_raw("cr2", small, large)
+    assert decode_raw(broken, DecodeOptions {})?.image.meta.width == 9
+}

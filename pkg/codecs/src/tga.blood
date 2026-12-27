@@ -1,0 +1,210 @@
+namespace heme.codecs
+
+priv const TGA_SIGNATURE: str = "TRUEVISION-XFILE.\x00"
+
+@derive(Copy)
+priv struct TgaHeader {
+    start: u64,
+    end: u64,
+    unit: u64,
+    depth: u8,
+    width: u32,
+    height: u32,
+    indexed: bool,
+    gray: bool,
+    alpha: bool,
+    rle: bool,
+}
+
+priv fn tga_color_depth(bits: u8) -> bool {
+    bits == 15 || bits == 16 || bits == 24 || bits == 32
+}
+
+// TGA lacks leading magic. Require coherent palette and attribute fields,
+// then account for every pixel, including both kinds of RLE packet.
+priv fn tga_header(d: [u8]) -> Option<TgaHeader> {
+    if d.len() < 18 || d[1] > 1 || (d[17] & 192) != 0 { return .None }
+    let kind = d[2]
+    if (kind < 1 || kind > 3) && (kind < 9 || kind > 11) { return .None }
+    let indexed = kind == 1 || kind == 9
+    let gray = kind == 3 || kind == 11
+    let rle = kind >= 9
+    let first = d.load_u16_le(3).to_u64()
+    let colors = d.load_u16_le(5).to_u64()
+    let bits = d[16]
+    if indexed {
+        if d[1] != 1 || bits != 8 || colors == 0 || first + colors > 256 || !tga_color_depth(d[7]) { return .None }
+    } else {
+        if d[1] != 0 || first != 0 || colors != 0 || d[7] != 0 { return .None }
+        if gray {
+            if bits != 8 && bits != 16 { return .None }
+        } else if !tga_color_depth(bits) { return .None }
+    }
+    let depth = if indexed { d[7] } else { bits }
+    let attr = d[17] & 15
+    let available = if depth == 32 || (gray && depth == 16) { 8u8 } else if depth == 16 { 1u8 } else { 0u8 }
+    if attr != 0 && attr != available { return .None }
+    // Indexed descriptors describe the indices. A BGRA map has its own alpha.
+    let alpha = attr != 0 || (indexed && depth == 32)
+    let width = d.load_u16_le(12).to_u32()
+    let height = d.load_u16_le(14).to_u32()
+    if width == 0 || height == 0 { return .None }
+    let unit = (bits.to_u64() + 7) / 8
+    let start = 18 + d[0].to_u64() + colors * ((d[7].to_u64() + 7) / 8)
+    let footer = d.len() >= 26 && d[d.len() - 18..].starts_with(TGA_SIGNATURE)
+    let end = if footer { d.len() - 26 } else { d.len() }
+    if start > end { return .None }
+    // A v2 extension area and developer directory follow the pixel stream.
+    if footer {
+        for i in [26u64, 22u64] {
+            let off = d.load_u32_le(d.len() - i).to_u64()
+            if off != 0 {
+                if off < start || off >= d.len() - 26 { return .None }
+                end = std.num.min(end, off)
+            }
+        }
+    }
+    let remaining = width.to_u64() * height.to_u64()
+    let p = start
+    if rle {
+        while remaining != 0 {
+            if p >= end { return .None }
+            let n = 1 + (d[p] & 127).to_u64()
+            if n > remaining { return .None }
+            p += 1 + (if d[p] >= 128 { unit } else { unit * n })
+            remaining -= n
+        }
+    } else { p += remaining * unit }
+    if p > end || (!footer && p != end) { return .None }
+    .Some(TgaHeader { start, end: p, unit, depth, width, height, indexed, gray, alpha, rle })
+}
+
+pub fn sniff_tga(data: [u8]) -> bool { tga_header(data) is .Some(_) }
+
+priv fn tga_info(d: [u8], options: DecodeOptions) -> (TgaHeader, heme.core.ImageMeta) fails { heme.core.HemeError } {
+    let .Some(t) = tga_header(d) else { fail .MalformedInput { detail: "invalid TGA header or payload" } }
+    validate_decode_dims(t.width, t.height, options, "TGA")?
+    let layout: heme.core.ChannelLayout = if t.gray {
+        if t.alpha { .GrayAlpha } else { .Gray }
+    } else if t.alpha { .Rgba } else { .Rgb }
+    let meta = heme.core.ImageMeta.new(t.width, t.height, .U8, if t.gray { .GraySrgb } else { .Srgb }, layout)?
+    (t, meta)
+}
+
+pub fn probe_tga(data: [u8], options: DecodeOptions) -> heme.core.ImageMeta fails { heme.core.HemeError } {
+    let (_, meta) = tga_info(data, options)?
+    meta
+}
+
+priv fn tga_five(v: u16) -> u8 { (((v & 31) * 255 + 15) / 31).to_u8() }
+
+priv fn tga_color(d: [u8], pos: u64, t: TgaHeader) -> [u8; 4] fails { heme.core.HemeError } {
+    let p = pos
+    if t.indexed {
+        let first = d.load_u16_le(3).to_u64()
+        let index = d[p].to_u64()
+        if index < first || index >= first + d.load_u16_le(5).to_u64() {
+            fail .MalformedInput { detail: "TGA palette index" }
+        }
+        p = 18 + d[0].to_u64() + (index - first) * ((t.depth.to_u64() + 7) / 8)
+    }
+    if t.gray { return [d[p], if t.alpha { d[p + 1] } else { 255u8 }, 0, 0] }
+    if t.depth <= 16 {
+        let v = d.load_u16_le(p)
+        return [tga_five(v >> 10), tga_five(v >> 5), tga_five(v), if v >= 32768 { 255u8 } else { 0u8 }]
+    }
+    [d[p + 2], d[p + 1], d[p], if t.alpha { d[p + 3] } else { 255u8 }]
+}
+
+pub fn decode_tga(data: [u8], options: DecodeOptions) -> DecodedImage fails { heme.core.HemeError } {
+    let (t, meta) = tga_info(data, options)?
+    let image = heme.core.RasterImage.zeros(meta)?
+    let w = t.width.to_u64()
+    let h = t.height.to_u64()
+    let ch = meta.channels().to_u64()
+    let p = t.start
+    let pixel = 0u64
+    while p < t.end {
+        let count = w * h
+        let repeat = false
+        if t.rle {
+            count = 1 + (data[p] & 127).to_u64()
+            repeat = data[p] >= 128
+            p += 1
+        }
+        let c = [0u8; 4]
+        for i in 0..count {
+            if !repeat || i == 0 {
+                c = tga_color(data, p, t)?
+                p += t.unit
+            }
+            let x = if (data[17] & 16) == 0 { pixel % w } else { w - 1 - pixel % w }
+            let y = if (data[17] & 32) != 0 { pixel / w } else { h - 1 - pixel / w }
+            let dst = (y * w + x) * ch
+            for k in 0..ch { image.tile.u8_data[dst + k] = c[k] }
+            pixel += 1
+        }
+    }
+    DecodedImage { image, metadata: ImageMetadata.empty(), format: .Bmp } // TODO switch to .Tga when registered.
+}
+
+priv fn tga_equal(row: [u8], p: u64, unit: u64) -> bool {
+    if p + 2 * unit > row.len() { return false }
+    for k in 0..unit {
+        if row[p + k] != row[p + unit + k] { return false }
+    }
+    true
+}
+
+// Never cross a scanline. End a literal just before the next repeated pair.
+priv fn tga_pack(mut out: Vec<u8>, row: [u8], unit: u64) {
+    let p = 0u64
+    while p < row.len() {
+        let start = p
+        let limit = std.num.min(row.len(), start + 128 * unit)
+        let run = tga_equal(row, p, unit)
+        p += unit
+        if run {
+            while p < limit && tga_equal(row, p - unit, unit) { p += unit }
+            out.push(128 | ((p - start) / unit - 1).to_u8())
+            out.push_bytes(row[start..start + unit])
+        } else {
+            while p < limit && !tga_equal(row, p, unit) { p += unit }
+            out.push(((p - start) / unit - 1).to_u8())
+            out.push_bytes(row[start..p])
+        }
+    }
+}
+
+pub fn encode_tga(img: heme.core.RasterImage, rle: bool) -> Vec<u8> fails { heme.core.HemeError } {
+    check_raster(img)?
+    if img.meta.width > 65535 || img.meta.height > 65535 { fail .LimitExceeded { detail: "TGA dimensions exceed 65535" } }
+    let gray = img.meta.layout == .Gray
+    let alpha = img.meta.layout.has_alpha()
+    let unit = if gray { 1u64 } else if alpha { 4u64 } else { 3u64 }
+    let out = Vec.filled<u8>(18, 0)
+    out[2] = if gray { 3u8 } else { 2u8 }
+    if rle { out[2] += 8 }
+    out.put_u16_le(12, img.meta.width.to_u16())
+    out.put_u16_le(14, img.meta.height.to_u16())
+    out[16] = (unit * 8).to_u8()
+    out[17] = if alpha { 40u8 } else { 32u8 }
+    let row = Vec.with_capacity<u8>(img.meta.width.to_u64() * unit)
+    for y in 0..img.meta.height.to_u64() {
+        row.clear()
+        for x in 0..img.meta.width.to_u64() {
+            let c = raster_rgba_straight(img, x, y)
+            row.push(c[2])
+            if !gray {
+                row.push(c[1])
+                row.push(c[0])
+                if alpha { row.push(c[3]) }
+            }
+        }
+        if rle { tga_pack(mut out, row, unit) } else { out.append_copy(row) }
+    }
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_str(TGA_SIGNATURE)
+    out
+}

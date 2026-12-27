@@ -1,0 +1,177 @@
+namespace heme.codecs
+
+@derive(Copy)
+priv struct IconEntry {
+    start: u64,
+    end: u64,
+    w: u32,
+    h: u32,
+    bits: u16,
+    png: bool,
+}
+
+priv fn icon_count(d: [u8]) -> u64 {
+    if d.len() < 6 || d.load_u16_le(0) != 0 { return 0 }
+    let kind = d.load_u16_le(2)
+    let n = d.load_u16_le(4).to_u64()
+    if (kind == 1 || kind == 2) && 6 + 16 * n <= d.len() { n } else { 0 }
+}
+
+priv fn icon_entry(d: [u8], count: u64, i: u64) -> Option<IconEntry> {
+    let p = 6 + i * 16
+    let start = d.load_u32_le(p + 12).to_u64()
+    let end = start + d.load_u32_le(p + 8).to_u64()
+    if start < 6 + count * 16 || end > d.len() { return .None }
+    let frame = d[start..end]
+    let w = if d[p] == 0 { 256u32 } else { d[p].to_u32() }
+    let h = if d[p + 1] == 0 { 256u32 } else { d[p + 1].to_u32() }
+    let png = frame.starts_with(b"\x89PNG\r\n\x1a\n")
+    // A cursor stores hotspot coordinates in place of planes and depth.
+    let bits = if d[2] == 1 { d.load_u16_le(p + 6) } else { 0u16 }
+    if png {
+        if bits == 0 && frame.len() >= 26 {
+            bits = frame[24].to_u16() * png_channels(frame[25]).to_u16()
+        }
+    } else {
+        if frame.len() < 40 || frame.load_u32_le(0) != 40 || frame.load_u32_le(4) != w
+            || frame.load_u32_le(8) != 2 * h || frame.load_u16_le(12) != 1 { return .None }
+        bits = frame.load_u16_le(14)
+    }
+    .Some(IconEntry { start, end, w, h, bits, png })
+}
+
+pub fn sniff_ico(data: [u8]) -> bool {
+    let count = icon_count(data)
+    for i in 0..count {
+        if icon_entry(data, count, i) is .Some(_) { return true }
+    }
+    false
+}
+
+priv fn icon_select(d: [u8], page: Option<u32>, options: DecodeOptions) -> IconEntry fails { heme.core.HemeError } {
+    let n = icon_count(d)
+    if n == 0 { fail .MalformedInput { detail: "invalid ICO directory" } }
+    let best: Option<IconEntry> = .None
+    if page is .Some(i) {
+        if i.to_u64() >= n { fail .InvalidParameter { detail: "ICO page out of range" } }
+        best = icon_entry(d, n, i.to_u64())
+    } else {
+        for i in 0..n {
+            let .Some(entry) = icon_entry(d, n, i) else { continue }
+            if best is .Some(old) {
+                let area = entry.w * entry.h
+                let prev = old.w * old.h
+                if area < prev || (area == prev && entry.bits <= old.bits) { continue }
+            }
+            best = .Some(entry)
+        }
+    }
+    let .Some(entry) = best else { fail .MalformedInput { detail: "invalid ICO entry" } }
+    validate_decode_dims(entry.w, entry.h, options, "ICO")?
+    let frame = d[entry.start..entry.end]
+    if entry.png {
+        // Reject a forged, oversized IHDR before asking PNG to allocate pixels.
+        if frame.len() < 33 || frame.load_u32_be(16) != entry.w || frame.load_u32_be(20) != entry.h {
+            fail .MalformedInput { detail: "ICO and PNG dimensions disagree" }
+        }
+    } else if frame.load_u32_le(16) != 0 || (entry.bits != 1 && entry.bits != 4
+        && entry.bits != 8 && entry.bits != 24 && entry.bits != 32) {
+        fail .UnsupportedFormat { detail: "ICO DIB compression or depth" }
+    }
+    entry
+}
+
+pub fn probe_ico(data: [u8], options: DecodeOptions) -> heme.core.ImageMeta fails { heme.core.HemeError } {
+    let entry = icon_select(data, .None, options)?
+    if !entry.png { return heme.core.ImageMeta.rgba_u8(entry.w, entry.h)? }
+    let chunks = png_parse(data[entry.start..entry.end], options)?
+    let gray = chunks.hdr.color == 0 || chunks.hdr.color == 4
+    let alpha = chunks.hdr.color >= 4 || !chunks.trns.is_empty()
+    let layout: heme.core.ChannelLayout = if gray {
+        if alpha { .GrayAlpha } else { .Gray }
+    } else if alpha { .Rgba } else { .Rgb }
+    let meta = heme.core.ImageMeta.new(entry.w, entry.h, if chunks.hdr.depth == 16 { .U16 } else { .U8 },
+        if gray { .GraySrgb } else { .Srgb }, layout)?
+    attach_profile(mut meta, mut chunks.metadata)
+    meta
+}
+
+// XOR pixels and the 1-bit AND mask are two bottom-up, DWORD-aligned bitmaps.
+priv fn icon_dib(d: [u8], entry: IconEntry) -> heme.core.RasterImage fails { heme.core.HemeError } {
+    let w = entry.w.to_u64()
+    let h = entry.h.to_u64()
+    let bits = entry.bits.to_u64()
+    let colors = d.load_u32_le(32).to_u64()
+    if bits <= 8 {
+        if colors == 0 { colors = 1u64 << bits }
+        if colors > (1u64 << bits) { fail .MalformedInput { detail: "ICO palette too large" } }
+    }
+    let start = 40 + colors * 4
+    let stride = (w * bits + 31) / 32 * 4
+    let mask = start + stride * h
+    let mask_stride = (w + 31) / 32 * 4
+    if mask > d.len() { fail .MalformedInput { detail: "short ICO XOR bitmap" } }
+    let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgba_u8(entry.w, entry.h)?)?
+    let alpha = false
+    for y in 0..h {
+        let row = start + (h - 1 - y) * stride
+        for x in 0..w {
+            let p = (y * w + x) * 4
+            let q = row + x * bits / 8
+            if bits <= 8 {
+                let index = png_unpack(d[row..row + stride], x, bits).to_u64()
+                if index >= colors { fail .MalformedInput { detail: "ICO palette index" } }
+                q = 40 + index * 4
+            }
+            for k in 0..3u64 { image.tile.u8_data[p + k] = d[q + 2 - k] }
+            if bits == 32 {
+                image.tile.u8_data[p + 3] = d[q + 3]
+                if d[q + 3] != 0 { alpha = true }
+            }
+        }
+    }
+    if !alpha {
+        if mask + mask_stride * h > d.len() { fail .MalformedInput { detail: "short ICO AND mask" } }
+        for y in 0..h {
+            let row = mask + (h - 1 - y) * mask_stride
+            for x in 0..w {
+                let clear = (d[row + x / 8] & (128u8 >> (x % 8).to_u8())) != 0
+                image.tile.u8_data[(y * w + x) * 4 + 3] = if clear { 0u8 } else { 255u8 }
+            }
+        }
+    }
+    image
+}
+
+/// An explicit page is a zero-based directory index, including invalid entries.
+pub fn decode_ico_page(data: [u8], page: Option<u32>, options: DecodeOptions) -> DecodedImage fails { heme.core.HemeError } {
+    let entry = icon_select(data, page, options)?
+    let frame = data[entry.start..entry.end]
+    let format = CodecFormat.Bmp // TODO switch to .Ico when registered.
+    if entry.png {
+        let decoded = decode_png(frame, options)?
+        decoded.format = format
+        return decoded
+    }
+    DecodedImage { image: icon_dib(frame, entry)?, metadata: ImageMetadata.empty(), format }
+}
+
+pub fn decode_ico(data: [u8], options: DecodeOptions) -> DecodedImage fails { heme.core.HemeError } {
+    decode_ico_page(data, .None, options)?
+}
+
+pub fn encode_ico(img: heme.core.RasterImage) -> Vec<u8> fails { heme.core.HemeError } {
+    if img.meta.width > 256 || img.meta.height > 256 { fail .LimitExceeded { detail: "ICO dimensions exceed 256" } }
+    let png = encode_png(img, ImageMetadata.empty(), EncodeOptions {})?
+    let out = Vec.filled<u8>(22, 0)
+    out[2] = 1
+    out[4] = 1
+    out[6] = img.meta.width.to_u8()
+    out[7] = img.meta.height.to_u8()
+    out[10] = 1
+    out[12] = png[24] * png_channels(png[25]).to_u8()
+    out.put_u32_le(14, png.len().to_u32())
+    out.put_u32_le(18, 22)
+    out.append_move(move png)
+    out
+}

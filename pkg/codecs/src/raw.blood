@@ -1,0 +1,298 @@
+namespace heme.codecs
+
+// Classic TIFF only. A directory and its fields are validated views into
+// the original file, including when sniffing an ordinary non-RAW TIFF.
+@derive(Copy)
+priv struct RawIfd {
+    start: u64,
+    count: u64,
+    le: bool,
+}
+
+priv fn raw_ifd(d: [u8], off: u64, le: bool) -> Option<RawIfd> {
+    if off < 8 || off + 2 > d.len() { return .None }
+    let count = tif_short(d, off, le)
+    if count > 4096 || off + 6 + count * 12 > d.len() { return .None }
+    .Some(RawIfd { start: off + 2, count, le })
+}
+
+priv fn RawIfd.field(dir: RawIfd, d: [u8], id: u64) -> TifField {
+    let le = dir.le
+    for i in 0..dir.count {
+        let p = dir.start + 12 * i
+        if tif_short(d, p, le) != id { continue }
+        let unit = match tif_short(d, p + 2, le) {
+            1 | 2 | 7 => 1u64,
+            3 => 2u64,
+            4 | 13 => 4u64,
+            _ => continue,
+        }
+        let count = tif_long(d, p + 4, le)
+        let bytes = count * unit
+        let at = if bytes <= 4 { p + 8 } else { tif_long(d, p + 8, le) }
+        if at + bytes <= d.len() { return TifField { at, unit, count, le } }
+    }
+    TifField {}
+}
+
+priv fn raw_value(f: TifField, d: [u8], i: u64) -> u64 {
+    if i >= f.count { return 0 }
+    let p = f.at + i * f.unit
+    if f.unit == 1 { d[p].to_u64() } else if f.unit == 2 { tif_short(d, p, f.le) } else { tif_long(d, p, f.le) }
+}
+
+priv fn RawIfd.value(dir: RawIfd, d: [u8], id: u64) -> u64 {
+    raw_value(dir.field(d, id), d, 0)
+}
+
+priv fn raw_make_prefix(make: [u8], name: [u8]) -> bool {
+    if make.len() < name.len() { return false }
+    for i in 0..name.len() {
+        let c = make[i]
+        if c >= 97 && c <= 122 { c -= 32 }
+        if c != name[i] { return false }
+    }
+    make.len() == name.len() || make[name.len()] <= 32 || make[name.len()] == 45
+}
+
+/// Lowercase file family, suitable for use as an extension. The Make tag
+/// alone also occurs in ordinary exported TIFF images.
+pub fn detect_raw_brand(data: [u8]) -> Option<str> {
+    let le = data.starts_with(b"II")
+    if data.len() < 8 || (!le && !data.starts_with(b"MM")) { return .None }
+    let magic = tif_short(data, 2, le)
+    if magic == 0x4f52 || magic == 0x5352 { return .Some("orf") }
+    if le && magic == 0x55 { return .Some("rw2") }
+    if magic != 42 { return .None }
+    if data[8..].starts_with(b"CR\x02\x00") { return .Some("cr2") }
+    let .Some(dir) = raw_ifd(data, tif_long(data, 4, le), le) else { return .None }
+    if dir.field(data, 0xc612).count != 0 { return .Some("dng") }
+    let field = dir.field(data, 0x010f)
+    if field.unit != 1 || field.count == 0 { return .None }
+    let make = data[field.at..field.at + field.count]
+    let compression = dir.value(data, 0x0103)
+    let photo = dir.value(data, 0x0106)
+    let reduced = (dir.value(data, 0x00fe) & 1) != 0
+    let cfa = photo == 32803 || photo == 34892 || dir.field(data, 0x828e).count != 0
+    let sub = dir.field(data, 0x014a)
+    let nested = false
+    if sub.unit == 4 {
+        for i in 0..std.num.min(sub.count, 64u64) {
+            let off = raw_value(sub, data, i)
+            if off >= 8 && off + 6 <= data.len() {
+                nested = true
+                break
+            }
+        }
+    }
+    let jpeg = dir.value(data, 0x0201)
+    let preview = jpeg >= 8 && jpeg < data.len() && (cfa || reduced || (compression != 6 && compression != 7))
+    let panasonic = dir.field(data, 0x002e)
+    if !nested && !preview && panasonic.count == 0 { return .None }
+    // A normal full-size strip/tile raster can have a thumbnail or a pyramid.
+    // Keep that primary image with TIFF, even when its Make names a camera.
+    let ordinary = compression == 0 || compression == 1 || compression == 5
+        || compression == 8 || compression == 32946 || compression == 32773
+    if ordinary && !reduced && !cfa && panasonic.count == 0 {
+        let strips = dir.field(data, 0x0111).count != 0 && dir.field(data, 0x0117).count != 0
+        let tiles = dir.field(data, 0x0144).count != 0 && dir.field(data, 0x0145).count != 0
+        if (strips || tiles) && dir.value(data, 256) != 0 && dir.value(data, 257) != 0 { return .None }
+    }
+    if raw_make_prefix(make, b"NIKON") { return .Some("nef") }
+    if raw_make_prefix(make, b"SONY") { return .Some("arw") }
+    if raw_make_prefix(make, b"CANON") { return .Some("cr2") }
+    if raw_make_prefix(make, b"OLYMPUS") { return .Some("orf") }
+    if raw_make_prefix(make, b"PANASONIC") { return .Some("rw2") }
+    if raw_make_prefix(make, b"FUJIFILM") { return .Some("raf") }
+    if raw_make_prefix(make, b"LEICA") { return .Some("rwl") }
+    if raw_make_prefix(make, b"PENTAX") { return .Some("pef") }
+    .None
+}
+
+pub fn sniff_raw(data: [u8]) -> bool { detect_raw_brand(data) is .Some(_) }
+
+// A JPEG's explicit orientation 1 overrides a different IFD0 orientation.
+// parse_exif_orientation alone cannot distinguish it from an absent tag.
+priv fn raw_has_orientation(exif: [u8]) -> bool {
+    let d = exif[exif_prefix(exif)..]
+    let le = d.starts_with(b"II")
+    if d.len() < 8 || (!le && !d.starts_with(b"MM")) || tif_short(d, 2, le) != 42 { return false }
+    let .Some(dir) = raw_ifd(d, tif_long(d, 4, le), le) else { return false }
+    let field = dir.field(d, 0x0112)
+    let v = raw_value(field, d, 0)
+    field.unit == 2 && field.count == 1 && v >= 1 && v <= 8
+}
+
+@derive(Copy)
+priv struct RawPreview {
+    start: u64,
+    end: u64,
+    width: u32,
+    height: u32,
+    meta: heme.core.ImageMeta,
+    orientation_present: bool,
+}
+
+priv struct RawSearch {
+    visited: Vec<u64> = [],
+    previews: Vec<RawPreview> = [],
+    orientation: heme.core.ExifOrientation = .Normal,
+    profile: TifField = TifField {},
+    budget: u64,
+    attempts: u64 = 0,
+}
+
+// Probe through the first SOS using the same tables, frame validation and
+// output geometry as the JPEG decoder. No coefficient planes are allocated.
+priv fn raw_probe_jpeg(d: [u8], start: u64, options: DecodeOptions) -> RawPreview fails { heme.core.HemeError } {
+    let hdr = jpeg_headers(d, options)?
+    let p = 2u64
+    let scan = jpeg_next_scan(d, mut p, mut hdr, options)?
+    if scan == 0 || hdr.frame.planes.is_empty() || d.find(p, d.len(), b"\xff\xd9") == d.len() {
+        fail .MalformedInput { detail: "incomplete RAW JPEG preview" }
+    }
+    let _ = jpeg_scan_header(d, p, d[scan..p], mut hdr.frame, hdr.q, hdr.restart)?
+    jpeg_join_icc(mut hdr)?
+    let meta = jpeg_output_meta(hdr.frame, hdr.n, mut hdr.metadata)?
+    RawPreview {
+        start, end: start + d.len(), width: hdr.frame.w.to_u32(), height: hdr.frame.h.to_u32(), meta,
+        orientation_present: raw_has_orientation(hdr.metadata.exif),
+    }
+}
+
+priv fn raw_candidate(d: [u8], start: u64, len: u64, options: DecodeOptions, mut search: RawSearch) {
+    if len < 32 || start + len > d.len() || !d[start..].starts_with(b"\xff\xd8\xff") { return }
+    if search.attempts >= 1024 || search.previews.len() >= 64 || len > search.budget { return }
+    for v in search.previews.view_of() {
+        if v.start == start && v.end == start + len { return }
+    }
+    // Repeated and overlapping offsets must not amplify the probe work.
+    search.attempts += 1
+    search.budget -= len
+    if (try raw_probe_jpeg(d[start..start + len], start, options)) is .Ok(preview) {
+        search.previews.push(preview)
+    }
+}
+
+priv fn raw_visit(d: [u8], off: u64, le: bool, depth: u64, options: DecodeOptions, mut search: RawSearch) {
+    if off == 0 || depth >= 16 || search.visited.len() >= 64 || search.visited.contains(off) { return }
+    let .Some(dir) = raw_ifd(d, off, le) else { return }
+    search.visited.push(off)
+    if depth == 0 && options.preserve_metadata {
+        search.orientation = heme.core.ExifOrientation.from_tag(dir.value(d, 0x0112).to_u16())
+        search.profile = dir.field(d, 0x8773)
+    }
+    raw_candidate(d, dir.value(d, 0x0201), dir.value(d, 0x0202), options, mut search)
+    // JpgFromRaw is a BYTE/UNDEFINED blob, with its own offset and count.
+    let blob = dir.field(d, 0x002e)
+    if blob.unit == 1 { raw_candidate(d, blob.at, blob.count, options, mut search) }
+    let offsets = dir.field(d, 0x0111)
+    let lengths = dir.field(d, 0x0117)
+    // Even for compression 6/7 a standalone strip must start with JPEG SOI.
+    // Some cameras store the same self-contained JPEG with compression 1.
+    for i in 0..std.num.min(4096u64, std.num.min(offsets.count, lengths.count)) {
+        raw_candidate(d, raw_value(offsets, d, i), raw_value(lengths, d, i), options, mut search)
+    }
+    for id in [0x014au64, 0x8769u64] {
+        let children = dir.field(d, id)
+        if children.unit != 4 { continue }
+        for i in 0..std.num.min(64u64, children.count) {
+            raw_visit(d, raw_value(children, d, i), le, depth + 1, options, mut search)
+        }
+    }
+    let next = tif_long(d, dir.start + 12 * dir.count, le)
+    raw_visit(d, next, le, depth + 1, options, mut search)
+}
+
+priv fn raw_search(d: [u8], options: DecodeOptions) -> RawSearch fails { heme.core.HemeError } {
+    if !sniff_raw(d) { fail .UnsupportedFormat { detail: "unrecognized camera RAW" } }
+    let le = d[0] == 73
+    let search = RawSearch { budget: d.len() * 2 + 1048576 }
+    let scale = options.shrink_factor
+    if scale != 1 && scale != 2 && scale != 4 && scale != 8 {
+        fail .InvalidParameter { detail: "RAW JPEG shrink factor must be 1, 2, 4 or 8" }
+    }
+    // Compare original SOF dimensions before applying caller limits. A
+    // thumbnail must not silently replace a preview that exceeds a limit.
+    let probe = DecodeOptions { max_pixels: std.u64.MAX, shrink_factor: scale, preserve_metadata: options.preserve_metadata }
+    raw_visit(d, tif_long(d, 4, le), le, 0, probe, mut search)
+    if search.previews.is_empty() { fail .MalformedInput { detail: "no readable RAW JPEG preview" } }
+    search
+}
+
+priv fn raw_best(previews: [RawPreview], options: DecodeOptions) -> u64 fails { heme.core.HemeError } {
+    let best = 0u64
+    for i in 1..previews.len() {
+        // JPEG dimensions are 16-bit, so the product fits in u32.
+        if previews[i].width * previews[i].height > previews[best].width * previews[best].height { best = i }
+    }
+    validate_decode_dims(previews[best].width, previews[best].height, options, "RAW JPEG")?
+    best
+}
+
+pub fn probe_raw(data: [u8], options: DecodeOptions) -> heme.core.ImageMeta fails { heme.core.HemeError } {
+    let search = raw_search(data, options)?
+    let preview = search.previews[raw_best(search.previews, options)?]
+    let meta = preview.meta
+    if !preview.orientation_present { meta.orientation = search.orientation }
+    let icc = search.profile
+    if meta.icc == .None && icc.unit == 1 {
+        metadata_limit(icc.count)?
+        meta.icc = profile_kind(data[icc.at..icc.at + icc.count])
+    }
+    meta
+}
+
+/// Decode the largest usable embedded JPEG. A broken entropy stream can
+/// pass header probing, so try the next preview if decoding it fails.
+priv fn raw_decode(data: [u8], options: DecodeOptions) -> DecodedImage
+    needs { RawExecution } fails { heme.core.HemeError } {
+    let search = raw_search(data, options)?
+    while !search.previews.is_empty() {
+        let best = raw_best(search.previews, options)?
+        let preview = search.previews.swap_remove(best) ?? break
+        let jpeg = data[preview.start..preview.end]
+        let .Ok(decoded) = try RawExecution.decode(jpeg, options) else { continue }
+        if options.preserve_metadata {
+            if !raw_has_orientation(decoded.metadata.exif) {
+                decoded.metadata.orientation = search.orientation
+                decoded.image.meta.orientation = search.orientation
+            }
+            let icc = search.profile
+            if decoded.metadata.icc.is_empty() && icc.unit == 1 {
+                metadata_limit(icc.count)?
+                decoded.metadata.icc.push_bytes(data[icc.at..icc.at + icc.count])
+                decoded.image.meta.icc = profile_kind(decoded.metadata.icc)
+            }
+        }
+        decoded.format = .Tiff // TODO switch to .Raw when registered.
+        return decoded
+    }
+    fail .MalformedInput { detail: "corrupt RAW JPEG previews" }
+}
+
+// A pure/Wasm caller cannot install a scheduler. Use the same split as JPEG.
+priv service RawExecution {
+    fn decode(data: [u8], options: DecodeOptions) -> DecodedImage fails { heme.core.HemeError }
+}
+
+priv layer RawSerial: RawExecution {
+    fn decode(data: [u8], options: DecodeOptions) -> DecodedImage fails { heme.core.HemeError } {
+        decode_jpeg(data, options)?
+    }
+}
+
+priv layer RawParallel: RawExecution needs { std.tasks.Tasks } {
+    fn decode(data: [u8], options: DecodeOptions) -> DecodedImage fails { heme.core.HemeError } {
+        decode_jpeg_parallel(data, options)?
+    }
+}
+
+pub fn decode_raw(data: [u8], options: DecodeOptions) -> DecodedImage fails { heme.core.HemeError } {
+    provide { RawSerial } { raw_decode(data, options)? }
+}
+
+pub fn decode_raw_parallel(data: [u8], options: DecodeOptions) -> DecodedImage
+    needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    provide { RawParallel } { raw_decode(data, options)? }
+}
