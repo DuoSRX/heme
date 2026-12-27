@@ -393,7 +393,7 @@ function paint() {
 
   $("#saved").textContent = done.length ? change(before, after) : "0%";
   $("#saved").classList.toggle("grew", after > before);
-  $("#weights").textContent = done.length ? `${bytes(before)} → ${bytes(after)}` : "nothing converted yet";
+  $("#weights").textContent = done.length ? `${bytes(before)} → ${bytes(after)}` : "ready to convert";
   $("#files").textContent = active.length && batch.total > 1 ? `${batch.done}/${batch.total}` : number.format(items.length);
   $("#files-label").textContent = active.length && batch.total > 1 ? "converted" : items.length === 1 ? "file" : "files";
   $("#wall").textContent = millis(active.length ? now - batch.start : wall);
@@ -425,10 +425,10 @@ function paintStatus() {
   const status = $("#status");
   const working = running().length > 0;
   status.dataset.state = engine === "ready" && busy.size && items.length ? "busy" : engine;
-  status.textContent = engine === "boot" ? "Warming up"
+  status.textContent = engine === "boot" ? "Loading Wasm…"
     : engine === "failed" ? engineError
-    : !busy.size || !items.length ? pool.mode === "main" ? "Ready on one thread" : `${plural(pool.size, "core")} ready`
-    : working ? `${busy.size} of ${plural(pool.size, "core")} working` : "Trying the other formats";
+    : !busy.size || !items.length ? pool.mode === "main" ? "Ready · 1 thread · 0 B uploaded" : `${plural(pool.size, "core")} ready · 0 B uploaded`
+    : working ? `${busy.size}/${pool.size} cores converting` : "Estimating other formats…";
 }
 
 function paintAlert() {
@@ -603,7 +603,7 @@ addEventListener("paste", event => {
 let depth = 0;
 const curtain = on => {
   if (!on) depth = 0;
-  if (on) $("#curtain p").textContent = `Straight to ${FORMATS[settings.format].label}`;
+  if (on) $("#curtain p").textContent = `Convert to ${FORMATS[settings.format].label} · 0 B uploaded`;
   document.body.classList.toggle("dragging", on);
 };
 const hasFiles = event => event.dataTransfer?.types.includes("Files");
@@ -637,8 +637,8 @@ for (const button of document.querySelectorAll("[data-sample]")) {
         return new File([blob], `yosemite-${name}`, { type: blob.type });
       })));
     } catch (error) {
-      $("#live").textContent = `The sample didn’t load. ${error.message}`;
-      button.textContent = "Didn’t load";
+      $("#live").textContent = `Failed to load sample: ${error.message}`;
+      button.textContent = "Load failed";
     } finally {
       button.disabled = false;
     }

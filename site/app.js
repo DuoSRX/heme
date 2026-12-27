@@ -1,7 +1,8 @@
-// Local checkout preview fallback: GitHub Pages deploys ./playground/ alongside index.html.
+// Local checkout preview fallback: GitHub Pages deploys ./playground/ and ./convert/.
 if (["localhost", "127.0.0.1", "[::1]", ""].includes(location.hostname)) {
   for (const link of document.querySelectorAll("[data-live]")) {
-    link.href = "https://heme.cc/playground/";
+    const raw = link.getAttribute("href") || "";
+    link.href = raw.includes("convert") ? "https://heme.cc/convert/" : "https://heme.cc/playground/";
   }
 }
 

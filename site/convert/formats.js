@@ -10,7 +10,7 @@ export const FORMATS = {
   gif: { label: "GIF", ext: "gif", mime: "image/gif", quality: false, blurb: "Still, 256 colors", note: "256 colors, on or off transparency, one frame." },
   tiff: { label: "TIFF", ext: "tiff", mime: "image/tiff", quality: false, blurb: "Print and archive", note: "TIFF keeps every pixel." },
   ico: { label: "ICO", ext: "ico", mime: "image/x-icon", quality: false, maxSide: 256, blurb: "Favicons", note: "Icons stop at 256 px, so bigger images shrink to fit." },
-  pdf: { label: "PDF", ext: "pdf", mime: "application/pdf", quality: false, blurb: "One image, one page", note: "One page at the image’s own size, pixels untouched." },
+  pdf: { label: "PDF", ext: "pdf", mime: "application/pdf", quality: false, blurb: "Single-page PDF", note: "Single-page PDF at native image dimensions." },
   qoi: { label: "QOI", ext: "qoi", mime: "image/qoi", quality: false, blurb: "Quick to decode", note: "QOI keeps every pixel and decodes fast." },
   bmp: { label: "BMP", ext: "bmp", mime: "image/bmp", quality: false, opaque: true, blurb: "Uncompressed", note: "BMP is uncompressed. Expect a big file." },
   tga: { label: "TGA", ext: "tga", mime: "image/x-tga", quality: false, blurb: "Game textures", note: "TGA keeps every pixel with light compression." },
