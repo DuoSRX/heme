@@ -483,11 +483,23 @@ pub fn decode_avif_animated_full(data: [u8], options: DecodeOptions) -> Animated
     avis_collect(move index, move frames)
 }
 
+// Color and alpha decode sequentially within each worker. Reserve the
+// larger sample against the worst-case padded geometry of the track.
+priv fn avis_workers(index: AvisIndex) -> u64 {
+    let bytes = 0u64
+    for s in index.color.view_of() { bytes = std.num.max(bytes, s.end - s.start) }
+    for s in index.alpha.view_of() { bytes = std.num.max(bytes, s.end - s.start) }
+    let a = index.config
+    let budget = av_frame_budget(a.width.to_u64(), a.height.to_u64(), a.mono, bytes)
+    std.num.max(1u64, AV_PARALLEL_BYTES / budget)
+}
+
 /// Decode across frames. Each worker borrows the same file and sample index.
 pub fn decode_avif_animated_full_parallel(data: [u8], options: DecodeOptions) -> AnimatedImage
     needs { std.tasks.Tasks } fails { heme.core.HemeError } {
     let index = avis_index(data, options)?
-    let frames = std.tasks.all_n(index.color.len(), std.tasks.Tasks.width(), { i => try avis_frame(data, index, i) })?
+    let workers = std.num.min(std.tasks.Tasks.width(), avis_workers(index))
+    let frames = std.tasks.all_n(index.color.len(), workers, { i => try avis_frame(data, index, i) })?
     avis_collect(move index, move frames)
 }
 

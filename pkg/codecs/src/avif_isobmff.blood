@@ -71,6 +71,7 @@ priv struct AvItems {
     icc_end: u64 = 0,
     rotation: u64 = 0,
     mirror: u64 = 0,
+    prem: bool = false,
     main: Vec<u8>,
     alpha: Vec<u8>,
     metadata: ImageMetadata,
@@ -241,6 +242,7 @@ priv struct AvPlan {
     items: Vec<HcItem> = [],
     jobs: Vec<AvJob> = [],
     canvas: HcView = HcView {},
+    work_limit: u64 = AV_WORK_LIMIT,
     alpha: bool = false,
     pixels: u64 = 0,
     compressed: u64 = 0,
@@ -342,9 +344,14 @@ priv fn av_plan(d: [u8], options: DecodeOptions) -> AvPlan fails { heme.core.Hem
     let items: Vec<HcItem> = []
     let (root, exif) = hc_directory(d, mut items, 8192)?
     let plan = AvPlan { config: AvItems { main: [], alpha: [], metadata: ImageMetadata.empty() } }
+    plan.config.prem = hc_premultiplied(items, root)?
     av_layer(d, items.view_of(), mut plan, root, false, options)?
     let alpha = items[root].alpha
     if alpha != 0 { av_layer(d, items.view_of(), mut plan, alpha - 1, true, options)? }
+    // An unaligned grid keeps the assembled i32 planes between batches.
+    let canvas = plan.canvas.w * plan.canvas.h * (if plan.config.mono { 4u64 } else { 12u64 })
+    if canvas >= plan.work_limit { fail .LimitExceeded { detail: "AVIF grid working memory" } }
+    plan.work_limit -= canvas
     let output = av_image_meta(plan.config, plan.alpha)?
     validate_decode_dims(output.width, output.height, options, "AVIF")?
     let padded = (items[root].w + 127) * (items[root].h + 127)

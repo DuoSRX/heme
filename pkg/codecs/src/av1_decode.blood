@@ -431,7 +431,9 @@ priv struct AvTile {
     ec: AvEc,
 }
 
-priv fn av_tile(f: AvFrame, index: u64, enc: bool, data: [u8]) -> AvTile {
+priv fn av_pad(n: u64, block: u64) -> u64 { (n + block - 1) / block * block }
+
+priv fn av_tile_rect(f: AvFrame, index: u64) -> HcView {
     let col = index % f.cols
     let row = index / f.cols
     let x = col * f.tile_w
@@ -444,20 +446,92 @@ priv fn av_tile(f: AvFrame, index: u64, enc: bool, data: [u8]) -> AvTile {
         width = f.starts_x[col + 1] - x
         height = f.starts_y[row + 1] - y
     }
-    let w = (std.num.min(f.w - x, width) + 7) / 8 * 8
-    let h = (std.num.min(f.h - y, height) + 7) / 8 * 8
+    HcView { x, y, w: av_pad(std.num.min(f.w - x, width), 8), h: av_pad(std.num.min(f.h - y, height), 8) }
+}
+
+// Lossless intra transforms are 4x4 and start inside the 8x8 luma grid.
+// For lossy intra, av_partition must split an axis if its midpoint is
+// outside the tile. Only block contexts and IntraBC need full superblocks.
+// Joined pictures need no transform overhang but may use the wide filter.
+priv fn av_alignment(f: AvFrame, joined: bool) -> u64 {
+    if joined { return if f.q == 0 || f.intrabc { 8u64 } else { 16u64 } }
+    if f.intrabc { f.sb } else if f.q == 0 { 8u64 } else { f.sb / 2 }
+}
+
+priv const AV_PARALLEL_BYTES: u64 = 32 * 1024 * 1024
+priv const AV_WORK_LIMIT: u64 = 512 * 1024 * 1024
+
+// Before reading an OBU, reserve for 128x128 superblocks, 4:4:4, a second
+// set of planes for joining/filtering, contexts, grain rows and entropy data.
+// Bound padding amplification even for a single, extremely narrow picture.
+priv fn av_frame_budget(w: u64, h: u64, mono: bool, bytes: u64) -> u64 {
+    let pw = av_pad(w, 128)
+    let ph = av_pad(h, 128)
+    let estimate = (if mono { 16u64 } else { 40u64 }) * pw * ph + 96 * (pw + ph) + 288 * w + 1048576 + 2 * bytes
+    std.num.min(estimate, std.num.min(AV_WORK_LIMIT, AV_PARALLEL_BYTES + 40 * w * h))
+}
+
+priv fn av_plane_samples(f: AvFrame, pw: u64, ph: u64) -> u64 {
+    if f.mono { pw * ph } else { pw * ph + 2 * (pw >> f.sub) * (ph >> av_sub_y(f)) }
+}
+
+// Six bytes per padded sample cover i32 pixels, edges, loop levels and
+// restoration units. Include IntraBC history, both neighbour axes, palettes,
+// coefficient scratch, entropy models, and the copy of the coded tile.
+priv fn av_tile_bytes(f: AvFrame, pw: u64, ph: u64, bytes: u64) -> u64 {
+    let axes = av_pad(pw, f.sb) + av_pad(ph, f.sb)
+    6 * av_plane_samples(f, pw, ph) + av_flag(f.intrabc) * pw * ph + 48 * axes + 262144 + 2 * bytes
+}
+
+// Preflight every tile before allocating even the destination. Tiles coexist
+// with the joined planes. Post-filter copies and grain run after the join.
+priv fn av_tile_slots(f: AvFrame, offsets: [AvBox], budget: u64) -> u64 fails { heme.core.HemeError } {
+    let multi = offsets.len() > 1
+    let align = av_alignment(f, multi)
+    let pw = av_pad(f.w, align)
+    let ph = av_pad(f.h, align)
+    let bytes = if multi { 0u64 } else { offsets[0].end - offsets[0].p }
+    let base = av_tile_bytes(f, pw, ph, bytes)
+    let post = 0u64
+    if f.q != 0 && !f.intrabc {
+        if f.cdef { post += 4 * av_plane_samples(f, pw, ph) }
+        if f.unit[0] != 0 { post += 4 * pw * ph + 144800 }
+    }
+    if f.noise is .Some(_) { post = std.num.max(post, 288 * f.w + 98304) }
+    if base + post > budget { fail .LimitExceeded { detail: "AV1 frame working memory" } }
+    if !multi { return 1 }
+    let peak = 0u64
+    let tile_align = av_alignment(f, false)
+    for i in 0..offsets.len() {
+        let r = av_tile_rect(f, i)
+        let cost = av_tile_bytes(f, av_pad(r.w, tile_align), av_pad(r.h, tile_align), offsets[i].end - offsets[i].p)
+        peak = std.num.max(peak, cost)
+    }
+    if peak > budget - base { fail .LimitExceeded { detail: "AV1 tile working memory" } }
+    std.num.max(1u64, std.num.min(AV_PARALLEL_BYTES, budget - base) / peak)
+}
+
+priv fn av_tile(f: AvFrame, index: u64, enc: bool, data: [u8], joined: bool = false) -> AvTile {
+    let rect = if joined { HcView { w: av_pad(f.w, 8), h: av_pad(f.h, 8) } } else { av_tile_rect(f, index) }
+    let w = rect.w
+    let h = rect.h
     let planes: Vec<AvPlane> = []
-    let pw = (w + f.sb - 1) / f.sb * f.sb
-    let ph = (h + f.sb - 1) / f.sb * f.sb
+    let align = if enc { f.sb } else { av_alignment(f, joined) }
+    let pw = av_pad(w, align)
+    let ph = av_pad(h, align)
     planes.push(av_plane(pw, ph))
     if !f.mono {
         for _ in 0..2u64 { planes.push(av_plane(pw >> f.sub, ph >> av_sub_y(f))) }
     }
-    let tile = AvTile { w, h, x, y, q: f.q, refs: Vec.filled<AvUnit>(3, AvUnit {}), units: [], planes: move planes, uv_modes: Vec.filled<u64>((pw + ph) / 4, 0), colors: Vec.filled<AvPalette>((pw + ph) / 4, AvPalette {}), above: Vec.filled<AvNeighbor>(pw / 4, AvNeighbor {}),
-        left: Vec.filled<AvNeighbor>(ph / 4, AvNeighbor {}), cdef: Vec.filled<u64>(((w + 63) / 64) * ((h + 63) / 64), 8),
+    let cols = if joined { 0u64 } else { av_pad(w, f.sb) / 4 }
+    let rows = if joined { 0u64 } else { av_pad(h, f.sb) / 4 }
+    let tile = AvTile { w, h, x: rect.x, y: rect.y, q: f.q, refs: Vec.filled<AvUnit>(3, AvUnit {}), units: [], planes: move planes,
+        uv_modes: Vec.filled<u64>(cols + rows, 0), colors: Vec.filled<AvPalette>(cols + rows, AvPalette {}),
+        above: Vec.filled<AvNeighbor>(cols, AvNeighbor {}), left: Vec.filled<AvNeighbor>(rows, AvNeighbor {}),
+        cdef: Vec.filled<u64>(((w + 63) / 64) * ((h + 63) / 64), 8),
         scan: Vec.filled<u64>(1024, 0), coeff: Vec.filled<i64>(1024, 0), scratch: Vec.filled<i64>(4096, 0),
         line: Vec.filled<i64>(128, 0), top: Vec.filled<i64>(400, 0), side: Vec.filled<i64>(400, 0), ec: av_ec(f.q, enc, f.adapt, data) }
-    if f.intrabc {
+    if f.intrabc && !joined {
         tile.motion = Vec.filled<AvMotion>(pw * ph / 16, AvMotion {})
         av_copy_models(mut tile.ec.cdf)
     }
@@ -1342,7 +1416,7 @@ priv struct AvPicture {
     tile: AvTile,
 }
 
-priv fn av_decode_frame(data: [u8], job: AvJob) -> AvPicture needs { AvExecution } fails { heme.core.HemeError } {
+priv fn av_decode_frame(data: [u8], job: AvJob, available: u64 = AV_WORK_LIMIT) -> AvPicture needs { AvExecution } fails { heme.core.HemeError } {
     let f = AvFrame {}
     let p = 0u64
     let header = false
@@ -1421,19 +1495,16 @@ priv fn av_decode_frame(data: [u8], job: AvJob) -> AvPicture needs { AvExecution
             pos += len
         }
         if offsets.len() < count { continue }
+        let budget = std.num.min(available, av_frame_budget(f.w, f.h, f.mono, data.len()))
+        let slots = av_tile_slots(f, offsets, budget)?
         if count == 1 {
             let t = av_decode_tile(f, 0, data[offsets[0].p..offsets[0].end])?
             av_post(mut t, f)
             if f.noise is .Some(g) { av_apply_grain(mut t, f, g) }
             return AvPicture { frame: move f, tile: move t }
         } else {
-            let single = f.clone()
-            single.starts_x.clear()
-            single.starts_y.clear()
-            single.tile_w = f.w
-            single.tile_h = f.h
-            let joined = av_tile(single, 0, false, b"")
-            AvExecution.decode_tiles(f, data, offsets.view_of(), mut joined)?
+            let joined = av_tile(f, 0, false, b"", true)
+            AvExecution.decode_tiles(f, data, offsets.view_of(), slots, mut joined)?
             av_post(mut joined, f)
             if f.noise is .Some(g) { av_apply_grain(mut joined, f, g) }
             return AvPicture { frame: move f, tile: move joined }
@@ -1791,8 +1862,9 @@ priv fn av_color_map(mut t: AvTile, f: AvFrame, pal: AvPalette, p: u64, x: u64, 
         }
     }
     for plane in p..=2 * p {
-        for r in 0..height {
-            for c in 0..width {
+        // Lossless planes end at the last complete 4x4 transform.
+        for r in 0..std.num.min(height, t.planes[plane].height - top) {
+            for c in 0..std.num.min(width, t.planes[plane].stride - left) {
                 let idx = map[std.num.min(r, sh - 1) * sw + std.num.min(c, sw - 1)]
                 let pos = (top + r) * t.planes[plane].stride + left + c
                 t.planes[plane].pixels[pos] = pal.colors[8 * plane + idx].to_i32()

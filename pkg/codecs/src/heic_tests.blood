@@ -63,6 +63,7 @@ test "HEIC lossless GBR, alpha, Exif, ICC and metadata stripping" {
     let d = std.enc.base64_decode_vec(HC_LOSSLESS, .Standard)?
     let result = decode_heic(d.view_of(), DecodeOptions {})?
     assert result.metadata.orientation == .Rotate90
+    assert result.image.meta.orientation == .Rotate90 && probe_heic(d, DecodeOptions {})? == result.image.meta
     assert result.image.meta.width == 16 && result.image.meta.height == 16
     let expected: [u8; 4] = [16,64,192,161]
     for i in 0..1024u64 { assert result.image.tile.u8_data[i] == expected[i % 4] }
@@ -75,8 +76,11 @@ test "HEIC lossless GBR, alpha, Exif, ICC and metadata stripping" {
             let profile = decode_heic(d.view_of(), DecodeOptions {})?
             assert profile.metadata.icc.len() == 7
             assert profile.metadata.orientation == .Rotate90
+            assert profile.image.meta.icc == .Custom && profile.image.meta.orientation == .Rotate90
+            assert probe_heic(d, DecodeOptions {})? == profile.image.meta
             let bare = decode_heic(d.view_of(), DecodeOptions { preserve_metadata: false })?
-            assert bare.metadata == ImageMetadata.empty() && bare.image == profile.image
+            assert bare.metadata == ImageMetadata.empty() && bare.image.tile == profile.image.tile
+            assert bare.image.meta.icc == .None && bare.image.meta.orientation == .Normal
             replaced = true
             break
         }

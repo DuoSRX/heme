@@ -170,7 +170,7 @@ test "gainmap AVIF tmap preserves both AV1 items, alpha, Exif, and per-channel p
     let d = encode_avif_with_gain_map(a, g, m, img, EncodeOptions { lossless: true })?
     assert sniff_avif(d) && has_gain_map(d)
     let sdr = decode_avif(d, DecodeOptions {})?
-    assert sdr.image == a && sdr.metadata.orientation == .Rotate90
+    assert sdr.image.tile == a.tile && sdr.image.meta.orientation == .Rotate90 && sdr.metadata.orientation == .Rotate90
     let .Some(result) = decode_with_gain_map(d, DecodeOptions {})? else { assert false
         return
     }
