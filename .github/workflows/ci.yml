@@ -40,3 +40,10 @@ jobs:
 
       - name: Build release CLI binary
         run: blood build heme.cli.main --opt 3 --lto thin -o ./heme && ./heme --version
+
+      - name: Build libheme C ABI and run C & Python binding tests
+        run: |
+          blood build heme.ffi --emit cdylib --opt 3 -o ./libheme.so
+          cc -O2 -Wall -Wextra -Werror -Ibindings/c bindings/c/test_heme.c -L. -lheme -Wl,-rpath,'$ORIGIN' -pthread -o ./test_heme
+          ./test_heme
+          HEME_LIB_PATH="$PWD/libheme.so" PYTHONPATH=bindings/python python3 -m unittest discover -s bindings/python/tests -v

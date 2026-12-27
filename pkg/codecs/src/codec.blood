@@ -13,6 +13,7 @@ pub enum CodecFormat {
     Svg,
     Avif,
     Jxl,
+    Heic,
 }
 
 /// Shared decode options across all codecs.
@@ -137,6 +138,9 @@ pub fn sniff_format(data: [u8]) -> Option<CodecFormat> {
     if sniff_avif(data) {
         return .Some(.Avif)
     }
+    if sniff_heic(data) {
+        return .Some(.Heic)
+    }
     if sniff_svg(data) {
         return .Some(.Svg)
     }
@@ -179,6 +183,7 @@ pub fn decode_image(data: [u8], options: DecodeOptions) -> DecodedImage fails { 
         .Svg => decode_svg(data, options)?,
         .Avif => decode_avif(data, options)?,
         .Jxl => decode_jxl(data, options)?,
+        .Heic => decode_heic(data, options)?,
     }
 }
 
@@ -208,6 +213,7 @@ pub fn encode_image(
         .Svg => fail .UnsupportedFormat { detail: "encoding to SVG is not supported" },
         .Avif => encode_avif(image, metadata, options)?,
         .Jxl => encode_jxl(image, metadata, options)?,
+        .Heic => fail .UnsupportedFormat { detail: "encoding to HEIC is not supported" },
     }
 }
 
@@ -223,6 +229,7 @@ pub fn decode_image_parallel(data: [u8], options: DecodeOptions) -> DecodedImage
         .Svg => decode_svg_parallel(data, options)?,
         .Avif => decode_avif_parallel(data, options)?,
         .Jxl => decode_jxl_parallel(data, options)?,
+        .Heic => decode_heic_parallel(data, options)?,
         _ => decode_image(data, options)?,
     }
 }
@@ -277,6 +284,7 @@ pub fn format_from_name(raw: str) -> Option<CodecFormat> {
         "svg" => .Some(.Svg),
         "avif" => .Some(.Avif),
         "jxl" => .Some(.Jxl),
+        "heic" | "heif" => .Some(.Heic),
         _ => .None,
     }
 }
@@ -314,6 +322,7 @@ pub fn CodecFormat.mime_type(fmt: CodecFormat) -> str {
         .Svg => "image/svg+xml",
         .Avif => "image/avif",
         .Jxl => "image/jxl",
+        .Heic => "image/heic",
     }
 }
 
@@ -330,5 +339,6 @@ pub fn CodecFormat.extension(fmt: CodecFormat) -> str {
         .Svg => "svg",
         .Avif => "avif",
         .Jxl => "jxl",
+        .Heic => "heic",
     }
 }

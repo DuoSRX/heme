@@ -556,8 +556,7 @@ priv fn hc_decode(data: [u8], options: DecodeOptions) -> DecodedImage needs { Hc
         for i in 0..count { hc_render(mut image, plan.transform, plan.depth, plan.jobs[first + i], frames[i]) }
         first += count
     }
-    // Coordinator: change this temporary tag to .Heic when registering CodecFormat.Heic.
-    DecodedImage { image: move image, metadata: move plan.metadata, format: .Png }
+    DecodedImage { image: move image, metadata: move plan.metadata, format: .Heic }
 }
 
 pub fn decode_heic(data: [u8], options: DecodeOptions) -> DecodedImage fails { heme.core.HemeError } {
