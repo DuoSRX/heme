@@ -1,0 +1,294 @@
+namespace heme.codecs
+
+// Smooth shading with fine grain, a sloping color ramp and a tiled UI
+// with flat backgrounds, striped headers and rows of short text strokes.
+priv fn png_tuning_scene(scene: u8) -> heme.core.RasterImage fails { heme.core.HemeError } {
+    let meta = heme.core.ImageMeta.rgb_u8(384, 256)?
+    let image = heme.core.RasterImage.zeros(meta)?
+    let rng = std.rand.seeded(78128)
+    for y in 0..meta.height.to_u64() {
+        for x in 0..meta.width.to_u64() {
+            let p = y * meta.row_elems() + x * 3
+            let lum = 102.0 + 46.0 * std.f64.sin(x.to_f64() / 33.0 + y.to_f64() / 19.0)
+                + 27.0 * std.f64.cos((x * y).to_f64() / 3761.0)
+            let grain = (rng.next() % 11) + (rng.next() % 11)
+            for k in 0u64..3 {
+                let v = if scene == 0 {
+                    lum.to_u64() + grain + rng.next() % 5 + k * (y / 12)
+                } else if scene == 1 {
+                    (x * (k + 1) + y * (3 - k)) / 6
+                } else if y < 32 {
+                    24 + x / 8 + y + 36 * k
+                } else if x % 96 < 6 || y % 64 < 6 {
+                    237 + k * 3
+                } else if y % 64 < 20 {
+                    35 + 37 * k + 7 * (x / 96) + y % 64
+                } else if y % 11 < 3 && x % 96 > 14 && x % 96 < 80 - (y / 11) % 4 * 9 {
+                    41 + k * 4
+                } else {
+                    255
+                }
+                image.tile.u8_data[p + k] = v.to_u8()
+            }
+        }
+    }
+    image
+}
+
+test "PNG filter tuning compression progression on grain, gradient and UI" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.tasks.PoolTasks } {
+        for scene in 0u8..3 {
+            let image = png_tuning_scene(scene)?
+            let sizes = [0u64; 10]
+            let streamed = [0u64; 10]
+            for level in [0u8, 1, 6, 8, 9] {
+                let options = EncodeOptions { compression_level: level }
+                let bytes = encode_png_parallel(image, ImageMetadata.empty(), options)?
+                sizes[level.to_u64()] = bytes.len()
+                assert decode_png(bytes, DecodeOptions {})?.image == image
+                let stream = png_test_stream(image, ImageMetadata.empty(), options, 64)?
+                streamed[level.to_u64()] = stream.len()
+                assert decode_png(stream, DecodeOptions {})?.image == image
+            }
+            assert sizes[9] <= sizes[6] && sizes[6] <= sizes[1] && sizes[1] <= sizes[0]
+            assert sizes[8] <= sizes[6] && streamed[8] <= streamed[6]
+            assert streamed[9] <= streamed[6] && streamed[6] <= streamed[1] && streamed[1] <= streamed[0]
+        }
+    }
+}
+
+// Adapter for the scalar residual/SAD comparison in codecs_ext_tests.
+priv fn png_filter(mut out: Vec<u8>, row: [u8], prev: [u8], bpp: u64, mut scratch: [u8]) {
+    let filter = png_select_filter(row, prev, bpp, false)
+    png_emit_filter(row, prev, bpp, filter, mut scratch)
+    out.push(filter)
+    out.push_bytes(scratch)
+}
+
+// Build the reference samples independently of the encoder's quantization,
+// channel packing and unpremultiplication. The width exercises SIMD tails.
+priv fn png_tuning_fixture(layout: heme.core.ChannelLayout, format: heme.core.PixelFormat, premul: bool)
+    -> (heme.core.RasterImage, heme.core.RasterImage) fails { heme.core.HemeError } {
+    let cs = if layout.channels() <= 2 { heme.core.ColorSpace.GraySrgb } else { heme.core.ColorSpace.Srgb }
+    let m = heme.core.ImageMeta.new(19, 67, format, cs, layout)?
+    let n = m.channels().to_u64()
+    let target = if format == .U8 { heme.core.PixelFormat.U8 } else { heme.core.PixelFormat.U16 }
+    let expected = heme.core.RasterImage.zeros(heme.core.ImageMeta.new(m.width, m.height, target, cs, layout)?)?
+    if premul { m.alpha = .Premultiplied }
+    let source = heme.core.RasterImage.zeros(m)?
+    let max = if format == .U8 { 255u64 } else { 65535u64 }
+    for pixel in 0..m.total_samples() / n {
+        let alpha = if pixel % 17 == 0 { 0u64 } else if pixel % 13 == 0 { max } else { pixel * 5317 & max }
+        for k in 0..n {
+            let index = pixel * n + k
+            let is_alpha = layout.has_alpha() && k + 1 == n
+            let v = (pixel * (301 + k * 212) + pixel / 7 * 113 + k * 7897 + 19) & max
+            if is_alpha { v = alpha }
+            else if premul { v = (v * alpha + max / 2) / max }
+            let straight = if premul && !is_alpha && alpha > 0 { (v * max + alpha / 2) / alpha } else { v }
+            match format {
+                .U8 => source.tile.u8_data[index] = v.to_u8(),
+                .U16 => source.tile.u16_data[index] = v.to_u16(),
+                .F32 => source.tile.f32_data[index] = v.to_f32() / 65535.0f32,
+            }
+            if target == .U8 { expected.tile.u8_data[index] = straight.to_u8() }
+            else { expected.tile.u16_data[index] = straight.to_u16() }
+        }
+    }
+    (move source, move expected)
+}
+
+priv fn png_tuning_stream(image: heme.core.RasterImage, options: EncodeOptions,
+    strategy: PngFilterStrategy, rows: u32, padding: u64, early: ImageMetadata, late: ImageMetadata)
+    -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, heme.core.HemeError } {
+    let m = image.meta
+    let fd = std.sys.Fs.open("writer.png", .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let writer = PngStreamWriter.start_with_filter(fd, m, early, options, strategy)?
+    let y = 0u32
+    while y < m.height {
+        let h = std.num.min(rows, m.height - y)
+        let rect = heme.core.TileRect { x: 0, y: y.to_i64(), w: m.width, h }
+        let tile = heme.core.TileBuffer.zeros(rect, m.format, m.channels())?
+        // No trailing padding after the last visible sample.
+        tile.stride_elems += padding
+        for _ in 0..(h.to_u64() - 1) * padding {
+            match m.format {
+                .U8 => tile.u8_data.push(213),
+                .U16 => tile.u16_data.push(53142),
+                .F32 => tile.f32_data.push(0.8125f32),
+            }
+        }
+        tile.blit_from(image.tile, rect)?
+        writer.write_strip(fd, tile)?
+        y += h
+    }
+    PngStreamWriter.finish_with_metadata(move writer, fd, late)?
+    std.sys.Fs.read("writer.png")?
+}
+
+test "PNG filter tuning covers all strategies, layouts, formats, alpha modes and strip shapes" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.tasks.PoolTasks } {
+        let md = ImageMetadata.empty()
+        let opts = EncodeOptions {}
+        for layout in [heme.core.ChannelLayout.Gray, .GrayAlpha, .Rgb, .Rgba] {
+            for format in [heme.core.PixelFormat.U8, .U16, .F32] {
+                for premul in [false, true] {
+                    if premul && !layout.has_alpha() { continue }
+                    let (img, expected) = png_tuning_fixture(layout, format, premul)?
+                    let reference = encode_png(img, md, opts)?
+                    assert reference == encode_png_parallel(img, md, opts)?
+                    assert decode_png(reference, DecodeOptions {})?.image == expected
+                    for strategy in [PngFilterStrategy.Auto, .None, .Sub, .Up, .Average, .Paeth, .MinSum, .Bigram, .Brute] {
+                        let serial = encode_png_with_filter(img, md, opts, strategy)?
+                        if strategy == .Auto || strategy == .MinSum { assert serial == reference }
+                        assert serial == encode_png_parallel_with_filter(img, md, opts, strategy)?
+                        assert decode_png(serial, DecodeOptions {})?.image == expected
+                        let single = png_tuning_stream(img, opts, strategy, 1, 0, md, md)?
+                        assert decode_png(single, DecodeOptions {})?.image == expected
+                        assert single == png_tuning_stream(img, opts, strategy, 7, 3, md, md)?
+                        assert single == png_tuning_stream(img, opts, strategy, 64, 5, md, md)?
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "PNG filter tuning preserves 16-bit ICC and early or late EXIF" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.tasks.PoolTasks } {
+        for layout in [heme.core.ChannelLayout.Gray, .GrayAlpha, .Rgb, .Rgba] {
+            let (image, expected) = png_tuning_fixture(layout, .F32, layout.has_alpha())?
+            let icc = Vec.filled<u8>(132, 0)
+            icc.put_u32_be(0, 132)
+            icc.put_u32_be(16, if layout.channels() <= 2 { 0x47524159u32 } else { 0x52474220u32 })
+            icc.put_u32_be(36, 0x61637370)
+            let early = ImageMetadata { exif: [], icc: move icc }
+            let late = ImageMetadata { exif: build_exif_orientation(.Rotate90), icc: [] }
+            let opts = EncodeOptions { compression_level: 8 }
+            let png = png_tuning_stream(image, opts, .Auto, 7, 5, early, late)?
+            let decoded = decode_png(png, DecodeOptions {})?
+            assert decoded.image.tile == expected.tile && decoded.metadata.icc == early.icc
+            assert decoded.metadata.orientation == .Rotate90
+            assert decoded.metadata.exif.view_of() == late.exif.view_of()[6..]
+            let chunks = png_parse(png, DecodeOptions {})?
+            assert png.view_of().load_u32_be(chunks.idat_end + 4) == 0x65584966
+            let fd = std.sys.Fs.open("writer.png", .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let .Some(reader) = PngStreamReader.probe_fd(fd, DecodeOptions {})? else {
+                fail heme.core.HemeError.InvalidSource { id: 0 }
+            }
+            assert reader.metadata().exif.is_empty()
+            assert PngStreamReader.finish(move reader, fd)? == decoded.metadata
+            early.exif = late.exif.clone()
+            let before = png_tuning_stream(image, opts, .Auto, 64, 1, early, late)?
+            assert decode_png(before, DecodeOptions {})? == decoded
+            assert decode_png(encode_png(image, early, opts)?, DecodeOptions {})? == decoded
+        }
+    }
+}
+
+test "PNG filter tuning maps all effort levels and honors forced filters even at level zero" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.tasks.PoolTasks } {
+        let md = ImageMetadata.empty()
+        let (image, expected) = png_tuning_fixture(.Rgb, .U16, false)?
+        let strategies = [PngFilterStrategy.None, .Auto, .MinSum, .MinSum, .MinSum, .MinSum, .MinSum, .Bigram, .Bigram, .Brute]
+        for level in 0u8..=9 {
+            let options = EncodeOptions { compression_level: level }
+            let strategy = strategies[level.to_u64()]
+            assert png_strategy(level, .Auto) == strategy
+            let bytes = encode_png(image, md, options)?
+            assert bytes == encode_png_with_filter(image, md, options, strategy)?
+            assert bytes == encode_png_parallel(image, md, options)?
+            assert decode_png(bytes, DecodeOptions {})?.image == expected
+            let stream = png_tuning_stream(image, options, .Auto, 7, 7, md, md)?
+            assert stream == png_tuning_stream(image, options, strategy, 64, 0, md, md)?
+            assert decode_png(stream, DecodeOptions {})?.image == expected
+        }
+        let opts = EncodeOptions { compression_level: 0 }
+        let fixed = [PngFilterStrategy.None, .Sub, .Up, .Average, .Paeth]
+        for f in 0u64..5 {
+            let memory = encode_png_with_filter(image, md, opts, fixed[f])?
+            let stream = png_tuning_stream(image, opts, fixed[f], 7, 3, md, md)?
+            for png in [move memory, move stream] {
+                let chunks = png_parse(png, DecodeOptions {})?
+                let step = image.meta.row_elems() * 2 + 1
+                let size = step * image.meta.height.to_u64()
+                let rows = png_inflate(png.view_of()[chunks.idat_start + 8..chunks.idat_end - 4], size, size)?
+                for y in 0..image.meta.height.to_u64() { assert rows[y * step] == f.to_u8() }
+            }
+        }
+    }
+}
+
+test "PNG filter tuning exact SIMD scores and pruned candidates match scalar costs" {
+    let rng = std.rand.seeded(1029)
+    for bpp in [1u64, 2, 3, 4, 6, 8] {
+        for pixels in [1u64, 5, 16, 31, 42, 129, 563] {
+            let len = pixels * bpp
+            let row = Vec.filled<u8>(len, 0)
+            let prev = Vec.filled<u8>(len, 0)
+            for i in 0..len {
+                row[i] = rng.next().to_u8()
+                prev[i] = rng.next().to_u8()
+            }
+            let selected: Vec<u8> = []
+            let scratch = Vec.filled<u8>(len, 0)
+            png_filter(mut selected, row, prev, bpp, mut scratch.view_of_mut())
+            let minimum = std.u64.MAX
+            let best = 0u8
+            for f in 0u8..5 {
+                let reference: Vec<u8> = []
+                audit_filter(mut reference, row, prev, bpp, f)
+                let sad = 0u64
+                for i in 1..reference.len() {
+                    let v = reference[i].to_u64()
+                    sad += std.num.min(v, 256 - v)
+                }
+                let cut = png_candidate(row, prev, bpp, f, sad / 2, mut scratch.view_of_mut())
+                assert cut >= sad / 2 && cut <= sad
+                if sad < minimum {
+                    minimum = sad
+                    best = f
+                }
+            }
+            assert selected[0] == best
+        }
+    }
+}
+
+test "PNG filter tuning trial costs cover short rows and multiple DEFLATE blocks" {
+    for len in [2u64, 7, 8, 41, 65534, 65537, 131073] {
+        let data = png_test_noise(len)
+        for i in 0..len / 2 { data[i] &= 15 }
+        let trial = png_empty_block()
+        let cost = png_trial_cost(data, mut trial)
+        let z = ZlibWriter.new(9)
+        let compressed: Vec<u8> = []
+        z.write(data, mut compressed)
+        ZlibWriter.finish(move z, mut compressed)
+        assert (cost + 7) / 8 + 6 == compressed.len()
+    }
+}
+
+// Keep fixture generation outside the timed loop.
+priv fn png_tuning_bench(mut b: std.perf.Bencher) -> u64 fails { heme.core.HemeError } {
+    let img = png_tuning_scene(0)?
+    let sum = 0u64
+    while b.step() {
+        for level in [0u8, 1, 6, 8, 9] {
+            let png = encode_png(img, ImageMetadata.empty(), EncodeOptions { compression_level: level })?
+            sum = sum.wrapping_add(png.len().black_box())
+        }
+    }
+    sum
+}
+
+pub fn bench_png_filter_tuning(mut b: std.perf.Bencher) -> u64 {
+    let result = try png_tuning_bench(mut b)
+    assert result.is_ok()
+    match result {
+        .Ok(sum) => sum,
+        .Err(_) => 0,
+    }
+}

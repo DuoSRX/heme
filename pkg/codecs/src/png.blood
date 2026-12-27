@@ -1241,48 +1241,36 @@ priv fn png_predict16(filter: u8, a: simd<u8, 16>, b: simd<u8, 16>, c: simd<u8, 
         std.simd.u8x16.select(std.simd.u8x16.sat_add(y, y) <= x, lo, c))
 }
 
-// Keep the signed-byte SAD exact. Test the cutoff once per group of
-// vectors, so the reduction does not serialize the inner loop.
-@inline(always)
-@overflow(wrap)
-priv fn png_candidate(row: [u8], prev: [u8], bpp: u64, filter: u8, limit: u64, mut tmp: [u8]) -> u64 {
-    let score = 0u64
-    for i in 0..bpp {
-        let v = row[i] - png_predict(filter, 0, prev[i], 0)
-        tmp[i] = v
-        score += std.num.min(v, 0u8 - v).to_u64()
-    }
-    let i = bpp
-    let zero = std.simd.u8x16.splat(0)
-    let ones = std.simd.u8x16.splat(1)
-    while i + 16 <= row.len() {
-        let sum = std.simd.u32x4.splat(0)
-        let end = std.num.min(row.len(), i + 128)
-        while i + 16 <= end {
-            let a = std.simd.u8x16.load_slice(row, i - bpp)
-            let b = std.simd.u8x16.load_slice(prev, i)
-            let c = std.simd.u8x16.load_slice(prev, i - bpp)
-            let v = std.simd.u8x16.load_slice(row, i) - png_predict16(filter, a, b, c)
-            std.simd.u8x16.store_slice(v, mut tmp, i)
-            sum = std.simd.u8x16.udot(sum, std.simd.u8x16.min(v, zero - v), ones)
-            i += 16
-        }
-        score += std.simd.u32x4.reduce_add(sum).to_u64()
-        if limit != std.u64.MAX && score >= limit { return score }
-    }
-    while i < row.len() {
-        let v = row[i] - png_predict(filter, row[i - bpp], prev[i], prev[i - bpp])
-        tmp[i] = v
-        score += std.num.min(v, 0u8 - v).to_u64()
-        i += 1
-    }
-    score
+/// PNG prediction is byte-oriented, including the high and low bytes of
+/// 16-bit samples. A fixed strategy forces that filter even at level zero.
+/// Auto uses no filtering at 0, sampled MinSum at 1, exact MinSum at 2–6,
+/// Bigram at 7–8 and trial DEFLATE at 9.
+@derive(Copy, Eq, Show)
+pub enum PngFilterStrategy {
+    Auto,
+    None,
+    Sub,
+    Up,
+    Average,
+    Paeth,
+    MinSum,
+    Bigram,
+    Brute,
 }
 
-// Always compare all five predictors. Share the four input loads and
-// accumulate independent signed-byte SADs, without writing losing rows.
-// The speed presets sample evenly spaced vectors. The selected residual
-// is still computed at every byte, including both edges of the row.
+// Resolve once per writer or band. Only the level-one sampled search
+// keeps the Auto tag, so explicit MinSum always scores every byte.
+priv fn png_strategy(level: u8, strategy: PngFilterStrategy) -> PngFilterStrategy {
+    if strategy != .Auto { return strategy }
+    match level {
+        0 => .None,
+        1 => .Auto,
+        2 | 3 | 4 | 5 | 6 => .MinSum,
+        7 | 8 => .Bigram,
+        _ => .Brute,
+    }
+}
+
 @inline(always)
 @overflow(wrap)
 priv fn png_add_sad(sum: simd<u32, 4>, v: simd<u8, 16>) -> simd<u32, 4> {
@@ -1290,8 +1278,48 @@ priv fn png_add_sad(sum: simd<u32, 4>, v: simd<u8, 16>) -> simd<u32, 4> {
     std.simd.u8x16.udot(sum, abs, std.simd.u8x16.splat(1))
 }
 
+// Empty output means score only. An unused score with no cutoff leaves
+// just the residual stores. Check the cutoff once per eight vectors.
+@inline(always)
 @overflow(wrap)
-priv fn png_select_filter(row: [u8], prev: [u8], bpp: u64, fast: bool) -> u8 {
+priv fn png_candidate(row: [u8], prev: [u8], bpp: u64, filter: u8, limit: u64, mut tmp: [u8]) -> u64 {
+    let score = 0u64
+    for i in 0..bpp {
+        let v = row[i] - png_predict(filter, 0, prev[i], 0)
+        if tmp.len() != 0 { tmp[i] = v }
+        score += std.num.min(v, 0u8 - v).to_u64()
+    }
+    let i = bpp
+    while i + 16 <= row.len() {
+        let sum = std.simd.u32x4.splat(0)
+        let end = if limit == std.u64.MAX { row.len() } else { std.num.min(row.len(), i + 128) }
+        while i + 16 <= end {
+            let a = std.simd.u8x16.load_slice(row, i - bpp)
+            let b = std.simd.u8x16.load_slice(prev, i)
+            let c = std.simd.u8x16.load_slice(prev, i - bpp)
+            let v = std.simd.u8x16.load_slice(row, i) - png_predict16(filter, a, b, c)
+            if tmp.len() != 0 { std.simd.u8x16.store_slice(v, mut tmp, i) }
+            sum = png_add_sad(sum, v)
+            i += 16
+        }
+        score += std.simd.u32x4.reduce_add(sum).to_u64()
+        if score >= limit { return score }
+    }
+    while i < row.len() {
+        let v = row[i] - png_predict(filter, row[i - bpp], prev[i], prev[i - bpp])
+        if tmp.len() != 0 { tmp[i] = v }
+        score += std.num.min(v, 0u8 - v).to_u64()
+        i += 1
+    }
+    score
+}
+
+// Share loads across the cheap predictors. In exact mode their minimum
+// bounds the more expensive Paeth search. In sampled mode the sparse
+// loads matter more, so score all five in the same pass.
+@inline(always)
+@overflow(wrap)
+priv fn png_min_sum(row: [u8], prev: [u8], bpp: u64, fast: bool) -> u8 {
     let none = std.simd.u32x4.splat(0)
     let sub = none
     let up = none
@@ -1304,19 +1332,22 @@ priv fn png_select_filter(row: [u8], prev: [u8], bpp: u64, fast: bool) -> u8 {
         let x = std.simd.u8x16.load_slice(row, pos)
         let a = std.simd.u8x16.load_slice(row, pos - bpp)
         let b = std.simd.u8x16.load_slice(prev, pos)
-        let c = std.simd.u8x16.load_slice(prev, pos - bpp)
         none = png_add_sad(none, x)
         sub = png_add_sad(sub, x - a)
         up = png_add_sad(up, x - b)
-        avg = png_add_sad(avg, x - png_predict16(3, a, b, c))
-        paeth = png_add_sad(paeth, x - png_predict16(4, a, b, c))
+        avg = png_add_sad(avg, x - png_predict16(3, a, b, b))
+        if fast {
+            let c = std.simd.u8x16.load_slice(prev, pos - bpp)
+            paeth = png_add_sad(paeth, x - png_predict16(4, a, b, c))
+        }
         pos += step
     }
     // Even a 16-bit RGBA row scores at most MAX_DIMENSION * 8 * 128.
     let sums = [none, sub, up, avg, paeth]
     let best = std.u64.MAX
     let choice = 0u8
-    for f in 0u8..5 {
+    let count = if fast { 5u8 } else { 4u8 }
+    for f in 0u8..count {
         let score = std.simd.u32x4.reduce_add(sums[f.to_u64()]).to_u64()
         for i in 0..bpp {
             let v = row[i] - png_predict(f, 0, prev[i], 0)
@@ -1331,29 +1362,138 @@ priv fn png_select_filter(row: [u8], prev: [u8], bpp: u64, fast: bool) -> u8 {
         if score < best {
             choice = f
             best = score
-            if best == 0 { break }
+            if best == 0 { return choice }
         }
+    }
+    if !fast {
+        let empty: [u8; 0] = []
+        if png_candidate(row, prev, bpp, 4, best, mut empty) < best { return 4 }
     }
     choice
 }
 
-// One specialized emission loop per predictor. The unbounded score
-// is unused here, so only the residual stores survive in release builds.
-priv fn png_emit_filter(row: [u8], prev: [u8], bpp: u64, filter: u8, mut dst: [u8]) {
+priv fn png_select_filter(row: [u8], prev: [u8], bpp: u64, fast: bool) -> u8 {
+    match bpp {
+        2 => png_min_sum(row, prev, 2, fast),
+        3 => png_min_sum(row, prev, 3, fast),
+        4 => png_min_sum(row, prev, 4, fast),
+        6 => png_min_sum(row, prev, 6, fast),
+        8 => png_min_sum(row, prev, 8, fast),
+        _ => png_min_sum(row, prev, bpp, fast),
+    }
+}
+
+@inline(always)
+priv fn png_emit_bytes(row: [u8], prev: [u8], bpp: u64, filter: u8, mut dst: [u8]) {
     match filter {
-        0 => { let _ = std.slice.copy_from(mut dst, row) },
         1 => { let _ = png_candidate(row, prev, bpp, 1, std.u64.MAX, mut dst) },
-        2 => { let _ = png_candidate(row, prev, bpp, 2, std.u64.MAX, mut dst) },
         3 => { let _ = png_candidate(row, prev, bpp, 3, std.u64.MAX, mut dst) },
         _ => { let _ = png_candidate(row, prev, bpp, 4, std.u64.MAX, mut dst) },
     }
 }
 
-priv fn png_filter(mut out: Vec<u8>, row: [u8], prev: [u8], bpp: u64, mut scratch: [u8]) {
-    let filter = png_select_filter(row, prev, bpp, false)
-    png_emit_filter(row, prev, bpp, filter, mut scratch)
-    out.push(filter)
-    out.push_bytes(scratch)
+// Fixed byte offsets let LLVM fold the left/corner addresses and unroll
+// the pixel prefix. Up is independent of pixel size.
+priv fn png_emit_filter(row: [u8], prev: [u8], bpp: u64, filter: u8, mut dst: [u8]) {
+    if filter == 0 { let _ = std.slice.copy_from(mut dst, row) }
+    else if filter == 2 { let _ = png_candidate(row, prev, 0, 2, std.u64.MAX, mut dst) }
+    else {
+        match bpp {
+            2 => png_emit_bytes(row, prev, 2, filter, mut dst),
+            3 => png_emit_bytes(row, prev, 3, filter, mut dst),
+            4 => png_emit_bytes(row, prev, 4, filter, mut dst),
+            6 => png_emit_bytes(row, prev, 6, filter, mut dst),
+            8 => png_emit_bytes(row, prev, 8, filter, mut dst),
+            _ => png_emit_bytes(row, prev, bpp, filter, mut dst),
+        }
+    }
+}
+
+// Score literal entropy in bits, charging a small premium for distinct
+// adjacent pairs and signed residual magnitude. An exact 65,536-bit set
+// avoids hash collisions and is independent of row width.
+@overflow(wrap)
+priv fn png_bigram(data: [u8]) -> u64 {
+    let seen = [0u64; 1024]
+    let freq = [0u32; 256]
+    let pairs = 0u64
+    let sad = 0u64
+    let prev = 0u64
+    for v in data {
+        let index = v.to_u64()
+        let key = prev * 256 + index
+        let mask = 1u64 << (key & 63)
+        let bits = seen[key >> 6]
+        if bits & mask == 0 { pairs += 1 }
+        seen[key >> 6] = bits | mask
+        freq[index] += 1
+        sad += std.num.min(v, 0u8 - v).to_u64()
+        prev = index
+    }
+    let entropy = data.len().to_f64() * std.f64.log2(data.len().to_f64())
+    for f in freq {
+        if f > 1 { entropy -= f.to_f64() * std.f64.log2(f.to_f64()) }
+    }
+    // On flat graphics a tiny pair alphabet predicts long matches.
+    // Reward up to 16 distinct pairs, capping the adjustment at one
+    // bit per byte. Textured rows still compare primarily on entropy.
+    // Costs below are in 1/64 bit units.
+    let diversity = std.num.min(std.num.min(pairs, 16u64) * 64, data.len())
+    (entropy * 64.0).to_u64() + pairs * 32 + sad + diversity * 64
+}
+
+// Trials use the same level-nine LZ77 parser, Huffman trees and stored
+// block alternative as ZlibWriter. Bound each trial even for multi-MiB
+// rows and keep a full 32 KiB history between blocks of the same row.
+priv fn png_trial_cost(data: [u8], mut trial: DeflateBlock) -> u64 {
+    if data.len() >= 8 && trial.heads.is_empty() {
+        trial.heads = Vec.filled<u32>(32768, 0)
+        trial.links = Vec.filled<u16>(ZLIB_WIN_SIZE + std.num.min(data.len(), DEFLATE_CHUNK), 0)
+    }
+    let bits = 0u64
+    let pos = 0u64
+    while pos < data.len() {
+        let end = std.num.min(pos + DEFLATE_CHUNK, data.len())
+        let history = std.num.min(pos, ZLIB_WIN_SIZE)
+        deflate_block(mut trial, data[pos - history..end], history, 9, end == data.len())
+        // Three header bits, byte alignment, then LEN and NLEN.
+        let padding = (8 - ((bits + 3) & 7)) & 7
+        let stored = (end - pos + 4) * 8 + 3 + padding
+        bits += std.num.min(stored, trial.cost)
+        pos = end
+    }
+    bits
+}
+
+// Reuse the destination as candidate storage. No predictor needs the
+// previous *filtered* row, so all decisions are independent of strip size.
+priv fn png_filter_line(row: [u8], prev: [u8], bpp: u64, strategy: PngFilterStrategy,
+    mut dst: [u8], mut trial: DeflateBlock) {
+    let filter: u8 = match strategy {
+        .None => 0,
+        .Sub => 1,
+        .Up => 2,
+        .Average => 3,
+        .Paeth => 4,
+        .Auto | .MinSum => png_select_filter(row, prev, bpp, strategy == .Auto),
+        .Bigram | .Brute => {
+            let best = std.u64.MAX
+            let choice = 0u8
+            for f in 0u8..5 {
+                dst[0] = f
+                png_emit_filter(row, prev, bpp, f, mut dst[1..])
+                let score = if strategy == .Brute { png_trial_cost(dst, mut trial) } else { png_bigram(dst) }
+                if score < best {
+                    best = score
+                    choice = f
+                }
+            }
+            if choice == 4 { return }
+            choice
+        },
+    }
+    dst[0] = filter
+    png_emit_filter(row, prev, bpp, filter, mut dst[1..])
 }
 
 priv struct PngPalette {
@@ -1412,14 +1552,21 @@ priv fn png_choose_depth(image: heme.core.RasterImage, mut hdr: PngHeader, mut p
 
 // Each band owns whole output rows. Its first predictor comes from the
 // original row just above it, never from another worker's filtered output.
-priv fn png_band(mut out: [u8], image: heme.core.RasterImage, first: u64, width: u64, bpp: u64, level: u8) {
+priv fn png_band(mut out: [u8], image: heme.core.RasterImage, first: u64, width: u64, bpp: u64,
+    level: u8, filter: PngFilterStrategy = .Auto) {
+    let strategy = png_strategy(level, filter)
+    let trial = png_empty_block()
     let stride = image.tile.stride_elems
     let data = image.tile.u8_data.view_of()
     let unpremul = image.meta.layout.has_alpha() && image.meta.alpha == .Premultiplied
+    if strategy == .None {
+        png_pack_none(mut out, image.tile, first, width, unpremul)
+        return
+    }
     let direct = image.meta.format == .U8 && !unpremul
     let prev = Vec.filled<u8>(if direct && first != 0 { 0u64 } else { width }, 0)
     let packed = Vec.filled<u8>(if direct { 0u64 } else { width }, 0)
-    if !direct && first > 0 && level != 0 {
+    if !direct && first > 0 && strategy != .Sub {
         png_pack_row(mut prev.view_of_mut(), image.tile, first - 1, unpremul)
     }
     let step = width + 1
@@ -1429,9 +1576,7 @@ priv fn png_band(mut out: [u8], image: heme.core.RasterImage, first: u64, width:
         if !direct { png_pack_row(mut packed.view_of_mut(), image.tile, y, unpremul) }
         let row = if direct { data[off..off + width] } else { packed.view_of() }
         let above = if direct && y > 0 { data[off - stride..off - stride + width] } else { prev.view_of() }
-        let filter = if level == 0 { 0u8 } else { png_select_filter(row, above, bpp, level <= 2) }
-        out[j * step] = filter
-        png_emit_filter(row, above, bpp, filter, mut out[j * step + 1..(j + 1) * step])
+        png_filter_line(row, above, bpp, strategy, mut out[j * step..(j + 1) * step], mut trial)
         if !direct { std.mem.swap(mut prev, mut packed) }
     }
 }
@@ -1440,31 +1585,35 @@ priv fn png_row_bytes(hdr: PngHeader) -> u64 {
     hdr.w * png_channels(hdr.color) * (hdr.depth / 8)
 }
 
-priv fn png_scanlines(image: heme.core.RasterImage, hdr: PngHeader, pal: PngPalette, level: u8) -> Vec<u8> fails { heme.core.HemeError } {
+priv fn png_scanlines(image: heme.core.RasterImage, hdr: PngHeader, pal: PngPalette, level: u8,
+    filter: PngFilterStrategy) -> Vec<u8> fails { heme.core.HemeError } {
     if !hdr.interlace && hdr.color != 3 && hdr.depth >= 8 {
         let width = png_row_bytes(hdr)
         let raw = Vec.filled<u8>(hdr.h * (width + 1), 0)
-        png_band(mut raw.view_of_mut(), image, 0, width, width / hdr.w, level)
+        png_band(mut raw.view_of_mut(), image, 0, width, width / hdr.w, level, filter)
         return move raw
     }
     let passes = png_passes(hdr)
     let size = 0u64
     for pass in passes { size += pass.height * (pass.bytes + 1) }
-    let out = Vec.with_capacity<u8>(size)
+    let out = Vec.filled<u8>(size, 0)
+    let cursor = 0u64
+    let strategy = png_strategy(level, filter)
     let n = png_channels(hdr.color)
     let bpp = (n * hdr.depth + 7) / 8
     for pass in passes {
         let prev = Vec.filled<u8>(pass.bytes, 0)
-        let tmp = Vec.filled<u8>(pass.bytes, 0)
-        let row = Vec.with_capacity<u8>(pass.bytes)
+        let trial = png_empty_block()
+        let row = Vec.filled<u8>(pass.bytes, 0)
+        let unpremul = image.meta.layout.has_alpha() && image.meta.alpha == .Premultiplied
         for j in 0..pass.height {
             let y = pass.y + j * pass.dy
-            row.clear()
-            let packed = 0u8
-            for i in 0..pass.width {
-                let x = pass.x + i * pass.dx
-                let p = y * image.tile.stride_elems + x * n
-                if hdr.color == 3 || hdr.depth < 8 {
+            if hdr.color != 3 && hdr.depth >= 8 {
+                png_pack_row(mut row.view_of_mut(), image.tile, y, unpremul, pass.x, pass.dx)
+            } else {
+                let packed = 0u8
+                for i in 0..pass.width {
+                    let x = pass.x + i * pass.dx
                     let v = 0u8
                     if hdr.color == 3 {
                         let .Some(idx) = pal.index.get_cloned(png_palette_key(image, x, y)) else {
@@ -1472,39 +1621,20 @@ priv fn png_scanlines(image: heme.core.RasterImage, hdr: PngHeader, pal: PngPale
                         }
                         v = idx
                     } else {
-                        v = image.tile.u8_data[p] >> (8 - hdr.depth.to_u8())
+                        v = image.tile.u8_data[y * image.tile.stride_elems + x] >> (8 - hdr.depth.to_u8())
                     }
                     let shift = (8 - hdr.depth - i * hdr.depth % 8).to_u8()
                     packed |= v << shift
                     if shift == 0 || i + 1 == pass.width {
-                        row.push(packed)
+                        row[i * hdr.depth / 8] = packed
                         packed = 0
-                    }
-                } else {
-                    let unpremul = image.meta.layout.has_alpha() && image.meta.alpha == .Premultiplied
-                    for k in 0..n {
-                        let is_color = unpremul && k + 1 < n
-                        if hdr.depth == 8 {
-                            let s = image.tile.u8_data[p + k]
-                            row.push(if is_color { unpremul_u8(s, image.tile.u8_data[p + n - 1]) } else { s })
-                        } else if image.meta.format == .U16 {
-                            let s = image.tile.u16_data[p + k]
-                            row.push_u16_be(if is_color { unpremul_u16(s, image.tile.u16_data[p + n - 1]) } else { s })
-                        } else {
-                            let s = heme.core.f32_to_u16_round(image.tile.f32_data[p + k])
-                            let a = heme.core.f32_to_u16_round(image.tile.f32_data[p + n - 1])
-                            row.push_u16_be(if is_color { unpremul_u16(s, a) } else { s })
-                        }
                     }
                 }
             }
-            if level == 0 {
-                out.push(0)
-                out.push_bytes(row)
-            } else {
-                png_filter(mut out, row, prev, bpp, mut tmp.view_of_mut())
-                std.mem.swap(mut prev, mut row)
-            }
+            let end = cursor + pass.bytes + 1
+            png_filter_line(row, prev, bpp, strategy, mut out[cursor..end], mut trial)
+            std.mem.swap(mut prev, mut row)
+            cursor = end
         }
     }
     out
@@ -1627,7 +1757,7 @@ priv fn png_fast_band(data: [u8], level: u8) -> bool {
     if level <= 3 { return true }
     // At higher levels require many runs or little evidence
     // of correlation between neighboring residuals.
-    let independent = same * 8 < probes && same <= zeros + probes / 32 && repeats * 128 < probes
+    let independent = same * 8 < probes && same <= zeros + probes / 16 && repeats * 128 < probes
     (runs * 16 >= probes && long * 32 <= probes) || independent
 }
 
@@ -1635,7 +1765,7 @@ priv fn png_fast_band(data: [u8], level: u8) -> bool {
 // history, block boundaries and end marker without parsing or rewriting
 // compressed bits. Both encoders make this decision before dispatch.
 priv fn png_fast_prefix(raw: [u8], level: u8) -> u64 {
-    if level == 0 || level > 6 || raw.len() < ZLIB_WIN_SIZE { return 0 }
+    if level == 0 || raw.len() < ZLIB_WIN_SIZE { return 0 }
     let pos = 0u64
     while pos < raw.len() {
         let end = std.num.min(raw.len(), pos + PNG_FILTER_BAND)
@@ -1723,12 +1853,12 @@ priv fn png_start_idat(mut out: Vec<u8>, n: u64, level: u8) -> u64 {
     out.push_u32_be(0)
     out.push_bytes(b"IDAT")
     out.push(0x78)
-    out.push(if level == 1 { 0x01u8 } else if level <= 5 { 0x5eu8 } else { 0x9cu8 })
+    out.push(if level == 1 { 0x01u8 } else if level <= 5 { 0x5eu8 } else if level == 6 { 0x9cu8 } else { 0xdau8 })
     at
 }
 
-priv fn png_finish_idat(mut out: Vec<u8>, raw: [u8], at: u64) {
-    out.push_u32_be(std.compress.deflate.adler32(raw))
+priv fn png_finish_idat(mut out: Vec<u8>, adler: u32, at: u64) {
+    out.push_u32_be(adler)
     out.put_u32_be(at, (out.len() - at - 8).to_u32())
     let crc = std.hash.crc32(out.view_of()[at + 4..])
     out.push_u32_be(crc)
@@ -1743,7 +1873,7 @@ priv fn png_block_ends(raw: [u8]) -> Vec<u64> {
     let start = 0u64
     let pos = 0u64
     let flat = false
-    let minimum = std.num.max(128u64, raw.len() / (std.compress.deflate.DEFAULT_MAX_BLOCKS / 2))
+    let minimum = std.num.max(64u64, raw.len() / (std.compress.deflate.DEFAULT_MAX_BLOCKS / 2))
     while pos + 32 <= raw.len() {
         let sum = std.simd.u32x4.splat(0)
         for j in 0u64..2 {
@@ -1791,7 +1921,7 @@ priv fn png_encode_blocks(mut out: Vec<u8>, raw: [u8], level: u8, split: u64) {
     }
     png_align(mut out, bits, nbits, split == raw.len())
     if split < raw.len() { std.compress.deflate.deflate_level_into(raw[split..], level, mut out) }
-    png_finish_idat(mut out, raw, start)
+    png_finish_idat(mut out, std.compress.deflate.adler32(raw), start)
 }
 
 priv fn png_parallel_blocks(mut out: Vec<u8>, raw: [u8], last: bool) needs { std.tasks.Tasks } {
@@ -1823,31 +1953,72 @@ priv fn png_parallel_blocks(mut out: Vec<u8>, raw: [u8], last: bool) needs { std
 
 priv fn png_encode_blocks_parallel(mut out: Vec<u8>, raw: [u8], level: u8, split: u64) needs { std.tasks.Tasks } {
     let start = png_start_idat(mut out, raw.len(), level)
-    if split == raw.len() {
-        png_parallel_blocks(mut out, raw, true)
-    } else {
-        scope {
+    // Overlap the full-raster checksum with the dictionary search or
+    // with block coding when the entire image uses literal/run blocks.
+    scope {
+        let checksum = fork { std.compress.deflate.adler32(raw) }
+        if split == raw.len() {
+            png_parallel_blocks(mut out, raw, true)
+        } else {
             let tail = fork { std.compress.deflate.deflate_level(raw[split..], level) }
             png_parallel_blocks(mut out, raw[0..split], false)
             let compressed = std.tasks.Task.join_ok(move tail)
             out.push_bytes(compressed)
         }
+        png_finish_idat(mut out, std.tasks.Task.join_ok(move checksum), start)
     }
-    png_finish_idat(mut out, raw, start)
+}
+
+// The full-stream dictionary and the streaming writer's block parser
+// can favor different residuals. At maximum effort measure both, plus
+// the literal/run prefix when applicable, without another raw raster.
+priv fn png_finish_image(mut out: Vec<u8>, raw: [u8], level: u8, start: u64) {
+    if out.len() == start {
+        let scratch = std.compress.deflate.CompressScratch.new()
+        png_deflated_chunk(mut out, b"IDAT", b"", raw, level, mut scratch)
+    } else if level == 9 {
+        let compressed = std.compress.deflate.deflate_zlib_level(raw, level)
+        if compressed.len() + 12 < out.len() - start {
+            out.truncate(start)
+            png_chunk(mut out, b"IDAT", compressed)
+        }
+    }
+    if level == 9 {
+        let stream = ZlibWriter.new(level)
+        let compressed: Vec<u8> = []
+        let pos = 0u64
+        while pos < raw.len() && compressed.len() + 12 < out.len() - start {
+            let end = std.num.min(pos + DEFLATE_CHUNK, raw.len())
+            stream.write(raw[pos..end], mut compressed)
+            pos = end
+        }
+        if pos == raw.len() {
+            ZlibWriter.finish(move stream, mut compressed)
+            if compressed.len() + 12 < out.len() - start {
+                out.truncate(start)
+                png_chunk(mut out, b"IDAT", compressed)
+            }
+        }
+    }
+    png_chunk(mut out, b"IEND", b"")
 }
 
 pub fn encode_png(image: heme.core.RasterImage, metadata: ImageMetadata, options: EncodeOptions) -> Vec<u8> fails { heme.core.HemeError } {
+    encode_png_with_filter(image, metadata, options, .Auto)?
+}
+
+/// Override scanline prediction independently of the DEFLATE effort.
+pub fn encode_png_with_filter(image: heme.core.RasterImage, metadata: ImageMetadata, options: EncodeOptions,
+    filter: PngFilterStrategy) -> Vec<u8> fails { heme.core.HemeError } {
     let (hdr, pal, out) = png_prepare(image, metadata, options)?
-    let level = options.compression_level
-    let raw = png_scanlines(image, hdr, pal, level)?
+    let level = std.num.min(options.compression_level, 9u8)
+    let raw = png_scanlines(image, hdr, pal, level, filter)?
     let split = png_fast_prefix(raw, level)
+    let start = out.len()
     if split != 0 {
         png_encode_blocks(mut out, raw, level, split)
-    } else {
-        let scratch = std.compress.deflate.CompressScratch.new()
-        png_deflated_chunk(mut out, b"IDAT", b"", raw, level, mut scratch)
     }
-    png_chunk(mut out, b"IEND", b"")
+    png_finish_image(mut out, raw, level, start)
     out
 }
 
@@ -1855,9 +2026,15 @@ pub fn encode_png(image: heme.core.RasterImage, metadata: ImageMetadata, options
 /// bands over the caller's task pool. Band boundaries do not affect bytes.
 pub fn encode_png_parallel(image: heme.core.RasterImage, metadata: ImageMetadata, options: EncodeOptions)
     -> Vec<u8> needs { std.tasks.Tasks } fails { heme.core.HemeError } {
-    if std.tasks.Tasks.width() == 1 { return encode_png(image, metadata, options)? }
+    encode_png_parallel_with_filter(image, metadata, options, .Auto)?
+}
+
+/// Parallel counterpart of encode_png_with_filter, with identical output.
+pub fn encode_png_parallel_with_filter(image: heme.core.RasterImage, metadata: ImageMetadata,
+    options: EncodeOptions, filter: PngFilterStrategy) -> Vec<u8> needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    if std.tasks.Tasks.width() == 1 { return encode_png_with_filter(image, metadata, options, filter)? }
     let (hdr, pal, out) = png_prepare(image, metadata, options)?
-    let level = options.compression_level
+    let level = std.num.min(options.compression_level, 9u8)
     let raw = if !hdr.interlace && hdr.color != 3 && hdr.depth >= 8 {
         let width = png_row_bytes(hdr)
         let step = width + 1
@@ -1865,19 +2042,17 @@ pub fn encode_png_parallel(image: heme.core.RasterImage, metadata: ImageMetadata
         let bpp = width / hdr.w
         let bytes = Vec.filled<u8>(hdr.h * step, 0)
         std.tasks.par_for_chunks_mut(mut bytes.view_of_mut(), rows * step, { i, mut band =>
-            png_band(mut band, image, i * rows, width, bpp, level)
+            png_band(mut band, image, i * rows, width, bpp, level, filter)
         })
         move bytes
     } else {
-        png_scanlines(image, hdr, pal, level)?
+        png_scanlines(image, hdr, pal, level, filter)?
     }
     let split = png_fast_prefix(raw, level)
+    let start = out.len()
     if split != 0 {
         png_encode_blocks_parallel(mut out, raw, level, split)
-    } else {
-        let scratch = std.compress.deflate.CompressScratch.new()
-        png_deflated_chunk(mut out, b"IDAT", b"", raw, level, mut scratch)
     }
-    png_chunk(mut out, b"IEND", b"")
+    png_finish_image(mut out, raw, level, start)
     out
 }

@@ -10,6 +10,8 @@ pub struct PngStreamWriter {
     priv next_y: u64 = 0,
     priv failed: bool = false,
     priv bpp: u64,
+    priv strategy: PngFilterStrategy,
+    priv trial: DeflateBlock,
     priv last_row: Vec<u8>,
     priv packed: Vec<u8>,
     priv filtered: Vec<u8>,
@@ -22,6 +24,13 @@ pub struct PngStreamWriter {
 
 pub fn PngStreamWriter.start(fd: std.os.Fd, meta: heme.core.ImageMeta, metadata: ImageMetadata,
     options: EncodeOptions) -> PngStreamWriter needs { std.sys.Fs } fails { std.sys.IoError, heme.core.HemeError } {
+    PngStreamWriter.start_with_filter(fd, meta, metadata, options, .Auto)?
+}
+
+/// Start a non-interlaced stream with an explicit filter policy.
+pub fn PngStreamWriter.start_with_filter(fd: std.os.Fd, meta: heme.core.ImageMeta, metadata: ImageMetadata,
+    options: EncodeOptions, filter: PngFilterStrategy) -> PngStreamWriter
+    needs { std.sys.Fs } fails { std.sys.IoError, heme.core.HemeError } {
     meta.validate()?
     if options.progressive { fail .UnsupportedFormat { detail: "streaming PNG requires non-interlaced output" } }
     let color: u8 = match meta.layout {
@@ -65,47 +74,98 @@ pub fn PngStreamWriter.start(fd: std.os.Fd, meta: heme.core.ImageMeta, metadata:
         }
     }
     std.sys.Fs.write_all(fd, header.view_of())?
+    let strategy = png_strategy(options.compression_level, filter)
+    let history = if strategy == .None { 0u64 } else { meta.width.to_u64() * bpp }
     PngStreamWriter {
-        meta, bpp, last_row: Vec.filled<u8>(meta.width.to_u64() * bpp, 0),
+        meta, bpp, strategy, trial: png_empty_block(),
+        last_row: Vec.filled<u8>(history, 0),
         packed: [], filtered: [], zlib: ZlibWriter.new(options.compression_level), compressed: [], chunk: [],
         strip_metadata: options.strip_metadata, wrote_exif,
     }
 }
 
-// Convert once per band, before any row needs its predecessor. Floating
-// samples are quantized before unpremultiplication, as in png_scanlines.
-priv fn png_pack_row(mut row: [u8], strip: heme.core.TileBuffer, y: u64, unpremul: bool) {
-    let n = strip.channels.to_u64()
-    let base = y * strip.stride_elems
-    let count = strip.rect.w.to_u64() * n
-    if strip.format == .U8 {
-        let src = strip.u8_data.view_of()[base..base + count]
+// F32 follows the same quantize-then-unpremultiply rule as U16. Keep
+// alpha in a register and write each network-order sample exactly once.
+@inline(always)
+priv fn png_sample16(integers: [u16], floats: [f32], floating: bool, p: u64) -> u16 {
+    if floating { heme.core.f32_to_u16_round(floats[p]) } else { integers[p] }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn png_pack16(mut row: [u8], integers: [u16], floats: [f32], floating: bool,
+    channels: u64, unpremul: bool, dx: u64) {
+    let count = row.len() / 2
+    if !unpremul && dx == 1 {
+        // SIMD stores are little-endian. Swap the two bytes per lane,
+        // independent of how many samples make up a pixel.
         let i = 0u64
+        if !floating {
+            let shift = std.simd.u16x16.splat(8)
+            while i + 16 <= count {
+                let v = std.simd.u16x16.load_slice(integers, i)
+                std.simd.u16x16.store((v << shift) | (v >> shift), mut row, 2 * i)
+                i += 16
+            }
+        }
         while i < count {
-            let alpha = src[i + n - 1]
-            for k in 0..n - 1 { row[i + k] = unpremul_u8(src[i + k], alpha) }
-            row[i + n - 1] = alpha
-            i += n
+            std.bytes.store_u16_be_slice(mut row, i * 2, png_sample16(integers, floats, floating, i))
+            i += 1
         }
         return
     }
-    if strip.format == .U16 {
-        let src = strip.u16_data.view_of()[base..base + count]
-        for i in 0..count { std.bytes.store_u16_be_slice(mut row, i * 2, src[i]) }
-    } else {
-        let src = strip.f32_data.view_of()[base..base + count]
-        for i in 0..count { std.bytes.store_u16_be_slice(mut row, i * 2, heme.core.f32_to_u16_round(src[i])) }
+    let i = 0u64
+    while i < count {
+        let p = i * dx
+        let last = channels - 1
+        let alpha = png_sample16(integers, floats, floating, p + last)
+        for k in 0..last {
+            let v = png_sample16(integers, floats, floating, p + k)
+            std.bytes.store_u16_be_slice(mut row, (i + k) * 2, if unpremul { unpremul_u16(v, alpha) } else { v })
+        }
+        std.bytes.store_u16_be_slice(mut row, (i + last) * 2, alpha)
+        i += channels
     }
-    if unpremul {
+}
+
+// x and dx select an Adam7 pass. The common contiguous path borrows
+// only the visible samples, never the padding after the final pixel.
+priv fn png_pack_row(mut row: [u8], strip: heme.core.TileBuffer, y: u64, unpremul: bool,
+    x: u64 = 0, dx: u64 = 1) {
+    let n = strip.channels.to_u64()
+    let base = y * strip.stride_elems + x * n
+    let count = if strip.format == .U8 { row.len() } else { row.len() / 2 }
+    let end = base + (count - n) * dx + n
+    if strip.format == .U8 {
+        let src = strip.u8_data.view_of()[base..end]
         let i = 0u64
         while i < count {
-            let alpha = row.load_u16_be((i + n - 1) * 2)
+            let p = i * dx
+            let alpha = src[p + n - 1]
             for k in 0..n - 1 {
-                let at = (i + k) * 2
-                let v = unpremul_u16(row.load_u16_be(at), alpha)
-                std.bytes.store_u16_be_slice(mut row, at, v)
+                row[i + k] = if unpremul { unpremul_u8(src[p + k], alpha) } else { src[p + k] }
             }
+            row[i + n - 1] = alpha
             i += n
+        }
+    } else if strip.format == .U16 {
+        png_pack16(mut row, strip.u16_data.view_of()[base..end], [], false, n, unpremul, dx)
+    } else {
+        png_pack16(mut row, [], strip.f32_data.view_of()[base..end], true, n, unpremul, dx)
+    }
+}
+
+// Filter None has no row dependency. Pack directly after the tag,
+// avoiding both the conversion band and the previous-row copy.
+priv fn png_pack_none(mut out: [u8], tile: heme.core.TileBuffer, first: u64, width: u64, unpremul: bool) {
+    let step = width + 1
+    for j in 0..out.len() / step {
+        out[j * step] = 0
+        if tile.format == .U8 && !unpremul {
+            let p = (first + j) * tile.stride_elems
+            let _ = std.slice.copy_from(mut out[j * step + 1..(j + 1) * step], tile.u8_data.view_of()[p..p + width])
+        } else {
+            png_pack_row(mut out[j * step + 1..(j + 1) * step], tile, first + j, unpremul)
         }
     }
 }
@@ -113,18 +173,21 @@ priv fn png_pack_row(mut row: [u8], strip: heme.core.TileBuffer, y: u64, unpremu
 // Every worker writes full rows of the same reusable band. Reading the
 // unfiltered input for the previous row keeps chunk boundaries invisible.
 priv fn png_filter_rows(mut filtered: [u8], data: [u8], stride: u64, prev: [u8],
-    bpp: u64, rows_per_job: u64, adaptive: bool) needs { std.tasks.Tasks } {
+    bpp: u64, rows_per_job: u64, strategy: PngFilterStrategy, mut trial: DeflateBlock) needs { std.tasks.Tasks } {
     let width = prev.len()
     let step = width + 1
+    if filtered.len() == step {
+        png_filter_line(data[..width], prev, bpp, strategy, mut filtered, mut trial)
+        return
+    }
     std.tasks.par_for_chunks_mut(mut filtered, rows_per_job * step, { i, mut output =>
+        let local = png_empty_block()
         for j in 0..output.len() / step {
             let y = i * rows_per_job + j
             let p = y * stride
             let row = data[p..p + width]
             let above = if y == 0 { prev } else { data[p - stride..p - stride + width] }
-            let filter = if adaptive { png_select_filter(row, above, bpp, false) } else { 0u8 }
-            output[j * step] = filter
-            png_emit_filter(row, above, bpp, filter, mut output[j * step + 1..(j + 1) * step])
+            png_filter_line(row, above, bpp, strategy, mut output[j * step..(j + 1) * step], mut local)
         }
     })
 }
@@ -163,7 +226,7 @@ pub fn PngStreamWriter.write_strip(mut w: PngStreamWriter, fd: std.os.Fd, strip:
     }
     // Once input has been consumed, a partial write is not recoverable.
     w.failed = true
-    let width = w.last_row.len()
+    let width = m.width.to_u64() * w.bpp
     let band = std.num.max(1u64, PNG_FILTER_BAND / width)
     let workers = std.num.clamp(std.tasks.Tasks.width(), 1u64, 8u64)
     let unpremul = m.layout.has_alpha() && m.alpha == .Premultiplied
@@ -173,17 +236,34 @@ pub fn PngStreamWriter.write_strip(mut w: PngStreamWriter, fd: std.os.Fd, strip:
         let rows = std.num.min(h - y, band)
         let rows_per_job = (rows + workers - 1) / workers
         w.filtered.resize_u8((width + 1) * rows, 0)
-        if !direct {
+        if w.strategy == .None {
             let first = y
-            w.packed.resize_u8(rows * width, 0)
-            std.tasks.par_for_chunks_mut(mut w.packed.view_of_mut(), width, { i, mut row =>
-                png_pack_row(mut row, strip, first + i, unpremul)
-            })
+            if rows == 1 {
+                png_pack_none(mut w.filtered.view_of_mut(), strip, first, width, unpremul)
+            } else {
+                std.tasks.par_for_chunks_mut(mut w.filtered.view_of_mut(), rows_per_job * (width + 1), { i, mut chunk =>
+                    png_pack_none(mut chunk, strip, first + i * rows_per_job, width, unpremul)
+                })
+            }
+        } else {
+            if !direct {
+                let first = y
+                w.packed.resize_u8(rows * width, 0)
+                if rows == 1 {
+                    png_pack_row(mut w.packed.view_of_mut(), strip, first, unpremul)
+                } else {
+                    std.tasks.par_for_chunks_mut(mut w.packed.view_of_mut(), rows_per_job * width, { i, mut chunk =>
+                        for j in 0..chunk.len() / width {
+                            png_pack_row(mut chunk[j * width..(j + 1) * width], strip, first + i * rows_per_job + j, unpremul)
+                        }
+                    })
+                }
+            }
+            let data = if direct { strip.u8_data.view_of()[y * stride..] } else { w.packed.view_of() }
+            let step = if direct { stride } else { width }
+            png_filter_rows(mut w.filtered.view_of_mut(), data, step, w.last_row, w.bpp, rows_per_job, w.strategy, mut w.trial)
+            w.last_row.copy_from_slice(0, data, (rows - 1) * step, width)
         }
-        let data = if direct { strip.u8_data.view_of()[y * stride..] } else { w.packed.view_of() }
-        let step = if direct { stride } else { width }
-        png_filter_rows(mut w.filtered.view_of_mut(), data, step, w.last_row, w.bpp, rows_per_job, w.zlib.level != 0)
-        w.last_row.copy_from_slice(0, data, (rows - 1) * step, width)
         let p = 0u64
         while p < w.filtered.len() {
             let end = std.num.min(p + PNG_FILTER_BAND, w.filtered.len())
