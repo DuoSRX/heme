@@ -1,0 +1,146 @@
+namespace heme.ops
+
+test "visual diff identical images and hashes" {
+    let a = hash_fixture(35, 23, true)?
+    let b = a.clone()
+    let m = compare_images(a, b, DiffOptions {})?
+    assert m.width == 35 && m.height == 23 && m.total_pixels == 805
+    assert m.diff_pixels == 0 && m.diff_ratio == 0.0 && m.max_channel_diff == 0
+    assert m.mae == 0.0 && m.rmse == 0.0 && m.ssim == 1.0
+    assert m.psnr_rgb >= 99.0 && m.psnr_luma >= 99.0
+    assert m.mean_delta_e == 0.0 && m.max_delta_e == 0.0
+    assert hamming_distance(compute_dhash(a)?, compute_dhash(b)?) == 0
+    assert hamming_distance(compute_phash(a)?, compute_phash(b)?) == 0
+}
+
+test "visual diff single pixel, channel errors and heatmap" {
+    let a = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(13, 9)?)?
+    let b = a.clone()
+    let at = 116u64 * 3
+    b.tile.u8_data[at] = 255
+    let m = compare_images(a, b, DiffOptions {})?
+    assert m.total_pixels == 117 && m.diff_pixels == 1 && m.max_channel_diff == 255
+    assert m.diff_ratio == 1.0 / 117.0 && m.mae == 255.0 / 351.0
+    assert m.rmse == std.f64.sqrt(65025.0 / 351.0)
+    assert std.f64.abs(m.psnr_rgb - 10.0 * std.f64.log10(351.0)) < 1e-10f64
+    assert m.psnr_luma > m.psnr_rgb && m.ssim < 1.0 && m.ssim > 0.95
+    assert m.max_delta_e > 67.0 && m.max_delta_e < 69.0 && m.mean_delta_e == m.max_delta_e / 117.0
+    let .Some(map) = m.heatmap else { assert false; return }
+    assert map.meta == a.meta
+    let pixels = map.tile.u8_data.view_of()
+    assert pixels[0] == pixels[1] && pixels[1] == pixels[2]
+    assert pixels[at] != pixels[at + 1]
+    let quiet = compare_images(a, b, DiffOptions { delta_e_threshold: 70.0, generate_heatmap: false })?
+    assert quiet.diff_pixels == 0 && quiet.mae == m.mae && quiet.heatmap is .None
+}
+
+test "visual diff windowed SSIM weights partial windows across strips" {
+    provide { std.tasks.PoolTasks } {
+        let meta = heme.core.ImageMeta.new(257, 265, .U8, .GraySrgb, .Gray)?
+        let a = heme.core.RasterImage.zeros(meta)?
+        let b = a.clone()
+        // One complete 8x8 window and a 1x1 corner window in another strip.
+        for y in 0..8u64 {
+            for x in 0..8u64 { b.tile.u8_data[y * 257 + x] = 255 }
+        }
+        b.tile.u8_data[257 * 265 - 1] = 255
+        let serial = compare_images(a, b, DiffOptions {})?
+        let m = compare_images_parallel(a, b, DiffOptions {})?
+        assert m.diff_pixels == 65 && m.max_channel_diff == 255
+        assert m.ssim == serial.ssim && m.heatmap == serial.heatmap
+        let n = m.total_pixels.to_f64()
+        let white_ssim = 6.5025 / (65025.0 + 6.5025)
+        assert std.f64.abs(m.ssim - (n - 65.0 + 65.0 * white_ssim) / n) < 1e-12f64
+        assert std.f64.abs(m.psnr_rgb - m.psnr_luma) < 1e-10f64
+    }
+}
+
+test "visual diff mixed depths, strides, layouts, premultiplication and alpha" {
+    let gray = heme.core.ImageMeta.new(1, 2, .U16, .GraySrgb, .GrayAlpha)?
+    let a = heme.core.RasterImage.from_u16(gray, [32896, 65535, 123, 0, 65535])?
+    a.tile.stride_elems = 3
+    let b = heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgb_u8(1, 2)?, [128, 128, 128, 0, 0, 0])?
+    let exact = DiffOptions { delta_e_threshold: 0.0 }
+    let same = compare_images(a, b, exact)?
+    assert same.mae == 0.0 && same.diff_pixels == 0
+    a.tile.u16_data[0] += 1
+    let fine = compare_images(a, b, exact)?
+    assert fine.diff_pixels == 1 && std.f64.abs(fine.mae - 3.0 / (257.0 * 8.0)) < 1e-12f64
+    a.tile.u16_data[0] -= 1
+    a.tile.u16_data[4] = 0
+    let alpha = compare_images(a, b, DiffOptions {})?
+    assert alpha.diff_pixels == 1 && alpha.max_channel_diff == 255 && alpha.max_delta_e == 100.0
+    assert alpha.mae == 255.0 / 8.0 && alpha.psnr_rgb >= 99.0
+    let ignore = compare_images(a, b, DiffOptions { ignore_alpha: true })?
+    assert ignore.diff_pixels == 0 && ignore.mae == 0.0
+    let fp = heme.core.ImageMeta.rgba_f32(1, 1)?.with_alpha(.Premultiplied)
+    let white = heme.core.RasterImage.from_f32(fp, [0.5f32, 0.5, 0.5, 0.5])?
+    let opaque = heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgba_u8(1, 1)?, [255, 255, 255, 255])?
+    assert compare_images(white, opaque, DiffOptions { ignore_alpha: true })?.diff_pixels == 0
+    assert compare_images(white, opaque, DiffOptions {})?.diff_pixels == 1
+    let hidden = heme.core.RasterImage.from_u8(opaque.meta, [255, 0, 0, 0])?
+    let clear = heme.core.RasterImage.zeros(opaque.meta)?
+    assert compare_images(hidden, clear, exact)?.diff_pixels == 0
+    assert compare_images(hidden, clear, DiffOptions { ignore_alpha: true })?.diff_pixels == 1
+}
+
+test "visual diff rejects incompatible geometry, malformed storage, nonfinite data and bad thresholds" {
+    let a = hash_fixture(8, 7, false)?
+    let b = hash_fixture(7, 8, false)?
+    assert (try compare_images(a, b, DiffOptions {})) is .Err(.InvalidDimensions { .. })
+    for t in [-0.1f32, std.f32.NAN, std.f32.INFINITY] {
+        assert (try compare_images(a, a, DiffOptions { delta_e_threshold: t })) is .Err(.InvalidParameter { .. })
+    }
+    a.tile.stride_elems = std.u64.MAX
+    assert (try compare_images(a, a, DiffOptions {})).is_err()
+    assert (try compute_dhash(a)).is_err() && (try compute_phash(a)).is_err()
+    let fp = heme.core.RasterImage.from_f32(heme.core.ImageMeta.rgba_f32(1, 1)?, [std.f32.NAN, 0.0, 0.0, 1.0])?
+    assert (try compare_images(fp, fp, DiffOptions {})).is_err()
+    assert (try compute_dhash(fp)).is_err() && (try compute_phash(fp)).is_err()
+}
+
+test "visual hashes reduce pixel footprints in linear light" {
+    // Black and white average to 0.5 linear, brighter than encoded gray 150.
+    // Averaging the encoded samples would put the first pair below 150.
+    let meta = heme.core.ImageMeta.new(18, 8, .U8, .GraySrgb, .Gray)?
+    let image = heme.core.RasterImage.from_u8(meta, Vec.filled<u8>(144, 150))?
+    for y in 0..8u64 {
+        image.tile.u8_data[18 * y] = 0
+        image.tile.u8_data[18 * y + 1] = 255
+    }
+    assert compute_dhash(image)? == 0x0101010101010101u64
+    let linear = heme.core.ImageMeta.new(18, 8, .F32, .GrayLinear, .Gray)?
+    let fp = heme.core.RasterImage.zeros(linear)?
+    for i in 0..144u64 { fp.tile.f32_data[i] = SRGB_DECODE[image.tile.u8_data[i].to_u64()] }
+    assert compute_dhash(image)? == compute_dhash(fp)?
+    assert compute_phash(image)? == compute_phash(fp)?
+}
+
+test "visual hashes hexadecimal encoding, bit numbering, median, distance and similarity" {
+    assert hash_hex(0) == "0000000000000000" && hash_hex(std.u64.MAX) == "ffffffffffffffff"
+    let value = 0x0123456789abcdefu64
+    assert hash_hex(value) == "0123456789abcdef"
+    assert parse_hash_hex("0123456789ABCDEF")? == value && parse_hash_hex(hash_hex(std.u64.MAX))? == std.u64.MAX
+    for bad in ["", "0", "123456789abcdef", "0x123456789abcde", "123456789abcdefg", "00000000000000000"] {
+        assert (try parse_hash_hex(bad)).is_err()
+    }
+    assert hamming_distance(0, std.u64.MAX) == 64 && hash_similarity(0, std.u64.MAX) == 0.0
+    assert hamming_distance(0x15, 0x14) == 1 && hash_similarity(0x15, 0x14) == 63.0 / 64.0
+    let gray = heme.core.ImageMeta.new(9, 8, .U8, .GraySrgb, .Gray)?
+    let a = heme.core.RasterImage.zeros(gray)?
+    assert compute_dhash(a)? == 0 && compute_phash(a)? == 0
+    a.tile.u8_data[0] = 255
+    a.tile.u8_data[7 * 9 + 7] = 255
+    assert compute_dhash(a)? == 0x8000000000000001u64
+    let flat = heme.core.RasterImage.from_u8(gray, Vec.filled<u8>(72, 194))?
+    assert compute_dhash(flat)? == 0 && compute_phash(flat)? == 1
+    // Independent direct 2D cosine sum, row-major bits, including DC.
+    let m = heme.core.ImageMeta.new(32, 32, .F32, .GrayLinear, .Gray)?
+    let f = heme.core.RasterImage.zeros(m)?
+    for y in 0..32u64 {
+        for x in 0..32u64 {
+            f.tile.f32_data[y * 32 + x] = ((x * 37 + y * 17 + x * y * 13) % 251).to_f32() / 256.0f32
+        }
+    }
+    assert compute_phash(f)? == 0x6839fe81826e7599u64
+}

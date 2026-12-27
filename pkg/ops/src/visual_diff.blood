@@ -1,0 +1,382 @@
+namespace heme.ops
+
+@derive(Copy)
+pub struct DiffOptions {
+    pub delta_e_threshold: f32 = 2.0f32,
+    pub ignore_alpha: bool = false,
+    pub generate_heatmap: bool = true,
+}
+
+/// Channel errors use sRGB on a 0..255 scale. MAE, RMSE and peak error
+/// include alpha if present and enabled. PSNR and SSIM use RGB and its
+/// Rec. 709 luma, with 100 dB representing a perfect match in JSON.
+pub struct DiffMetrics {
+    pub width: u32,
+    pub height: u32,
+    pub total_pixels: u64,
+    pub diff_pixels: u64,
+    pub diff_ratio: f64,
+    pub max_channel_diff: u8,
+    pub mae: f64,
+    pub rmse: f64,
+    pub psnr_rgb: f64,
+    pub psnr_luma: f64,
+    pub ssim: f64,
+    pub max_delta_e: f64,
+    pub mean_delta_e: f64,
+    pub heatmap: Option<heme.core.RasterImage>,
+}
+
+priv struct DiffStrip {
+    changed: u64 = 0,
+    peak: f64 = 0.0,
+    absolute: f64 = 0.0,
+    rgb_squared: f64 = 0.0,
+    alpha_squared: f64 = 0.0,
+    luma_squared: f64 = 0.0,
+    similarity: f64 = 0.0,
+    max_delta: f64 = 0.0,
+    sum_delta: f64 = 0.0,
+    pixels: Vec<u8> = [],
+}
+
+priv fn visual_sample(img: heme.core.RasterImage, x: u64, y: u64) -> [f32; 4] fails { heme.core.HemeError } {
+    let p = read_pixel(img.tile, img.meta, x.to_i64(), y.to_i64())
+    if img.meta.format is .F32 {
+        for v in p {
+            if !std.f32.is_finite(v) { fail .InvalidParameter { detail: "non-finite image sample" } }
+        }
+    }
+    p
+}
+
+// Preserve exact byte differences and sub-byte precision on U16 and F32.
+priv fn diff_pixel(img: heme.core.RasterImage, x: u64, y: u64) -> [f64; 4] fails { heme.core.HemeError } {
+    let m = img.meta
+    let straight = m.color_space is .Srgb | .GraySrgb && !(m.alpha is .Premultiplied)
+    if straight && m.format is .U8 {
+        let p = hash_rgba(img, x, y)
+        return [p[0].to_f64(), p[1].to_f64(), p[2].to_f64(), p[3].to_f64()]
+    }
+    let p = display_rgba(visual_sample(img, x, y)?, m.color_space)
+    let out = [0.0f64; 4]
+    for c in 0..4u64 {
+        out[c] = if straight && m.format is .U16 { heme.core.f32_to_u16_round(p[c]).to_f64() / 257.0 }
+            else { p[c].to_f64() * 255.0 }
+    }
+    out
+}
+
+priv fn diff_luma(p: [f64; 4]) -> f64 {
+    0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]
+}
+
+priv fn diff_lab(p: [f64; 4]) -> [f32; 3] {
+    srgb_to_oklab([(p[0] / 255.0).to_f32(), (p[1] / 255.0).to_f32(), (p[2] / 255.0).to_f32()])
+}
+
+// Color differences are visible through the common opacity. Treat a change
+// of opacity as an independent component so even black silhouettes register.
+priv fn diff_delta(p: [f64; 4], q: [f64; 4], alpha: bool) -> f64 {
+    let opacity = if alpha { std.f64.min(p[3], q[3]) / 255.0 } else { 1.0f64 }
+    let da = if alpha { (p[3] - q[3]) / 255.0 } else { 0.0f64 }
+    if opacity == 0.0 || (p[0] == q[0] && p[1] == q[1] && p[2] == q[2]) {
+        return 100.0 * std.f64.abs(da)
+    }
+    let d = delta_e_oklab(diff_lab(p), diff_lab(q)).to_f64() * opacity
+    100.0 * std.f64.sqrt(d * d + da * da)
+}
+
+priv fn heat_color(gray: f64, delta: f64, changed: bool) -> [u8; 3] {
+    if !changed { return [(24.0 + gray * 0.48).to_u8(); 3] }
+    // Amber through crimson to magenta. Give small changes more of the ramp.
+    let t = std.f64.min(1.0, std.f64.sqrt(delta / 100.0))
+    if t < 0.5 {
+        return [(255.0 - 50.0 * t).to_u8(), (184.0 - 324.0 * t).to_u8(), (24.0 + 66.0 * t).to_u8()]
+    }
+    [(230.0 + 50.0 * (t - 0.5)).to_u8(), 22u8, (57.0 + 360.0 * (t - 0.5)).to_u8()]
+}
+
+@derive(Copy)
+priv struct LumaWindow {
+    a: f64 = 0.0,
+    b: f64 = 0.0,
+    aa: f64 = 0.0,
+    ab: f64 = 0.0,
+    bb: f64 = 0.0,
+}
+
+// Population moments scaled by n², with K1=.01 and K2=.03. Partial
+// windows at right and bottom contribute in proportion to their area.
+priv fn window_ssim(s: LumaWindow, n: f64) -> f64 {
+    let c1 = 6.5025 * n * n
+    let c2 = 58.5225 * n * n
+    let light = (2.0 * s.a * s.b + c1) / (s.a * s.a + s.b * s.b + c1)
+    let structure = (2.0 * (n * s.ab - s.a * s.b) + c2)
+        / ((n * s.aa - s.a * s.a) + (n * s.bb - s.b * s.b) + c2)
+    light * structure
+}
+
+@derive(Copy)
+priv struct DiffPlan {
+    options: DiffOptions,
+    alpha: bool,
+    rows: u64,
+    strips: u64,
+}
+
+priv fn diff_strip(a: heme.core.RasterImage, b: heme.core.RasterImage, plan: DiffPlan, index: u64)
+    -> DiffStrip fails { heme.core.HemeError } {
+    let options = plan.options
+    let alpha = plan.alpha
+    let w = a.meta.width.to_u64()
+    let top = index * plan.rows
+    let end = std.num.min(top + plan.rows, a.meta.height.to_u64())
+    let s = DiffStrip {}
+    if options.generate_heatmap { s.pixels = Vec.filled<u8>((end - top) * w * 3, 0) }
+    let y0 = top
+    while y0 < end {
+        let y1 = std.num.min(y0 + 8, end)
+        let x0 = 0u64
+        while x0 < w {
+            let x1 = std.num.min(x0 + 8, w)
+            let win = LumaWindow {}
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let p = diff_pixel(a, x, y)?
+                    let q = diff_pixel(b, x, y)?
+                    for c in 0..3u64 {
+                        let d = std.f64.abs(p[c] - q[c])
+                        s.peak = std.f64.max(s.peak, d)
+                        s.absolute += d
+                        s.rgb_squared += d * d
+                    }
+                    if alpha {
+                        let d = std.f64.abs(p[3] - q[3])
+                        s.peak = std.f64.max(s.peak, d)
+                        s.absolute += d
+                        s.alpha_squared += d * d
+                    }
+                    let u = diff_luma(p)
+                    let v = diff_luma(q)
+                    s.luma_squared += (u - v) * (u - v)
+                    win.a += u
+                    win.b += v
+                    win.aa += u * u
+                    win.ab += u * v
+                    win.bb += v * v
+                    let delta = diff_delta(p, q, alpha)
+                    s.max_delta = std.f64.max(s.max_delta, delta)
+                    s.sum_delta += delta
+                    let changed = delta > options.delta_e_threshold.to_f64()
+                    if changed { s.changed += 1 }
+                    if options.generate_heatmap {
+                        let rgb = heat_color(u, delta, changed)
+                        let at = ((y - top) * w + x) * 3
+                        for c in 0..3u64 { s.pixels[at + c] = rgb[c] }
+                    }
+                }
+            }
+            let n = ((x1 - x0) * (y1 - y0)).to_f64()
+            s.similarity += n * window_ssim(win, n)
+            x0 = x1
+        }
+        y0 = y1
+    }
+    move s
+}
+
+priv fn diff_psnr(mse: f64) -> f64 {
+    if mse == 0.0 { return 100.0 }
+    10.0 * std.f64.log10(65025.0 / mse)
+}
+
+priv fn diff_plan(a: heme.core.RasterImage, b: heme.core.RasterImage, options: DiffOptions)
+    -> DiffPlan fails { heme.core.HemeError } {
+    let width = a.meta.width
+    let height = a.meta.height
+    if width != b.meta.width || height != b.meta.height {
+        fail .InvalidDimensions { width: b.meta.width, height: b.meta.height }
+    }
+    a.validate_storage()?
+    b.validate_storage()?
+    if !std.f32.is_finite(options.delta_e_threshold) || options.delta_e_threshold < 0.0f32 {
+        fail .InvalidParameter { detail: "delta-e threshold must be finite and nonnegative" }
+    }
+    let total_pixels = width.to_u64() * height.to_u64()
+    let alpha = !options.ignore_alpha && (a.meta.layout.has_alpha() || b.meta.layout.has_alpha())
+    if options.generate_heatmap && total_pixels > heme.core.MAX_BUFFER_SAMPLES / 3 {
+        fail .LimitExceeded { detail: "heatmap exceeds sample limit" }
+    }
+    // Aim for 32K pixels per job, aligned to the SSIM window height.
+    let rows = 8 * std.num.max(1u64, 4096u64 / width.to_u64())
+    let strips = (height.to_u64() + rows - 1) / rows
+    DiffPlan { options, alpha, rows, strips }
+}
+
+priv fn merge_diff(mut acc: DiffStrip, move s: DiffStrip) {
+    acc.changed += s.changed
+    acc.peak = std.f64.max(acc.peak, s.peak)
+    acc.absolute += s.absolute
+    acc.rgb_squared += s.rgb_squared
+    acc.alpha_squared += s.alpha_squared
+    acc.luma_squared += s.luma_squared
+    acc.similarity += s.similarity
+    acc.max_delta = std.f64.max(acc.max_delta, s.max_delta)
+    acc.sum_delta += s.sum_delta
+    acc.pixels.append_move(move s.pixels)
+}
+
+priv fn finish_diff(move acc: DiffStrip, meta: heme.core.ImageMeta, plan: DiffPlan)
+    -> DiffMetrics fails { heme.core.HemeError } {
+    let width = meta.width
+    let height = meta.height
+    let total_pixels = meta.bounds().area()
+    let heatmap: Option<heme.core.RasterImage> = if plan.options.generate_heatmap {
+        .Some(heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgb_u8(width, height)?, move acc.pixels)?)
+    } else { .None }
+    let n = total_pixels.to_f64()
+    let samples = n * (if plan.alpha { 4.0f64 } else { 3.0f64 })
+    DiffMetrics {
+        width, height, total_pixels, diff_pixels: acc.changed, diff_ratio: acc.changed.to_f64() / n,
+        max_channel_diff: (acc.peak + 0.5).to_u8(), mae: acc.absolute / samples,
+        rmse: std.f64.sqrt((acc.rgb_squared + acc.alpha_squared) / samples),
+        psnr_rgb: diff_psnr(acc.rgb_squared / (n * 3.0)), psnr_luma: diff_psnr(acc.luma_squared / n),
+        ssim: std.f64.clamp(acc.similarity / n, 0.0, 1.0),
+        max_delta_e: acc.max_delta, mean_delta_e: acc.sum_delta / n, heatmap: move heatmap,
+    }
+}
+
+priv fn diff_serial(a: heme.core.RasterImage, b: heme.core.RasterImage, plan: DiffPlan)
+    -> DiffMetrics fails { heme.core.HemeError } {
+    let acc = diff_strip(a, b, plan, 0)?
+    if plan.options.generate_heatmap && plan.strips > 1 {
+        acc.pixels.reserve(a.meta.bounds().area() * 3 - acc.pixels.len())
+    }
+    for i in 1..plan.strips { merge_diff(mut acc, diff_strip(a, b, plan, i)?) }
+    finish_diff(move acc, a.meta, plan)?
+}
+
+/// Compare images in non-overlapping 8x8 windows, including partial edges.
+pub fn compare_images(a: heme.core.RasterImage, b: heme.core.RasterImage, options: DiffOptions)
+    -> DiffMetrics fails { heme.core.HemeError } {
+    diff_serial(a, b, diff_plan(a, b, options)?)?
+}
+
+/// Reduce bounded batches in raster order so scheduling never changes
+/// floating-point results or the order of rows in the heatmap.
+pub fn compare_images_parallel(a: heme.core.RasterImage, b: heme.core.RasterImage, options: DiffOptions)
+    -> DiffMetrics needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let plan = diff_plan(a, b, options)?
+    let workers = std.num.clamp(std.tasks.Tasks.width(), 1u64, 16u64)
+    if plan.strips == 1 || workers == 1 { return diff_serial(a, b, plan)? }
+    let acc = DiffStrip {}
+    if options.generate_heatmap { acc.pixels.reserve(a.meta.bounds().area() * 3) }
+    let first = 0u64
+    while first < plan.strips {
+        let count = std.num.min(workers, plan.strips - first)
+        let batch = std.tasks.all_n(count, workers, { i => try diff_strip(a, b, plan, first + i) })?
+        for s in move batch { merge_diff(mut acc, move s) }
+        first += count
+    }
+    finish_diff(move acc, a.meta, plan)?
+}
+
+// Linear-light luma over black. Discard hidden colors and preserve
+// high-depth precision by limiting byte table lookups to U8 inputs.
+priv fn hash_luminance(img: heme.core.RasterImage, x: u64, y: u64) -> f64 fails { heme.core.HemeError } {
+    let m = img.meta
+    if m.format is .U8 && m.color_space is .Srgb | .GraySrgb && !(m.alpha is .Premultiplied) {
+        let p = hash_rgba(img, x, y)
+        let gray = luma([SRGB_DECODE[p[0].to_u64()], SRGB_DECODE[p[1].to_u64()], SRGB_DECODE[p[2].to_u64()], 1.0f32])
+        return (gray * p[3].normalized()).to_f64()
+    }
+    let p = convert(visual_sample(img, x, y)?, m.color_space, .LinearSrgb)
+    (std.f32.clamp(luma(p), 0.0f32, 1.0f32) * std.f32.clamp(p[3], 0.0f32, 1.0f32)).to_f64()
+}
+
+// Integer overlap lengths partition each destination footprint exactly,
+// even for tiny sources and non-integral scale factors.
+priv fn hash_grayscale(img: heme.core.RasterImage, w: u64, h: u64) -> Vec<f64> fails { heme.core.HemeError } {
+    img.validate_storage()?
+    let sw = img.meta.width.to_u64()
+    let sh = img.meta.height.to_u64()
+    let out = Vec.with_capacity<f64>(w * h)
+    for y in 0..h {
+        let y0 = y * sh
+        let y1 = y0 + sh
+        for x in 0..w {
+            let x0 = x * sw
+            let x1 = x0 + sw
+            let sum = 0.0f64
+            for sy in y0 / h..(y1 + h - 1) / h {
+                let dy = std.num.min(y1, (sy + 1) * h) - std.num.max(y0, sy * h)
+                for sx in x0 / w..(x1 + w - 1) / w {
+                    let dx = std.num.min(x1, (sx + 1) * w) - std.num.max(x0, sx * w)
+                    sum += (dx * dy).to_f64() * hash_luminance(img, sx, sy)?
+                }
+            }
+            out.push(sum / (sw * sh).to_f64())
+        }
+    }
+    move out
+}
+
+/// Bit 0 is the top-left pair, with adjacent bits progressing to the right.
+pub fn compute_dhash(img: heme.core.RasterImage) -> u64 fails { heme.core.HemeError } {
+    let gray = hash_grayscale(img, 9, 8)?
+    let hash = 0u64
+    for y in 0..8u64 {
+        for x in 0..8u64 {
+            let i = y * 9 + x
+            if gray[i] > gray[i + 1] { hash |= 1u64 << (y * 8 + x) }
+        }
+    }
+    hash
+}
+
+/// Separable 32-point DCT-II. Evaluate only the first eight frequencies
+/// on each axis. The common normalization factor cancels in the median.
+pub fn compute_phash(img: heme.core.RasterImage) -> u64 fails { heme.core.HemeError } {
+    let gray = hash_grayscale(img, 32, 32)?
+    let basis = hash_cosines(32, 8, true)
+    let rows = [0.0f64; 256]
+    for y in 0..32u64 {
+        for x in 0..32u64 {
+            let v = gray[y * 32 + x]
+            for u in 0..8u64 { rows[y * 8 + u] += v * basis[x * 8 + u] }
+        }
+    }
+    let block = [0.0f64; 64]
+    for v in 0..8u64 {
+        for y in 0..32u64 {
+            let weight = basis[y * 8 + v]
+            for u in 0..8u64 { block[v * 8 + u] += rows[y * 8 + u] * weight }
+        }
+    }
+    // Suppress cancellation noise on flat images and symmetric patterns.
+    let noise = 32.0 * std.f64.EPSILON * block[0]
+    for c in mut block {
+        if std.f64.abs(c) <= noise { c = 0.0 }
+    }
+    let sorted = block
+    std.slice.sort_f64(mut sorted[..])
+    let median = (sorted[31] + sorted[32]) * 0.5
+    let hash = 0u64
+    for i in 0..64u64 {
+        if block[i] > median { hash |= 1u64 << i }
+    }
+    hash
+}
+
+pub fn hash_hex(h: u64) -> str { std.text.fmt_hex_u64(h, 16) }
+
+pub fn parse_hash_hex(s: str) -> u64 fails { heme.core.HemeError } {
+    if s.len() != 16 { fail .InvalidParameter { detail: "expected 16 hexadecimal hash digits" } }
+    let bytes = std.enc.hex_decode_vec(s) ?? fail .InvalidParameter { detail: "invalid hexadecimal hash" }
+    bytes.view_of().load_u64_be(0)
+}
+
+pub fn hamming_distance(a: u64, b: u64) -> u32 { (a ^ b).popcount().to_u32() }
+
+pub fn hash_similarity(a: u64, b: u64) -> f64 { 1.0 - hamming_distance(a, b).to_f64() / 64.0 }

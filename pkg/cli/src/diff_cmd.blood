@@ -1,0 +1,251 @@
+namespace heme.cli
+
+priv fn comparison_image(path: str) -> heme.core.RasterImage needs { std.sys.Fs, std.tasks.Tasks }
+    fails { heme.core.HemeError, std.sys.IoError } {
+    let (decoded, _) = decode_owned(std.sys.Fs.read(path)?, Job { steps: [] })?
+    move decoded.image
+}
+
+@derive(std.Json)
+priv struct DiffReport {
+    width: u32, height: u32, total_pixels: u64, diff_pixels: u64, diff_ratio: f64,
+    max_channel_diff: u8, mae: f64, rmse: f64, psnr_rgb: f64, psnr_luma: f64,
+    ssim: f64, max_delta_e: f64, mean_delta_e: f64, passed: bool,
+}
+
+priv fn diff_text(m: DiffReport) -> str {
+    let text = "${m.width}x${m.height}  ${m.diff_pixels}/${m.total_pixels} pixels differ"
+    text.push("  (${std.text.fmt_f64_fixed(100.0 * m.diff_ratio, 4)}%)")
+    text.push("\nMax channel difference  ${m.max_channel_diff}  MAE  ${std.text.fmt_f64_fixed(m.mae, 4)}")
+    text.push("  RMSE  ${std.text.fmt_f64_fixed(m.rmse, 4)}")
+    text.push("\nPSNR RGB  ${std.text.fmt_f64_fixed(m.psnr_rgb, 3)} dB")
+    text.push("  PSNR luma  ${std.text.fmt_f64_fixed(m.psnr_luma, 3)} dB  SSIM  ${std.text.fmt_f64_fixed(m.ssim, 6)}")
+    text.push("\nMax ΔE  ${std.text.fmt_f64_fixed(m.max_delta_e, 4)}  Mean ΔE  ${std.text.fmt_f64_fixed(m.mean_delta_e, 4)}")
+    text.push("\nPassed  ${m.passed}")
+    text
+}
+
+/// Return the report even for a regression. Without a ratio limit, diff
+/// is informational. Equality at the supplied limit is a pass.
+pub fn diff_command_with_exit(args: Vec<str>) -> (str, u8) needs { std.sys.Fs, std.tasks.Tasks }
+    fails { heme.core.HemeError, std.sys.IoError } {
+    if args.len() < 3 || args[1].starts_with("--") || args[2].starts_with("--") || args[1] == "" || args[2] == "" {
+        fail .InvalidParameter { detail: "expected diff A B [--out HEATMAP.png] [--delta-e N] [--threshold RATIO] [--ignore-alpha] [--json]" }
+    }
+    let options = heme.ops.DiffOptions { generate_heatmap: false }
+    let output = ""
+    let limit = 1.0f64
+    let json = false
+    let i = 3u64
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        match flag {
+            "--out" => {
+                output = argument(args, mut i)?
+                if output == "" { fail .InvalidParameter { detail: "expected heatmap output path" } }
+                options.generate_heatmap = true
+            },
+            "--delta-e" => {
+                options.delta_e_threshold = real(argument(args, mut i)?)?
+                if options.delta_e_threshold < 0.0f32 { fail .InvalidParameter { detail: "expected nonnegative --delta-e" } }
+            },
+            "--threshold" | "--max-diff-ratio" => {
+                limit = std.num.parse_f64(argument(args, mut i)?) ?? fail .InvalidParameter { detail: "invalid diff ratio" }
+                if !std.f64.is_finite(limit) || limit < 0.0 || limit > 1.0 {
+                    fail .InvalidParameter { detail: "expected diff ratio in 0..1" }
+                }
+            },
+            "--ignore-alpha" => options.ignore_alpha = true,
+            "--json" => json = true,
+            _ => fail .InvalidParameter { detail: "invalid diff option '$flag'" },
+        }
+    }
+    let m = heme.ops.compare_images_parallel(comparison_image(args[1])?, comparison_image(args[2])?, options)?
+    if m.heatmap is .Some(image) {
+        let png = heme.codecs.encode_png_parallel(image, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
+        std.sys.Fs.write_atomic(output, png)?
+    }
+    let passed = m.diff_ratio <= limit
+    let report = DiffReport {
+        width: m.width, height: m.height, total_pixels: m.total_pixels, diff_pixels: m.diff_pixels,
+        diff_ratio: m.diff_ratio, max_channel_diff: m.max_channel_diff, mae: m.mae, rmse: m.rmse,
+        psnr_rgb: m.psnr_rgb, psnr_luma: m.psnr_luma, ssim: m.ssim,
+        max_delta_e: m.max_delta_e, mean_delta_e: m.mean_delta_e, passed,
+    }
+    let text = if json { std.json.encode(report) } else { diff_text(report) }
+    (text, if passed { 0u8 } else { 1u8 })
+}
+
+/// Text-only dispatch for callers that do not use the process status.
+pub fn diff_command(args: Vec<str>) -> str needs { std.sys.Fs, std.tasks.Tasks }
+    fails { heme.core.HemeError, std.sys.IoError } {
+    diff_command_with_exit(args)?.0
+}
+
+@derive(std.Json)
+priv struct HashReport {
+    dhash: str,
+    phash: str,
+}
+
+@derive(std.Json)
+priv struct HashComparison {
+    @std.Json(flatten)
+    hashes: HashReport,
+    other_dhash: str,
+    other_phash: str,
+    dhash_distance: u32,
+    phash_distance: u32,
+    dhash_similarity: f64,
+    phash_similarity: f64,
+}
+
+priv fn file_hashes(path: str) -> (u64, u64) needs { std.sys.Fs, std.tasks.Tasks }
+    fails { heme.core.HemeError, std.sys.IoError } {
+    let image = comparison_image(path)?
+    (heme.ops.compute_dhash(image)?, heme.ops.compute_phash(image)?)
+}
+
+pub fn phash_command(args: Vec<str>) -> str needs { std.sys.Fs, std.tasks.Tasks }
+    fails { heme.core.HemeError, std.sys.IoError } {
+    if args.len() < 2 || args[1] == "" || args[1].starts_with("--") {
+        fail .InvalidParameter { detail: "expected phash INPUT [--compare OTHER] [--json]" }
+    }
+    let other = ""
+    let json = false
+    let i = 2u64
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        match flag {
+            "--compare" => {
+                other = argument(args, mut i)?
+                if other == "" { fail .InvalidParameter { detail: "expected comparison image path" } }
+            },
+            "--json" => json = true,
+            _ => fail .InvalidParameter { detail: "invalid phash option '$flag'" },
+        }
+    }
+    let (d, p) = file_hashes(args[1])?
+    let hashes = HashReport { dhash: heme.ops.hash_hex(d), phash: heme.ops.hash_hex(p) }
+    if other == "" {
+        if json { return std.json.encode(hashes) }
+        return "dHash  ${hashes.dhash}\npHash  ${hashes.phash}"
+    }
+    let (d2, p2) = file_hashes(other)?
+    let report = HashComparison {
+        hashes: move hashes, other_dhash: heme.ops.hash_hex(d2), other_phash: heme.ops.hash_hex(p2),
+        dhash_distance: heme.ops.hamming_distance(d, d2), phash_distance: heme.ops.hamming_distance(p, p2),
+        dhash_similarity: heme.ops.hash_similarity(d, d2), phash_similarity: heme.ops.hash_similarity(p, p2),
+    }
+    if json { return std.json.encode(report) }
+    let text = "dHash  ${report.hashes.dhash}  ${report.other_dhash}  Hamming distance  ${report.dhash_distance}"
+    text.push("  similarity  ${report.dhash_similarity}")
+    text.push("\npHash  ${report.hashes.phash}  ${report.other_phash}  Hamming distance  ${report.phash_distance}")
+    text.push("  similarity  ${report.phash_similarity}")
+    text
+}
+
+test "CLI visual diff text, JSON, PNG heatmap and inclusive CI thresholds" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let a = temp.join("a.qoi")?
+        let b = temp.join("b.qoi")?
+        let out = temp.join("changes.png")?
+        let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(10, 10)?)?
+        std.sys.Fs.write(a, heme.codecs.encode_qoi(image)?)?
+        image.tile.u8_data[0] = 255
+        std.sys.Fs.write(b, heme.codecs.encode_qoi(image)?)?
+        let text = diff_command(["diff", a.clone(), b.clone()])?
+        assert text.contains("10x10  1/100 pixels differ") && text.contains("PSNR RGB") && text.contains("SSIM")
+        assert text.contains("Max ΔE") && text.contains("Passed  true")
+        let (json, status) = diff_command_with_exit(["diff", a.clone(), b.clone(), "--threshold", "0.009",
+            "--out", out.clone(), "--json"])?
+        let m = std.json.decode<DiffReport>(json)?
+        assert status == 1 && !m.passed && m.width == 10 && m.height == 10
+        assert m.diff_pixels == 1 && m.diff_ratio == 0.01 && m.max_channel_diff == 255 && m.mae == 0.85
+        assert m.ssim < 1.0 && m.psnr_rgb > 0.0 && m.psnr_luma > 0.0 && m.mean_delta_e > 0.0
+        let map = heme.codecs.decode_png(std.sys.Fs.read(out)?, heme.codecs.DecodeOptions {})?.image
+        assert map.meta == image.meta && map.tile.u8_data[0] != map.tile.u8_data[1]
+        assert map.tile.u8_data[3] == map.tile.u8_data[4]
+        let (boundary, passed) = diff_command_with_exit(["diff", a.clone(), b.clone(), "--threshold", "0.01", "--json"])?
+        assert passed == 0 && std.json.decode<DiffReport>(boundary)?.passed
+        let (quiet, code) = diff_command_with_exit(["diff", a.clone(), b.clone(), "--max-diff-ratio", "0",
+            "--delta-e", "75", "--ignore-alpha"])?
+        assert code == 0 && quiet.contains("0/100 pixels differ")
+        let same = std.json.decode<DiffReport>(diff_command(["diff", a.clone(), a.clone(), "--json"])?)?
+        assert same.ssim == 1.0 && same.psnr_rgb >= 99.0 && same.passed
+        assert (diff_command(["diff", a.clone()]) ?? "") == ""
+        for flag in ["--threshold", "--delta-e", "--out", "--unknown"] {
+            assert (diff_command(["diff", a.clone(), b.clone(), flag.clone()]) ?? "") == ""
+        }
+        for bad in ["-0.1", "1.01", "NaN", "invalid"] {
+            assert (diff_command(["diff", a.clone(), b.clone(), "--threshold", bad.clone()]) ?? "") == ""
+        }
+    }
+}
+
+test "CLI visual hashes standalone and compared, text and JSON" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let a = temp.join("a.qoi")?
+        let b = temp.join("b.qoi")?
+        let image = pattern(37)?
+        std.sys.Fs.write(a, heme.codecs.encode_qoi(image)?)?
+        std.sys.Fs.write(b, heme.codecs.encode_qoi(pattern(65)?)?)?
+        let text = phash_command(["phash", a.clone()])?
+        let single = std.json.decode<HashReport>(phash_command(["phash", a.clone(), "--json"])?)?
+        assert text == "dHash  ${single.dhash}\npHash  ${single.phash}"
+        assert heme.ops.parse_hash_hex(single.dhash)? == heme.ops.compute_dhash(image)?
+        assert heme.ops.parse_hash_hex(single.phash)? == heme.ops.compute_phash(image)?
+        let same = phash_command(["phash", a.clone(), "--compare", a.clone()])?
+        assert same.contains("Hamming distance  0") && same.contains("similarity  1")
+        let json = phash_command(["phash", a.clone(), "--json", "--compare", b.clone()])?
+        let result = std.json.decode<HashComparison>(json)?
+        assert result.hashes.dhash == single.dhash && result.hashes.phash == single.phash
+        let (d, p) = file_hashes(b)?
+        assert result.other_dhash == heme.ops.hash_hex(d) && result.other_phash == heme.ops.hash_hex(p)
+        assert result.dhash_distance == heme.ops.hamming_distance(heme.ops.compute_dhash(image)?, d)
+        assert result.phash_distance == heme.ops.hamming_distance(heme.ops.compute_phash(image)?, p)
+        assert result.dhash_similarity == 1.0 - result.dhash_distance.to_f64() / 64.0
+        assert result.phash_similarity == 1.0 - result.phash_distance.to_f64() / 64.0
+        assert (phash_command(["phash"]) ?? "") == ""
+        assert (phash_command(["phash", a.clone(), "--compare"]) ?? "") == ""
+        assert (phash_command(["phash", a.clone(), "--unknown"]) ?? "") == ""
+    }
+}
+
+test "visual hashes withstand half-size resize, Q75 JPEG and brightness drift on a photograph" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        // Blood keeps the caller's working directory when running package tests.
+        let root = "."
+        for _ in 0..3u64 {
+            if std.sys.Fs.exists("$root/workspace.blood")? { break }
+            root.push("/..")
+        }
+        let photo = comparison_image("$root/site/assets/img/q85.jpg")?
+        assert photo.meta.width == 1280 && photo.meta.height == 720
+        let d = heme.ops.compute_dhash(photo)?
+        let p = heme.ops.compute_phash(photo)?
+        let metadata = heme.codecs.ImageMetadata.empty()
+        let jpeg = heme.codecs.encode_jpeg(photo, metadata, heme.codecs.EncodeOptions { quality: 75 })?
+        let roundtrip = heme.codecs.decode_jpeg(jpeg, heme.codecs.DecodeOptions {})?
+        let brighter = photo.clone()
+        for sample in mut brighter.tile.u8_data { sample = std.num.min(sample, 250u8) + 5 }
+        let job = Job { steps: parse_ops("resize:640x360:force:lanczos3")? }
+        let small = render_image(move photo, mut metadata, .None, job)?
+        assert small.meta.width == 640 && small.meta.height == 360
+        for variant in [move small, move roundtrip.image, move brighter] {
+            let dh = heme.ops.compute_dhash(variant)?
+            let ph = heme.ops.compute_phash(variant)?
+            assert heme.ops.hamming_distance(d, dh) <= 6 && heme.ops.hash_similarity(d, dh) >= 0.90
+            assert heme.ops.hamming_distance(p, ph) <= 6 && heme.ops.hash_similarity(p, ph) >= 0.90
+        }
+        let (other_d, other_p) = file_hashes("$root/assets/logo.png")?
+        assert heme.ops.hamming_distance(d, other_d) >= 18
+        assert heme.ops.hamming_distance(p, other_p) >= 18
+    }
+}
