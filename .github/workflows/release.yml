@@ -22,7 +22,7 @@ jobs:
       matrix:
         include:
           - target: macos-arm64
-            os: macos-latest
+            os: macos-14
             ext: ""
             cdylib: "libheme.dylib"
             staticlib: "libheme.a"

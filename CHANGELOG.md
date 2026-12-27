@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-27
+
+### Added
+- **Local Browser Image Converter (`https://heme.cc/convert/`):** Multi-core Web Worker batch image converter running `heme.wasm` 100% client-side with zero uploads, live size estimates across 13 formats, split-wipe inspector, and ZIP export.
+
+### Fixed
+- **Compressed `ALPH` in still lossy WebP (`pkg/codecs`):** Shared headerless VP8L alpha compression with horizontal filtering across still and animated lossy WebP (up to 99.5% smaller transparent WebP files) and avoided allocating a full 32-bit plane for uniform alpha.
+- **HEIF / AVIF / AV1 / DNG / BMP / PDF codecs (`pkg/codecs`):** Preserved premultiplied alpha (`prem`), EXIF orientation & ICC metadata on AVIF/HEIC, independent HEIC auxiliary alpha transforms, AVIF gain map clean apertures (`clap`), and limited-range monochrome HEIC consistency; bounded AV1 superblock-padded scratch memory (`102 MiB → 7 MiB` on extreme aspect ratios); fixed DNG `ActiveArea` CFA parity, masked borders, `RATIONAL` tags & repeating black levels; fixed BMP 40-byte optional palette detection and Poppler 1 px rounding at non-72 DPI.
+- **SVG rasterizer (`pkg/codecs`):** Fixed CSS child selector matching & specificity, immutable cascade matching, `@import`/`@charset`/`@media` at-rule skipping, CSS `transform` `px`/`deg` units, single-axis `viewBox` sizing, `<pattern href>` inheritance, zero-size `objectBoundingBox` gradients, and moderate-sigma Gaussian blur box-approximation cutoff.
+- **Engine, CLI & `heme-server` (`pkg/ops`, `pkg/cli`, `pkg/server`):** Fixed `8000² → 400²` + `blur:16` streaming tile halo cliff (`46.6 s / 2.9 GB → 0.81 s / 43.5 MiB`), empty `--key ""` auth handling, content-hashed remote proxy ETags + TTL revalidation, 16-deep bounded server wait queue, aggregate animated `--max-pixels`, per-animation `smartcrop`/`trim`, case-insensitive `--batch` collisions, `--lut3d` ordering before `--flatten`, single-frame `--page` memory (`61.7 MiB → 10.5 MiB`), `vips resize [n=-1]`, ICC-aware `diff`/`phash`, `watermark` EXIF orientation, and BiDi `+`/`-` + Persian digit handling.
+- **FFI, Wasm, `@heme/sharp` & `site/convert/`:** Fixed animated WebP frame-0 decoding, automatic CMYK & non-ICC sRGB conversion, `@heme/sharp` intermediate EXIF preservation & `withoutEnlargement`/`withoutReduction`, converter stale error clearing, grayscale PSD & PNG `eXIf` header sniffing, and interrupted thumbnail re-queueing (`759/759` `--release` tests, `0` lint findings).
+
 ## [0.4.0] - 2026-12-27
 
 ### Changed
