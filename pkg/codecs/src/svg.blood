@@ -1,7 +1,7 @@
 namespace heme.codecs
 
 // The XML reader has no resolver. A doctype is skipped as an opaque declaration,
-// and the only expansion supported is a single pass over predefined entities.
+// and the only expansion supported is a single pass over predefined and numeric entities.
 priv fn svg_space(c: u8) -> bool {
     c == 32 || c == 9 || c == 10 || c == 13
 }
@@ -91,13 +91,29 @@ priv fn svg_value(d: [u8]) -> str fails { heme.core.HemeError } {
             i += 1
             continue
         }
-        let p = std.bytes.find(d, i, std.num.min(i + 7, d.len()), b";")
-        if p >= d.len() || p > i + 6 { fail .MalformedInput { detail: "invalid SVG XML entity" } }
+        let limit = std.num.min(i + 16, d.len())
+        let p = std.bytes.find(d, i, limit, b";")
+        if p == limit { fail .MalformedInput { detail: "invalid SVG XML entity" } }
         let key = std.bytes.to_str(d[i..p]) ?? fail .MalformedInput { detail: "invalid SVG entity" }
-        value.push(match key {
-            "&amp" => 38, "&lt" => 60, "&gt" => 62, "&quot" => 34, "&apos" => 39,
-            _ => fail .MalformedInput { detail: "unknown SVG entity" },
-        })
+        if key.starts_with("&#") {
+            let hex = key.starts_with("&#x")
+            let start = if hex { 3u64 } else { 2u64 }
+            let code = std.num.parse_u64_radix(key[start..], if hex { 16u8 } else { 10u8 })
+                ?? fail .MalformedInput { detail: "invalid SVG character reference" }
+            if code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) || code == 0xfffe || code == 0xffff ||
+                (code < 32 && !svg_space(code.to_u8())) {
+                fail .MalformedInput { detail: "invalid SVG XML character" }
+            }
+            let buf: [u8; 4] = [0, 0, 0, 0]
+            let n = std.bytes.encode_utf8_at(mut buf, 0, code.to_u32())
+                ?? fail .MalformedInput { detail: "invalid SVG scalar" }
+            value.push_bytes(buf[..n])
+        } else {
+            value.push(match key {
+                "&amp" => 38, "&lt" => 60, "&gt" => 62, "&quot" => 34, "&apos" => 39,
+                _ => fail .MalformedInput { detail: "unknown SVG entity" },
+            })
+        }
         i = p + 1
     }
     std.Vec.into_str(move value) ?? fail .MalformedInput { detail: "invalid SVG XML value" }
@@ -198,7 +214,8 @@ priv fn svg_number(d: [u8], mut i: u64) -> f64 fails { heme.core.HemeError } {
             i += 1
         }
     }
-    if i < d.len() && (d[i] == 69 || d[i] == 101) {
+    if i < d.len() && (d[i] == 69 || d[i] == 101) &&
+        !(i + 1 < d.len() && (d[i + 1] == 109 || d[i + 1] == 120)) {
         i += 1
         let neg = i < d.len() && d[i] == 45
         if neg || (i < d.len() && d[i] == 43) { i += 1 }
@@ -534,8 +551,8 @@ priv fn SvgPath.rect(mut path: SvgPath, t: SvgTag, size: SvgPoint) fails { heme.
     path.finish(true)
 }
 
-priv fn svg_shape(t: SvgTag, size: SvgPoint, m: SvgMatrix) -> SvgPath fails { heme.core.HemeError } {
-    let path = SvgPath { points: [], contours: [], tolerance: 0.18 / std.f64.max(1.0e-12, m.scale_bound()) }
+priv fn svg_shape(t: SvgTag, size: SvgPoint, m: SvgMatrix, tolerance: f64) -> SvgPath fails { heme.core.HemeError } {
+    let path = SvgPath { points: [], contours: [], tolerance: tolerance / std.f64.max(1.0e-12, m.scale_bound()) }
     match t.name {
         "path" => path.parse(t.attr("d", ""))?,
         "rect" => path.rect(t, size)?,
@@ -801,6 +818,8 @@ priv struct SvgStyle {
     width: f64 = 1.0,
     miter: f64 = 4.0,
     even_odd: bool = false,
+    clip_odd: bool = false,
+    font: SvgFont = SvgFont {},
     cap: u8 = 0,
     join: u8 = 0,
 }
@@ -810,9 +829,11 @@ priv fn SvgTag.alpha(t: SvgTag, key: str, fallback: f64) -> f64 fails { heme.cor
 }
 
 priv fn SvgStyle.update(mut s: SvgStyle, t: SvgTag, size: SvgPoint) fails { heme.core.HemeError } {
-    if t.attrs.get_view("color") is .Some(v) { s.color = svg_color(v, s.color)? }
-    if t.attrs.get_view("stroke") is .Some(v) { s.stroke = svg_paint(v)? }
-    if t.attrs.get_view("fill") is .Some(v) { s.fill = svg_paint(v)? }
+    if t.attrs.get_view("clip-rule") is .Some(v) { s.clip_odd = v == "evenodd" }
+    svg_font_update(mut s.font, t)?
+    if t.attrs.get_view("color") is .Some(v) { if v != "inherit" { s.color = svg_color(v, s.color)? } }
+    if t.attrs.get_view("stroke") is .Some(v) { if v != "inherit" { s.stroke = svg_paint(v)? } }
+    if t.attrs.get_view("fill") is .Some(v) { if v != "inherit" { s.fill = svg_paint(v)? } }
     if t.attrs.get_view("fill-rule") is .Some(v) { s.even_odd = v == "evenodd" }
     if t.attrs.get_cloned("stroke-linecap") is .Some(v) {
         s.cap = match v { "round" => 1, "square" => 2, _ => 0 }
@@ -1039,7 +1060,12 @@ priv struct SvgDraw {
     even_odd: bool = false,
     color: u32 = 0,
     opacity: f64,
-    id: str = "",
+    // Images and pattern tiles use the inverse paint matrix. A composited
+    // layer has pixels but no outline and is copied in device coordinates.
+    pixels: Vec<u8> = [],
+    width: u64 = 0,
+    height: u64 = 0,
+    repeat: bool = false,
     gradient: u64 = std.u64.MAX,
     matrix: SvgMatrix,
     bounds: SvgMatrix,
@@ -1054,25 +1080,33 @@ priv struct SvgScene {
     draws: Vec<SvgDraw>,
     names: Map<str, u64>,
     gradients: Vec<SvgGradient>,
+}
+
+priv struct SvgBudget {
     vertices: u64 = 0,
     segments: u64 = 0,
     visits: u64 = 0,
     area: u64 = 0,
+    surfaces: u64 = 0,
+    samples: u64 = 0,
+    nodes: u64 = 0,
+    bytes: u64 = 0,
+    depth: u64 = 0,
+    refs: u64 = 0,
+    images: u64 = 0,
 }
 
 priv struct SvgFrame {
-    name: str,
     matrix: SvgMatrix,
+    size: SvgPoint,
     style: SvgStyle,
-    hidden: bool = false,
-    gradient: u64 = std.u64.MAX,
-    group: u64 = std.u64.MAX,
+    clip: bool = false,
+    fine: bool = false,
 }
 
-priv fn svg_viewport(t: SvgTag, target: Option<(u32, u32)>, options: DecodeOptions)
-    -> (SvgScene, SvgMatrix) fails { heme.core.HemeError } {
+priv fn svg_viewbox(t: SvgTag, fallback: SvgPoint) -> (SvgPoint, SvgPoint) fails { heme.core.HemeError } {
     let origin = pt(0.0, 0.0)
-    let size = pt(300.0, 150.0)
+    let size = fallback
     if t.attrs.get_view("viewBox") is .Some(box) {
         let i = 0u64
         origin = svg_pair(box, mut i)?
@@ -1082,6 +1116,13 @@ priv fn svg_viewport(t: SvgTag, target: Option<(u32, u32)>, options: DecodeOptio
             fail .MalformedInput { detail: "invalid SVG viewBox" }
         }
     }
+    (origin, size)
+}
+
+priv fn svg_viewport(t: SvgTag, target: Option<(u32, u32)>, options: DecodeOptions)
+    -> (SvgScene, SvgMatrix) fails { heme.core.HemeError } {
+    let box = svg_viewbox(t, pt(300.0, 150.0))?
+    let size = box.1
     let width = t.length("width", size.x, size.x)?
     let height = t.length("height", size.y, size.y)?
     if width <= 0.0 || height <= 0.0 { fail .MalformedInput { detail: "invalid SVG viewport" } }
@@ -1097,8 +1138,14 @@ priv fn svg_viewport(t: SvgTag, target: Option<(u32, u32)>, options: DecodeOptio
         w.to_u64() * h.to_u64() > heme.core.MAX_BUFFER_SAMPLES / 4 {
         fail .LimitExceeded { detail: "SVG raster exceeds core image limits" }
     }
-    let sx = w.to_f64() / size.x
-    let sy = h.to_f64() / size.y
+    let matrix = svg_fit(t, box.0, size, pt(w.to_f64(), h.to_f64()))
+    let scene = SvgScene { w: w.to_u64(), h: h.to_u64(), viewport: size, draws: [], names: Map.new(), gradients: [] }
+    (move scene, matrix)
+}
+
+priv fn svg_fit(t: SvgTag, origin: SvgPoint, size: SvgPoint, dest: SvgPoint) -> SvgMatrix {
+    let sx = dest.x / size.x
+    let sy = dest.y / size.y
     let dx = 0.0f64
     let dy = 0.0f64
     let aspect = t.attr("preserveAspectRatio", "xMidYMid meet")
@@ -1107,15 +1154,14 @@ priv fn svg_viewport(t: SvgTag, target: Option<(u32, u32)>, options: DecodeOptio
         sy = sx
         let ax = if aspect.contains("xMin") { 0.0f64 } else if aspect.contains("xMax") { 1.0f64 } else { 0.5f64 }
         let ay = if aspect.contains("YMin") { 0.0f64 } else if aspect.contains("YMax") { 1.0f64 } else { 0.5f64 }
-        dx = (w.to_f64() - sx * size.x) * ax
-        dy = (h.to_f64() - sy * size.y) * ay
+        dx = (dest.x - sx * size.x) * ax
+        dy = (dest.y - sy * size.y) * ay
     }
-    let matrix = SvgMatrix { a: sx, d: sy, e: dx - sx * origin.x, f: dy - sy * origin.y }
-    let scene = SvgScene { w: w.to_u64(), h: h.to_u64(), viewport: size, draws: [], names: Map.new(), gradients: [] }
-    (move scene, matrix)
+    SvgMatrix { a: sx, d: sy, e: dx - sx * origin.x, f: dy - sy * origin.y }
 }
 
-priv fn SvgScene.add_shape(mut s: SvgScene, path: SvgPath, frame: SvgFrame, stroke: bool, opacity: f64)
+priv fn SvgScene.add_shape(mut s: SvgScene, doc: SvgDocument, mut budget: SvgBudget, path: SvgPath,
+    frame: SvgFrame, bounds: SvgMatrix, stroke: bool, opacity: f64)
     fails { heme.core.HemeError } {
     if path.points.len() == 0 { return }
     let style = frame.style
@@ -1128,11 +1174,11 @@ priv fn SvgScene.add_shape(mut s: SvgScene, path: SvgPath, frame: SvgFrame, stro
     let out = SvgOutline { matrix: frame.matrix, height: s.h, edges: Vec.with_capacity<SvgEdge>(reserve), top: s.h }
     if stroke { out.stroke(path, style)? }
     else { out.fill(path)? }
-    s.segments += out.segments
+    budget.segments += out.segments
     // Each intersecting band scans the sorted edge prefix once on entry.
     let bands = if out.bottom <= out.top { 0u64 } else { 2 + (out.bottom - out.top) / svg_band_rows(s.w) }
-    s.visits += out.visits + bands * out.edges.len()
-    if s.segments > 2097152 || s.visits > 134217728 {
+    budget.visits += out.visits + bands * out.edges.len()
+    if budget.segments > 2097152 || budget.visits > 134217728 {
         fail .LimitExceeded { detail: "excessive SVG scan conversion work" }
     }
     if out.edges.len() == 0 { return }
@@ -1145,102 +1191,39 @@ priv fn SvgScene.add_shape(mut s: SvgScene, path: SvgPath, frame: SvgFrame, stro
     }
     let span = std.f64.min(s.w.to_f64(), max_x) - std.f64.max(0.0, min_x)
     if span <= 0.0 { return }
-    s.area += (out.bottom - out.top) * (std.f64.ceil(span).to_u64() + 1)
-    let bounds = SvgMatrix {}
-    if paint.id != "" {
-        let lo = path.points[0]
-        let hi = lo
-        for p in path.points {
-            lo = pt(std.f64.min(lo.x, p.x), std.f64.min(lo.y, p.y))
-            hi = pt(std.f64.max(hi.x, p.x), std.f64.max(hi.y, p.y))
-        }
-        bounds = SvgMatrix { a: hi.x - lo.x, d: hi.y - lo.y, e: lo.x, f: lo.y }
-    }
+    budget.area += (out.bottom - out.top) * (std.f64.ceil(span).to_u64() + 1)
     out.edges.sort_unstable_by({ a, b =>
         if a.lo < b.lo { .Less } else if a.lo > b.lo { .Greater } else { .Equal }
     })
-    s.draws.push(SvgDraw { edges: move out.edges, top: out.top, bottom: out.bottom,
-        even_odd: !stroke && style.even_odd, color, opacity: alpha, id: paint.id.clone(),
-        matrix: frame.matrix, bounds })
+    let draw = SvgDraw { edges: move out.edges, top: out.top, bottom: out.bottom,
+        even_odd: !stroke && style.even_odd, color, opacity: alpha,
+        matrix: frame.matrix, bounds }
+    if paint.id != "" {
+        if s.names.lookup(paint.id) is .Some(index) { draw.resolve(s.gradients[index], index) }
+        else if doc.ids.lookup(paint.id) is .Some(index) {
+            if doc.nodes[index].tag.name == "pattern" {
+                s.pattern(doc, mut budget, index, frame, mut draw)?
+            }
+        }
+    }
+    s.draws.push(move draw)
 }
 
-priv fn SvgScene.begin(mut s: SvgScene, parent: SvgFrame, t: SvgTag) -> SvgFrame fails { heme.core.HemeError } {
-    let f = SvgFrame { name: t.name.clone(), matrix: parent.matrix, style: parent.style.clone(), hidden: parent.hidden }
-    if t.name == "linearGradient" || t.name == "radialGradient" {
-        if s.gradients.len() >= 4096 { fail .LimitExceeded { detail: "too many SVG gradients" } }
-        f.hidden = true
-        f.gradient = s.gradients.len()
-        let name = t.attr("id", "")
-        if name != "" { s.names.insert(move name, f.gradient) }
-        s.gradients.push(svg_gradient(t, s.viewport)?)
-        f.style.update(t, s.viewport)?
-        return f
-    }
-    if t.name == "stop" && parent.gradient < s.gradients.len() {
-        s.gradients[parent.gradient].stop(t, f.style.color)?
-        return f
-    }
-    if t.name == "clipPath" || t.name == "use" || t.name == "mask"
-        || t.name == "filter" || t.name == "pattern" || t.name == "image" {
-        fail .UnsupportedFormat { detail: "unsupported SVG element '${t.name}'" }
-    }
-    let container = t.name == "g" || t.name == "svg"
-    let shape = match t.name {
-        "line" | "polyline" | "polygon" | "path" | "rect" | "circle" | "ellipse" => true,
-        _ => false,
-    }
-    if f.hidden || (!container && !shape) || t.attr("display", "") == "none" {
-        f.hidden = true
-        return f
-    }
-    let clip_attr = t.attr("clip-path", "")
-    let mask_attr = t.attr("mask", "")
-    let filt_attr = t.attr("filter", "")
-    if (clip_attr != "" && clip_attr != "none")
-        || (mask_attr != "" && mask_attr != "none")
-        || (filt_attr != "" && filt_attr != "none") {
-        fail .UnsupportedFormat { detail: "unsupported SVG clipping, mask or filter attribute" }
-    }
-    f.matrix = svg_transform(f.matrix, t.attr("transform", ""))?
-    f.style.update(t, s.viewport)?
-    let opacity = t.alpha("opacity", 1.0)?
-    if opacity == 0.0 {
-        f.hidden = true
-        return f
-    }
-    let stroke = f.style.stroke.current || f.style.stroke.color != 0 || f.style.stroke.id != ""
-    if opacity < 1.0 && (container || stroke) {
-        f.group = s.draws.len()
-        s.draws.push(SvgDraw { edges: [], top: s.h, bottom: 0, opacity, matrix: SvgMatrix {}, bounds: SvgMatrix {} })
-        opacity = 1.0
-    }
-    if shape {
-        let path = svg_shape(t, s.viewport, f.matrix)?
-        s.vertices += path.points.len()
-        if s.vertices > 2097152 { fail .LimitExceeded { detail: "too many SVG vertices" } }
-        s.add_shape(path, f, false, opacity)?
-        if stroke { s.add_shape(path, f, true, opacity)? }
-        f.hidden = true
-    }
-    f
-}
-
-priv fn SvgScene.close(mut s: SvgScene, f: SvgFrame) {
-    if f.gradient < s.gradients.len() { s.gradients[f.gradient].prepare() }
-    if f.group < s.draws.len() {
+priv fn SvgScene.close(mut s: SvgScene, group: u64, mut budget: SvgBudget) {
+    if group < s.draws.len() {
         let top = s.h
         let bottom = 0u64
-        let j = f.group + 1
+        let j = group + 1
         while j < s.draws.len() {
             top = std.num.min(top, s.draws[j].top)
             bottom = std.num.max(bottom, s.draws[j].bottom)
             j = std.num.max(j + 1, s.draws[j].end)
         }
         let end = s.draws.len()
-        s.draws[f.group].end = end
-        s.draws[f.group].top = top
-        s.draws[f.group].bottom = bottom
-        if top < bottom { s.area += (bottom - top) * s.w }
+        s.draws[group].end = end
+        s.draws[group].top = top
+        s.draws[group].bottom = bottom
+        if top < bottom { budget.area += (bottom - top) * s.w }
     }
 }
 
@@ -1271,7 +1254,8 @@ priv fn SvgDraw.resolve(mut draw: SvgDraw, g: SvgGradient, index: u64) {
     draw.gradient = index
 }
 
-priv fn svg_parse(data: [u8], options: DecodeOptions, target: Option<(u32, u32)>) -> SvgScene
+
+priv fn svg_compile(data: [u8], options: DecodeOptions, target: Option<(u32, u32)>, mut budget: SvgBudget) -> SvgScene
     fails { heme.core.HemeError } {
     if data.len() > 33554432 { fail .LimitExceeded { detail: "SVG exceeds 32 MiB" } }
     if !std.bytes.is_valid_utf8(data) { fail .MalformedInput { detail: "invalid SVG UTF-8" } }
@@ -1293,51 +1277,562 @@ priv fn svg_parse(data: [u8], options: DecodeOptions, target: Option<(u32, u32)>
     if root.closing || root.name != "svg" { fail .MalformedInput { detail: "missing SVG root" } }
     let view = svg_viewport(root, target, options)?
     let scene = move view.0
-    let base = SvgFrame { name: "", matrix: view.1, style: SvgStyle {
-        fill: SvgPaint { color: 255 }, stroke: SvgPaint { color: 0 } } }
-    let stack: Vec<SvgFrame> = []
-    let first = scene.begin(base, root)?
-    if root.empty { scene.close(first) } else { stack.push(move first) }
-    let elements = 1u64
+    let doc = SvgDocument { nodes: [], ids: Map.new(), options }
+    let stack: Vec<u64> = []
+    if !root.empty { stack.push(0) }
+    doc.append(move root, i, "")?
     while i < data.len() {
-        svg_skip(data, mut i)
-        if i == data.len() { break }
+        let start = i
         if data[i] != 60 {
-            if stack.len() == 0 { fail .MalformedInput { detail: "data after SVG root" } }
-            let end = std.bytes.find(data, i, data.len(), b"<")
-            if std.bytes.find(data, i, end, b"&") < end { let _ = svg_value(data[i..end])? }
-            i = end
+            i = std.bytes.find(data, i, data.len(), b"<")
+            if stack.len() == 0 {
+                let check = start
+                svg_skip(data, mut check)
+                if check != i { fail .MalformedInput { detail: "data after SVG root" } }
+            } else {
+                let name = doc.nodes[stack[stack.len() - 1]].tag.name
+                if name == "text" || name == "tspan" {
+                    doc.text(svg_value(data[start..i])?)?
+                } else if std.bytes.find(data, start, i, b"&") < i {
+                    let _ = svg_value(data[start..i])?
+                }
+            }
             continue
         }
-        if stack.len() == 0 && data[i..].starts_with(b"<![CDATA[") {
-            fail .MalformedInput { detail: "CDATA outside SVG root" }
+        if svg_misc(data, mut i, false)? {
+            if data[start..].starts_with(b"<![CDATA[") {
+                if stack.len() == 0 { fail .MalformedInput { detail: "CDATA outside SVG root" } }
+                let name = doc.nodes[stack[stack.len() - 1]].tag.name
+                if name == "text" || name == "tspan" {
+                    doc.text(std.bytes.to_str(data[start + 9..i - 3]) ?? fail .MalformedInput { detail: "bad SVG CDATA" })?
+                }
+            }
+            continue
         }
-        if svg_misc(data, mut i, false)? { continue }
         if stack.len() == 0 { fail .MalformedInput { detail: "multiple SVG roots" } }
         let t = svg_tag(data, mut i)?
         if t.closing {
-            let .Some(frame) = stack.try_pop() else { fail .MalformedInput { detail: "unexpected SVG end tag" } }
-            if frame.name != t.name { fail .MalformedInput { detail: "mismatched SVG tags" } }
-            scene.close(frame)
+            let .Some(index) = stack.try_pop() else { fail .MalformedInput { detail: "unexpected SVG end tag" } }
+            if doc.nodes[index].tag.name != t.name { fail .MalformedInput { detail: "mismatched SVG tags" } }
+            let end = doc.nodes.len()
+            doc.nodes[index].end = end
         } else {
-            elements += 1
-            if elements > 100000 || stack.len() >= 128 {
-                fail .LimitExceeded { detail: "SVG element count or nesting limit exceeded" }
-            }
-            let frame = scene.begin(stack[stack.len() - 1], t)?
-            if t.empty { scene.close(frame) } else { stack.push(move frame) }
+            if stack.len() >= 128 { fail .LimitExceeded { detail: "SVG nesting limit exceeded" } }
+            if !t.empty { stack.push(doc.nodes.len()) }
+            doc.append(move t, i - start, "")?
         }
     }
     if stack.len() != 0 { fail .MalformedInput { detail: "unterminated SVG element" } }
-    if scene.area > 1073741824 || scene.draws.len() * (1 + scene.h / svg_band_rows(scene.w)) > 67108864 {
+    scene.collect_gradients(doc)?
+    let base = SvgFrame { matrix: view.1, size: scene.viewport, style: svg_initial() }
+    let _ = scene.node(doc, mut budget, 0, base, false, [])?
+    scene.check_work(budget, 0)?
+    scene
+}
+
+// Preorder ranges keep the XML tree flat. Every instance borrows the same
+// attributes and children, including forward references outside of defs.
+priv struct SvgNode {
+    tag: SvgTag,
+    end: u64,
+    cost: u64,
+    data: str,
+}
+
+priv struct SvgDocument {
+    nodes: Vec<SvgNode>,
+    ids: Map<str, u64>,
+    options: DecodeOptions,
+    attributes: u64 = 0,
+}
+
+priv fn SvgDocument.append(mut doc: SvgDocument, move tag: SvgTag, cost: u64, move data: str)
+    fails { heme.core.HemeError } {
+    let index = doc.nodes.len()
+    doc.attributes += tag.attrs.len()
+    if index >= 100000 || doc.attributes > 524288 {
+        fail .LimitExceeded { detail: "excessive SVG elements or attributes" }
+    }
+    if tag.attrs.get_view("id") is .Some(id) {
+        if id.len() > 0 && id.len() <= 256 && !doc.ids.contains(id) { doc.ids.insert(id.to_owned(), index) }
+    }
+    doc.nodes.push(SvgNode { tag, end: index + 1, cost, data })
+}
+
+priv fn SvgDocument.text(mut doc: SvgDocument, move data: str) fails { heme.core.HemeError } {
+    let cost = data.len()
+    doc.append(SvgTag { name: "", attrs: Map.new(), empty: true, closing: false }, cost, move data)?
+}
+
+priv fn svg_initial() -> SvgStyle {
+    SvgStyle { fill: SvgPaint { color: 255 }, stroke: SvgPaint { color: 0 } }
+}
+
+priv fn SvgScene.collect_gradients(mut s: SvgScene, doc: SvgDocument) fails { heme.core.HemeError } {
+    for i in 0..doc.nodes.len() {
+        let t = doc.nodes[i].tag
+        if t.name != "linearGradient" && t.name != "radialGradient" { continue }
+        if s.gradients.len() >= 4096 { fail .LimitExceeded { detail: "too many SVG gradients" } }
+        let name = t.attr("id", "")
+        if name != "" { s.names.insert(move name, s.gradients.len()) }
+        let g = svg_gradient(t, s.viewport)?
+        let current = svg_color(t.attr("color", "black"), 255)?
+        let j = i + 1
+        while j < doc.nodes[i].end {
+            if doc.nodes[j].tag.name == "stop" { g.stop(doc.nodes[j].tag, current)? }
+            j = doc.nodes[j].end
+        }
+        g.prepare()
+        s.gradients.push(move g)
+    }
+}
+
+// A shared ledger follows all references, offscreen passes and nested SVG
+// documents. In particular a short use can refer to a very large path or URI.
+priv fn svg_visit(mut b: SvgBudget, n: SvgNode) fails { heme.core.HemeError } {
+    b.nodes += 1
+    b.bytes += n.cost
+    if b.nodes > 50000 || b.bytes > 67108864 || b.depth >= 128 {
+        fail .MalformedInput { detail: "excessive SVG expansion" }
+    }
+}
+
+priv fn SvgBudget.enter(mut b: SvgBudget) fails { heme.core.HemeError } {
+    if b.refs >= 16 { fail .MalformedInput { detail: "cyclic or excessive SVG references" } }
+    b.refs += 1
+}
+
+priv fn svg_reserve(mut b: SvgBudget, pixels: u64) fails { heme.core.HemeError } {
+    b.surfaces += pixels
+    if pixels > 16777216 || b.surfaces > 67108864 {
+        fail .LimitExceeded { detail: "excessive SVG intermediate storage" }
+    }
+}
+
+priv fn SvgScene.check_work(s: SvgScene, b: SvgBudget, first: u64) fails { heme.core.HemeError } {
+    if b.area > 1073741824 || (s.draws.len() - first) * (1 + s.h / svg_band_rows(s.w)) > 67108864 {
         fail .LimitExceeded { detail: "excessive SVG overdraw" }
     }
-    for draw in mut scene.draws {
-        if draw.id != "" {
-            if scene.names.lookup(draw.id) is .Some(index) { draw.resolve(scene.gradients[index], index) }
+}
+
+priv fn SvgTag.href(t: SvgTag) -> str {
+    t.attr("href", t.attr("xlink:href", "")).trim()
+}
+
+priv fn SvgDocument.effect(doc: SvgDocument, t: SvgTag, attr: str, kind: str) -> u64 {
+    if t.attrs.get_view(attr) is .Some(raw) {
+        let url = raw.trim()
+        if url.starts_with("url(") && url.ends_with(")") {
+            let ref = url[4..url.len() - 1].trim().trim_bytes({ c => c == 34 || c == 39 })
+            if ref.starts_with("#") && ref.len() <= 257 {
+                if doc.ids.lookup(ref[1..]) is .Some(i) {
+                    if doc.nodes[i].tag.name == kind { return i }
+                }
+            }
         }
     }
-    scene
+    std.u64.MAX
+}
+
+// Element bounds are in the element's local user space, before stroke,
+// clipping and filtering. Return their projection to the containing group.
+@derive(Copy)
+priv struct SvgBox {
+    lo: SvgPoint = SvgPoint { x: 1.0e100, y: 1.0e100 },
+    hi: SvgPoint = SvgPoint { x: -1.0e100, y: -1.0e100 },
+}
+
+priv fn SvgBox.include(mut box: SvgBox, p: SvgPoint) {
+    box.lo = pt(std.f64.min(box.lo.x, p.x), std.f64.min(box.lo.y, p.y))
+    box.hi = pt(std.f64.max(box.hi.x, p.x), std.f64.max(box.hi.y, p.y))
+}
+
+priv fn SvgBox.matrix(box: SvgBox) -> SvgMatrix {
+    if box.hi.x < box.lo.x { return SvgMatrix { a: 0.0, d: 0.0 } }
+    SvgMatrix { a: box.hi.x - box.lo.x, d: box.hi.y - box.lo.y, e: box.lo.x, f: box.lo.y }
+}
+
+priv fn SvgBox.project(box: SvgBox, m: SvgMatrix) -> SvgBox {
+    let out = SvgBox {}
+    if box.hi.x >= box.lo.x {
+        out.include(m.apply(box.lo))
+        out.include(m.apply(box.hi))
+        out.include(m.apply(pt(box.lo.x, box.hi.y)))
+        out.include(m.apply(pt(box.hi.x, box.lo.y)))
+    }
+    out
+}
+
+priv fn SvgScene.children(mut s: SvgScene, doc: SvgDocument, mut budget: SvgBudget, i: u64,
+    frame: SvgFrame, runs: [SvgRun]) -> SvgBox fails { heme.core.HemeError } {
+    let bounds = SvgBox {}
+    let j = i + 1
+    while j < doc.nodes[i].end {
+        let child = s.node(doc, mut budget, j, frame, false, runs)?
+        if child.hi.x >= child.lo.x {
+            bounds.include(child.lo)
+            bounds.include(child.hi)
+        }
+        j = doc.nodes[j].end
+    }
+    bounds
+}
+
+priv fn SvgScene.instance(mut s: SvgScene, doc: SvgDocument, mut budget: SvgBudget, t: SvgTag,
+    frame: SvgFrame) -> SvgBox fails { heme.core.HemeError } {
+    let href = t.href()
+    if !href.starts_with("#") || href.len() > 257 { return SvgBox {} }
+    let .Some(id) = doc.ids.lookup(href[1..]) else { return SvgBox {} }
+    let target = doc.nodes[id].tag
+    let f = frame.clone()
+    let local = SvgMatrix { e: t.length("x", f.size.x, 0.0)?, f: t.length("y", f.size.y, 0.0)? }
+    let viewport = SvgBox {}
+    if target.name == "symbol" || target.name == "svg" {
+        let w = t.length("width", f.size.x, target.length("width", f.size.x, f.size.x)?)?
+        let h = t.length("height", f.size.y, target.length("height", f.size.y, f.size.y)?)?
+        if w <= 0.0 || h <= 0.0 { return SvgBox {} }
+        if target.attr("overflow", "hidden") != "visible" {
+            viewport = SvgBox { lo: pt(local.e, local.f), hi: pt(local.e+w, local.f+h) }
+        }
+        let box = svg_viewbox(target, pt(w, h))?
+        local = local.compose(svg_fit(target, box.0, box.1, pt(w, h)))
+        f.size = box.1
+    }
+    f.matrix = f.matrix.compose(local)
+    budget.enter()?
+    let first = s.draws.len()
+    let bounds = s.node(doc, mut budget, id, f, true, [])?.project(local)
+    budget.refs -= 1
+    // Slice and out-of-viewBox geometry must not bleed into nearby instances.
+    // Ordinary meet instances remain vector draws in the main display list.
+    if viewport.hi.x > viewport.lo.x && (bounds.lo.x < viewport.lo.x || bounds.lo.y < viewport.lo.y
+        || bounds.hi.x > viewport.hi.x || bounds.hi.y > viewport.hi.y) {
+        let pixels = s.flatten(mut budget, first)?
+        let window = frame.matrix.compose(viewport.matrix()).inverse()
+        for y in 0..s.h {
+            for x in 0..s.w {
+                if !svg_inside(window, x, y) { pixels[4*(y*s.w + x)+3] = 0 }
+            }
+        }
+        s.draws.push(SvgDraw { edges: [], top: 0, bottom: s.h, matrix: SvgMatrix {},
+            bounds: bounds.matrix(), opacity: 1.0, pixels })
+    }
+    bounds
+}
+
+priv fn SvgScene.paint_path(mut s: SvgScene, doc: SvgDocument, mut budget: SvgBudget,
+    path: SvgPath, frame: SvgFrame, opacity: f64) -> SvgBox fails { heme.core.HemeError } {
+    budget.vertices += path.points.len()
+    if budget.vertices > 2097152 { fail .LimitExceeded { detail: "too many SVG vertices" } }
+    let box = SvgBox {}
+    for p in path.points { box.include(p) }
+    let bounds = box.matrix()
+    s.add_shape(doc, mut budget, path, frame, bounds, false, opacity)?
+    let stroke = frame.style.stroke
+    if !frame.clip && (stroke.current || stroke.color != 0 || stroke.id != "") {
+        s.add_shape(doc, mut budget, path, frame, bounds, true, opacity)?
+    }
+    box
+}
+
+priv fn SvgScene.node(mut s: SvgScene, doc: SvgDocument, mut budget: SvgBudget, i: u64,
+    parent: SvgFrame, referenced: bool, runs: [SvgRun]) -> SvgBox fails { heme.core.HemeError } {
+    svg_visit(mut budget, doc.nodes[i])?
+    let t = doc.nodes[i].tag
+    let shape = match t.name {
+        "line" | "polyline" | "polygon" | "path" | "rect" | "circle" | "ellipse" => true,
+        _ => false,
+    }
+    let visible = match t.name {
+        "svg" | "g" | "a" | "text" | "use" => true,
+        "tspan" | "" => runs.len() > 0,
+        "symbol" | "clipPath" | "mask" | "pattern" => referenced,
+        "image" => !parent.clip,
+        _ => shape,
+    }
+    if !visible || t.attr("display", "") == "none" { return SvgBox {} }
+    if t.name == "text" && runs.len() > 0 { return SvgBox {} }
+    let opacity = if parent.clip { 1.0f64 } else { t.alpha("opacity", 1.0)? }
+    if opacity == 0.0 { return SvgBox {} }
+    let f = parent.clone()
+    let local = SvgMatrix {}
+    if t.attrs.get_view("transform") is .Some(raw) {
+        local = svg_transform(SvgMatrix {}, raw)?
+        f.matrix = parent.matrix.compose(local)
+    }
+    if !(f.matrix.scale_bound() <= 1.0e24 && std.f64.abs(f.matrix.e) <= 1.0e36 && std.f64.abs(f.matrix.f) <= 1.0e36) {
+        fail .LimitExceeded { detail: "excessive SVG instance transform" }
+    }
+    f.style.update(t, f.size)?
+    if f.clip {
+        f.style.fill = SvgPaint { color: 0xffffffff }
+        f.style.fill_alpha = 1.0
+        f.style.even_odd = f.style.clip_odd
+    }
+    let clip = doc.effect(t, "clip-path", "clipPath")
+    let mask = if f.clip { std.u64.MAX } else { doc.effect(t, "mask", "mask") }
+    let filter = if f.clip { std.u64.MAX } else { doc.effect(t, "filter", "filter") }
+    let effects = clip < doc.nodes.len() || mask < doc.nodes.len() || filter < doc.nodes.len()
+    let first = s.draws.len()
+    let stroke = f.style.stroke.current || f.style.stroke.color != 0 || f.style.stroke.id != ""
+    let group = !effects && opacity < 1.0 && (!shape || stroke)
+    if group {
+        s.draws.push(SvgDraw { edges: [], top: s.h, bottom: 0, opacity, matrix: SvgMatrix {}, bounds: SvgMatrix {} })
+    }
+    budget.depth += 1
+    let bounds = if shape {
+        // Resolve small details in clip and pattern silhouettes more finely
+        // than the normal flatness threshold used for painted paths.
+        let tolerance = if f.fine { 0.04f64 } else { 0.18f64 }
+        let path = svg_shape(t, f.size, f.matrix, tolerance)?
+        s.paint_path(doc, mut budget, path, f, if group || effects { 1.0f64 } else { opacity })?
+    } else if t.name == "use" { s.instance(doc, mut budget, t, f)? }
+    else if t.name == "image" { s.embedded(doc, mut budget, t, f)? }
+    else if t.name == "text" {
+        let layout = svg_layout(doc, mut budget, i, f)?
+        s.children(doc, mut budget, i, f, layout)?
+    } else if t.name == "" {
+        let path = svg_letters(runs[i - runs[0].root], f)?
+        s.paint_path(doc, mut budget, path, f, 1.0)?
+    } else { s.children(doc, mut budget, i, f, runs)? }
+    if group { s.close(first, mut budget) }
+    if effects {
+        s.effects(doc, mut budget, first, f, bounds.matrix(), opacity, clip, mask, filter)?
+    }
+    budget.depth -= 1
+    bounds.project(local)
+}
+
+
+// Resolve only subtrees that require an offscreen pass. Keep absolute group
+// indices while rendering the tail and release its display list immediately.
+priv fn SvgScene.flatten(mut s: SvgScene, mut budget: SvgBudget, first: u64) -> Vec<u8>
+    fails { heme.core.HemeError } {
+    s.check_work(budget, first)?
+    svg_reserve(mut budget, s.w * s.h)?
+    let pixels = Vec.zeroed_u8(s.w * s.h * 4)
+    let scan = SvgScan { active: [], delta: Vec.filled<f64>(s.w + 2, 0.0), left: s.w, right: 0 }
+    let y = 0u64
+    while y < s.h {
+        let end = std.num.min(s.h, y + svg_band_rows(s.w))
+        svg_layers(mut pixels.slice_mut(y * s.w * 4, end * s.w * 4), mut scan, y, s.w,
+            s.draws, s.gradients, first, s.draws.len())
+        y = end
+    }
+    s.draws.truncate(first)
+    pixels
+}
+
+priv fn svg_window(t: SvgTag, units: str, f: SvgFrame, bounds: SvgMatrix) -> SvgMatrix fails { heme.core.HemeError } {
+    let user = t.attr(units, "") == "userSpaceOnUse"
+    let size = if user { f.size } else { pt(1.0, 1.0) }
+    let space = if user { f.matrix } else { f.matrix.compose(bounds) }
+    let rect = SvgMatrix { e: t.length("x", size.x, -0.1 * size.x)?, f: t.length("y", size.y, -0.1 * size.y)?,
+        a: t.length("width", size.x, 1.2 * size.x)?, d: t.length("height", size.y, 1.2 * size.y)? }
+    if rect.a <= 0.0 || rect.d <= 0.0 { return SvgMatrix { a: 0.0, d: 0.0, e: -1.0 } }
+    let m = space.compose(rect)
+    if std.f64.abs(m.a*m.d - m.b*m.c) < 1.0e-30 { return SvgMatrix { a: 0.0, d: 0.0, e: -1.0 } }
+    m.inverse()
+}
+
+priv fn svg_inside(m: SvgMatrix, x: u64, y: u64) -> bool {
+    let p = m.apply(pt(x.to_f64() + 0.5, y.to_f64() + 0.5))
+    p.x >= 0.0 && p.x < 1.0 && p.y >= 0.0 && p.y < 1.0
+}
+
+priv fn SvgScene.cover(mut s: SvgScene, doc: SvgDocument, mut budget: SvgBudget, id: u64, f: SvgFrame,
+    bounds: SvgMatrix, clip: bool, mut pixels: [u8]) fails { heme.core.HemeError } {
+    budget.enter()?
+    let t = doc.nodes[id].tag
+    let relative = if clip { t.attr("clipPathUnits", "") == "objectBoundingBox" }
+        else { t.attr("maskContentUnits", "") == "objectBoundingBox" }
+    let frame = SvgFrame { style: svg_initial(), clip, fine: true,
+        size: if relative { pt(1.0, 1.0) } else { f.size },
+        matrix: if relative { f.matrix.compose(bounds) } else { f.matrix } }
+    let first = s.draws.len()
+    let _ = s.node(doc, mut budget, id, frame, true, [])?
+    let mask = s.flatten(mut budget, first)?
+    let window = if clip { SvgMatrix {} } else { svg_window(t, "maskUnits", f, bounds)? }
+    let luma = !clip && t.attr("mask-type", "") != "alpha"
+    for y in 0..s.h {
+        for x in 0..s.w {
+            let p = (y*s.w + x)*4
+            if pixels[p + 3] == 0 { continue }
+            let a = mask[p + 3].to_f64() / 255.0
+            if !clip && !svg_inside(window, x, y) { a = 0.0 }
+            if luma {
+                a *= (0.2126 * mask[p].to_f64() + 0.7152 * mask[p + 1].to_f64()
+                    + 0.0722 * mask[p + 2].to_f64()) / 255.0
+            }
+            pixels[p + 3] = svg_byte(pixels[p + 3].to_f64() * a).to_u8()
+        }
+    }
+    budget.refs -= 1
+}
+
+priv fn SvgScene.effects(mut s: SvgScene, doc: SvgDocument, mut budget: SvgBudget, first: u64,
+    frame: SvgFrame, bounds: SvgMatrix, opacity: f64, clip: u64, mask: u64, filter: u64)
+    fails { heme.core.HemeError } {
+    let pixels = s.flatten(mut budget, first)?
+    if filter < doc.nodes.len() {
+        pixels = svg_filter(doc, mut budget, filter, frame, bounds, s.w, s.h, move pixels)?
+    }
+    if clip < doc.nodes.len() { s.cover(doc, mut budget, clip, frame, bounds, true, mut pixels.view_of_mut())? }
+    if mask < doc.nodes.len() { s.cover(doc, mut budget, mask, frame, bounds, false, mut pixels.view_of_mut())? }
+    s.draws.push(SvgDraw { edges: [], top: 0, bottom: s.h, matrix: SvgMatrix {}, bounds, opacity, pixels })
+}
+
+priv fn SvgScene.pattern(mut s: SvgScene, doc: SvgDocument, mut budget: SvgBudget, id: u64,
+    frame: SvgFrame, mut draw: SvgDraw) fails { heme.core.HemeError } {
+    budget.enter()?
+    let t = doc.nodes[id].tag
+    let user = t.attr("patternUnits", "") == "userSpaceOnUse"
+    let size = if user { frame.size } else { pt(1.0, 1.0) }
+    let units = if user { SvgMatrix {} } else { draw.bounds }
+    let tile = units.compose(SvgMatrix { e: t.length("x", size.x, 0.0)?, f: t.length("y", size.y, 0.0)?,
+        a: t.length("width", size.x, 0.0)?, d: t.length("height", size.y, 0.0)? })
+    if tile.a > 0.0 && tile.d > 0.0 {
+        let m = svg_transform(frame.matrix, t.attr("patternTransform", ""))?.compose(tile)
+        let w = std.num.clamp(std.f64.ceil(pt(m.a, m.b).norm()).to_u64(), 1u64, 2048u64)
+        let h = std.num.clamp(std.f64.ceil(pt(m.c, m.d).norm()).to_u64(), 1u64, 2048u64)
+        let scale = SvgMatrix { a: w.to_f64(), d: h.to_f64() }
+        // The tile origin translates the repeated paint, not the tile's
+        // contents. Content coordinates start at the tile's top left.
+        let child = SvgFrame { style: svg_initial(), size: frame.size, fine: true,
+            matrix: SvgMatrix { a: scale.a/tile.a, d: scale.d/tile.d } }
+        if t.attrs.contains("viewBox") {
+            let box = svg_viewbox(t, frame.size)?
+            child.size = box.1
+            child.matrix = child.matrix.compose(svg_fit(t, box.0, box.1, pt(tile.a, tile.d)))
+        } else if t.attr("patternContentUnits", "") == "objectBoundingBox" {
+            child.size = pt(1.0, 1.0)
+            child.matrix = child.matrix.compose(SvgMatrix { a: draw.bounds.a, d: draw.bounds.d })
+        }
+        let old_w = s.w
+        let old_h = s.h
+        s.w = w
+        s.h = h
+        let first = s.draws.len()
+        let _ = s.node(doc, mut budget, id, child, true, [])?
+        draw.pixels = s.flatten(mut budget, first)?
+        s.w = old_w
+        s.h = old_h
+        draw.width = w
+        draw.height = h
+        draw.matrix = scale.compose(m.inverse())
+        draw.repeat = true
+    }
+    budget.refs -= 1
+}
+
+priv fn svg_data(uri: str, options: DecodeOptions, mut budget: SvgBudget) -> DecodedImage
+    fails { heme.core.HemeError } {
+    if !uri.starts_with("data:image/") || uri.len() > 16777216 {
+        fail .UnsupportedFormat { detail: "SVG image requires a bounded inline data URI" }
+    }
+    let split = uri.split_once(",") ?? fail .MalformedInput { detail: "invalid SVG image URI" }
+    let header = split.before.ascii_lower_str()
+    let bytes = if header.ends_with(";base64") {
+        let payload: [u8] = split.after
+        let compact = Vec.with_capacity<u8>(payload.len())
+        for c in payload { if !svg_space(c) { compact.push(c) } }
+        std.enc.base64_decode_vec_with(compact, .Standard, .Strict)
+            ?? fail .MalformedInput { detail: "invalid SVG image base64" }
+    } else if header == "data:image/svg+xml" || header == "data:image/svg+xml;charset=utf-8" {
+        std.enc.percent_decode_bytes(split.after) ?? fail .MalformedInput { detail: "invalid SVG image escape" }
+    } else { fail .UnsupportedFormat { detail: "unsupported SVG image encoding" } }
+    let limits = options
+    limits.shrink_factor = 1
+    limits.max_pixels = std.num.min(limits.max_pixels, std.num.min(16777216u64, 67108864u64 - budget.surfaces))
+    limits.preserve_metadata = false
+    let result = match header {
+        "data:image/png;base64" => decode_png(bytes, limits)?,
+        "data:image/jpeg;base64" => decode_jpeg(bytes, limits)?,
+        "data:image/webp;base64" => decode_webp(bytes, limits)?,
+        "data:image/gif;base64" => decode_gif(bytes, limits)?,
+        "data:image/svg+xml" | "data:image/svg+xml;base64" | "data:image/svg+xml;charset=utf-8"
+            | "data:image/svg+xml;charset=utf-8;base64" => {
+            if budget.images >= 4 { fail .MalformedInput { detail: "excessive SVG image nesting" } }
+            budget.images += 1
+            let scene = svg_compile(bytes, limits, .None, mut budget)?
+            budget.images -= 1
+            svg_render(scene)?
+        },
+        _ => fail .UnsupportedFormat { detail: "unsupported SVG image media type" },
+    }
+    svg_reserve(mut budget, result.image.meta.width.to_u64() * result.image.meta.height.to_u64())?
+    result
+}
+
+priv fn SvgScene.embedded(mut s: SvgScene, doc: SvgDocument, mut budget: SvgBudget, t: SvgTag,
+    frame: SvgFrame) -> SvgBox fails { heme.core.HemeError } {
+    let uri = t.href()
+    if uri == "" { return SvgBox {} }
+    let decoded = svg_data(uri, doc.options, mut budget)?
+    let w = decoded.image.meta.width.to_u64()
+    let h = decoded.image.meta.height.to_u64()
+    let size = pt(w.to_f64(), h.to_f64())
+    let pos = pt(t.length("x", frame.size.x, 0.0)?, t.length("y", frame.size.y, 0.0)?)
+    let dest = pt(t.length("width", frame.size.x, size.x)?, t.length("height", frame.size.y, size.y)?)
+    if dest.x <= 0.0 || dest.y <= 0.0 { return SvgBox {} }
+    let fit = svg_fit(t, pt(0.0, 0.0), size, dest)
+    let lo = pos.add(pt(std.f64.max(0.0, fit.e), std.f64.max(0.0, fit.f)))
+    let hi = pos.add(pt(std.f64.min(dest.x, fit.e + fit.a*size.x), std.f64.min(dest.y, fit.f + fit.d*size.y)))
+    let path = SvgPath { points: [lo, pt(hi.x, lo.y), hi, pt(lo.x, hi.y)], contours: [], tolerance: 0.1 }
+    path.finish(true)
+    let shape = SvgFrame { matrix: frame.matrix, size: frame.size, style: svg_initial() }
+    let first = s.draws.len()
+    s.add_shape(doc, mut budget, path, shape, SvgMatrix {}, false, 1.0)?
+    if first < s.draws.len() {
+        let pixels = if decoded.image.meta.layout == .Rgba && decoded.image.meta.format == .U8 {
+            move decoded.image.tile.u8_data
+        } else {
+            let argb = ext_pixels(decoded.image)?
+            let bytes = Vec.zeroed_u8(4*w*h)
+            for i in 0..argb.len() {
+                let p = argb[i]
+                std.bytes.store_u32_be_slice(mut bytes.view_of_mut(), 4*i, (p << 8) | (p >> 24))
+            }
+            bytes
+        }
+        s.draws[first].pixels = move pixels
+        s.draws[first].width = w
+        s.draws[first].height = h
+        s.draws[first].matrix = frame.matrix.compose(SvgMatrix { e: pos.x, f: pos.y }).compose(fit).inverse()
+    }
+    SvgBox { lo: pos, hi: pos.add(dest) }
+}
+
+priv fn svg_sample(draw: SvgDraw, x: f64, y: f64) -> u32 {
+    let w = draw.width
+    let h = draw.height
+    let p = draw.matrix.apply(pt(x, y))
+    if draw.repeat {
+        let u = p.x - std.f64.floor(p.x / w.to_f64()) * w.to_f64()
+        let v = p.y - std.f64.floor(p.y / h.to_f64()) * h.to_f64()
+        let i = std.num.min(v.to_u64(), h - 1)*w + std.num.min(u.to_u64(), w - 1)
+        return draw.pixels.view_of().load_u32_be(i*4)
+    }
+    // Bilinear interpolation in premultiplied space prevents color fringes
+    // from transparent texels. The image rectangle supplies edge coverage.
+    let u = std.f64.clamp(p.x - 0.5, 0.0, (w - 1).to_f64())
+    let v = std.f64.clamp(p.y - 0.5, 0.0, (h - 1).to_f64())
+    let x0 = u.to_u64()
+    let y0 = v.to_u64()
+    let fx = u - x0.to_f64()
+    let fy = v - y0.to_f64()
+    let c: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    for j in 0..2u64 {
+        for k in 0..2u64 {
+            let i = 4 * (std.num.min(y0+j, h-1)*w + std.num.min(x0+k, w-1))
+            let weight = (if j == 0 { 1.0 - fy } else { fy }) * (if k == 0 { 1.0 - fx } else { fx })
+            let a = weight * draw.pixels[i+3].to_f64()
+            for ch in 0..3u64 { c[ch] += a * draw.pixels[i+ch].to_f64() }
+            c[3] += a
+        }
+    }
+    if c[3] <= 0.0 { return 0 }
+    (svg_byte(c[0]/c[3]) << 24) | (svg_byte(c[1]/c[3]) << 16) | (svg_byte(c[2]/c[3]) << 8) | svg_byte(c[3])
 }
 
 // The coverage buffer holds a first difference. Each interval contributes
@@ -1487,7 +1982,17 @@ priv fn svg_raster(mut dst: [u8], mut scan: SvgScan, y0: u64, width: u64,
         }
         if scan.left >= scan.right { continue }
         let p = (y - y0) * stride
-        if draw.gradient < gradients.len() {
+        if draw.width > 0 {
+            let coverage = 0.0f64
+            for x in scan.left..scan.right {
+                coverage += scan.delta[x]
+                scan.delta[x] = 0.0
+                if x >= width || coverage <= 0.0 { continue }
+                let color = svg_sample(draw, x.to_f64() + 0.5, y.to_f64() + 0.5)
+                let alpha = svg_byte((color & 255).to_f64() * draw.opacity * 0.125 * coverage)
+                svg_over(mut dst, p + x*4, color, alpha)
+            }
+        } else if draw.gradient < gradients.len() {
             svg_shade(mut dst[p..p + stride], mut scan.delta.view_of_mut(), scan.left, scan.right, y,
                 draw, gradients[draw.gradient].table, gradients[draw.gradient].radial)
         } else {
@@ -1517,6 +2022,13 @@ priv fn svg_layers(mut dst: [u8], mut scan: SvgScan, y: u64, width: u64,
                     }
                     p += 4
                 }
+            } else if d.edges.len() == 0 {
+                let p = 0u64
+                while p < dst.len() {
+                    let color = d.pixels.view_of().load_u32_be(y*width*4 + p)
+                    svg_over(mut dst, p, color, svg_byte((color & 255).to_f64()*d.opacity))
+                    p += 4
+                }
             } else { svg_raster(mut dst, mut scan, y, width, d, gradients) }
         }
         i = std.num.max(i + 1, d.end)
@@ -1531,9 +2043,7 @@ priv fn svg_band(mut dst: [u8], y: u64, width: u64, draws: [SvgDraw], gradients:
 priv fn svg_image(scene: SvgScene) -> DecodedImage fails { heme.core.HemeError } {
     let meta = heme.core.ImageMeta.rgba_u8(scene.w.to_u32(), scene.h.to_u32())?
     let image = heme.core.RasterImage.zeros(meta)?
-    // The shared codec registry supplies the SVG tag once the format is wired.
-    let format = match format_from_name("svg") { .Some(f) => f, .None => CodecFormat.Png }
-    DecodedImage { image, metadata: ImageMetadata.empty(), format }
+    DecodedImage { image, metadata: ImageMetadata.empty(), format: .Svg }
 }
 
 priv fn svg_band_rows(w: u64) -> u64 {
@@ -1542,7 +2052,11 @@ priv fn svg_band_rows(w: u64) -> u64 {
 
 /// Render a standalone SVG at its intrinsic viewport size.
 pub fn decode_svg(data: [u8], options: DecodeOptions) -> DecodedImage fails { heme.core.HemeError } {
-    let scene = svg_parse(data, options, .None)?
+    let budget = SvgBudget {}
+    svg_render(svg_compile(data, options, .None, mut budget)?)?
+}
+
+priv fn svg_render(scene: SvgScene) -> DecodedImage fails { heme.core.HemeError } {
     let result = svg_image(scene)?
     let y = 0u64
     while y < scene.h {
@@ -1569,11 +2083,90 @@ priv fn svg_render_parallel(scene: SvgScene) -> DecodedImage needs { std.tasks.T
 /// Share the immutable display list across disjoint horizontal bands.
 pub fn decode_svg_parallel(data: [u8], options: DecodeOptions) -> DecodedImage
     needs { std.tasks.Tasks } fails { heme.core.HemeError } {
-    svg_render_parallel(svg_parse(data, options, .None)?)?
+    let budget = SvgBudget {}
+    svg_render_parallel(svg_compile(data, options, .None, mut budget)?)?
 }
 
 /// Rasterize directly in the requested viewport, flattening curves at its scale.
 pub fn decode_svg_sized_parallel(data: [u8], width: u32, height: u32, options: DecodeOptions) -> DecodedImage
     needs { std.tasks.Tasks } fails { heme.core.HemeError } {
-    svg_render_parallel(svg_parse(data, options, .Some((width, height)))?)?
+    let budget = SvgBudget {}
+    svg_render_parallel(svg_compile(data, options, .Some((width, height)), mut budget)?)?
+}
+
+// Shared entry points for the font and filter modules.
+priv fn svg_attr(t: SvgTag, key: str, fallback: str) -> str { t.attr(key, fallback) }
+
+priv fn svg_flood(t: SvgTag, current: u32) -> u32 fails { heme.core.HemeError } {
+    let c = svg_color(t.attr("flood-color", "black"), current)?
+    (c & 0xffffff00) | svg_byte((c & 255).to_f64() * t.alpha("flood-opacity", 1.0)?)
+}
+
+priv fn svg_filter(doc: SvgDocument, mut budget: SvgBudget, id: u64, f: SvgFrame, bounds: SvgMatrix,
+    w: u64, h: u64, move pixels: Vec<u8>) -> Vec<u8> fails { heme.core.HemeError } {
+    budget.enter()?
+    svg_visit(mut budget, doc.nodes[id])?
+    let t = doc.nodes[id].tag
+    let href = t.href()
+    if doc.effect(t, "filter", "filter") < doc.nodes.len() {
+        fail .MalformedInput { detail: "filter cannot itself be filtered" }
+    }
+    if href.starts_with("#") {
+        if doc.ids.lookup(href[1..]) is .Some(next) {
+            if doc.nodes[next].tag.name == "filter" && doc.nodes[id].end == id + 1 {
+                let result = svg_filter(doc, mut budget, next, f, bounds, w, h, move pixels)?
+                budget.refs -= 1
+                return result
+            }
+        }
+    }
+    let relative = t.attr("primitiveUnits", "") == "objectBoundingBox"
+    let space = if relative { f.matrix.compose(bounds) } else { f.matrix }
+    let spec = SvgFilter { w, h, window: svg_window(t, "filterUnits", f, bounds)?, space,
+        basis: if relative { pt(1.0, 1.0) } else { f.size },
+        linear: t.attr("color-interpolation-filters", "linearRGB") != "sRGB",
+        current: svg_color(t.attr("color", "currentColor"), f.style.color)? }
+    let result = svg_primitives(doc, mut budget, id, spec, move pixels)?
+    budget.refs -= 1
+    result
+}
+
+// Offset both sides of a join by the same amount for synthetic bold.
+// Glyph contours have opposite windings for counters.
+priv fn svg_bold_normal(a: SvgPoint, b: SvgPoint) -> SvgPoint {
+    let v = b.sub(a)
+    pt(v.y, -v.x).mul(1.0/std.f64.max(v.norm(), 1.0e-10))
+}
+
+priv fn svg_letters(run: SvgRun, f: SvgFrame) -> SvgPath fails { heme.core.HemeError } {
+    let font = f.style.font
+    let scale = font.size/16.0
+    let tolerance = 0.13 / std.f64.max(1.0e-12, f.matrix.scale_bound())
+    let path = SvgPath { points: [], contours: [], tolerance }
+    if scale == 0.0 { return path }
+    let x = run.x
+    for code in run.codes {
+        let glyph = SvgPath { points: [], contours: [], tolerance: tolerance/scale }
+        glyph.parse(svg_glyph(code))?
+        for c in glyph.contours {
+            let end = c.end
+            if glyph.points[c.first].sub(glyph.points[end-1]).norm() < 1.0e-10 { end -= 1 }
+            if end <= c.first + 2 { continue }
+            for i in c.first..end {
+                let p = glyph.points[i]
+                if font.weight {
+                    let before = if i == c.first { end-1 } else { i-1 }
+                    let after = if i+1 == end { c.first } else { i+1 }
+                    let a = svg_bold_normal(glyph.points[before], p)
+                    let b = svg_bold_normal(p, glyph.points[after])
+                    p = p.add(a.add(b).mul(0.38/std.f64.max(0.5, 1.0 + a.dot(b))))
+                }
+                let shear = if font.italic { (12.0-p.y)*0.2 } else { 0.0f64 }
+                path.line(pt(x + (p.x+shear)*scale, run.y + (p.y-12.0)*scale))?
+            }
+            path.finish(true)
+        }
+        x += svg_advance(code, font)
+    }
+    path
 }

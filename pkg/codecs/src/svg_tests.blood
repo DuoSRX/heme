@@ -198,3 +198,232 @@ test "SVG slice alignment, physical units and transparent stroke intersections" 
     assert svg_pixel(result, 20, 20) == 0xff000080
     assert svg_pixel(result, 9, 20) == 0
 }
+
+test "SVG use resolves forward, ordinary and symbol references with inherited styles" {
+    let xml = "<svg width='40' height='20'><use href='#unit' x='5' transform='translate(2 1)' fill='red'/><rect id='unit' width='5' height='5' fill-opacity='.5'/><use xlink:href='#s' x='15' width='20' height='10' fill='blue' opacity='.5'/><symbol id='s' viewBox='10 10 5 5'><rect x='10' y='10' width='5' height='5'/></symbol></svg>"
+    let r = decode_svg(xml, DecodeOptions {})?
+    assert svg_pixel(r, 1, 1) == 0x00000080
+    assert svg_pixel(r, 8, 2) == 0xff000080
+    assert svg_pixel(r, 17, 4) == 0
+    assert svg_pixel(r, 21, 4) == 0x0000ff80
+    assert svg_pixel(r, 31, 5) == 0
+}
+
+test "SVG clipPath combines group bounding boxes, clip-rule, nested clips and use" {
+    let xml = "<svg width='32' height='20'><defs><path id='ring' d='M0 0H1V1H0Z M.25 .25H.75V.75H.25Z'/><clipPath id='half'><rect width='.5' height='1'/></clipPath><clipPath id='c' clipPathUnits='objectBoundingBox' clip-rule='evenodd' clip-path='url(#half)'><g fill='none'><use href='#ring'/></g></clipPath></defs><g transform='translate(4)' clip-path='url(#c)' fill='red'><rect width='12' height='20'/><rect x='12' width='12' height='20'/></g></svg>"
+    let r = decode_svg(xml, DecodeOptions {})?
+    assert svg_pixel(r, 5, 9) == 0xff0000ff
+    assert svg_pixel(r, 13, 9) == 0
+    assert svg_pixel(r, 13, 2) == 0xff0000ff
+    assert svg_pixel(r, 17, 2) == 0
+}
+
+test "SVG mask content and region units, luminance and isolated alpha" {
+    let xml = "<svg width='20' height='10'><mask id='m' maskContentUnits='objectBoundingBox' x='.25' width='.5'><rect width='1' height='1' fill='red' opacity='.5'/></mask><g mask='url(#m)' fill='blue'><rect x='2' width='16' height='10'/><rect x='8' width='2' height='10'/></g></svg>"
+    let r = decode_svg(xml, DecodeOptions {})?
+    assert svg_pixel(r, 5, 3) == 0 && svg_pixel(r, 14, 6) == 0
+    assert svg_pixel(r, 9, 3) == 0x0000ff1b
+    let alpha = xml.replace("x='.25' width='.5'", "maskUnits='userSpaceOnUse' style='mask-type:alpha' x='9' width='2'")
+    let a = decode_svg(alpha, DecodeOptions {})?
+    assert svg_pixel(a, 9, 3) == 0x0000ff80 && svg_pixel(a, 8, 3) == 0
+}
+
+test "SVG repeating pattern tiles use viewBox, transform and stroke paint" {
+    let xml = "<svg width='24' height='12'><pattern id='p' patternUnits='userSpaceOnUse' patternTransform='translate(1)' width='4' height='4' viewBox='0 0 2 2'><rect width='1' height='2' fill='red'/></pattern><rect width='24' height='6' fill='url(#p)'/><path d='M0 9H24' stroke='url(#p)' stroke-width='2'/></svg>"
+    let r = decode_svg(xml, DecodeOptions {})?
+    for x in 0..24u64 {
+        let c = if x % 4 == 1 || x % 4 == 2 { 0xff0000ffu32 } else { 0u32 }
+        assert svg_pixel(r, x, 2) == c && svg_pixel(r, x, 9) == c
+    }
+}
+
+priv fn svg_filter_fixture(body: str) -> DecodedImage fails { heme.core.HemeError } {
+    let xml = "<svg width='32' height='20'><filter id='f' color-interpolation-filters='sRGB' filterUnits='userSpaceOnUse' x='0' y='0' width='32' height='20'>$body</filter><g filter='url(#f)'><rect x='6' y='6' width='8' height='8' fill='red'/></g></svg>"
+    decode_svg(xml, DecodeOptions {})?
+}
+
+test "SVG filters blur with transparent edges and cast a bounded offset shadow" {
+    let r = svg_filter_fixture("<feGaussianBlur stdDeviation='1 0'/>")?
+    assert (svg_pixel(r, 5, 9) & 255) > 65 && (svg_pixel(r, 5, 9) & 255) < 90
+    assert svg_pixel(r, 10, 5) == 0 && svg_pixel(r, 9, 9) == 0xff0000ff
+    let shadow = svg_filter_fixture("<feDropShadow dx='10' dy='2' stdDeviation='0' style='flood-color:blue;flood-opacity:.5'/>")?
+    assert svg_pixel(shadow, 7, 7) == 0xff0000ff
+    assert svg_pixel(shadow, 17, 9) == 0x0000ff80 && svg_pixel(shadow, 17, 7) == 0
+}
+
+test "SVG filter named inputs, SourceAlpha, flood, composite, offset and merge order" {
+    let r = svg_filter_fixture("<feFlood flood-color='lime' result='green'/><feComposite in='green' in2='SourceAlpha' operator='in'/><feOffset dx='4' result='offset'/><feMerge><feMergeNode in='offset'/><feMergeNode in='SourceGraphic'/></feMerge>")?
+    assert svg_pixel(r, 10, 8) == 0xff0000ff
+    assert svg_pixel(r, 15, 8) == 0x00ff00ff
+    assert svg_pixel(r, 19, 9) == 0
+}
+
+test "SVG color matrices, arithmetic and blend modes" {
+    let r = svg_filter_fixture("<feColorMatrix values='0 0 0 0 0  1 0 0 0 0  0 0 0 0 0  0 0 0 1 0'/>")?
+    assert svg_pixel(r, 8, 9) == 0x00ff00ff
+    let gray = svg_filter_fixture("<feColorMatrix type='saturate' values='0'/>")?
+    assert svg_pixel(gray, 8, 9) == 0x363636ff
+    let alpha = svg_filter_fixture("<feColorMatrix type='hueRotate' values='0'/><feColorMatrix type='luminanceToAlpha'/>")?
+    assert svg_pixel(alpha, 8, 9) == 54
+    let mixed = svg_filter_fixture("<feFlood flood-color='blue'/><feComposite operator='arithmetic' in2='SourceGraphic' k2='.5' k3='.5'/>")?
+    assert svg_pixel(mixed, 8, 9) == 0x800080ff
+    for mode in ["multiply", "screen", "lighten", "darken", "normal"] {
+        let rgb = svg_filter_fixture("<feFlood flood-color='blue'/><feBlend mode='$mode' in2='SourceGraphic'/>")?
+        let color = match mode { "multiply" | "darken" => 0x000000ffu32, "normal" => 0x0000ffffu32, _ => 0xff00ffffu32 }
+        assert svg_pixel(rgb, 8, 9) == color
+    }
+}
+
+test "SVG embedded raster data URIs respect fitting, transform, opacity and xlink" {
+    let src = decode_svg("<svg width='8' height='4'><rect width='8' height='4' fill='red'/></svg>", DecodeOptions {})?
+    for fmt in [CodecFormat.Png, CodecFormat.Jpeg, CodecFormat.Gif, CodecFormat.Webp] {
+        let blob = encode_image(src.image, fmt, src.metadata, EncodeOptions { quality: 100, lossless: true })?
+        let payload = std.enc.base64_str(blob, .Standard)
+        let mime = if fmt == .Jpeg { "jpeg" } else if fmt == .Gif { "gif" } else if fmt == .Webp { "webp" } else { "png" }
+        let xml = "<svg width='20' height='16'><image x='2' y='2' width='12' height='12' opacity='.5' transform='translate(4)' xlink:href='data:image/$mime;base64,$payload'/></svg>"
+        let r = decode_svg(xml, DecodeOptions {})?
+        assert svg_pixel(r, 5, 7) == 0 && svg_pixel(r, 7, 4) == 0
+        let c = svg_pixel(r, 7, 6)
+        assert (c >> 24) >= 250 && (c & 255) == 128
+        let slice = xml.replace("opacity='.5'", "preserveAspectRatio='xMaxYMax slice'")
+        let scaled = decode_svg(slice, DecodeOptions {})?
+        assert (svg_pixel(scaled, 7, 3) & 255) == 255 && svg_pixel(scaled, 18, 3) == 0
+    }
+}
+
+test "SVG nested image percent escapes, base64 and shared depth guard" {
+    let xml = "<svg width='8' height='8'><image width='8' height='8' href='data:image/svg+xml,%3Csvg%20width=%221%22%20height=%221%22%3E%3Crect%20width=%221%22%20height=%221%22%20fill=%22%2300f%22/%3E%3C/svg%3E'/></svg>"
+    assert svg_pixel(decode_svg(xml, DecodeOptions {})?, 2, 3) == 0x0000ffff
+    for i in 0..4u64 {
+        let encoded = std.enc.base64_str(xml, .Standard)
+        xml = "<svg width='8' height='8'><image href='data:image/svg+xml;base64,$encoded'/></svg>"
+        let r = try decode_svg(xml, DecodeOptions {})
+        if i < 3 { assert r.is_ok() } else { assert r.is_err() }
+    }
+}
+
+priv fn svg_ink(r: DecodedImage) -> u64 {
+    let total = 0u64
+    for i in 0..r.image.tile.u8_data.len()/4 { total += r.image.tile.u8_data[i*4+3].to_u64() }
+    total
+}
+
+test "SVG vector glyph coverage, predefined and numeric XML entities and CDATA" {
+    for code in 33..127u64 {
+        let xml = "<svg width='20' height='20'><text x='2' y='14'>&#$code;</text></svg>"
+        assert svg_ink(decode_svg(xml, DecodeOptions {})?) > 0
+    }
+    let symbols = "©®™°—–…€£"
+    let s = "<svg width='128' height='20'><text y='14'>$symbols</text></svg>"
+    let encoded = s.replace(symbols, "&#169;&#xAE;&#8482;&#176;&#8212;&#x2013;&#8230;&#8364;&#163;")
+    let r = decode_svg(s, DecodeOptions {})?
+    assert svg_ink(r) > 0 && r.image == decode_svg(encoded, DecodeOptions {})?.image
+    assert decode_svg(s.replace(symbols, "&amp;&lt;&gt;&quot;&apos;"), DecodeOptions {})?.image ==
+        decode_svg(s.replace(symbols, "<![CDATA[&<>\"']]>"), DecodeOptions {})?.image
+}
+
+test "SVG text anchor spans, baseline, dx dy in em, transforms and style inheritance" {
+    let xml = "<svg width='64' height='32'><text x='30' y='16' font-size='16' text-anchor='middle' transform='translate(2)' fill='red'>H<tspan fill='blue'><tspan dy='.25em'>H</tspan></tspan></text></svg>"
+    let r = decode_svg(xml, DecodeOptions {})?
+    assert svg_pixel(r, 23, 6) == 0xff0000ff
+    assert svg_pixel(r, 33, 6) == 0 && svg_pixel(r, 33, 10) == 0x0000ffff
+    let end = xml.replace("middle", "end").replace("x='30'", "x='40'")
+    assert r.image == decode_svg(end, DecodeOptions {})?.image
+    let start = xml.replace("middle", "start").replace("x='30'", "x='20'")
+    assert r.image == decode_svg(start, DecodeOptions {})?.image
+    let mid = xml.replace("y='16'", "dominant-baseline='central' y='10'")
+    assert r.image == decode_svg(mid, DecodeOptions {})?.image
+    let bold = xml.replace("font-size", "font-style='italic' font-weight='bold' font-size")
+    assert svg_ink(decode_svg(bold, DecodeOptions {})?) > svg_ink(r)
+    let spaced = xml.replace("x='30'", "x='28' dx='2' letter-spacing='2'")
+    assert decode_svg(spaced, DecodeOptions {})?.image != r.image
+}
+
+test "SVG text fill gradients, stroke, clipping, masks, filters and bands" {
+    let xml = "<svg width='96' height='128'><defs><clipPath id='c'><rect width='80' height='128'/></clipPath><mask id='m'><rect width='96' height='128' fill='white'/></mask><linearGradient id='g'><stop stop-color='red'/><stop offset='1' stop-color='blue'/></linearGradient><filter id='f'><feOffset dy='1'/></filter></defs><text x='8' y='96' font-size='64' stroke='lime' stroke-width='2' fill='url(#g)' mask='url(#m)' clip-path='url(#c)' filter='url(#f)'>HH</text></svg>"
+    let r = decode_svg(xml, DecodeOptions {})?
+    assert (svg_pixel(r, 15, 65) >> 24) > 220
+    assert (svg_pixel(r, 57, 65) & 0xff00) > 0x8800
+    assert svg_pixel(r, 12, 65) == 0x00ff00ff && svg_pixel(r, 82, 65) == 0
+    provide { std.tasks.PoolTasks } {
+        assert decode_svg_parallel(xml, DecodeOptions {})?.image == r.image
+    }
+}
+
+test "SVG reference cycles, expansion bombs, invalid image sources and scalar bounds" {
+    let opts = DecodeOptions { max_pixels: 256 }
+    for body in ["<use id='a' href='#a'/>",
+        "<clipPath id='a' clip-path='url(#a)'/><rect width='4' height='4' clip-path='url(#a)'/>",
+        "<mask id='a'><rect width='4' height='4' mask='url(#a)'/></mask><g mask='url(#a)'/>",
+        "<pattern id='a' width='1' height='1'><rect width='4' height='4' fill='url(#a)'/></pattern><rect width='4' height='4' fill='url(#a)'/>",
+        "<filter id='a' href='#a'/><g filter='url(#a)'/>",
+        "<filter id='a'><feOffset in='q' result='q'/></filter><g filter='url(#a)'/>",
+        "<image href='file:///etc/passwd'/>", "<image href='https://example.org/image'/>", "<image href='http://localhost/'/>",
+        "<image href='data:image/png;base64,AAAA!!!!'/>", "<image href='data:image/svg+xml,%zz'/>",
+        "<text>&#xD800;</text>", "<text>&#1114112;</text>", "<text>&#0;</text>", "<text>&a;</text>"] {
+        let r = try decode_svg("<svg width='8' height='8'>$body</svg>", opts)
+        assert r.is_err()
+    }
+    let xml = "<svg width='8' height='8'><defs><g id='n0'/>"
+    for i in 1..10u64 {
+        let prev = i-1
+        xml.push("<g id='n$i'>")
+        xml.push("<use href='#n$prev'/>".repeat(10))
+        xml.push("</g>")
+    }
+    xml.push("</defs><use href='#n9'/></svg>")
+    let bomb = try decode_svg(xml, opts)
+    assert bomb.is_err()
+    let huge = svg_filter_fixture("<feGaussianBlur stdDeviation='1e10'/>")?
+    assert huge.image.tile.u8_data.len() == 32*20*4
+}
+
+test "SVG verify bounded mutation of references, surfaces, filters, images and text" {
+    let seeds = ["<svg width='8' height='8'><defs><symbol id='s' viewBox='0 0 1 1'><rect width='1' height='1'/></symbol></defs><use href='#s'/></svg>",
+        "<svg width='8' height='8'><mask id='m'><text y='7' fill='white'>&#65;</text></mask><rect width='7' height='7' mask='url(#m)'/></svg>",
+        "<svg width='8' height='8'><clipPath id='c'><circle r='3'/></clipPath><g clip-path='url(#c)'><image href='data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMiIgaGVpZ2h0PSIyIi8+'/></g></svg>",
+        "<svg width='8' height='8'><filter id='f'><feGaussianBlur stdDeviation='2'/><feOffset dx='1'/></filter><text y='7' filter='url(#f)'>A<tspan>B</tspan></text></svg>",
+        "<svg width='8' height='8'><pattern id='p' width='.25' height='.25'><rect width='1' height='1'/></pattern><circle r='6' fill='url(#p)'/></svg>"]
+    verify.property(seed: 81921, trials: 2000, name: "SVG bounded mutations") { mut t =>
+        let bytes = std.bytes.of_str(seeds[t.pick(seeds.len())])
+        audit_mutate(mut t, mut bytes)
+        let valid = true
+        if (try decode_svg(bytes, DecodeOptions { max_pixels: 1024 })) is .Ok(decoded) {
+            let n = decoded.image.meta.width.to_u64()*decoded.image.meta.height.to_u64()
+            valid = n > 0 && n <= 1024 && decoded.image.tile.u8_data.len() == n*4
+        }
+        valid
+    }
+}
+
+test "SVG pattern content origin follows the tile for user and object units" {
+    let xml = "<svg width='32' height='24'><pattern id='p' patternUnits='userSpaceOnUse' x='2' y='1' width='8' height='8'><rect width='4' height='4' fill='red'/></pattern><rect x='2' y='1' width='24' height='16' fill='url(#p)'/></svg>"
+    let r = decode_svg(xml, DecodeOptions {})?
+    assert svg_pixel(r, 5, 4) == 0xff0000ff && svg_pixel(r, 6, 4) == 0
+    let obj = xml.replace("patternUnits='userSpaceOnUse' x='2' y='1' width='8' height='8'", "patternContentUnits='objectBoundingBox' width='33.33333333333333%' height='.5'").replace("width='4' height='4'", "width='.16666666666666666' height='.25'")
+    assert decode_svg(obj, DecodeOptions {})?.image == r.image
+}
+
+test "SVG symbol slice clips overflow inside a transformed viewport" {
+    let xml = "<svg width='32' height='24'><symbol id='s' viewBox='0 0 20 10' preserveAspectRatio='xMidYMid slice'><rect width='20' height='10' fill='inherit'/></symbol><use href='#s' transform='translate(2 2)' x='8' y='4' width='12' height='12' fill='red'/></svg>"
+    let r = decode_svg(xml, DecodeOptions {})?
+    assert svg_pixel(r, 9, 7) == 0 && svg_pixel(r, 22, 7) == 0
+    assert svg_pixel(r, 10, 7) == 0xff0000ff && svg_pixel(r, 21, 7) == 0xff0000ff
+}
+
+test "SVG composite Porter Duff operators use premultiplied alpha" {
+    for op in ["over", "in", "out", "atop", "xor"] {
+        let r = svg_filter_fixture("<feFlood flood-color='blue' flood-opacity='.5' result='b'/><feComposite in='SourceGraphic' in2='b' operator='$op'/>")?
+        let center = match op {
+            "over" => 0xff0000ffu32, "in" | "atop" => 0xff000080u32, _ => 0xff00007fu32,
+        }
+        let outside = if op == "in" || op == "out" { 0u32 } else { 0x0000ff80u32 }
+        assert svg_pixel(r, 7, 7) == center && svg_pixel(r, 2, 2) == outside
+    }
+}
+
+test "SVG fractional filter offsets interpolate premultiplied samples at the edge" {
+    let r = svg_filter_fixture("<feOffset dx='-.5' dy='.5'/>")?
+    assert svg_pixel(r, 5, 6) == 0xff000040 && svg_pixel(r, 5, 7) == 0xff000080
+    assert svg_pixel(r, 6, 7) == 0xff0000ff && svg_pixel(r, 14, 7) == 0
+}

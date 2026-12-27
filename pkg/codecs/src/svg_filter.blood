@@ -1,0 +1,364 @@
+namespace heme.codecs
+
+priv struct SvgFilter {
+    w: u64,
+    h: u64,
+    window: SvgMatrix,
+    space: SvgMatrix,
+    basis: SvgPoint,
+    current: u32,
+    linear: bool,
+}
+
+// Filter buffers use the renderer's straight RGBA8 representation. Convert
+// only RGB to the primitive's working space and premultiply for convolution,
+// compositing and blending. Color matrices operate on straight components.
+priv struct SvgTransfer {
+    decode: Vec<f64>,
+    encode: Vec<u8>,
+}
+
+priv fn svg_transfer(linear: bool) -> SvgTransfer {
+    let decode = Vec.with_capacity<f64>(256)
+    let encode = Vec.with_capacity<u8>(4097)
+    for i in 0..256u64 {
+        let x = i.to_f64()/255.0
+        decode.push(if !linear { x } else if x < 0.04045 { x/12.92 } else { std.f64.pow((x+0.055)/1.055, 2.4) })
+    }
+    for i in 0..4097u64 {
+        let x = i.to_f64()/4096.0
+        let y = if !linear { x } else if x < 0.0031308 { x*12.92 } else { 1.055*std.f64.pow(x, 1.0/2.4)-0.055 }
+        encode.push(svg_byte(y*255.0).to_u8())
+    }
+    SvgTransfer { decode, encode }
+}
+
+@inline(always)
+priv fn svg_encoded(tr: SvgTransfer, value: f64) -> u8 {
+    tr.encode[std.num.min((value*4096.0 + 0.5).to_u64(), 4096u64)]
+}
+
+priv fn svg_values(raw: str, limit: u64) -> Vec<f64> fails { heme.core.HemeError } {
+    let i = 0u64
+    let values: Vec<f64> = []
+    svg_skip(raw, mut i)
+    while i < raw.len() {
+        if values.len() == limit { fail .MalformedInput { detail: "too many filter values" } }
+        values.push(svg_number(raw, mut i)?)
+        svg_skip(raw, mut i)
+    }
+    values
+}
+
+priv fn svg_matrix_values(t: SvgTag) -> Vec<f64> fails { heme.core.HemeError } {
+    let values = svg_values(svg_attr(t, "values", ""), 20)?
+    let kind = svg_attr(t, "type", "matrix")
+    if kind == "matrix" {
+        if values.len() == 20 { return values }
+        if values.len() == 0 { return [1.0,0.0,0.0,0.0,0.0, 0.0,1.0,0.0,0.0,0.0,
+            0.0,0.0,1.0,0.0,0.0, 0.0,0.0,0.0,1.0,0.0] }
+        fail .MalformedInput { detail: "feColorMatrix needs 20 entries" }
+    }
+    if kind == "luminanceToAlpha" {
+        return [0.0,0.0,0.0,0.0,0.0, 0.0,0.0,0.0,0.0,0.0,
+            0.0,0.0,0.0,0.0,0.0, 0.2125,0.7154,0.0721,0.0,0.0]
+    }
+    if kind != "saturate" && kind != "hueRotate" || values.len() > 1 {
+        fail .MalformedInput { detail: "invalid feColorMatrix type or values" }
+    }
+    let a = if values.len() == 1 { values[0] } else if kind == "saturate" { 1.0f64 } else { 0.0f64 }
+    let c = if kind == "saturate" { a } else { std.f64.cos(a * std.f64.PI / 180.0) }
+    let s = if kind == "saturate" { 0.0f64 } else { std.f64.sin(a * std.f64.PI / 180.0) }
+    [0.213+0.787*c-0.213*s, 0.715-0.715*c-0.715*s, 0.072-0.072*c+0.928*s, 0.0,0.0,
+     0.213-0.213*c+0.143*s, 0.715+0.285*c+0.140*s, 0.072-0.072*c-0.283*s, 0.0,0.0,
+     0.213-0.213*c-0.787*s, 0.715-0.715*c+0.715*s, 0.072+0.928*c+0.072*s, 0.0,0.0,
+     0.0,0.0,0.0,1.0,0.0]
+}
+
+priv fn svg_color_matrix(t: SvgTag, tr: SvgTransfer, src: [u8], mut dst: [u8]) fails { heme.core.HemeError } {
+    let m = svg_matrix_values(t)?
+    let p = 0u64
+    while p < dst.len() {
+        let r = tr.decode[src[p].to_u64()]
+        let g = tr.decode[src[p+1].to_u64()]
+        let b = tr.decode[src[p+2].to_u64()]
+        let a = src[p+3].to_f64()/255.0
+        for k in 0..4u64 {
+            let j = 5*k
+            let v = r*m[j] + g*m[j+1] + b*m[j+2] + a*m[j+3] + m[j+4]
+            dst[p+k] = if k == 3 { svg_byte(v*255.0).to_u8() } else { svg_encoded(tr, v) }
+        }
+        p += 4
+    }
+}
+
+priv fn svg_gaussian(spec: SvgFilter, mut budget: SvgBudget, tr: SvgTransfer, sigma: f64, vertical: bool,
+    src: [u8], mut dst: [u8]) fails { heme.core.HemeError } {
+    if sigma < 0.05 {
+        for i in 0..src.len() { dst[i] = src[i] }
+        return
+    }
+    let radius = std.num.min(std.f64.ceil(3.0*sigma).to_u64(), 64u64)
+    budget.samples += spec.w * spec.h * (2*radius + 1)
+    if budget.samples > 268435456 { fail .LimitExceeded { detail: "excessive SVG filter sampling" } }
+    let kernel = Vec.with_capacity<f64>(2*radius + 1)
+    let sum = 0.0f64
+    for i in 0..2*radius + 1 {
+        let u = (i.to_f64() - radius.to_f64())/sigma
+        let weight = std.f64.exp(-0.5*u*u)
+        sum += weight
+        kernel.push(weight)
+    }
+    for weight in mut kernel { weight /= sum }
+    let stride = if vertical { 4 * spec.w } else { 4u64 }
+    let length = if vertical { spec.h } else { spec.w }
+    for y in 0..spec.h {
+        for x in 0..spec.w {
+            let p = (y*spec.w + x)*4
+            let pos = if vertical { y } else { x }
+            let first = radius - std.num.min(radius, pos)
+            let end = std.num.min(2*radius + 1, length + radius - pos)
+            let r = 0.0f64
+            let g = 0.0f64
+            let b = 0.0f64
+            let a = 0.0f64
+            for j in first..end {
+                let q = p + j*stride - radius*stride
+                let v = src[q+3].to_f64()*kernel[j]
+                a += v
+                r += tr.decode[src[q].to_u64()]*v
+                g += tr.decode[src[q+1].to_u64()]*v
+                b += tr.decode[src[q+2].to_u64()]*v
+            }
+            if a > 0.0 {
+                dst[p] = svg_encoded(tr, r/a)
+                dst[p+1] = svg_encoded(tr, g/a)
+                dst[p+2] = svg_encoded(tr, b/a)
+                dst[p+3] = svg_byte(a).to_u8()
+            }
+        }
+    }
+}
+
+priv fn svg_blur(spec: SvgFilter, mut budget: SvgBudget, t: SvgTag, tr: SvgTransfer,
+    src: [u8], mut dst: [u8]) fails { heme.core.HemeError } {
+    let sigmas = svg_values(svg_attr(t, "stdDeviation", if t.name == "feDropShadow" { "2" } else { "0" }), 2)?
+    if sigmas.len() == 0 || sigmas[0] < 0.0 || sigmas[sigmas.len()-1] < 0.0 {
+        fail .MalformedInput { detail: "invalid SVG blur deviation" }
+    }
+    let m = spec.space
+    let a = sigmas[0]
+    let b = sigmas[sigmas.len()-1]
+    let sx = std.f64.sqrt(m.a*m.a*a*a + m.c*m.c*b*b)
+    let sy = std.f64.sqrt(m.b*m.b*a*a + m.d*m.d*b*b)
+    svg_reserve(mut budget, spec.w * spec.h)?
+    let tmp = Vec.zeroed_u8(src.len())
+    svg_gaussian(spec, mut budget, tr, sx, false, src, mut tmp.view_of_mut())?
+    svg_gaussian(spec, mut budget, tr, sy, true, tmp, mut dst)?
+}
+
+// A fractional translation interpolates against transparent black outside
+// the source. Keep integer translations as exact byte copies.
+priv fn svg_offset(spec: SvgFilter, t: SvgTag, tr: SvgTransfer, src: [u8], mut dst: [u8], shadow: bool)
+    fails { heme.core.HemeError } {
+    let fallback = if shadow { "2" } else { "0" }
+    let dx = svg_length(svg_attr(t, "dx", fallback), spec.basis.x)?
+    let dy = svg_length(svg_attr(t, "dy", fallback), spec.basis.y)?
+    let m = spec.space
+    let tx = m.a*dx + m.c*dy
+    let ty = m.b*dx + m.d*dy
+    if !(std.f64.abs(tx) < spec.w.to_f64() && std.f64.abs(ty) < spec.h.to_f64()) { return }
+    let ix = std.f64.floor(tx).to_i64()
+    let iy = std.f64.floor(ty).to_i64()
+    let fx = tx - ix.to_f64()
+    let fy = ty - iy.to_f64()
+    let color = if shadow { svg_flood(t, spec.current)? } else { 0u32 }
+    for y in 0..spec.h {
+        let sy = y.to_i64() - iy
+        if sy < 0 || sy > spec.h.to_i64() { continue }
+        for x in 0..spec.w {
+            let sx = x.to_i64() - ix
+            if sx < 0 || sx > spec.w.to_i64() { continue }
+            let p = 4*(y*spec.w + x)
+            let alpha = 0.0f64
+            if fx == 0.0 && fy == 0.0 {
+                if sy == spec.h.to_i64() || sx == spec.w.to_i64() { continue }
+                let q = 4*(sy.to_u64()*spec.w + sx.to_u64())
+                if !shadow {
+                    std.bytes.store_u32_be_slice(mut dst, p, src.load_u32_be(q))
+                    continue
+                }
+                alpha = src[q+3].to_f64()
+            } else {
+                let rgb: [f64; 3] = [0.0, 0.0, 0.0]
+                for j in 0..2u64 {
+                    let v = sy - j.to_i64()
+                    if v < 0 || v >= spec.h.to_i64() { continue }
+                    for k in 0..2u64 {
+                        let u = sx - k.to_i64()
+                        if u < 0 || u >= spec.w.to_i64() { continue }
+                        let q = 4*(v.to_u64()*spec.w + u.to_u64())
+                        let a = src[q+3].to_f64() * (if j == 0 { 1.0 - fy } else { fy })
+                            * (if k == 0 { 1.0 - fx } else { fx })
+                        alpha += a
+                        for c in 0..3u64 { rgb[c] += a*tr.decode[src[q+c].to_u64()] }
+                    }
+                }
+                if !shadow && alpha > 0.0 {
+                    for c in 0..3u64 { dst[p+c] = svg_encoded(tr, rgb[c]/alpha) }
+                    dst[p+3] = svg_byte(alpha).to_u8()
+                }
+            }
+            if shadow {
+                let value = (color & 0xffffff00) | svg_byte((color & 255).to_f64() * alpha/255.0)
+                std.bytes.store_u32_be_slice(mut dst, p, value)
+            }
+        }
+    }
+}
+
+priv fn svg_combine(t: SvgTag, tr: SvgTransfer, a: [u8], b: [u8], mut out: [u8])
+    fails { heme.core.HemeError } {
+    let blend = t.name == "feBlend"
+    let op = svg_attr(t, "operator", "over")
+    let mode = svg_attr(t, "mode", "normal")
+    let arithmetic = !blend && op == "arithmetic"
+    let k: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    if arithmetic {
+        for j in 0..4u64 { k[j] = svg_length(svg_attr(t, "k${j+1}", "0"), 1.0)? }
+    }
+    let p = 0u64
+    while p < out.len() {
+        let sa = a[p+3].to_f64()/255.0
+        let da = b[p+3].to_f64()/255.0
+        let fa = if blend { 1.0 - da } else {
+            match op { "in" | "atop" => da, "out" | "xor" => 1.0 - da, _ => 1.0 }
+        }
+        let fb = if !blend && (op == "in" || op == "out") { 0.0f64 } else { 1.0 - sa }
+        let alpha = if arithmetic { std.f64.clamp(k[0]*sa*da + k[1]*sa + k[2]*da + k[3], 0.0, 1.0) }
+            else if blend { sa + da - sa*da } else { fa*sa + fb*da }
+        if alpha > 0.0 {
+            for c in 0..3u64 {
+                let u = tr.decode[a[p+c].to_u64()]
+                let v = tr.decode[b[p+c].to_u64()]
+                let value = fa*u*sa + fb*v*da
+                if arithmetic { value = k[0]*u*sa*v*da + k[1]*u*sa + k[2]*v*da + k[3] }
+                else if blend {
+                    let mixed = match mode {
+                        "multiply" => u*v, "screen" => u + v - u*v, "darken" => std.f64.min(u, v),
+                        "lighten" => std.f64.max(u, v), _ => u,
+                    }
+                    value += mixed*sa*da
+                }
+                out[p+c] = svg_encoded(tr, value/alpha)
+            }
+            out[p+3] = svg_byte(alpha*255.0).to_u8()
+        }
+        p += 4
+    }
+}
+
+priv fn svg_merge(tr: SvgTransfer, src: [u8], mut dst: [u8]) {
+    let p = 0u64
+    while p < src.len() {
+        let a = src[p+3].to_f64()
+        if a == 255.0 || dst[p+3] == 0 {
+            std.bytes.store_u32_be_slice(mut dst, p, src.load_u32_be(p))
+        } else if a > 0.0 {
+            let b = (1.0-a/255.0)*dst[p+3].to_f64()
+            for c in 0..3u64 {
+                let v = a*tr.decode[src[p+c].to_u64()] + b*tr.decode[dst[p+c].to_u64()]
+                dst[p+c] = svg_encoded(tr, v/(a+b))
+            }
+            dst[p+3] = svg_byte(a+b).to_u8()
+        }
+        p += 4
+    }
+}
+
+// Inputs can only address completed results. Forward and self-referential
+// edges fail without recursion, even when the filter graph is adversarial.
+priv fn svg_input(names: Map<str, u64>, t: SvgTag, key: str, previous: u64) -> u64 fails { heme.core.HemeError } {
+    let name = svg_attr(t, key, "")
+    if name == "" { return previous }
+    names.lookup(name) ?? fail .MalformedInput { detail: "unresolved SVG filter input" }
+}
+
+priv fn svg_primitives(doc: SvgDocument, mut budget: SvgBudget, id: u64, spec: SvgFilter,
+    move source: Vec<u8>) -> Vec<u8> fails { heme.core.HemeError } {
+    let n = spec.w * spec.h
+    svg_reserve(mut budget, n)?
+    let alpha = Vec.zeroed_u8(4*n)
+    for i in 0..n { alpha[i*4+3] = source[i*4+3] }
+    let inputs: Vec<Vec<u8>> = []
+    inputs.push(move source)
+    inputs.push(move alpha)
+    let names = Map.new<str, u64>()
+    names.insert("SourceGraphic", 0)
+    names.insert("SourceAlpha", 1)
+    let previous = 0u64
+    let tr = svg_transfer(spec.linear)
+    let i = id + 1
+    while i < doc.nodes[id].end {
+        svg_visit(mut budget, doc.nodes[i])?
+        let t = doc.nodes[i].tag
+        let end = doc.nodes[i].end
+        if !t.name.starts_with("fe") {
+            i = end
+            continue
+        }
+        if inputs.len() >= 66 { fail .LimitExceeded { detail: "excessive SVG filter primitives" } }
+        let a = svg_input(names, t, "in", previous)?
+        svg_reserve(mut budget, n)?
+        let out = Vec.zeroed_u8(4*n)
+        match t.name {
+            "feGaussianBlur" => svg_blur(spec, mut budget, t, tr, inputs[a], mut out.view_of_mut())?,
+            "feDropShadow" => {
+                svg_reserve(mut budget, n)?
+                let tmp = Vec.zeroed_u8(4*n)
+                svg_blur(spec, mut budget, t, tr, inputs[a], mut tmp.view_of_mut())?
+                svg_offset(spec, t, tr, tmp, mut out.view_of_mut(), true)?
+                svg_merge(tr, inputs[a], mut out.view_of_mut())
+            },
+            "feFlood" => {
+                let c = svg_flood(t, spec.current)?
+                for p in 0..n { std.bytes.store_u32_be_slice(mut out.view_of_mut(), p*4, c) }
+            },
+            "feOffset" => svg_offset(spec, t, tr, inputs[a], mut out.view_of_mut(), false)?,
+            "feColorMatrix" => svg_color_matrix(t, tr, inputs[a], mut out.view_of_mut())?,
+            "feComposite" | "feBlend" => {
+                let b = svg_input(names, t, "in2", 0)?
+                svg_combine(t, tr, inputs[a], inputs[b], mut out.view_of_mut())?
+            },
+            "feMerge" => {
+                let j = i + 1
+                while j < end {
+                    svg_visit(mut budget, doc.nodes[j])?
+                    let node = doc.nodes[j].tag
+                    if node.name == "feMergeNode" {
+                        budget.samples += n
+                        if budget.samples > 268435456 { fail .LimitExceeded { detail: "excessive SVG merge work" } }
+                        let index = svg_input(names, node, "in", previous)?
+                        svg_merge(tr, inputs[index], mut out.view_of_mut())
+                    }
+                    j = doc.nodes[j].end
+                }
+            },
+            _ => fail .UnsupportedFormat { detail: "unsupported SVG filter primitive" },
+        }
+        for y in 0..spec.h {
+            for x in 0..spec.w {
+                let p = 4*(y*spec.w + x)
+                if out[p+3] == 0 || !svg_inside(spec.window, x, y) {
+                    std.bytes.store_u32_be_slice(mut out.view_of_mut(), p, 0)
+                }
+            }
+        }
+        previous = inputs.len()
+        inputs.push(move out)
+        let result = svg_attr(t, "result", "")
+        if result != "" && result != "SourceGraphic" && result != "SourceAlpha" { names.insert(move result, previous) }
+        i = end
+    }
+    std.Vec.replace(mut inputs, previous, []) ?? fail .MalformedInput { detail: "missing filter result" }
+}
