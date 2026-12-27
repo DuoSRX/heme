@@ -1,0 +1,53 @@
+namespace heme.cli
+
+pub fn is_stdio_path(path: str) -> bool { path == "-" }
+
+/// Stdio appends each binary read to the buffer. A short read on a pipe
+/// is not EOF, and the descriptor is owned by the process.
+pub fn read_file_or_stdin(path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    if !is_stdio_path(path) { return std.sys.Fs.read(path)? }
+    let input = std.bytes.Bytes.with_capacity(std.sys.READ_SPARE)
+    while std.sys.Stdio.read_in(mut input)? != 0 {}
+    std.bytes.Bytes.into_vec(move input)
+}
+
+pub fn write_file_or_stdout(path: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    if is_stdio_path(path) { return std.sys.Stdio.write_out_no_sigpipe(bytes)? }
+    std.sys.Fs.write_atomic(path, bytes)?
+}
+
+/// The caller keeps its buffer. The descriptor path below can give the
+/// renderer its input directly and avoid this copy.
+pub fn run_piped_transform(input_bytes: Vec<u8>, job: Job) -> Product
+    needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    transform(input_bytes.clone(), job)?
+}
+
+/// Keep the seekable file renderer for ordinary paths. With either pipe,
+/// transfer ownership of the encoded input to the in-memory renderer.
+pub fn write_piped_image(input: str, output: str, job: Job)
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, heme.core.HemeError } {
+    if !is_stdio_path(input) && !is_stdio_path(output) { return write_image(input, output, job)? }
+    let product = transform(read_file_or_stdin(input)?, job)?
+    write_file_or_stdout(output, product.bytes)?
+}
+
+/// The seekable TIFF probe used by info() cannot run on stdin.
+pub fn info_file_or_stdin(path: str, json: bool) -> str needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, heme.core.HemeError } {
+    if !is_stdio_path(path) { return info(path, json)? }
+    let bytes = read_file_or_stdin(path)?
+    let d = heme.codecs.decode_image(bytes, heme.codecs.DecodeOptions {})?
+    let m = d.image.meta
+    let report = Info {
+        format: d.format.extension(), width: m.width, height: m.height, channels: m.channels(),
+        color_space: std.text.show(m.color_space), orientation: m.orientation.to_tag(),
+        icc: std.text.show(m.icc), bytes: bytes.len(),
+    }
+    if json { return std.json.encode(report) }
+    let s = "${report.format}  ${m.width}x${m.height}  ${report.channels} channels  ${report.color_space}\n"
+    s.push("EXIF orientation ${report.orientation}  ICC ${report.icc}  ${report.bytes} bytes")
+    s
+}

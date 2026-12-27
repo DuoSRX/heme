@@ -1,0 +1,647 @@
+namespace heme.cli
+
+/// All three command handlers follow run() and take the command in args[0].
+/// std.os.args() omits the invoked basename, so read argv[0] separately.
+pub fn vips_multicall_args() -> Vec<str> needs { std.sys.Env } {
+    let .Some(raw) = std.os.argv0_bytes() else { return std.os.args() }
+    vips_argv(std.bytes.Bytes.into_str_lossy(move raw), std.os.args())
+}
+
+priv fn vips_argv(program: str, move args: Vec<str>) -> Vec<str> {
+    let name = std.path.file_name(program) ?? return move args
+    if name != "vips" && name != "vipsthumbnail" && name != "vipsheader" { return move args }
+    let result: Vec<str> = [name]
+    result.append_move(move args)
+    move result
+}
+
+pub struct VipsTarget {
+    pub path: str,
+    pub options: Map<str, str>,
+}
+
+priv fn vips_key(key: str) -> str {
+    key.trim().ascii_lower_str().replace("_", "-")
+}
+
+/// Parse the final bracket group only. Keys use the same lowercase,
+/// hyphenated spelling as CLI options. A bare switch means true.
+pub fn parse_vips_target(spec: str) -> VipsTarget fails { heme.core.HemeError } {
+    let target = VipsTarget { path: spec.clone(), options: Map.new() }
+    if spec.ends_with("]") {
+        let pair = spec.rsplit_once("[") ?? fail .InvalidParameter { detail: "unmatched ']' in '$spec'" }
+        target.path = pair.before
+        let body = pair.after.strip_suffix("]") ?? fail .InvalidParameter { detail: "invalid target '$spec'" }
+        if body.contains("]") { fail .InvalidParameter { detail: "invalid options in '$spec'" } }
+        if body.trim() != "" {
+            for item in body.split(",") {
+                let key = vips_key(item)
+                let value = "true"
+                if (try item.split_once("=")) is .Ok(p) {
+                    key = vips_key(p.before)
+                    value = p.after.trim()
+                }
+                if key == "" || value == "" {
+                    fail .InvalidParameter { detail: "empty option or value in '$spec'" }
+                }
+                let _ = target.options.put(move key, move value)
+            }
+        }
+    } else if (try spec.rsplit_once("[")) is .Ok(p) && !p.after.contains("]") {
+        fail .InvalidParameter { detail: "missing ']' in '$spec'" }
+    }
+    if target.path == "" { fail .InvalidParameter { detail: "expected filename" } }
+    move target
+}
+
+priv fn vips_bool(value: str) -> bool fails { heme.core.HemeError } {
+    match value.ascii_lower_str() {
+        "1" | "true" | "yes" | "on" => true,
+        "0" | "false" | "no" | "off" => false,
+        _ => fail .InvalidParameter { detail: "invalid boolean '$value'" },
+    }
+}
+
+priv struct VipsArgs {
+    pos: Vec<str>,
+    flags: Map<str, str>,
+}
+
+priv fn VipsArgs.value(a: VipsArgs, name: str, fallback: str) -> str {
+    a.flags.get(name) ?? fallback.clone()
+}
+
+// The same parser handles --key value, --key=value and switches on either
+// side of the positional arguments. Reject options from unrelated operations.
+priv fn vips_args(args: Vec<str>, start: u64, count: u64, values: Vec<str>, switches: Vec<str>)
+    -> VipsArgs fails { heme.core.HemeError } {
+    let a = VipsArgs { pos: [], flags: Map.new() }
+    let i = start
+    let positional = false
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if positional || !arg.starts_with("-") || arg == "-" {
+            a.pos.push(arg.clone())
+            continue
+        }
+        if arg == "--" {
+            positional = true
+            continue
+        }
+        let key = arg.strip_prefix("--") ?? match arg {
+            "-f" => "field",
+            "-a" => if switches.contains("all") { "all" } else { "linear" },
+            "-s" => "size",
+            "-o" => "output",
+            "-d" => "delete",
+            "-m" => "smartcrop",
+            "-Q" => "q",
+            _ => fail .InvalidParameter { detail: "unknown option '$arg'" },
+        }
+        let value = ""
+        let assigned = false
+        if (try key.split_once("=")) is .Ok(p) {
+            key = p.before
+            value = p.after
+            assigned = true
+        }
+        key = vips_key(key)
+        if switches.contains(key) {
+            if !assigned { value = "true" }
+            value = if vips_bool(value)? { "true" } else { "false" }
+        } else if values.contains(key) {
+            if !assigned { value = argument(args, mut i)? }
+            if value == "" { fail .InvalidParameter { detail: "expected value for '--$key'" } }
+        } else { fail .InvalidParameter { detail: "unknown option '$arg'" } }
+        let _ = a.flags.put(move key, move value)
+    }
+    if a.pos.len() != count { fail .InvalidParameter { detail: "expected $count positional arguments" } }
+    move a
+}
+
+priv fn vips_input(input: VipsTarget, mut job: Job) fails { heme.core.HemeError } {
+    // libvips loaders default to the first page. n=-1 requests all frames
+    // when converting between animation-capable formats.
+    let all = false
+    job.page = .Some(0)
+    for (key, value) in input.options.entries() {
+        match key {
+            "page" => job.page = .Some(number(value, 0, std.u32.MAX.to_u64())?.to_u32()),
+            "n" => {
+                if value != "1" && value != "-1" {
+                    fail .InvalidParameter { detail: "expected n=1 or n=-1" }
+                }
+                all = value == "-1"
+            },
+            "fail-on" => job.lenient = match value {
+                "none" => true,
+                "truncated" | "error" | "warning" => false,
+                _ => fail .InvalidParameter { detail: "unknown fail-on level '$value'" },
+            },
+            _ => fail .InvalidParameter { detail: "unknown input option '$key'" },
+        }
+    }
+    if all {
+        if job.page != .Some(0) { fail .InvalidParameter { detail: "n=-1 requires page=0" } }
+        job.page = .None
+    }
+}
+
+priv fn vips_background(s: str) -> [u8; 3] fails { heme.core.HemeError } {
+    if s.starts_with("#") || s == "white" || s == "black" { return heme.ops.parse_hex_color(s)? }
+    let fields = s.split_whitespace()
+    if fields.len() == 1 { return [number(fields[0], 0, 255)?.to_u8(); 3] }
+    if fields.len() != 3 { fail .InvalidParameter { detail: "expected a gray value or three RGB values" } }
+    let rgb = [0u8; 3]
+    for i in 0..3u64 { rgb[i] = number(fields[i], 0, 255)?.to_u8() }
+    rgb
+}
+
+priv struct VipsOutput {
+    path: str,
+    job: Job,
+    background: Option<[u8; 3]> = .None,
+}
+
+priv fn VipsOutput.option(mut out: VipsOutput, key: str, value: str) fails { heme.core.HemeError } {
+    match key {
+        "q" | "quality" => out.job.encode.quality = quality(value)?,
+        "strip" => out.job.encode.strip_metadata = vips_bool(value)?,
+        "keep" => out.job.encode.strip_metadata = match value {
+            "none" => true, "all" => false,
+            _ => fail .InvalidParameter { detail: "expected keep=none or keep=all" },
+        },
+        "lossless" => out.job.encode.lossless = vips_bool(value)?,
+        "interlace" | "progressive" => out.job.encode.progressive = vips_bool(value)?,
+        "palette" => out.job.encode.palette = vips_bool(value)?,
+        // Heme's optimized baseline JPEG path couples adaptive Huffman
+        // tables with trellis quantization. Progressive already optimizes.
+        "trellis-quant" | "optimize-coding" => out.job.encode.trellis = vips_bool(value)?,
+        "overshoot-deringing" => out.job.encode.overshoot_deringing = vips_bool(value)?,
+        "compression" => {
+            if out.job.format == .Some(.Tiff) && (value == "deflate" || value == "none") {
+                out.job.encode.compression_level = if value == "none" { 0 } else { 6 }
+            } else if out.job.format == .Some(.Avif) {
+                if value != "av1" { fail .UnsupportedFormat { detail: "HEIF encoding requires AV1" } }
+            } else { out.job.encode.compression_level = number(value, 0, 9)?.to_u8() }
+        },
+        "background" => out.background = .Some(vips_background(value)?),
+        _ => fail .InvalidParameter { detail: "unknown output option '$key'" },
+    }
+}
+
+priv fn vips_output(spec: VipsTarget, forced: Option<heme.codecs.CodecFormat>)
+    -> VipsOutput fails { heme.core.HemeError } {
+    let format = if forced is .Some { forced } else { heme.codecs.format_from_path(spec.path) }
+    if format is .None { fail .InvalidParameter { detail: "unknown output extension in '${spec.path}'" } }
+    let out = VipsOutput { path: spec.path.clone(), job: Job { steps: [], format } }
+    for (key, value) in spec.options.entries() { out.option(key, value)? }
+    move out
+}
+
+priv fn VipsOutput.finish_steps(mut out: VipsOutput) {
+    if out.background is .Some(rgb) { out.job.steps.push(.Flatten(rgb)) }
+}
+
+priv fn vips_loader(format: heme.codecs.CodecFormat) -> str {
+    match format {
+        .Jpeg => "jpegload",
+        .Avif | .Heic => "heifload",
+        .Psd | .Ico | .Tga => "magickload",
+        _ => "${format.extension()}load",
+    }
+}
+
+priv fn vips_interpretation(m: heme.core.ImageMeta) -> str {
+    if m.layout == .Cmyk { return "cmyk" }
+    if m.layout is .Gray | .GrayAlpha { return if m.format == .U16 { "grey16" } else { "b-w" } }
+    if m.format == .U16 { return "rgb16" }
+    if m.color_space.is_linear() { return "scrgb" }
+    "srgb"
+}
+
+// libvips reports pixels/mm. Density is not a field on ImageMeta. Prefer
+// EXIF resolution, then the image container's own density, when present.
+priv fn vips_resolution(data: [u8], d: heme.codecs.DecodedImage) -> (f64, f64) {
+    if !d.metadata.exif.is_empty() && (try heme.codecs.parse_exif(d.metadata.exif)) is .Ok(doc) {
+        let unit = 25.4f64
+        if doc.get_tag(.Ifd0, 296) is .Some(.Short(u)) && !u.is_empty() {
+            if u[0] == 3 { unit = 10.0 } else if u[0] == 1 { unit = 1.0 }
+        }
+        if doc.get_tag(.Ifd0, 282) is .Some(.Rational(x)) && !x.is_empty() && x[0].1 != 0
+            && doc.get_tag(.Ifd0, 283) is .Some(.Rational(y)) && !y.is_empty() && y[0].1 != 0 {
+            return (x[0].0.to_f64() / x[0].1.to_f64() / unit, y[0].0.to_f64() / y[0].1.to_f64() / unit)
+        }
+    }
+    if d.format == .Png {
+        let i = 8u64
+        while i + 12 <= data.len() {
+            let n = data.load_u32_be(i).to_u64()
+            if i + 12 + n > data.len() || data[(i + 4)..].starts_with(b"IDAT") { break }
+            if n == 9 && data[(i + 4)..].starts_with(b"pHYs") && data[i + 16] == 1 {
+                return (data.load_u32_be(i + 8).to_f64() / 1000.0, data.load_u32_be(i + 12).to_f64() / 1000.0)
+            }
+            i += n + 12
+        }
+    }
+    if d.format == .Jpeg && data.len() >= 18 && data[6..].starts_with(b"JFIF\x00")
+        && (data[13] == 1 || data[13] == 2) {
+        let mm = if data[13] == 1 { 25.4f64 } else { 10.0f64 }
+        return (data.load_u16_be(14).to_f64() / mm, data.load_u16_be(16).to_f64() / mm)
+    }
+    (1.0, 1.0)
+}
+
+pub fn vipsheader_command(args: Vec<str>) -> str needs { std.sys.Fs, std.tasks.Tasks }
+    fails { heme.core.HemeError, std.sys.IoError } {
+    let a = vips_args(args, 1, 1, ["field"], ["all"])?
+    let input = parse_vips_target(a.pos[0])?
+    let job = Job { steps: [] }
+    vips_input(input, mut job)?
+    let data = std.sys.Fs.read(input.path)?
+    let d = heme.codecs.decode_image_parallel(data, decode_options(job))?
+    let m = d.image.meta
+    let format = match m.format { .U8 => "uchar", .U16 => "ushort", .F32 => "float" }
+    let space = vips_interpretation(m)
+    let loader = vips_loader(d.format)
+    let bands = m.channels()
+    let tag = m.orientation.to_tag()
+    let (x, y) = vips_resolution(data, d)
+    let field = a.value("field", "")
+    if field != "" {
+        return match field {
+            "width" => "${m.width}",
+            "height" => "${m.height}",
+            "bands" => "$bands",
+            // The single-field form prints enum values as GObject strings.
+            "format" => "((VipsBandFormat) VIPS_FORMAT_${format.ascii_upper_str()})",
+            "interpretation" => {
+                let id = match space {
+                    "srgb" => "sRGB", "scrgb" => "scRGB", "b-w" => "B_W",
+                    _ => space.ascii_upper_str(),
+                }
+                "((VipsInterpretation) VIPS_INTERPRETATION_$id)"
+            },
+            "xres" => "$x",
+            "yres" => "$y",
+            "orientation" => "$tag",
+            "vips-loader" => loader,
+            "filename" => input.path,
+            _ => fail .InvalidParameter { detail: "unknown header field '$field'" },
+        }
+    }
+    let unit = if bands == 1 { "band" } else { "bands" }
+    let report = "${input.path}: ${m.width}x${m.height} $format, $bands $unit, $space"
+    if a.value("all", "false") == "true" {
+        report.push("\nwidth: ${m.width}\nheight: ${m.height}\nbands: $bands\nformat: $format\ncoding: none")
+        report.push("\ninterpretation: $space\nxoffset: 0\nyoffset: 0\nxres: $x\nyres: $y")
+        report.push("\nfilename: ${input.path}\nvips-loader: $loader\norientation: $tag")
+    }
+    report
+}
+
+// The operations below which need source dimensions or multiple sources
+// decode once, then use the same render stages and encoders as transform().
+priv fn vips_save(out: VipsOutput, move image: heme.core.RasterImage, move metadata: heme.codecs.ImageMetadata)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, heme.core.HemeError } {
+    let format = out.job.format ?? fail .InvalidParameter { detail: "missing output format" }
+    let rendered = render_image(move image, mut metadata, .None, out.job)?
+    heme.codecs.update_exif_dimensions(mut metadata.exif, rendered.meta.width, rendered.meta.height)
+    let bytes = heme.codecs.encode_image_parallel(rendered, format, metadata, out.job.encode)?
+    std.sys.Fs.write_atomic(out.path, bytes)?
+}
+
+@derive(Copy)
+priv struct ThumbnailSize {
+    w: u32,
+    h: u32,
+    down: bool = false,
+}
+
+priv fn thumbnail_size(text: str) -> ThumbnailSize fails { heme.core.HemeError } {
+    let down = text.ends_with(">")
+    let dims = text.strip_suffix(">") ?? text.clone()
+    if (try dims.split_once("x")) is .Ok(p) {
+        let w = if p.before == "" { 0u32 } else { stamp_dimension(p.before)? }
+        let h = if p.after == "" { 0u32 } else { stamp_dimension(p.after)? }
+        if w == 0 && h == 0 { fail .InvalidParameter { detail: "expected a thumbnail size" } }
+        return ThumbnailSize { w, h, down }
+    }
+    let n = stamp_dimension(dims)?
+    ThumbnailSize { w: n, h: n, down }
+}
+
+priv fn thumbnail_step(size: ThumbnailSize, crop: str) -> Step fails { heme.core.HemeError } {
+    if crop != "none" {
+        let mode = smartcrop_mode(crop)?
+        if size.w > 0 && size.h > 0 { return .SmartCrop(size.w, size.h, mode, .Lanczos3) }
+    }
+    .Scale(resize_spec(size.w, size.h, "fit", "lanczos3")?)
+}
+
+// Heme always resamples in linear light, including for --linear.
+priv fn vips_thumbnail(input: VipsTarget, move out: VipsOutput, size: ThumbnailSize,
+    crop: str, rotate: bool, delete_profile: bool) needs { std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError, heme.core.HemeError } {
+    vips_input(input, mut out.job)?
+    if rotate { out.job.steps.push(.Orient) }
+    if !size.down && !delete_profile {
+        out.job.steps.push(thumbnail_step(size, crop)?)
+        out.finish_steps()
+        return write_image(input.path, out.path, out.job)?
+    }
+    let (d, _) = decode_owned(std.sys.Fs.read(input.path)?, out.job)?
+    let target = size
+    if size.down {
+        let m = d.image.meta
+        let swap = rotate && m.orientation.swaps_axes()
+        target.w = std.num.min(size.w, if swap { m.height } else { m.width })
+        target.h = std.num.min(size.h, if swap { m.width } else { m.height })
+    }
+    // vipsthumbnail --delete discards only the output ICC profile.
+    if delete_profile {
+        d.metadata.icc.clear()
+        d.image.meta.icc = .None
+    }
+    out.job.steps.push(thumbnail_step(target, crop)?)
+    out.finish_steps()
+    vips_save(out, move d.image, move d.metadata)?
+}
+
+pub fn vipsthumbnail_command(args: Vec<str>) -> str needs { std.sys.Fs, std.tasks.Tasks }
+    fails { heme.core.HemeError, std.sys.IoError } {
+    let a = vips_args(args, 1, 1, ["size", "output", "path", "smartcrop"], ["no-rotate", "linear", "delete"])?
+    let input = parse_vips_target(a.pos[0])?
+    let name = std.path.file_name(input.path) ?? fail .InvalidParameter { detail: "missing input filename" }
+    let stem = name.clone()
+    if (try name.rsplit_once(".")) is .Ok(p) && p.before != "" { stem = p.before }
+    let dir = std.path.parent(input.path) ?? ""
+    let spec = parse_vips_target(a.value("path", a.value("output", "tn_%s.jpg")))?
+    // --output paths are relative to the source directory. --path uses
+    // the current directory and supports an explicit %d placeholder.
+    if a.flags.contains("path") {
+        spec.path = spec.path.replace("%d", if dir == "" { "." } else { dir.clone() })
+    }
+    spec.path = spec.path.replace("%s", stem)
+    if !a.flags.contains("path") { spec.path = std.path.join(dir, spec.path) }
+    let size = thumbnail_size(a.value("size", "128"))?
+    vips_thumbnail(input, vips_output(spec, .None)?, size, a.value("smartcrop", "none"),
+        a.value("no-rotate", "false") == "false", a.value("delete", "false") == "true")?
+    ""
+}
+
+priv fn vips_resize(input: VipsTarget, move out: VipsOutput, a: VipsArgs)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, heme.core.HemeError } {
+    let x = real(a.pos[2])?
+    let y = real(a.value("vscale", a.pos[2]))?
+    if x <= 0.0f32 || y <= 0.0f32 { fail .InvalidParameter { detail: "scale must be positive" } }
+    let kernel = match a.value("kernel", "lanczos3") {
+        "cubic" => "bicubic",
+        "linear" => "bilinear",
+        other => other.clone(),
+    }
+    let (d, _) = decode_owned(std.sys.Fs.read(input.path)?, out.job)?
+    let w = std.num.max(1u32, (d.image.meta.width.to_f64() * x.to_f64() + 0.5).to_u32())
+    let h = std.num.max(1u32, (d.image.meta.height.to_f64() * y.to_f64() + 0.5).to_u32())
+    out.job.steps.push(.Scale(resize_spec(w, h, "force", kernel)?))
+    out.finish_steps()
+    vips_save(out, move d.image, move d.metadata)?
+}
+
+priv fn vips_gravity(mut pipe: heme.core.Pipeline, src: heme.core.NodeId, a: VipsArgs, limit: u64)
+    -> heme.core.NodeId fails { heme.core.HemeError } {
+    let gravity = stamp_gravity(a.pos[2].replace("-", ""))?
+    let w = stamp_dimension(a.pos[3])?
+    let h = stamp_dimension(a.pos[4])?
+    check_pixels(w, h, limit)?
+    let m = pipe.meta_of(src)?
+    let (x, y) = heme.ops.gravity_position(m.with_size(w, h)?, m, gravity, 0, 0, 0, 0)
+    // A narrower or shorter canvas clips that axis before padding the other.
+    let id = src
+    let cw = std.num.min(w, m.width)
+    let ch = std.num.min(h, m.height)
+    if cw < m.width || ch < m.height {
+        id = pipe.add_crop(src, heme.core.TileRect {
+            x: std.num.max(0i64, -x), y: std.num.max(0i64, -y), w: cw, h: ch,
+        })?
+    }
+    let left = std.num.max(0i64, x).to_u32()
+    let top = std.num.max(0i64, y).to_u32()
+    let pad = heme.core.Halo { left, top, right: w - cw - left, bottom: h - ch - top }
+    let extend = a.value("extend", if a.flags.contains("background") { "background" } else { "black" })
+    let border: heme.core.BorderMode = match extend {
+        "black" | "white" | "background" => .Constant,
+        "copy" => .ClampEdge,
+        "mirror" => .Mirror,
+        "repeat" => .Wrap,
+        _ => fail .InvalidParameter { detail: "unknown extend mode '$extend'" },
+    }
+    let bg = [0.0f32; 4]
+    if extend == "white" { bg = [1.0f32; 4] }
+    if extend == "background" {
+        let value = a.value("background", "0")
+        let parts = value.split_whitespace()
+        if parts.len() == 4 || (parts.len() == 2 && m.layout == .GrayAlpha) {
+            for i in 0..parts.len() { bg[i] = number(parts[i], 0, 255)?.to_f32() / 255.0f32 }
+        } else {
+            let rgb = vips_background(value)?
+            for i in 0..3u64 { bg[i] = rgb[i].to_f32() / 255.0f32 }
+            bg[3] = 1.0
+            if m.layout == .GrayAlpha { bg[1] = 1.0 }
+        }
+    }
+    pipe.add_extend(id, pad, border, bg)?
+}
+
+priv fn vips_composite(mut pipe: heme.core.Pipeline, src: heme.core.NodeId, a: VipsArgs)
+    -> heme.core.NodeId needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, heme.core.HemeError } {
+    let mode = stamp_blend(a.pos[3])?
+    let x = stamp_offset(a.value("x", "0"))?
+    let y = stamp_offset(a.value("y", "0"))?
+    let overlay = parse_vips_target(a.pos[1])?
+    let job = Job { steps: [] }
+    vips_input(overlay, mut job)?
+    let (d, _) = decode_owned(std.sys.Fs.read(overlay.path)?, job)?
+    let layer_id = pipe.add_raster(move d.image)?
+    let base = stamp_canvas(mut pipe, src, true)?
+    let over = stamp_canvas(mut pipe, layer_id, false)?
+    pipe.add_blend(base, over, mode, x.to_i64(), y.to_i64(), 1.0f32)?
+}
+
+priv fn vips_graph(op: str, input: VipsTarget, move out: VipsOutput, a: VipsArgs)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, heme.core.HemeError } {
+    if op == "colourspace" { out.job.to_srgb = true }
+    let (d, _) = decode_owned(std.sys.Fs.read(input.path)?, out.job)?
+    let pipe = heme.core.Pipeline.new()
+    let source = pipe.add_raster(move d.image)?
+    let root = match op {
+        "gravity" => vips_gravity(mut pipe, source, a, out.job.max_pixels)?,
+        "composite2" => vips_composite(mut pipe, source, a)?,
+        "colourspace" => pipe.add_convert_color(source, .Srgb)?,
+        _ => fail .InvalidParameter { detail: "unsupported graph operation '$op'" },
+    }
+    if out.background is .Some(rgb) { root = heme.ops.add_flatten(mut pipe, root, rgb)? }
+    if pipe.meta_of(root)?.color_space != pipe.meta_of(source)?.color_space { d.metadata.icc.clear() }
+    let (image, _) = heme.core.render_full(heme.ops.FullBackend.new(), pipe, root, heme.core.RenderConfig.tiles(192, 64))?
+    vips_save(out, move image, move d.metadata)?
+}
+
+// Accept a TTF filename or a conventional "family [Bold] [Italic] size"
+// description. Match common generic families against system TrueType faces,
+// falling back to the same font chain as the watermark command.
+priv fn vips_font(name: str) -> heme.ops.FontChain needs { std.sys.Fs }
+    fails { std.sys.IoError, heme.core.HemeError } {
+    let lower = name.ascii_lower_str()
+    if name.contains("/") || lower.ends_with(".ttf") { return stamp_fonts([name.clone()])? }
+    let (mac, linux) = if lower.contains("mono") || lower.contains("courier") { ("Courier New", "Mono") }
+        else if lower.starts_with("serif") || lower.contains("times") { ("Times New Roman", "Serif") }
+        else { ("Arial", "Sans") }
+    let bold = lower.contains("bold")
+    let italic = lower.contains("italic") || lower.contains("oblique")
+    let style = if bold && italic { " Bold Italic" } else if bold { " Bold" } else if italic { " Italic" } else { "" }
+    let variant = if style == "" { "Regular" } else { style.replace(" ", "") }
+    let file = "Liberation$linux-$variant.ttf"
+    for path in ["/System/Library/Fonts/Supplemental/$name.ttf",
+        "/System/Library/Fonts/Supplemental/$mac$style.ttf",
+        "/usr/share/fonts/truetype/liberation2/$file", "/usr/share/fonts/truetype/liberation/$file"] {
+        if std.sys.Fs.exists(path)? { return stamp_fonts([path.clone()])? }
+    }
+    stamp_fonts([])?
+}
+
+priv fn vips_text(a: VipsArgs, out: VipsOutput) needs { std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError, heme.core.HemeError } {
+    let text = a.pos[1]
+    let name = a.value("font", "Sans 12")
+    let points = 12.0f32
+    if (try name.rsplit_once(" ")) is .Ok(p) && (try std.num.parse_f32(p.after)) is .Ok(n) {
+        name = p.before
+        points = n
+    }
+    let dpi = stamp_dimension(a.value("dpi", "72"))?
+    let w = dimension(a.value("width", "0"))?
+    let h = dimension(a.value("height", "0"))?
+    let style = heme.ops.TextStyle { size_px: points * dpi.to_f32() / 72.0f32 }
+    style.align = match a.value("align", "low") {
+        "low" => .Left,
+        "centre" | "center" => .Center,
+        "high" => .Right,
+        _ => fail .InvalidParameter { detail: "expected --align low, centre or high" },
+    }
+    if w != 0 { style.max_width = .Some(w.to_f32()) }
+    let chain = vips_font(name)?
+    if h != 0 {
+        let width = if w == 0 { heme.core.MAX_DIMENSION } else { w }
+        style.size_px = heme.ops.fit_font_size(chain, text, style, width, h, 1, heme.core.MAX_DIMENSION)?.to_f32()
+    }
+    // vips text produces a one-band coverage mask. Reuse the RGBA allocation.
+    let image = heme.ops.render_text_chain(chain, text, style)?
+    let meta = image.meta.with_layout(.Gray).with_color_space(.GraySrgb)
+    let bytes = move image.tile.u8_data
+    for i in 0..meta.total_samples() { bytes[i] = bytes[4*i + 3] }
+    bytes.truncate(meta.total_samples())
+    vips_save(out, heme.core.RasterImage.from_u8(meta, move bytes)?, heme.codecs.ImageMetadata.empty())?
+}
+
+priv fn vips_saver(op: str) -> Option<heme.codecs.CodecFormat> {
+    match op {
+        "jpegsave" => .Some(.Jpeg),
+        "pngsave" => .Some(.Png),
+        "webpsave" => .Some(.Webp),
+        "tiffsave" => .Some(.Tiff),
+        "gifsave" => .Some(.Gif),
+        // AV1 is the HEIF encoding available in Heme.
+        "heifsave" | "avifsave" => .Some(.Avif),
+        "jxlsave" => .Some(.Jxl),
+        _ => .None,
+    }
+}
+
+priv fn vips_operation_args(op: str, args: Vec<str>) -> VipsArgs fails { heme.core.HemeError } {
+    match op {
+        "autorot" | "copy" => vips_args(args, 2, 2, [], [])?,
+        "thumbnail" => vips_args(args, 2, 3, ["height", "crop"], ["no-rotate", "linear"])?,
+        "resize" => vips_args(args, 2, 3, ["vscale", "kernel"], [])?,
+        "crop" | "extract_area" => vips_args(args, 2, 6, [], [])?,
+        "rot" | "flip" | "gaussblur" | "colourspace" => vips_args(args, 2, 3, [], [])?,
+        "sharpen" => vips_args(args, 2, 2, ["sigma"], [])?,
+        "flatten" => vips_args(args, 2, 2, ["background"], [])?,
+        "composite2" => vips_args(args, 2, 4, ["x", "y"], [])?,
+        "gravity" => vips_args(args, 2, 5, ["extend", "background"], [])?,
+        "text" => vips_args(args, 2, 2, ["font", "width", "height", "dpi", "align"], [])?,
+        _ => {
+            if vips_saver(op) is .None { fail .InvalidParameter { detail: "unsupported vips operation '$op'" } }
+            vips_args(args, 2, 2, ["q", "quality", "compression", "background", "keep"],
+                ["strip", "lossless", "interlace", "progressive", "optimize-coding", "palette",
+                    "trellis-quant", "overshoot-deringing"])?
+        },
+    }
+}
+
+priv fn vips_step(op: str, a: VipsArgs) -> Step fails { heme.core.HemeError } {
+    match op {
+        "autorot" => .Orient,
+        "crop" | "extract_area" => .Crop(heme.core.TileRect {
+            x: dimension(a.pos[2])?.to_i64(), y: dimension(a.pos[3])?.to_i64(),
+            w: stamp_dimension(a.pos[4])?, h: stamp_dimension(a.pos[5])?,
+        }),
+        "rot" => match a.pos[2] {
+            "d0" => .Rotate(0.0),
+            "d90" => .Rotate(90.0),
+            "d180" => .Rotate(180.0),
+            "d270" => .Rotate(270.0),
+            _ => fail .InvalidParameter { detail: "expected d0, d90, d180 or d270" },
+        },
+        "flip" => match a.pos[2] {
+            "horizontal" => .Flop,
+            "vertical" => .Flip,
+            _ => fail .InvalidParameter { detail: "expected horizontal or vertical" },
+        },
+        "gaussblur" => .Blur(real(a.pos[2])?),
+        "sharpen" => .Sharpen(real(a.value("sigma", "0.5"))?, 1.0, 0.0),
+        "flatten" => .Flatten(vips_background(a.value("background", "0"))?),
+        "colourspace" => {
+            if a.pos[2] != "b-w" { fail .InvalidParameter { detail: "expected srgb or b-w" } }
+            .Grayscale
+        },
+        _ => fail .InvalidParameter { detail: "unsupported vips step '$op'" },
+    }
+}
+
+pub fn vips_command(args: Vec<str>) -> str needs { std.sys.Fs, std.tasks.Tasks }
+    fails { heme.core.HemeError, std.sys.IoError } {
+    if args.len() < 2 { fail .InvalidParameter { detail: "expected vips operation" } }
+    let op = args[1]
+    let a = vips_operation_args(op, args)?
+    let forced = vips_saver(op)
+    let dst = if op == "text" { 0u64 } else if op == "composite2" { 2u64 } else { 1u64 }
+    let out = vips_output(parse_vips_target(a.pos[dst])?, forced)?
+    if op == "text" {
+        vips_text(a, out)?
+        return ""
+    }
+    let input = parse_vips_target(a.pos[0])?
+    if op == "thumbnail" {
+        let w = stamp_dimension(a.pos[2])?
+        let h = stamp_dimension(a.value("height", a.pos[2]))?
+        vips_thumbnail(input, move out, ThumbnailSize { w, h }, a.value("crop", "none"),
+            a.value("no-rotate", "false") == "false", false)?
+        return ""
+    }
+    vips_input(input, mut out.job)?
+    if op == "resize" {
+        vips_resize(input, move out, a)?
+    } else if op == "composite2" || op == "gravity" || (op == "colourspace" && a.pos[2] == "srgb") {
+        vips_graph(op, input, move out, a)?
+    } else {
+        if forced is .Some {
+            for (key, value) in a.flags.entries() { out.option(key, value)? }
+        } else if op != "copy" {
+            out.job.steps.push(vips_step(op, a)?)
+        }
+        out.finish_steps()
+        write_image(input.path, out.path, out.job)?
+    }
+    ""
+}

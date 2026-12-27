@@ -1,0 +1,316 @@
+namespace heme.cli
+
+test "CLI vips multicall uses the invoked basename and preserves arguments" {
+    assert vips_argv("/usr/local/bin/vips", ["copy", "a", "b"]) == ["vips", "copy", "a", "b"]
+    assert vips_argv("./vipsheader", ["-f", "width", "a"]) == ["vipsheader", "-f", "width", "a"]
+    assert vips_argv("vipsthumbnail", ["a"]) == ["vipsthumbnail", "a"]
+    assert vips_argv("heme", ["vips", "copy", "a", "b"]) == ["vips", "copy", "a", "b"]
+    assert vips_argv("myvips", ["info", "-"]) == ["info", "-"]
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.push_arg("info")
+        assert vips_multicall_args() == ["info"]
+    }
+}
+
+test "CLI vips suffixes preserve paths, spaces and basename templates" {
+    let dst = parse_vips_target("a b/tn_%s.jpg[Q=85,strip,optimize_coding,interlace,background=255 255 255]")?
+    assert dst.path == "a b/tn_%s.jpg"
+    assert dst.options.get("q")? == "85" && dst.options.get("strip")? == "true"
+    assert dst.options.get("background")? == "255 255 255"
+    let out = vips_output(dst, .None)?
+    assert out.job.encode.quality == 85 && out.job.encode.strip_metadata && out.job.encode.progressive
+    assert out.background == .Some([255u8; 3])
+    let src = parse_vips_target("frame.webp[n=1,fail-on=none]")?
+    assert src.path == "frame.webp" && src.options.get("n")? == "1"
+    let job = Job { steps: [] }
+    vips_input(src, mut job)?
+    assert job.page == .Some(0) && job.lenient
+    assert parse_vips_target("images/α.png")?.options.is_empty()
+    let webp = vips_output(parse_vips_target("out.webp[Q=82, lossless, strip=false]")?, .None)?
+    assert webp.job.encode.quality == 82 && webp.job.encode.lossless && !webp.job.encode.strip_metadata
+    for spec in ["[Q=4]", "a.png[strip", "a.png[=2]", "a.png[Q=]", "a.png[strip,,Q=2]"] {
+        assert (try parse_vips_target(spec)).is_err()
+    }
+}
+
+test "CLI vips binary pipes preserve EOF, arbitrary bytes, transforms and info" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let path = temp.join("binary")?
+        assert is_stdio_path("-") && !is_stdio_path("./-") && !is_stdio_path("--")
+        let raw = Vec.filled<u8>(std.sys.READ_SPARE * 2 + 17, 0)
+        for i in 0..raw.len() { raw[i] = i.to_u8() }
+        std.sys.Stdio.Capture.feed(raw)
+        assert read_file_or_stdin("-")? == raw && read_file_or_stdin("-")?.is_empty()
+        write_file_or_stdout(path, raw)?
+        assert read_file_or_stdin(path)? == raw && std.sys.Stdio.Capture.stdout_bytes().is_empty()
+        write_file_or_stdout("-", raw)?
+        assert std.sys.Stdio.Capture.stdout_bytes() == raw
+        std.sys.Stdio.Capture.clear_stdout()
+        let jpeg = sample_jpeg()?
+        let job = Job { steps: parse_ops("crop:0,0,64,48,resize:32x32")?, format: .Some(.Png) }
+        let result = run_piped_transform(jpeg, job)?
+        assert result.width == 32 && result.height == 24 && result.format == .Png
+        std.sys.Stdio.Capture.feed(jpeg)
+        write_piped_image("-", "-", job)?
+        assert std.sys.Stdio.Capture.stdout_bytes() == result.bytes
+        std.sys.Stdio.Capture.feed(result.bytes)
+        let report = std.json.decode<Info>(info_file_or_stdin("-", true)?)?
+        assert report.width == 32 && report.height == 24 && report.bytes == result.bytes.len()
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed(result.bytes)
+        write_piped_image("-", path, Job { steps: [], format: .Some(.Webp) })?
+        assert heme.codecs.sniff_format(std.sys.Fs.read(path)?) == .Some(.Webp)
+        write_piped_image(path, "-", Job { steps: parse_ops("resize:16x0")?, format: .Some(.Jpeg) })?
+        let d = heme.codecs.decode_jpeg(std.sys.Stdio.Capture.stdout_bytes(), heme.codecs.DecodeOptions {})?
+        assert d.image.meta.width == 16 && d.image.meta.height == 12
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+    }
+}
+
+test "CLI vipsheader fields and all-fields report" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let input = temp.join("sample.png")?
+        stamp_png(input, 92, 48, STAMP_RED)?
+        assert vipsheader_command(["vipsheader", "-f", "width", input.clone()])? == "92"
+        assert vipsheader_command(["vipsheader", input.clone(), "--field=height"])? == "48"
+        assert vipsheader_command(["vipsheader", "-f", "bands", "$input[n=1,fail-on=none]"])? == "4"
+        assert vipsheader_command(["vipsheader", "-f", "vips-loader", input.clone()])? == "pngload"
+        assert vipsheader_command(["vipsheader", "-f", "format", input.clone()])? == "((VipsBandFormat) VIPS_FORMAT_UCHAR)"
+        assert vipsheader_command(["vipsheader", "-f", "interpretation", input.clone()])?.contains("VIPS_INTERPRETATION_sRGB")
+        let all = vipsheader_command(["vipsheader", "-a", input.clone()])?
+        assert all.starts_with("$input: 92x48 uchar, 4 bands, srgb\nwidth: 92\nheight: 48\nbands: 4\n")
+        assert all.contains("\nxres: 1") && all.contains("\nyres: 1") && all.contains("\norientation: 1")
+        let bad: Option<str> = try vipsheader_command(["vipsheader", "-f", "bad", input])
+        assert bad is .None
+    }
+}
+
+test "CLI vipsthumbnail sizes, no upscale, smartcrop, template and background" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let input = temp.join("with.dots.png")?
+        let thumb = temp.join("tn_with.dots.jpg")?
+        let out = temp.join("out.png")?
+        stamp_png(input, 128, 80, STAMP_EMPTY)?
+        assert vipsthumbnail_command(["vipsthumbnail", input.clone(), "-s", "64x64", "-o",
+            "tn_%s.jpg[Q=80,strip,background=255 255 255]"])? == ""
+        let jpg = stamp_read(thumb)?
+        assert jpg.meta.width == 64 && jpg.meta.height == 40 && jpg.meta.channels() == 3
+        assert stamp_pixel(jpg, 6, 9)[0] > 250
+        for (size, w, h) in [("256x256>", 128u32, 80u32), ("32x", 32, 20), ("x30", 48, 30), ("48", 48, 30)] {
+            let _ = vipsthumbnail_command(["vipsthumbnail", "--size=$size", input.clone(),
+                "--output", "$out[compression=7,strip]", "--linear", "--delete"])?
+            let m = file_meta(out)?
+            assert m.width == w && m.height == h
+        }
+        let _ = vipsthumbnail_command(["vipsthumbnail", input.clone(), "-s", "64x64",
+            "--smartcrop", "attention", "-o", "$out[background=8 22 91]"])?
+        let cropped = stamp_read(out)?
+        assert cropped.meta.width == 64 && cropped.meta.height == 64
+        assert stamp_pixel(cropped, 1, 1) == [8u8, 22, 91, 255]
+        let _ = vips_command(["vips", "thumbnail", input.clone(), out.clone(), "64", "--height", "22", "--crop", "entropy"])?
+        assert file_meta(out)?.width == 64 && file_meta(out)?.height == 22
+        let _ = vipsthumbnail_command(["vipsthumbnail", input.clone(), "-s", "256>", "--smartcrop", "centre", "-o", out.clone()])?
+        assert file_meta(out)?.width == 128 && file_meta(out)?.height == 80
+        assert std.sys.Fs.exists(input)?
+    }
+}
+
+test "CLI vips autorot and both thumbnail commands honor EXIF and no-rotate" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let input = temp.join("photo.jpg")?
+        let out = temp.join("out.png")?
+        let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(80, 40)?)?
+        let metadata = heme.codecs.ImageMetadata.empty()
+        metadata.orientation = .Rotate90
+        std.sys.Fs.write(input, heme.codecs.encode_jpeg(image, metadata, heme.codecs.EncodeOptions {})?)?
+        assert vipsheader_command(["vipsheader", "-f", "orientation", input.clone()])? == "6"
+        let _ = vips_command(["vips", "autorot", input.clone(), out.clone()])?
+        let m = file_meta(out)?
+        assert m.width == 40 && m.height == 80 && m.orientation == .Normal
+        let _ = vipsthumbnail_command(["vipsthumbnail", input.clone(), "-o", out.clone(), "-s", "32"])?
+        assert file_meta(out)?.width == 16 && file_meta(out)?.height == 32
+        let _ = vipsthumbnail_command(["vipsthumbnail", input.clone(), "-o", out.clone(), "-s", "32", "--no-rotate"])?
+        assert file_meta(out)?.width == 32 && file_meta(out)?.height == 16
+        let _ = vips_command(["vips", "thumbnail", input, out.clone(), "32", "--no-rotate"])?
+        assert file_meta(out)?.width == 32 && file_meta(out)?.height == 16
+    }
+}
+
+test "CLI vips copy, resize kernels, crop, rotation, flips, convolution and colourspace" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let src = temp.join("pattern.png")?
+        let out = temp.join("out.png")?
+        let crop = temp.join("part.png")?
+        let image = pattern(32)?
+        std.sys.Fs.write(src, heme.codecs.encode_png(image, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?)?
+        let _ = vips_command(["vips", "copy", "$src[n=1,fail-on=none]", "$out[strip,compression=7]"])?
+        assert stamp_read(out)?.tile.u8_data == image.tile.u8_data
+        for kernel in ["nearest", "linear", "cubic", "mitchell", "lanczos2", "lanczos3"] {
+            let _ = vips_command(["vips", "resize", src.clone(), out.clone(), "0.5", "--vscale=0.25", "--kernel", kernel.clone()])?
+            let m = file_meta(out)?
+            assert m.width == 16 && m.height == 8
+        }
+        for op in ["crop", "extract_area"] {
+            let _ = vips_command(["vips", op.clone(), src.clone(), crop.clone(), "3", "5", "12", "9"])?
+            let part = stamp_read(crop)?
+            assert part.meta.width == 12 && part.meta.height == 9
+            assert stamp_pixel(part, 0, 0) == stamp_pixel(image, 3, 5)
+        }
+        let _ = vips_command(["vips", "rot", crop.clone(), out.clone(), "d90"])?
+        let turned = stamp_read(out)?
+        assert turned.meta.width == 9 && turned.meta.height == 12
+        assert stamp_pixel(turned, 8, 0) == stamp_pixel(image, 3, 5)
+        for (axis, x, y) in [("horizontal", 11u64, 0u64), ("vertical", 0, 8)] {
+            let _ = vips_command(["vips", "flip", crop.clone(), out.clone(), axis.clone()])?
+            assert stamp_pixel(stamp_read(out)?, x, y) == stamp_pixel(image, 3, 5)
+        }
+        let _ = vips_command(["vips", "gaussblur", src.clone(), out.clone(), "1.2"])?
+        assert stamp_read(out)?.tile.u8_data != image.tile.u8_data
+        let _ = vips_command(["vips", "sharpen", src.clone(), out.clone(), "--sigma", "1"])?
+        assert stamp_read(out)?.tile.u8_data != image.tile.u8_data
+        let _ = vips_command(["vips", "colourspace", src, out.clone(), "b-w"])?
+        assert file_meta(out)?.layout == .Gray
+        let _ = vips_command(["vips", "colourspace", out, crop.clone(), "srgb"])?
+        assert file_meta(crop)?.layout == .Rgb
+    }
+}
+
+test "CLI vips page selection, composite2, flatten and gravity pixels" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let base = temp.join("base.png")?
+        let overlay = temp.join("overlay.gif")?
+        let out = temp.join("out.png")?
+        let flat = temp.join("flat.png")?
+        stamp_png(base, 32, 22, STAMP_EMPTY)?
+        std.sys.Fs.write(overlay, heme.codecs.encode_animated(cli_animation()?, .Gif, heme.codecs.EncodeOptions {})?)?
+        let _ = vips_command(["vips", "composite2", "$base[n=1]", "$overlay[page=1,n=1]", out.clone(),
+            "over", "--x", "5", "--y=4"])?
+        let placed = stamp_read(out)?
+        assert placed.meta.width == 32 && placed.meta.height == 22
+        assert stamp_pixel(placed, 4, 4)[3] == 0 && stamp_pixel(placed, 5, 4)[2] >= 245
+        assert stamp_pixel(placed, 20, 19)[2] >= 245 && stamp_pixel(placed, 21, 19)[3] == 0
+        let _ = vips_command(["vips", "flatten", out.clone(), flat.clone(), "--background", "255 255 255"])?
+        let solid = stamp_read(flat)?
+        assert solid.meta.channels() == 3 && stamp_pixel(solid, 4, 4) == [255u8; 4]
+        let _ = vips_command(["vips", "gravity", flat.clone(), out.clone(), "south-east", "40", "32",
+            "--extend", "background", "--background", "7 111 28"])?
+        let pad = stamp_read(out)?
+        assert pad.meta.width == 40 && pad.meta.height == 32
+        assert stamp_pixel(pad, 7, 10) == [7u8, 111, 28, 255]
+        assert stamp_pixel(pad, 8, 10) == [255u8; 4] && stamp_pixel(pad, 13, 14)[2] >= 245
+        for mode in ["copy", "mirror", "repeat"] {
+            let _ = vips_command(["vips", "gravity", flat.clone(), out.clone(), "centre", "24", "30", "--extend", mode.clone()])?
+            let m = file_meta(out)?
+            assert m.width == 24 && m.height == 30
+        }
+    }
+}
+
+test "CLI vips named savers select actual formats independently of the output suffix" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let src = temp.join("in.png")?
+        let out = temp.join("encoded")?
+        let image = pattern(16)?
+        let metadata = heme.codecs.ImageMetadata.empty()
+        std.sys.Fs.write(src, heme.codecs.encode_png(image, metadata, heme.codecs.EncodeOptions {})?)?
+        let _ = vips_command(["vips", "jpegsave", src.clone(), "$out[Q=70]", "--Q", "85", "--strip", "--interlace"])?
+        let expected = heme.codecs.encode_jpeg_parallel(image, metadata, heme.codecs.EncodeOptions {
+            quality: 85, strip_metadata: true, progressive: true,
+        })?
+        assert std.sys.Fs.read(out)? == expected
+        for (op, suffix, fmt) in [
+            ("pngsave", "[compression=7,strip]", heme.codecs.CodecFormat.Png),
+            ("webpsave", "[Q=85,lossless]", .Webp), ("tiffsave", "[compression=deflate]", .Tiff),
+            ("gifsave", "", .Gif), ("avifsave", "[Q=65]", .Avif), ("heifsave", "[compression=av1]", .Avif),
+            ("jxlsave", "[lossless]", .Jxl),
+        ] {
+            let _ = vips_command(["vips", op.clone(), src.clone(), "$out$suffix"])?
+            let data = std.sys.Fs.read(out)?
+            assert heme.codecs.sniff_format(data) == .Some(fmt)
+            let d = heme.codecs.decode_image(data, heme.codecs.DecodeOptions {})?
+            assert d.image.meta.width == 16 && d.image.meta.height == 16
+        }
+    }
+}
+
+test "CLI vips text renders an aligned one-band coverage mask from a TTF" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let font = temp.join("Test Font.ttf")?
+        let out = temp.join("mask.png")?
+        std.sys.Fs.write(font, stamp_ttf(65))?
+        let _ = vips_command(["vips", "text", out.clone(), "A", "--font", "$font 10", "--width", "40",
+            "--align", "high", "--dpi", "144"])?
+        let mask = stamp_read(out)?
+        assert mask.meta.channels() == 1 && mask.meta.width == 40 && mask.meta.height == 20
+        assert stamp_pixel(mask, 0, 2)[0] == 0 && stamp_pixel(mask, 29, 2)[0] == 255
+        let _ = vips_command(["vips", "text", out.clone(), "AA", "--font", font, "--width", "32",
+            "--height", "18", "--align", "centre"])?
+        assert file_meta(out)?.height <= 18
+    }
+}
+
+test "CLI vips rejects malformed operations before replacing output" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let src = temp.join("src.png")?
+        let out = temp.join("out.png")?
+        stamp_png(src, 16, 12, STAMP_RED)?
+        std.sys.Fs.write(out, b"preserve")?
+        let cases: Vec<Vec<str>> = [
+            ["vips"], ["vips", "unknown", src.clone(), out.clone()], ["vips", "resize", src.clone(), out.clone(), "0"],
+            ["vips", "resize", src.clone(), out.clone(), "1", "--kernel=bad"],
+            ["vips", "crop", src.clone(), out.clone(), "1", "2", "3"],
+            ["vips", "copy", "$src[page=4]", out.clone()], ["vips", "copy", src.clone(), "$out[Q=101]"],
+            ["vips", "copy", src.clone(), "$out[bogus]"], ["vips", "gravity", src.clone(), out.clone(), "east", "2", "1", "--extend", "bad"],
+            ["vips", "flip", src.clone(), out.clone(), "d90"], ["vips", "pngsave", src.clone(), out.clone(), "--compression"],
+        ]
+        for args in cases {
+            let result: Option<str> = try vips_command(args)
+            assert result is .None
+        }
+        for bad in ["x", "0", "1x0", "x0", "16x17x18", "34>>"] {
+            let result: Option<str> = try vipsthumbnail_command(["vipsthumbnail", src.clone(), "-s", bad.clone(), "-o", out.clone()])
+            assert result is .None
+        }
+        assert std.sys.Fs.read(out)? == b"preserve"
+    }
+}
+
+test "CLI vipsheader resolution and vipsthumbnail delete preserves EXIF and source" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let src = temp.join("profile.jpg")?
+        let out = temp.join("tn_profile.jpg")?
+        let exif = heme.codecs.ExifDocument.empty()
+        exif.set_tag(.Ifd0, 296, .Short([3]))
+        exif.set_tag(.Ifd0, 282, .Rational([(30, 1)]))
+        exif.set_tag(.Ifd0, 283, .Rational([(45, 1)]))
+        let meta = heme.codecs.ImageMetadata { icc: cli_p3_profile(), exif: heme.codecs.serialize_exif(exif, true)? }
+        let bytes = heme.codecs.encode_jpeg(pattern(16)?, meta, heme.codecs.EncodeOptions {})?
+        std.sys.Fs.write(src, bytes)?
+        assert real(vipsheader_command(["vipsheader", "-f", "xres", src.clone()])?)? == 3.0f32
+        assert real(vipsheader_command(["vipsheader", "-f", "yres", src.clone()])?)? == 4.5f32
+        let _ = vipsthumbnail_command(["vipsthumbnail", src.clone(), "--delete"])?
+        assert std.sys.Fs.read(src)? == bytes
+        let thumb = heme.codecs.decode_jpeg(std.sys.Fs.read(out)?, heme.codecs.DecodeOptions {})?
+        assert thumb.image.meta.width == 128 && thumb.metadata.icc.is_empty() && !thumb.metadata.exif.is_empty()
+    }
+}
