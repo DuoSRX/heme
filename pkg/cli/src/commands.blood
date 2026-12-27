@@ -163,7 +163,10 @@ priv fn run(args: Vec<str>) -> str needs {
     }
     if cmd == "pipeline" && job.steps.len() == 0 { fail .InvalidParameter { detail: "expected --ops STEPS" } }
     // A flag always composites the final pixels, regardless of option order.
-    if flatten is .Some(rgb) { job.steps.push(.Flatten(rgb)) }
+    if flatten is .Some(rgb) {
+        if job.lut is .Some { job.flatten_after_lut = .Some(rgb) }
+        else { job.steps.push(.Flatten(rgb)) }
+    }
     if batch { return process_batch(input, output, job)? }
     if job.format is .None {
         if is_stdio_path(output) {
@@ -292,6 +295,9 @@ priv fn write_image(input: str, output: str, job: Job) needs { std.sys.Fs, std.t
         },
     }
     for step in job.steps {
+        if step is .Blur | .Sharpen {
+            stage_downscale(mut graph, fd, job)?
+        }
         if (graph.layout is .Some || graph.jpeg is .Some) && (step is .Trim | .Normalize) {
             reduce_global(mut graph, fd, step)?
         } else {
@@ -323,6 +329,15 @@ priv fn read_input(fd: std.os.Fd) -> Vec<u8> needs { std.sys.Fs } fails { std.sy
     std.bytes.Bytes.into_vec(move data)
 }
 
+// Match the default filename semantics on macOS and Windows. Keep the
+// original spelling for the output path and diagnostics.
+priv fn batch_key(name: str) -> str {
+    if !std.os.macos() && std.path.host_flavor() != .Windows { return name.clone() }
+    let key = ""
+    for c in name.chars() { key.push_scalar(std.text.fold_char(c)) }
+    key
+}
+
 priv fn process_batch(input: str, output: str, job: Job) -> str needs { std.sys.Fs, std.tasks.Tasks }
     fails { std.sys.IoError, heme.core.HemeError } {
     let entries = std.sys.Fs.list(input)?
@@ -340,7 +355,7 @@ priv fn process_batch(input: str, output: str, job: Job) -> str needs { std.sys.
             let pair = name.rsplit_once(".") ?? fail .InvalidParameter { detail: "missing extension" }
             name = "${pair.before}.${f.extension()}"
         }
-        if !destinations.insert(name.clone()) {
+        if !destinations.insert(batch_key(name)) {
             fail .InvalidParameter { detail: "multiple inputs map to '$name'" }
         }
         files.push(("$input/${entry.name}", "$output/$name"))

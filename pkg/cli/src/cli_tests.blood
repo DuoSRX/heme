@@ -977,3 +977,170 @@ test "CLI v0.3 integration: diff exit codes, phash, lut3d, vips shims and serve 
         assert execute(["sign-url", "/x"]) == 2
     }
 }
+
+test "CLI animation output budget covers every displayed frame and intermediate" {
+    provide { std.tasks.PoolTasks } {
+        let anim = cli_animation()?
+        let options = heme.codecs.EncodeOptions { lossless: true }
+        for fmt in [heme.codecs.CodecFormat.Gif, .Webp, .Avif] {
+            let bytes = heme.codecs.encode_animated(anim, fmt, options)?
+            let job = Job { steps: parse_ops("resize:20x20")?, max_pixels: 799, encode: options }
+            assert (try transform(bytes.clone(), job)) is .Err(.LimitExceeded { .. })
+            job.max_pixels = 800
+            let ok = transform(bytes.clone(), job)?
+            assert ok.width == 20 && ok.height == 20
+            assert heme.codecs.decode_animated(ok.bytes, heme.codecs.DecodeOptions {})?.frames.len() == 2
+            job.steps = parse_ops("extend:4,4,4,4,resize:8x8")?
+            assert (try transform(bytes.clone(), job)) is .Err(.LimitExceeded { .. })
+            job.max_pixels = 1
+            assert (try transform(move bytes, job)) is .Err(.LimitExceeded { .. })
+        }
+    }
+}
+
+test "CLI animation trim keeps motion and smartcrop locks to the first displayed frame" {
+    provide { std.tasks.PoolTasks } {
+        let anim = cli_animation()?
+        let options = heme.codecs.EncodeOptions { lossless: true }
+        // A white subject moves from left to right on a black background.
+        for i in 0..2u64 {
+            let p = anim.frames[i].image.tile.u8_data.view_of_mut()
+            for y in 0..16u64 {
+                for x in 0..16u64 {
+                    let inside = y >= 4 && y < 12 && x >= 1 + 10 * i && x < 5 + 10 * i
+                    let v = if inside { 255u8 } else { 0u8 }
+                    for k in 0..3u64 { p[4 * (y * 16 + x) + k] = v }
+                }
+            }
+        }
+        let first = heme.ops.compute_smartcrop_aspect(anim.frames[0].image, 8, 16, .Attention)?.rect
+        let last = heme.ops.compute_smartcrop_aspect(anim.frames[1].image, 8, 16, .Attention)?.rect
+        assert first.x != last.x
+        for fmt in [heme.codecs.CodecFormat.Gif, .Webp] {
+            let bytes = heme.codecs.encode_animated(anim, fmt, options)?
+            let job = Job { steps: parse_ops("flop,trim")?, format: .Some(.Webp), encode: options }
+            let trimmed = transform(bytes.clone(), job)?
+            let result = heme.codecs.decode_animated(trimmed.bytes, heme.codecs.DecodeOptions {})?
+            assert result.width == 14 && result.height == 8 && result.frames.len() == 2
+            assert stamp_pixel(result.frames[0].image, 12, 3)[0] == 255
+            assert stamp_pixel(result.frames[1].image, 12, 3)[0] == 0
+            assert stamp_pixel(result.frames[1].image, 1, 3)[0] == 255
+            job.steps = parse_ops("sc:8x16:attention")?
+            let smart = transform(bytes.clone(), job)?
+            job.steps = [.Crop(first)]
+            assert smart.bytes == transform(move bytes, job)?.bytes
+        }
+    }
+}
+
+test "CLI page selection skips unrelated damaged animation payloads" {
+    provide { std.tasks.PoolTasks } {
+        let options = heme.codecs.EncodeOptions { lossless: true }
+        let anim = cli_animation()?
+        let webp = heme.codecs.encode_animated(anim, .Webp, options)?
+        let a = webp.view_of().find(0, webp.len(), b"VP8L")
+        let b = webp.view_of().find(a + 4, webp.len(), b"VP8L")
+        assert b + 8 < webp.len()
+        webp[b + 8] = 0
+        assert (try heme.codecs.decode_animated(webp, heme.codecs.DecodeOptions {})).is_err()
+        let (first, _) = decode_owned(move webp, Job { steps: [], page: .Some(0) })?
+        assert first.image == anim.frames[0].image
+        let gif = heme.codecs.encode_animated(anim, .Gif, options)?
+        let at = gif.view_of().find(0, gif.len(), b"\x2c\x00\x00\x00\x00\x10\x00\x10\x00")
+        assert at + 10 < gif.len()
+        let flags = gif[at + 9]
+        let table = if flags & 128 != 0 { 6u64 << (flags & 7).to_u64() } else { 0u64 }
+        gif[at + 10 + table] = 255
+        assert (try heme.codecs.decode_animated(gif, heme.codecs.DecodeOptions {})).is_err()
+        let (last, _) = decode_owned(move gif, Job { steps: [], page: .Some(1) })?
+        assert last.image == anim.frames[1].image
+    }
+}
+
+test "CLI batch preflights case collisions before writing any files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let input = temp.join("sources")?
+        let output = temp.join("outputs")?
+        std.sys.Fs.create_dir(input)?
+        std.sys.Fs.write("$input/Photo.png", heme.codecs.encode_png(pattern(16)?,
+            heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?)?
+        std.sys.Fs.write("$input/photo.jpg", sample_jpeg()?)?
+        let job = Job { steps: [.Flip], format: .Some(.Webp) }
+        let rejected = try {
+            let _ = process_batch(input, output, job)?
+            false
+        } catch {
+            heme.core.HemeError.InvalidParameter { .. } => true,
+            _ => ?,
+        }
+        if std.os.macos() || std.path.host_flavor() == .Windows {
+            assert rejected && std.sys.Fs.list(output)?.is_empty()
+        } else {
+            assert !rejected && std.sys.Fs.list(output)?.len() == 2
+        }
+    }
+}
+
+test "CLI external LUT precedes flag flatten and follows explicitly ordered DSL flatten" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let src = temp.join("transparent.png")?
+        let out = temp.join("out.png")?
+        let lut = temp.join("black.cube")?
+        stamp_png(src, 4, 4, STAMP_EMPTY)?
+        std.sys.Fs.write(lut, b"LUT_3D_SIZE 2\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n")?
+        assert execute(["convert", src.clone(), out.clone(), "--flatten", "#ff0080", "--lut3d", lut.clone()]) == 0
+        assert stamp_pixel(stamp_read(out)?, 0, 0) == [255u8, 0, 128, 255]
+        assert execute(["pipeline", src, out.clone(), "--ops", "flatten:#ff0080", "--lut3d", lut]) == 0
+        assert stamp_pixel(stamp_read(out)?, 0, 0) == [0u8, 0, 0, 255]
+    }
+}
+
+test "CLI diff and phash compare a Display P3 source in sRGB" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let src = temp.join("p3.png")?
+        let dst = temp.join("srgb.png")?
+        let profile = heme.codecs.ImageMetadata { exif: [], icc: cli_p3_profile() }
+        let image = pattern(64)?
+        let data = heme.codecs.encode_png(image, profile, heme.codecs.EncodeOptions {})?
+        std.sys.Fs.write(src, data)?
+        let converted = transform(move data, Job { steps: [], to_srgb: true })?
+        std.sys.Fs.write(dst, converted.bytes)?
+        assert comparison_image(src)?.tile.u8_data != image.tile.u8_data
+        let diff = std.json.decode<DiffReport>(diff_command(["diff", src.clone(), dst.clone(), "--json"])?)?
+        assert diff.diff_pixels == 0 && diff.mae == 0.0 && diff.max_delta_e == 0.0 && diff.ssim == 1.0
+        let hashes = std.json.decode<HashComparison>(phash_command(["phash", src, "--compare", dst, "--json"])?)?
+        assert hashes.phash_distance == 0 && hashes.dhash_distance == 0
+    }
+}
+
+test "CLI streaming stages a steep reduction once before wide convolution" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let src = temp.join("src.png")?
+        let dst = temp.join("dst.png")?
+        let png = heme.codecs.encode_png(pattern(640)?, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
+        std.sys.Fs.write(src, png)?
+        let job = Job { steps: parse_ops("resize:32x0,blur:16")?, format: .Some(.Png) }
+        let fd = std.sys.Fs.open(src, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let reader = heme.codecs.PngStreamReader.probe_fd(fd, decode_options(job))?
+            ?? fail heme.core.HemeError.InvalidSource { id: 0 }
+        let g = windowed_graph(heme.core.Pipeline.new(), reader.meta(), reader.metadata(), job)?
+        g.png = .Some(move reader)
+        g.root = apply_step(mut g.pipe, g.source, job.steps[0], .None, job.max_pixels)?
+        stage_downscale(mut g, fd, job)?
+        assert g.png is .None && g.root == g.source && g.pipe.meta_of(g.source)?.width == 32
+        write_image(src, dst, job)?
+        let resize = transform(move png, Job { steps: [job.steps[0]] })?
+        let expected = transform(move resize.bytes, Job { steps: [job.steps[1]] })?
+        let actual = heme.codecs.decode_png(std.sys.Fs.read(dst)?, heme.codecs.DecodeOptions {})?
+        assert actual.image == heme.codecs.decode_png(expected.bytes, heme.codecs.DecodeOptions {})?.image
+    }
+}

@@ -25,8 +25,10 @@ priv fn serve(args: Vec<str>) needs {
     let config = Server { root: "" }
     let addr = http.LOOPBACK
     let port = 8080u16
-    let key_hex = ""
-    let salt_hex = ""
+    let has_key = false
+    let has_salt = false
+    let key: Vec<u8> = []
+    let salt: Vec<u8> = []
     let sig_size = 32u64
     let i = 1u64
     while i < args.len() {
@@ -40,8 +42,14 @@ priv fn serve(args: Vec<str>) needs {
             "--max-pixels" => config.pixels = heme.cli.number(value, 1, std.u64.MAX)?,
             "--cache-max-age" => config.age = heme.cli.number(value, 0, std.u64.MAX)?,
             "--cache-mb" => config.cache_bytes = heme.cli.number(value, 0, 16384)? * 1024u64 * 1024u64,
-            "--key" => key_hex = value,
-            "--salt" => salt_hex = value,
+            "--key" => {
+                has_key = true
+                key = decode_hex_key(value)?
+            },
+            "--salt" => {
+                has_salt = true
+                salt = decode_hex_key(value)?
+            },
             "--signature-size" => sig_size = heme.cli.number(value, 1, 32)?,
             "--allow-origin" => {
                 for item in value.split(",") {
@@ -53,13 +61,12 @@ priv fn serve(args: Vec<str>) needs {
             _ => fail .InvalidParameter { detail: "invalid serve option '$flag'" },
         }
     }
-    if (key_hex != "") != (salt_hex != "") {
+    if has_key != has_salt {
         fail .InvalidParameter { detail: "--key and --salt must be provided together" }
     }
-    if key_hex != "" {
+    if has_key {
         config.signing = .Some(SigningConfig {
-            key: decode_hex_key(key_hex)?,
-            salt: decode_hex_key(salt_hex)?,
+            key: move key, salt: move salt,
             signature_bytes: sig_size,
         })
     }
@@ -70,17 +77,15 @@ priv fn serve(args: Vec<str>) needs {
         config.root = std.sys.Fs.resolve(config.root)?
         if std.sys.Fs.stat(config.root)?.kind != .Dir { fail .InvalidParameter { detail: "expected directory" } }
     }
-    // serve_with handles requests synchronously. Give each admitted
-    // transform its own worker, with no waiting queue behind the workers.
-    let limit = std.num.min(2u64, http.WorkerPool.max_workers())
+    let workers = std.num.min(2u64, http.WorkerPool.max_workers())
     let pool = http.WorkerPool.new(http.WorkerConfig {
-        workers: limit, offload: http.OffloadOptions { max_in_flight: limit },
+        workers, offload: http.OffloadOptions { max_in_flight: MAX_IN_FLIGHT },
         max_response_bytes: 536870912,
     }) ?? fail .InvalidParameter { detail: "HTTP worker limit exceeded" }
     defer pool.release()
     provide {
         http.SseHub.None, http.Ticker.None, http.PipeLane.None, http.WorkerLane.FromPool(pool),
-        Images(move config), ImageWorkers, ImageRoutes(limit), http.Exchange.FromAppGated,
+        Images(move config), ImageWorkers, ImageRoutes(workers, MAX_IN_FLIGHT), http.Exchange.FromAppGated,
     } {
         scope {
             let workers = fork { pool.run() }
@@ -122,17 +127,24 @@ priv layer ImageWorkers: http.WorkerHandler needs { ImageService } {
     }
 }
 
-priv layer ImageRoutes(limit: u64): http.App, http.HeadGate needs { ImageService, http.WorkerLane } {
+// Includes active transforms. WorkerLane also enforces this at submission.
+priv const MAX_IN_FLIGHT: u64 = 16
+
+priv layer ImageRoutes(workers: u64, capacity: u64): http.App, http.HeadGate needs { ImageService, http.WorkerLane } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/health", 1)?
         b.add_with_plan(.Get, "/*path", 2, .Worker { max_bytes: .Some(0) })?
     }
 
-    // A full pool would shed even a cache hit. Resolve those and conditional
-    // requests here, stopping before the input read on an uncached request.
+    // While workers are busy, answer hits on the reactor. Only a miss
+    // needs a worker and may wait in the bounded offload queue.
     fn check_head(req: http.Request) -> http.HeadVerdict {
-        if req.route_id() == 2 && http.WorkerLane.in_flight() >= limit {
-            return .Reply(ImageService.get(req, false))
+        let pending = http.WorkerLane.in_flight()
+        if req.route_id() == 2 && pending >= workers {
+            let response = ImageService.get(req, false)
+            if response.status != 503 || pending >= capacity {
+                return .Reply(move response)
+            }
         }
         .Proceed
     }
@@ -413,25 +425,18 @@ priv fn respond(config: Server, cache: ResponseCache, req: http.Request, allow_t
             _ => ?,
         }
         let key = remote_response_key(rel, prefix, query, job, choices)
-        let tag = "\""
-        std.enc.push_hex(mut tag, key.digest, 32)
-        tag.push("\"")
-        let condition = http.check_conditions(req.wire(), req.rx.view_of(), .None, .Some(tag.clone()))
-        if condition is .PreconditionFailed { return http.Response.status_json(412) }
-        let status = if config.cache_bytes == 0 { "BYPASS" } else { "MISS" }
-        if config.cache_bytes > 0 {
-            if cache_lookup(cache, key) is .Some(shared) {
+        let cacheable = config.cache_bytes > 0 && config.age > 0
+        if cacheable {
+            if cache_lookup(cache, key, config.age) is .Some(shared) {
                 defer std.sync.Shared.release(move shared)
-                let response = if condition is .NotModified {
-                    http.Response.empty(304)
-                } else {
-                    shared.with { product => product_response(product.clone()) }
+                return shared.with { entry =>
+                    let condition = http.check_conditions(req.wire(), req.rx.view_of(), .None, .Some(entry.tag.clone()))
+                    if condition is .PreconditionFailed { return http.Response.status_json(412) }
+                    let response = if condition is .NotModified { http.Response.empty(304) }
+                        else { product_response(entry.product.clone()) }
+                    response_headers(move response, config, entry.tag, "HIT", start)
                 }
-                return response_headers(move response, config, tag, "HIT", start)
             }
-        }
-        if condition is .NotModified {
-            return response_headers(http.Response.empty(304), config, tag, status, start)
         }
         if !allow_transform { return http.Response.status_json(503).with_header("Retry-After", "1") }
         let data = fetch_remote_image_with_tls(rel, config.proxy)?
@@ -442,8 +447,15 @@ priv fn respond(config: Server, cache: ResponseCache, req: http.Request, allow_t
             }
         }
         let product = heme.cli.transform(move data, job)?
-        if !cache_insert(cache, key, product) { status = "BYPASS" }
-        return response_headers(product_response(move product), config, tag, status, start)
+        // The URL identifies a cache slot, but only the encoded bytes
+        // identify this representation. A missing origin has no validator.
+        let tag = "\"${std.enc.hex_32(std.hash.blake3(product.bytes))}\""
+        let status = if cacheable && cache_insert(cache, key, product, tag) { "MISS" } else { "BYPASS" }
+        let condition = http.check_conditions(req.wire(), req.rx.view_of(), .None, .Some(tag.clone()))
+        if condition is .PreconditionFailed { return http.Response.status_json(412) }
+        let response = if condition is .NotModified { http.Response.empty(304) }
+            else { product_response(move product) }
+        return response_headers(move response, config, tag, status, start)
     }
     if config.root == "" { return http.Response.status_json(404) }
     let (resolved_root, path) = source_path(config.root, rel)?
@@ -476,7 +488,7 @@ priv fn respond(config: Server, cache: ResponseCache, req: http.Request, allow_t
             let response = if condition is .NotModified {
                 http.Response.empty(304)
             } else {
-                shared.with { product => product_response(product.clone()) }
+                shared.with { entry => product_response(entry.product.clone()) }
             }
             return response_headers(move response, config, tag, "HIT", start)
         }

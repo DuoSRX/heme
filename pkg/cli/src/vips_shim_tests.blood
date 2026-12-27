@@ -319,3 +319,25 @@ test "CLI vipsheader resolution and vipsthumbnail delete preserves EXIF and sour
         assert std.path.join_in(.Windows, "C:\\tmp", "C:\\out\\out.png") == "C:\\out\\out.png"
     }
 }
+
+test "CLI vips resize n=-1 retains animated frames timing and independent scales" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let anim = cli_animation()?
+        anim.frames[1].delay_ms = 160
+        let options = heme.codecs.EncodeOptions { lossless: true }
+        for fmt in [heme.codecs.CodecFormat.Gif, .Webp, .Avif] {
+            let input = temp.join("two.${fmt.extension()}")?
+            let output = temp.join("out.webp")?
+            std.sys.Fs.write(input, heme.codecs.encode_animated(anim, fmt, options)?)?
+            let _ = vips_command(["vips", "resize", "$input[n=-1]", "$output[lossless]", "0.5", "--vscale", "0.75"])?
+            let resized = heme.codecs.decode_animated(std.sys.Fs.read(output)?, heme.codecs.DecodeOptions {})?
+            assert resized.frames.len() == 2 && resized.width == 8 && resized.height == 12
+            assert resized.frames[0].delay_ms == 90 && resized.frames[1].delay_ms == 160
+            assert resized.frames[0].image.tile.u8_data[0] == 255 && resized.frames[1].image.tile.u8_data[2] == 255
+            let _ = vips_command(["vips", "resize", input, output.clone(), "0.5"])?
+            assert !heme.codecs.is_animated(std.sys.Fs.read(output)?)
+        }
+    }
+}

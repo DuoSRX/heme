@@ -125,7 +125,7 @@ test "signed proxy checks every address in a DNS answer before dialing" {
 
 // Each scripted reply gets its own connection. Bound both accept and request
 // reads so a regression that drops a request cannot strand the test worker.
-priv fn reply_to_origin_requests(listener: std.os.Fd, replies: Vec<str>) -> bool
+priv fn reply_to_origin_requests(listener: std.os.Fd, replies: Vec<str>, path: str = "") -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let poll = std.sys.Poll.open()?
     defer std.sys.Poll.close(mut poll)?
@@ -138,7 +138,9 @@ priv fn reply_to_origin_requests(listener: std.os.Fd, replies: Vec<str>) -> bool
         defer http.Socket.close(move socket)
         let target = if i == 0 { "/dir/photo?x=1" } else { "/final?x=2" }
         let line = socket.read_line_str(1024, deadline) ?? return false
-        if line != .Some("GET $target HTTP/1.1") { return false }
+        if path != "" {
+            if line != .Some("GET $path HTTP/1.1") { return false }
+        } else if line != .Some("GET $target HTTP/1.1") { return false }
         let close = false
         loop {
             let next = socket.read_line_str(1024, deadline) ?? return false
@@ -231,6 +233,52 @@ test "signed proxy refuses unsafe redirects before requesting the next hop" {
                 _ => ?,
             }
             assert denied && count == 1
+        }
+    }
+}
+
+priv fn svg_reply(width: u32) -> str {
+    let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"$width\" height=\"2\"><rect width=\"1\" height=\"1\"/></svg>"
+    "HTTP/1.1 200 OK\r\nContent-Length: ${svg.len()}\r\n\r\n$svg"
+}
+
+test "proxy revalidates uncached representations before checking conditional requests" {
+    provide {
+        std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        std.sys.Dns.Memory, std.sys.Random.Live, std.sys.TlsRoots.Live, std.tasks.PoolTasks,
+    } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        std.sys.DnsTable.set("images.example.org", ["127.0.0.1"])
+        let origin = "http://images.example.org:$port"
+        let url = "/f:png/plain/$origin/image"
+        let proxy = RemoteProxyConfig { allowed_origins: [origin], allow_private_ips: true, timeout_ms: 3000 }
+        let replies: Vec<str> = [svg_reply(2), svg_reply(3), svg_reply(3),
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n", svg_reply(4)]
+        scope {
+            let server = fork { reply_to_origin_requests(listener, replies, "/image") ?? false }
+            defer { assert std.tasks.Task.join_ok(move server) }
+            let config = Server { root: "", proxy: proxy.clone(), age: 0 }
+            provide { Images(move config), http.WorkerLane.None, ImageRoutes(2, MAX_IN_FLIGHT) } {
+                let first = http.call(.Get, url)
+                let tag = first.header("ETag") ?? ""
+                assert first.status == 200 && tag != "" && first.header("X-Heme-Cache") == .Some("BYPASS")
+                let changed = http.call(.Get, url, "If-None-Match: $tag")
+                let fresh = changed.header("ETag") ?? ""
+                assert changed.status == 200 && fresh != tag && changed.header("X-Heme-Dims") == .Some("3x2")
+                assert http.call(.Get, url, "If-None-Match: $fresh").status == 304
+                assert http.call(.Get, url, "If-None-Match: *").status == 400
+            }
+            let cached = Server { root: "", proxy, age: 60 }
+            provide { Images(move cached), http.WorkerLane.None, ImageRoutes(2, MAX_IN_FLIGHT) } {
+                let r = http.call(.Get, url)
+                let tag = r.header("ETag") ?? ""
+                assert r.status == 200 && tag != ""
+                let hit = http.call(.Get, url, "If-None-Match: $tag")
+                assert hit.status == 304 && hit.header("X-Heme-Cache") == .Some("HIT")
+                assert http.call(.Get, url, "If-Match: \"bad\"").status == 412
+            }
         }
     }
 }

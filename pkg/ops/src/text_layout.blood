@@ -23,8 +23,8 @@ priv fn text_mark(c: u32) -> bool {
 }
 
 priv fn text_direction(c: u32) -> Direction {
-    if c >= 48 && c <= 57 { return .EuropeanNumber }
-    if (c >= 0x660 && c <= 0x669) || (c >= 0x6f0 && c <= 0x6f9) { return .ArabicNumber }
+    if (c >= 48 && c <= 57) || (c >= 0x6f0 && c <= 0x6f9) { return .EuropeanNumber }
+    if c >= 0x660 && c <= 0x669 { return .ArabicNumber }
     if c == 0x061c { return .Arabic }
     if c == 0x200f { return .Right }
     if c == 0x200e { return .Left }
@@ -179,7 +179,7 @@ priv fn resolve_brackets(mut line: [TextCluster], base: Direction) {
 }
 
 priv fn european_terminator(c: u32) -> bool {
-    c is 0x25 | 0x24 | 0x20ac | 0xa3 | 0xa5 | 0x23 | 0xb0 | 0x2b | 0x2d | 0xb1
+    c is 0x25 | 0x24 | 0x20ac | 0xa3 | 0xa5 | 0x23 | 0xb0 | 0xb1
 }
 
 priv fn resolve_numbers(mut line: [TextCluster], base: Direction) {
