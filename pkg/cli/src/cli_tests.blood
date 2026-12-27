@@ -1144,3 +1144,177 @@ test "CLI streaming stages a steep reduction once before wide convolution" {
         assert actual.image == heme.codecs.decode_png(expected.bytes, heme.codecs.DecodeOptions {})?.image
     }
 }
+
+// The upper-right quadrant has both a bright primary and a high gain.
+// A wrong axis or a crop applied to only one image separates the two.
+priv fn cli_hdr(scale: u32, orientation: heme.core.ExifOrientation = .Normal, profile: bool = false)
+    -> Vec<u8> fails { heme.core.HemeError } {
+    let base = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(48, 32)?)?
+    let gain = heme.core.RasterImage.zeros(heme.core.ImageMeta.new(48 / scale, 32 / scale, .U8, .GraySrgb, .Gray)?)?
+    for y in 0..32i64 {
+        for x in 0..48i64 {
+            let spot = x >= 24 && y < 16
+            for c in 0..3u8 { base.tile.set_f32(x, y, c, if spot { 0.9f32 } else { 0.25f32 }) }
+            gain.tile.set_f32(x / scale.to_i64(), y / scale.to_i64(), 0, if spot { 1.0f32 } else { 0.0f32 })
+        }
+    }
+    let md = heme.codecs.ImageMetadata { orientation, exif: heme.codecs.build_exif_orientation(orientation),
+        icc: if profile { cli_p3_profile() } else { [] } }
+    heme.codecs.encode_ultrahdr_jpeg(base, gain, heme.codecs.GainMapMetadata {
+        alternate_hdr_headroom: 2.5f32, gain_map_max: [2.5f32; 3] }, md, heme.codecs.EncodeOptions { quality: 100 })?
+}
+
+priv fn cli_read_hdr(path: str) -> heme.codecs.GainMapBundle needs { std.sys.Fs }
+    fails { std.sys.IoError, heme.core.HemeError } {
+    heme.codecs.decode_with_gain_map(std.sys.Fs.read(path)?, heme.codecs.DecodeOptions {})?
+        ?? fail .MalformedInput { detail: "missing gain map" }
+}
+
+test "CLI HDR converts JPEG to AVIF and back, reports headroom on stdin and keeps pipes binary" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let src = temp.join("in.jpg")?
+        let avif = temp.join("hdr.avif")?
+        let out = temp.join("out.jpg")?
+        let data = cli_hdr(2, .Normal, true)?
+        std.sys.Fs.write(src, data)?
+        assert execute(["convert", src.clone(), avif.clone(), "--to-srgb", "--lossless"]) == 0
+        let a = cli_read_hdr(avif)?
+        assert a.base.format == .Avif && a.base.metadata.icc.is_empty()
+        assert a.gain_map.meta.width == 24 && a.gain_map.meta.height == 16
+        assert execute(["convert", avif.clone(), out.clone(), "--quality", "98"]) == 0
+        let b = cli_read_hdr(out)?
+        assert b.base.format == .Jpeg && b.metadata == a.metadata && b.metadata.alternate_hdr_headroom == 2.5f32
+        assert b.gain_map.tile.sample_f32(18, 4, 0) > 0.95f32 && b.gain_map.tile.sample_f32(6, 4, 0) < 0.05f32
+        for path in [src.clone(), avif.clone(), out.clone()] {
+            let report = std.json.decode<Info>(run(["info", path.clone(), "--json"])?)?
+            assert report.gain_map && report.hdr_headroom == 2.5f32 && report.width == 48
+            assert run(["info", path.clone()])?.contains("HDR (+2.5 stops)")
+        }
+        std.sys.Stdio.Capture.feed(data)
+        let piped = std.json.decode<Info>(run(["info", "--json", "-"])?)?
+        assert piped.gain_map && piped.hdr_headroom == 2.5f32
+        std.sys.Stdio.Capture.feed(data)
+        assert execute(["convert", "-", "-", "--format", "avif"]) == 0
+        assert heme.codecs.has_gain_map(std.sys.Stdio.Capture.stdout_bytes())
+        for flag in ["--strip-gain-map", "--strip"] {
+            assert execute(["convert", avif.clone(), out.clone(), flag.clone()]) == 0
+            let plain = std.json.decode<Info>(run(["info", out.clone(), "--json"])?)?
+            assert !plain.gain_map && plain.hdr_headroom == 0.0f32
+            assert heme.codecs.decode_jpeg(std.sys.Fs.read(out)?, heme.codecs.DecodeOptions {})?.metadata.exif.is_empty() == (flag == "--strip")
+        }
+        assert execute(["convert", src, out, "--page", "1"]) == 2
+    }
+}
+
+test "CLI HDR resize preserves full and half resolution, centered cover crops and limits" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let src = temp.join("in.jpg")?
+        let out = temp.join("out.jpg")?
+        for scale in [1u32, 2u32] {
+            std.sys.Fs.write(src, cli_hdr(scale)?)?
+            assert execute(["resize", src.clone(), out.clone(), "--width", "24", "--kernel", "nearest"]) == 0
+            let resized = cli_read_hdr(out)?
+            assert resized.base.image.meta.width == 24 && resized.base.image.meta.height == 16
+            assert resized.gain_map.meta.width == 24 / scale && resized.gain_map.meta.height == 16 / scale
+            assert resized.gain_map.tile.sample_f32(18 / scale.to_i64(), 4 / scale.to_i64(), 0) > 0.9f32
+            assert execute(["resize", src.clone(), out.clone(), "--width", "16", "--height", "16", "--fit", "cover"]) == 0
+            let covered = cli_read_hdr(out)?
+            assert covered.base.image.meta.width == 16 && covered.base.image.meta.height == 16
+            assert covered.gain_map.meta.width == 16 / scale && covered.gain_map.meta.height == 16 / scale
+            assert execute(["resize", src.clone(), out.clone(), "--width", "96", "--max-pixels", "1536"]) != 0
+            assert execute(["resize", src.clone(), out.clone(), "--width", "8", "--max-pixels", "1535"]) != 0
+            assert cli_read_hdr(out)?.base.image.meta.width == 16
+        }
+    }
+}
+
+test "CLI HDR pipeline applies orientation, smart crop and rotation to aligned rasters and batch outputs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let input = temp.join("input")?
+        let batch = temp.join("batch")?
+        std.sys.Fs.create_dir(input)?
+        let src = "$input/photo.jpg"
+        let out = temp.join("out.jpg")?
+        std.sys.Fs.write(src, cli_hdr(2, .Rotate90)?)?
+        let ops = "orient,smartcrop:16x20:centre:nearest,rotate:90"
+        assert execute(["pipeline", src.clone(), out.clone(), "--ops", ops.clone()]) == 0
+        let b = cli_read_hdr(out)?
+        assert b.base.image.meta.orientation == .Normal && b.base.metadata.orientation == .Normal
+        assert b.base.image.meta.width == 20 && b.base.image.meta.height == 16
+        assert b.gain_map.meta.width == 10 && b.gain_map.meta.height == 8
+        assert b.base.image.tile.sample_f32(4, 12, 0) > 0.8f32 && b.gain_map.tile.sample_f32(2, 6, 0) > 0.9f32
+        assert b.base.image.tile.sample_f32(14, 4, 0) < 0.4f32 && b.gain_map.tile.sample_f32(7, 2, 0) < 0.1f32
+        assert execute(["pipeline", "--batch", input.clone(), batch.clone(), "--ops",
+            "$ops,flip,flop,crop:10,0,10,8", "--format", "avif"]) == 0
+        let cropped = cli_read_hdr("$batch/photo.avif")?
+        assert cropped.gain_map.meta.width == 5 && cropped.gain_map.meta.height == 4
+        assert cropped.gain_map.tile.sample_f32(2, 2, 0) > 0.9f32
+        assert execute(["resize", "--batch", input.clone(), batch.clone(), "--width", "12", "--strip-gain-map"]) == 0
+        assert !heme.codecs.has_gain_map(std.sys.Fs.read("$batch/photo.jpg")?)
+        assert execute(["convert", "--batch", input, batch.clone(), "--format", "avif", "--hdr-tonemap"]) == 0
+        assert !heme.codecs.has_gain_map(std.sys.Fs.read("$batch/photo.avif")?)
+        for incompatible in ["negate", "rotate:45", "lut3d:noir"] {
+            assert execute(["pipeline", src.clone(), out.clone(), "--ops", incompatible.clone()]) == 0
+            assert !heme.codecs.has_gain_map(std.sys.Fs.read(out)?)
+        }
+    }
+}
+
+test "CLI HDR tone maps before edits with default and explicit exposure, ordinary SDR is unchanged" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let src = temp.join("in.jpg")?
+        let out = temp.join("out.png")?
+        std.sys.Fs.write(src, cli_hdr(2)?)?
+        let b = cli_read_hdr(src)?
+        let hdr = heme.codecs.apply_gain_map(b.base.image, b.gain_map, b.metadata, b.metadata.alternate_hdr_headroom)?
+        for exposure in [1.0f32, 0.35f32] {
+            let args: Vec<str> = ["pipeline", src.clone(), out.clone(), "--hdr-tonemap"]
+            if exposure != 1.0f32 { args.push("0.35") }
+            args.push("--ops")
+            args.push("flop")
+            assert execute(args) == 0
+            let result = heme.codecs.decode_png(std.sys.Fs.read(out)?, heme.codecs.DecodeOptions {})?
+            let expected = heme.codecs.tonemap_hdr_to_srgb(hdr, exposure)?
+            assert result.metadata.icc.is_empty() && result.image != b.base.image
+            for y in 0..32i64 {
+                for x in 0..48i64 {
+                    assert result.image.tile.sample_f32(x, y, 0) == expected.tile.sample_f32(47 - x, y, 0)
+                }
+            }
+        }
+        for bad in ["-0.2", "NaN", "inf"] {
+            assert execute(["convert", src.clone(), out.clone(), "--hdr-tonemap", bad.clone()]) == 2
+        }
+        let sdr = sample_jpeg()?
+        std.sys.Fs.write(src, sdr)?
+        assert execute(["convert", src, out.clone(), "--hdr-tonemap"]) == 0
+        assert heme.codecs.decode_png(std.sys.Fs.read(out)?, heme.codecs.DecodeOptions {})?.image ==
+            heme.codecs.decode_jpeg(sdr, heme.codecs.DecodeOptions {})?.image
+    }
+}
+
+test "CLI HDR large JPEG bypasses the primary-only streaming reader and writer" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let src = temp.join("large.jpg")?
+        let dst = temp.join("still.jpg")?
+        let base = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(1400, 1024)?)?
+        assert base.meta.total_bytes() >= 4194304
+        let gain = heme.core.RasterImage.zeros(heme.core.ImageMeta.new(175, 128, .U8, .GraySrgb, .Gray)?)?
+        let bytes = heme.codecs.encode_ultrahdr_jpeg(base, gain, heme.codecs.GainMapMetadata {},
+            heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
+        std.sys.Fs.write(src, bytes)?
+        assert execute(["convert", src, dst.clone()]) == 0
+        let info = heme.codecs.probe_gain_map_info(std.sys.Fs.read(dst)?)
+        assert info.present && info.gain_map_width == 175 && info.gain_map_height == 128
+    }
+}

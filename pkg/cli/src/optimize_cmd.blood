@@ -1,0 +1,208 @@
+namespace heme.cli
+
+// Decimal kB and MB. Accumulate whole bytes exactly, even above 2^53.
+priv fn byte_budget(raw: str) -> u64 fails { heme.core.HemeError } {
+    let s = raw.ascii_lower_str()
+    let size = s.strip_suffix("b") ?? s
+    let scale = if size.ends_with("k") { 1000u64 } else if size.ends_with("m") { 1000000u64 }
+        else { return number(raw, 1, std.u64.MAX)? }
+    let amount = size[..(size.len() - 1)]
+    let fraction = 0u64
+    let whole = if (try amount.split_once(".")) is .Ok(pair) {
+        if pair.after == "" { fail .InvalidParameter { detail: "invalid byte budget '$raw'" } }
+        let place = scale
+        for i in 0..pair.after.len() {
+            place /= 10
+            let digit = pair.after.byte(i)
+            if digit < 48 || digit > 57 || (place == 0 && digit != 48) {
+                fail .InvalidParameter { detail: "expected a whole number of bytes" }
+            }
+            fraction += (digit - 48).to_u64() * place
+        }
+        pair.before
+    } else { amount.clone() }
+    let bytes = number(whole, 0, (std.u64.MAX - fraction) / scale)? * scale + fraction
+    if bytes == 0 { fail .InvalidParameter { detail: "expected a positive byte budget" } }
+    bytes
+}
+
+priv fn optimize_formats(list: str) -> Vec<heme.codecs.CodecFormat> fails { heme.core.HemeError } {
+    let formats: Vec<heme.codecs.CodecFormat> = []
+    for name in list.split(",") {
+        let f = format_name(name)?
+        if !(f is .Jpeg | .Webp | .Avif | .Jxl | .Png | .Gif | .Qoi) {
+            fail .InvalidParameter { detail: "cannot optimize '$name'" }
+        }
+        if !formats.contains(f) { formats.push(f) }
+    }
+    if formats.is_empty() { fail .InvalidParameter { detail: "expected at least one candidate format" } }
+    formats
+}
+
+@derive(std.Json)
+priv struct ScoreReport {
+    format: str, quality: u8, lossless: bool, palette: bool,
+    ssim: f64, psnr: f64, mean_delta_e: f64, meets_target: bool,
+}
+
+@derive(std.Json)
+priv struct CandidateReport {
+    @std.Json(flatten)
+    score: ScoreReport,
+    bytes: u64,
+}
+
+@derive(std.Json)
+priv struct OptimizeReport {
+    output: str, input_bytes: u64, output_bytes: u64, saved_ratio: f64,
+    @std.Json(flatten)
+    score: ScoreReport,
+    candidates: Vec<CandidateReport>,
+}
+
+@derive(std.Json)
+priv struct BatchReport {
+    input_bytes: u64 = 0, output_bytes: u64 = 0, saved_ratio: f64 = 0.0,
+    files: Vec<OptimizeReport> = [],
+}
+
+priv fn score_report(c: heme.codecs.OptimizeCandidate) -> ScoreReport {
+    ScoreReport { format: c.format.extension(), quality: c.quality, lossless: c.lossless, palette: c.palette,
+        ssim: c.ssim, psnr: c.psnr, mean_delta_e: c.mean_delta_e, meets_target: c.meets_target }
+}
+
+priv fn savings(input: u64, output: u64) -> f64 {
+    if input == 0 { 0.0 } else { 1.0 - output.to_f64() / input.to_f64() }
+}
+
+priv fn byte_change(ratio: f64) -> str {
+    let sign = if ratio > 0.0 { "-" } else if ratio < 0.0 { "+" } else { "" }
+    "$sign${std.text.fmt_f64_fixed(std.f64.abs(ratio) * 100.0, 1)}%"
+}
+
+priv fn optimize_text(r: OptimizeReport) -> str {
+    let c = r.score
+    let line = "${r.output}  ${c.format} q=${c.quality}"
+    if c.lossless { line.push(" lossless") }
+    if c.palette { line.push(" palette") }
+    line.push("  ${r.output_bytes} B (${byte_change(r.saved_ratio)})  SSIM ${std.text.fmt_f64_fixed(c.ssim, 4)}")
+    line.push("  dE ${std.text.fmt_f64_fixed(c.mean_delta_e, 2)}")
+    if !c.meets_target { line.push("  (target missed)") }
+    line
+}
+
+priv fn optimize_file(move data: Vec<u8>, output: str, replace_extension: bool,
+    job: Job, options: heme.codecs.OptimizeOptions) -> (OptimizeReport, Vec<u8>)
+    needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let input_bytes = data.len()
+    let (decoded, _) = decode_owned(move data, job)?
+    let result = heme.codecs.optimize_image_parallel(decoded.image, decoded.metadata, options)?
+    let score = score_report(result.best)
+    let path = if replace_extension {
+        std.path.with_extension_in(std.path.host_flavor(), output, score.format)
+            ?? fail .InvalidParameter { detail: "expected output file name" }
+    } else { output.clone() }
+    let candidates: Vec<CandidateReport> = []
+    for c in result.candidates { candidates.push(CandidateReport { score: score_report(c), bytes: c.bytes }) }
+    let report = OptimizeReport { output: path, input_bytes, output_bytes: result.data.len(),
+        saved_ratio: savings(input_bytes, result.data.len()), score, candidates: move candidates }
+    (move report, move result.data)
+}
+
+// Winners are data-dependent. Stage each sibling with a closed descriptor
+// until every final name is known, so collisions leave all originals intact.
+priv fn optimize_batch(input: str, output: str, job: Job, options: heme.codecs.OptimizeOptions, json: bool)
+    -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, heme.core.HemeError } {
+    let entries = std.sys.Fs.list(input)?
+    std.sys.Fs.make_dir_all(output)?
+    let destinations = Set.new<str>()
+    let batch = BatchReport {}
+    let staged: Vec<std.path.OsPath> = []
+    let published = 0u64
+    errdefer {
+        for i in published..staged.len() { let _ = try std.sys.Fs.remove_os(staged[i]) }
+    }
+    for entry in entries {
+        if entry.kind != .File { continue }
+        let .Some(src) = heme.codecs.format_from_path(entry.name) else { continue }
+        if src == .Pdf { continue }
+        let (file, bytes) = optimize_file(std.sys.Fs.read("$input/${entry.name}")?, "$output/${entry.name}", true, job, options)?
+        if !destinations.insert(batch_key(file.output)) {
+            fail .InvalidParameter { detail: "multiple inputs map to '${file.output}'" }
+        }
+        let (temp, fd) = std.sys.AtomicFile.into_parts(std.sys.AtomicFile.create(file.output, 0o644)?)
+        staged.push(move temp)
+        {
+            defer std.sys.Fs.close(move fd)?
+            std.sys.Fs.write_all(fd, bytes)?
+        }
+        batch.input_bytes += file.input_bytes
+        batch.output_bytes += file.output_bytes
+        batch.files.push(move file)
+    }
+    for file in batch.files {
+        std.sys.Fs.rename_os(staged[published], std.path.OsPath.from_str(file.output))?
+        published += 1
+    }
+    batch.saved_ratio = savings(batch.input_bytes, batch.output_bytes)
+    if json { return std.json.encode(batch) }
+    let text = ""
+    for file in batch.files { text.push("${optimize_text(file)}\n") }
+    text.push("Processed ${batch.files.len()} images  ${batch.input_bytes} B -> ${batch.output_bytes} B (${byte_change(batch.saved_ratio)})")
+    text
+}
+
+priv fn optimize_command(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, heme.core.HemeError } {
+    let batch = args.len() > 1 && args[1] == "--batch"
+    let i = if batch { 2u64 } else { 1u64 }
+    let input = argument(args, mut i)?
+    let output = argument(args, mut i)?
+    if input == "" || output == "" || (batch && (is_stdio_path(input) || is_stdio_path(output))) {
+        fail .InvalidParameter { detail: "expected optimize INPUT OUTPUT or optimize --batch IN_DIR OUT_DIR" }
+    }
+    let job = Job { steps: [] }
+    let options = heme.codecs.OptimizeOptions {}
+    let json = false
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        if decode_option(flag, args, mut i, mut job)? { continue }
+        match flag {
+            "--formats" => options.formats = optimize_formats(argument(args, mut i)?)?,
+            "--min-ssim" => {
+                let v = std.num.parse_f64(argument(args, mut i)?) ?? fail .InvalidParameter { detail: "invalid SSIM" }
+                if !(v > 0.5 && v <= 1.0) { fail .InvalidParameter { detail: "expected SSIM in (0.5, 1]" } }
+                options.min_ssim = v
+            },
+            "--max-delta-e" => {
+                let v = std.num.parse_f64(argument(args, mut i)?) ?? fail .InvalidParameter { detail: "invalid delta E" }
+                if !std.f64.is_finite(v) || v < 0.0 { fail .InvalidParameter { detail: "expected nonnegative delta E" } }
+                options.max_delta_e = v
+            },
+            "--max-bytes" => options.max_bytes = byte_budget(argument(args, mut i)?)?,
+            "--min-q" => options.min_quality = quality(argument(args, mut i)?)?,
+            "--max-q" => options.max_quality = quality(argument(args, mut i)?)?,
+            "--json" => json = true,
+            _ => fail .InvalidParameter { detail: "invalid optimize option '$flag'" },
+        }
+    }
+    if options.min_quality > options.max_quality { fail .InvalidParameter { detail: "--min-q exceeds --max-q" } }
+    options.strip_metadata = job.encode.strip_metadata
+    if batch { return optimize_batch(input, output, job, options, json)? }
+    let auto = output.ascii_lower_str().ends_with(".auto")
+    if !auto && !is_stdio_path(output) && options.formats.is_empty() {
+        if (try std.path.extension_in(std.path.host_flavor(), output)) is .Ok(ext) {
+            options.formats = optimize_formats(ext)?
+        }
+    }
+    let replace = !is_stdio_path(output) && (auto || options.formats.len() != 1)
+    let (file, bytes) = optimize_file(read_file_or_stdin(input)?, output, replace, job, options)?
+    write_file_or_stdout(file.output, bytes)?
+    let report = if json { std.json.encode(file) } else { optimize_text(file) }
+    if is_stdio_path(output) {
+        std.sys.Stdio.eprintln(report)
+        return ""
+    }
+    report
+}

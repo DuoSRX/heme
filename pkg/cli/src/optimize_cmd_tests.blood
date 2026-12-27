@@ -1,0 +1,127 @@
+namespace heme.cli
+
+test "CLI optimize parses decimal byte budgets exactly and rejects invalid options" {
+    for s in ["150000", "150kb", "150K", "0.15Mb", "0.150000M"] { assert byte_budget(s)? == 150000 }
+    assert byte_budget("1.5MB")? == 1500000 && byte_budget("1m")? == 1000000
+    assert byte_budget("18446744073709.551615mb")? == std.u64.MAX
+    for s in ["", "0", "0K", "1.2", "1..2k", "-3m", "1gb", "NaNkb", "1.0001k", "18446744073709.551616m"] {
+        assert (try byte_budget(s)).is_err()
+    }
+    assert optimize_formats("jpeg,JPG,png,WebP,avif,gif,qoi,jxl")? == [
+        heme.codecs.CodecFormat.Jpeg, .Png, .Webp, .Avif, .Gif, .Qoi, .Jxl,
+    ]
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        for bad in ["--formats bmp", "--formats jpg,,gif", "--min-q 0", "--max-q 101", "--min-q 96",
+            "--min-ssim 0.5", "--min-ssim NaN", "--max-delta-e -1", "--page 1 --first-frame", "--max-pixels 0"] {
+            let args: Vec<str> = ["optimize", "-", "-"]
+            args.append_move(bad.split(" "))
+            assert execute(args) == 2
+        }
+    }
+}
+
+test "CLI optimize inferred JPEG, byte constraint, metadata stripping and JSON metrics" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let src = temp.join("input.png")?
+        let out = temp.join("out.JPEG")?
+        let md = heme.codecs.ImageMetadata { exif: heme.codecs.build_exif_orientation(.Rotate90), icc: [] }
+        let image = pattern(32)?
+        let source = heme.codecs.encode_png(image, md, heme.codecs.EncodeOptions {})?
+        std.sys.Fs.write(src, source)?
+        assert execute(["optimize", src.clone(), out.clone(), "--min-q", "60", "--max-q", "75",
+            "--max-bytes", "2KB", "--min-ssim", "0.9", "--max-delta-e", "20", "--strip", "--json"]) == 0
+        let report = std.json.decode<OptimizeReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        let bytes = std.sys.Fs.read(out)?
+        assert report.output == out && report.input_bytes == source.len() && report.output_bytes == bytes.len()
+        assert report.saved_ratio == 1.0 - bytes.len().to_f64() / source.len().to_f64()
+        assert report.score.format == "jpg" && report.score.quality == 75 && !report.score.lossless && !report.score.palette
+        assert report.candidates.len() == 1 && report.candidates[0].bytes == bytes.len() && bytes.len() <= 2000
+        let decoded = heme.codecs.decode_jpeg(bytes, heme.codecs.DecodeOptions {})?
+        assert decoded.metadata.exif.is_empty()
+        let diff = heme.ops.compare_images(image, decoded.image, heme.ops.DiffOptions { generate_heatmap: false })?
+        assert report.score.ssim == diff.ssim && report.score.psnr == diff.psnr_rgb
+        assert report.score.mean_delta_e == diff.mean_delta_e
+        assert report.score.meets_target == (diff.ssim >= 0.9 && diff.mean_delta_e <= 20.0)
+        let missed = run(["optimize", src.clone(), out.clone(), "--max-bytes", "1"])?
+        assert missed.contains("target missed") && missed.contains("SSIM") && missed.contains("dE")
+        assert execute(["optimize", src, out.clone(), "--max-pixels", "1023"]) != 0
+        assert !heme.codecs.decode_jpeg(std.sys.Fs.read(out)?, heme.codecs.DecodeOptions {})?.metadata.exif.is_empty()
+    }
+}
+
+test "CLI optimize auto shootout and multiple formats write only the winning extension" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let src = temp.join("in.qoi")?
+        std.sys.Fs.write(src, heme.codecs.encode_qoi(pattern(16)?)?)?
+        let auto = temp.join("winner.auto")?
+        let report = std.json.decode<OptimizeReport>(run(["optimize", src.clone(), auto.clone(), "--json"])?)?
+        assert report.candidates.len() == 3 && report.candidates[0].score.format == "webp"
+        assert report.candidates[1].score.format == "avif" && report.candidates[2].score.format == "jpg"
+        assert !std.sys.Fs.exists(auto)? && report.output == temp.join("winner.${report.score.format}")?
+        let bytes = std.sys.Fs.read(report.output)?
+        assert heme.codecs.sniff_format(bytes) == .Some(format_name(report.score.format)?)
+        for c in report.candidates { assert !c.score.meets_target || c.bytes >= bytes.len() }
+        let other = temp.join("another.jpg")?
+        let result = std.json.decode<OptimizeReport>(run(["optimize", src, other.clone(),
+            "--formats", "png,qoi", "--min-ssim", "1", "--json"])?)?
+        assert !std.sys.Fs.exists(other)? && result.candidates.len() == 2
+        assert result.score.meets_target && result.score.ssim == 1.0 && result.score.lossless
+        assert result.output == temp.join("another.${result.score.format}")? && std.sys.Fs.exists(result.output)?
+    }
+}
+
+test "CLI optimize binary pipes select frames and keep JSON off stdout" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        let gif = heme.codecs.encode_animated(cli_animation()?, .Gif, heme.codecs.EncodeOptions {})?
+        std.sys.Stdio.Capture.feed(gif)
+        assert execute(["optimize", "-", "-", "--formats", "qoi", "--page", "1", "--json"]) == 0
+        let bytes = std.sys.Stdio.Capture.stdout_bytes()
+        let report = std.json.decode<OptimizeReport>(std.sys.Stdio.Capture.stderr_text()?)?
+        assert report.output == "-" && report.output_bytes == bytes.len() && report.score.format == "qoi"
+        assert heme.codecs.decode_qoi(bytes, heme.codecs.DecodeOptions {})?.image.tile.u8_data[2] >= 245
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed(gif)
+        assert execute(["optimize", "-", "-", "--formats", "png", "--first-frame", "--to-srgb"]) == 0
+        let png = std.sys.Stdio.Capture.stdout_bytes()
+        assert heme.codecs.decode_png(png, heme.codecs.DecodeOptions {})?.image.tile.u8_data[0] >= 245
+    }
+}
+
+test "CLI optimize batch reports totals, preserves originals on collision and cleans staging files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let input = temp.join("in")?
+        let output = temp.join("out")?
+        std.sys.Fs.create_dir(input)?
+        let data = heme.codecs.encode_qoi(pattern(16)?)?
+        for name in ["alpha", "beta"] { std.sys.Fs.write("$input/$name.qoi", data)? }
+        std.sys.Fs.write("$input/ignore.txt", b"text")?
+        let report = std.json.decode<BatchReport>(run(["optimize", "--batch", input.clone(), output.clone(),
+            "--formats", "png,webp", "--json"])?)?
+        assert report.files.len() == 2 && report.input_bytes == 2 * data.len()
+        let total = 0u64
+        for file in report.files {
+            let bytes = std.sys.Fs.read(file.output)?
+            assert file.output.ends_with(".${file.score.format}") && file.candidates.len() == 2
+            assert heme.codecs.sniff_format(bytes) == .Some(format_name(file.score.format)?)
+            total += bytes.len()
+        }
+        assert report.output_bytes == total && report.saved_ratio == 1.0 - total.to_f64() / report.input_bytes.to_f64()
+        let fixed = temp.join("fixed")?
+        let text = run(["optimize", "--batch", input.clone(), fixed.clone(), "--formats", "jpg"])?
+        assert text.contains("Processed 2 images") && text.contains(" B -> ") && text.contains("%")
+        assert std.sys.Fs.exists("$fixed/alpha.jpg")? && std.sys.Fs.exists("$fixed/beta.jpg")?
+        let alias = if std.os.macos() || std.path.host_flavor() == .Windows { "ALPHA" } else { "alpha" }
+        std.sys.Fs.write("$input/$alias.png", heme.codecs.encode_png(pattern(16)?, heme.codecs.ImageMetadata.empty(),
+            heme.codecs.EncodeOptions {})?)?
+        std.sys.Fs.write("$fixed/alpha.jpg", b"original")?
+        std.sys.Fs.remove("$fixed/beta.jpg")?
+        assert execute(["optimize", "--batch", input, fixed.clone(), "--formats", "jpeg"]) == 2
+        assert std.sys.Fs.list(fixed)?.len() == 1 && std.sys.Fs.read("$fixed/alpha.jpg")?.view_of() == b"original"
+    }
+}

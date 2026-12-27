@@ -136,7 +136,7 @@ priv fn cache_insert(cache: ResponseCache, key: CacheKey, product: heme.cli.Prod
     // Keep only the encoded length, never an encoder's unused scratch capacity.
     let copy = std.sync.Shared.new(CachedProduct { tag: tag.clone(), product: heme.cli.Product {
         bytes: product.bytes.view_of().to_vec(), format: product.format,
-        width: product.width, height: product.height,
+        width: product.width, height: product.height, measured: product.measured,
     } })
     defer std.sync.Shared.release(move copy)
     cache.state.with { mut state =>

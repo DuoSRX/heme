@@ -40,14 +40,5 @@ pub fn info_file_or_stdin(path: str, json: bool) -> str needs { std.sys.Fs, std.
     if !is_stdio_path(path) { return info(path, json)? }
     let bytes = read_file_or_stdin(path)?
     let d = heme.codecs.decode_image(bytes, heme.codecs.DecodeOptions {})?
-    let m = d.image.meta
-    let report = Info {
-        format: d.format.extension(), width: m.width, height: m.height, channels: m.channels(),
-        color_space: std.text.show(m.color_space), orientation: m.orientation.to_tag(),
-        icc: std.text.show(m.icc), bytes: bytes.len(),
-    }
-    if json { return std.json.encode(report) }
-    let s = "${report.format}  ${m.width}x${m.height}  ${report.channels} channels  ${report.color_space}\n"
-    s.push("EXIF orientation ${report.orientation}  ICC ${report.icc}  ${report.bytes} bytes")
-    s
+    info_report(d.image.meta, d.format, bytes.len(), heme.codecs.probe_gain_map_info(bytes), json)
 }
