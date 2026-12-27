@@ -4,7 +4,7 @@
 
 **A streaming image engine and 15 built-in codecs in pure, safe Blood — zero C, zero `std.Unsafe`, no GC.**
 
-Ships as **1 standalone ~3 MiB binary with 0 shared libraries** (vs 60 transitive `.dylib`s / 34.3 MiB for Homebrew `libvips`), an `imgproxy`-style HTTP CDN (`heme serve`), C/Node/Python/Rust/Go bindings, `heme.wasm`, and a Split-Wipe visual workbench.
+Ships as **1 standalone ~4.8 MB binary (~2 MB compressed) with 0 shared libraries** (vs 60 transitive `.dylib`s / 34.3 MB for Homebrew `libvips`), an `imgproxy`-style HTTP CDN (`heme serve`), C/Node/Python/Rust/Go bindings, `heme.wasm`, and a Split-Wipe visual workbench.
 
 [**Website**](https://xavier-perez.com/heme/) · [**Live Wasm Playground**](https://xavier-perez.com/heme/playground/) · [**Releases**](https://github.com/DuoSRX/heme/releases) · [**Benchmarks**](#benchmarks) · [**12-Corpus Conformance**](#conformance)
 
@@ -12,7 +12,7 @@ Ships as **1 standalone ~3 MiB binary with 0 shared libraries** (vs 60 transitiv
 
 ## Install & Quick Start
 
-Download the verified single-file binary (~1.5 MiB compressed, zero runtime dependencies) or grab prebuilt `macos-arm64`, `linux-x86_64`, `linux-arm64`, `windows-x86_64`, and `wasm32` archives from [GitHub Releases](https://github.com/DuoSRX/heme/releases):
+Download the verified single-file binary (~2 MB compressed, zero runtime dependencies) or grab prebuilt `macos-arm64`, `linux-x86_64`, `linux-arm64`, `windows-x86_64`, and `wasm32` archives from [GitHub Releases](https://github.com/DuoSRX/heme/releases):
 
 ```sh
 # macOS (Apple Silicon) & Linux
@@ -58,7 +58,7 @@ Fresh-process wall-clock time and OS peak RSS measured via [`bench/compare.py`](
 | **AMD Ryzen 7 5800X3D (x86-64 AVX2)** | **24/24 fastest & lowest RSS** (12 synth + 12 DSLR) | **2.23×–2.26× median faster** (up to **7.9×** lossless WebP) · **-50% to -53% median RSS** |
 | **Raw Codecs vs Blood `pkg/image 0.1.0`** | `5.26 ms` JPEG dec · `6.21 ms` PNG enc · `12.11 ms` VP8L | **1.25×–1.93× faster** on 2048² Yosemite decode & encode |
 | **`heme serve` HTTP CDN** (Apple M4, `c=8`) | **18,534 req/s** warm 64 MiB LRU (`p50 = 0.378 ms`, **15.7 MiB** RSS) | **1,061.5 req/s** HTTP `304` ETag · **40.0 req/s** live `4000×3000 → 400×300` (**17.3 MiB** RSS) |
-| **Binary & Dependency Footprint** | **1 standalone binary (~3 MiB)** · **0 shared libs** | Homebrew `libvips`: **60 transitive `.dylib`s / 34.3 MiB** |
+| **Binary & Dependency Footprint** | **1 standalone binary (~4.8 MB · ~2 MB compressed)** · **0 shared libs** | Homebrew `libvips`: **60 transitive `.dylib`s / 34.3 MB** |
 
 Full 17-workload tables, PSNR/SSIM breakdowns, methodology caveats, and reproduction commands: **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)** · **[Interactive Web Charts](https://xavier-perez.com/heme/#benchmarks)**
 
@@ -75,9 +75,9 @@ Full 17-workload tables, PSNR/SSIM breakdowns, methodology caveats, and reproduc
 | **`resvg-test-suite`** (1,679 SVGs) | **`1,621/1,679 (96.55%)`** | Rendered with **`0` crashes** (`<style>`, CSS units, `<clipPath>`, `<mask>`, `<pattern>`, 16 `feBlend` filters) |
 | **`raw.pixls.us`** (CC0 Camera RAWs) | **`12/12 (100%)`** | Real RAWs across Canon, Nikon, Sony, Olympus, Panasonic, Blackmagic & Samsung |
 | **`lcms2` ICC v2/v3/v4** | **`10/10 (100%)`** | Matrix/TRC & 3D/4D CLUT transforms within 1 native level of LittleCMS |
-| **Brasseur Linear-Light Resize** | **`188.0` vs ideal `187.5`** | Physically linear resampling on the Dalai Lama / rule pattern (`libvips` encoded sRGB: `128.0`) |
-| **Kodak 24** (true-color round-trip) | **`168/168 (100%)`** | 24 photos × 7 codecs (`0` max pixel diff on lossless PNG, TIFF, QOI, BMP, WebP & JXL) |
-| **`psd-tools` / `libtiff` / `image-rs` / `wuffs`** | **`0` failures / mismatches** | `608+` real PSDs, `38` `libtiff` (`0` fails), `134` `image-rs` (`0` mismatches), `11/11` Wuffs BMPs, `18/18` TGAs exact |
+| **Brasseur Linear-Light Resize** | **`188.0` vs ideal `187.5`** | Physically linear resampling on 1px alternating black/white stripes (`libvips` encoded sRGB: `128.0`) |
+| **Kodak 24** (true-color round-trip) | **`168/168 (100%)`** | 24 photos × 7 codecs (`0` max pixel diff on lossless WebP & JXL; JPEG Q85 trellis, WebP Q85, AVIF Q80, JXL Q85, PNG-8) |
+| **`psd-tools` / `libtiff` / `image-rs` / `wuffs`** | **`0` crashes** | `608+` real PSDs, `38` `libtiff` (`0` fails), `134` `image-rs` (`0` mismatches), `11/11` Wuffs BMPs, `18/18` TGAs exact |
 
 Cross-codec interoperability is continuously verified against `libpng` (`624/624`), `libwebp` (`3,000/3,000`), `libjpeg-turbo` (`702/702` across 1/2, 1/4, 1/8 DCT shrink), `heif-enc`/`aomenc` AVIF (`1,342/1,342`), `cjxl`/`djxl` JXL (`90/90`), and `x265`/`heif-dec` HEIC (`224/224`).
 
