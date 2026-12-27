@@ -31,8 +31,10 @@ priv fn av_image_meta(a: AvItems, alpha: bool = false) -> heme.core.ImageMeta fa
     let w = if swap { a.height } else { a.width }
     let h = if swap { a.width } else { a.height }
     let ch = 1 + 2 * av_flag(!a.mono) + av_flag(alpha || a.alpha.len() != 0)
-    heme.core.ImageMeta.new(w, h, if a.depth == 8 { .U8 } else { .U16 }, cicp_color(a.primaries, a.transfer, a.mono),
+    let meta = heme.core.ImageMeta.new(w, h, if a.depth == 8 { .U8 } else { .U16 }, cicp_color(a.primaries, a.transfer, a.mono),
         heme.core.ChannelLayout.from_channels(ch.to_u8())?)?
+    hc_raster_info(mut meta, a.metadata, a.rotation, a.mirror, a.prem)
+    meta
 }
 
 /// Inspect the associated image properties without decoding the AV1 tiles.
@@ -41,7 +43,7 @@ pub fn probe_avif(data: [u8], options: DecodeOptions) -> heme.core.ImageMeta fai
     av_image_meta(plan.config, plan.alpha)?
 }
 
-// Animation tracks and gain maps already supply a single frame description.
+// Animation tracks already supply a single frame description.
 priv fn av_decode_obus(data: [u8], a: AvItems, mut image: heme.core.RasterImage, alpha: bool) needs { AvExecution } fails { heme.core.HemeError } {
     let w = a.width.to_u64()
     let h = a.height.to_u64()
@@ -110,8 +112,7 @@ priv fn av_rgb(l: i64, u: i64, v: i64, scale: i64, full: bool, kr: f32, kb: f32)
 priv fn av_render(planes: [AvPlane], f: AvFrame, job: AvJob, mut image: heme.core.RasterImage) fails { heme.core.HemeError } {
     let ch = image.meta.channels().to_u64()
     let v = job.view
-    let w = if v.rotation % 2 == 0 { v.w } else { v.h }
-    let h = if v.rotation % 2 == 0 { v.h } else { v.w }
+    let (w, h) = hc_dimensions(v)
     let scale = 1i64 << (f.depth.to_i64() - 8)
     let maxval = 256 * scale - 1
     let shift = if f.depth == 8 { 0i64 } else { 16 - f.depth.to_i64() }
@@ -189,10 +190,10 @@ priv fn av_decode_job(d: [u8], plan: AvPlan, index: u64) -> AvPicture needs { Av
     let item = plan.items[job.index]
     if item.spans.len() == 1 {
         let span = item.spans[0]
-        return av_decode_frame(d[span.p..span.end], job)?
+        return av_decode_frame(d[span.p..span.end], job, plan.work_limit)?
     }
-    let bytes = hc_payload(d, item, d.len())?
-    av_decode_frame(bytes.view_of(), job)?
+    let bytes = hc_payload(d, item, std.num.min(d.len(), plan.work_limit))?
+    av_decode_frame(bytes.view_of(), job, plan.work_limit - item.size)?
 }
 
 priv fn av_serial_job(d: [u8], plan: AvPlan, index: u64) -> AvPicture fails { heme.core.HemeError } {
@@ -242,14 +243,16 @@ priv fn av_decode(data: [u8], options: DecodeOptions) -> AvifDecoded needs { AvE
     let frame = AvFrame {}
     let first = 0u64
     let batch = AvExecution.batch_size()
+    let limit = std.num.min(AV_PARALLEL_BYTES, plan.work_limit)
     while first < plan.jobs.len() {
         let count = 0u64
-        let pixels = 0u64
+        let work = 0u64
         while first + count < plan.jobs.len() && count < batch {
             let job = plan.jobs[first + count]
-            let size = job.w * job.h
-            if count > 0 && pixels + size > 4194304 { break }
-            pixels += size
+            let item = plan.items[job.index]
+            let size = av_frame_budget(job.w, job.h, job.mono, item.size) + av_flag(item.spans.len() != 1) * item.size
+            if count > 0 && work + size > limit { break }
+            work += size
             count += 1
         }
         let pics: Vec<AvPicture> = []
@@ -323,7 +326,7 @@ priv service AvExecution {
     fn batch_size() -> u64
     fn decode_jobs(d: [u8], plan: AvPlan, first: u64, count: u64) -> Vec<AvPicture> fails { heme.core.HemeError }
     fn encode_tiles(f: AvFrame, image: heme.core.RasterImage, alpha: bool) -> Vec<Vec<u8>> fails { heme.core.HemeError }
-    fn decode_tiles(f: AvFrame, d: [u8], offsets: [AvBox], mut joined: AvTile) fails { heme.core.HemeError }
+    fn decode_tiles(f: AvFrame, d: [u8], offsets: [AvBox], slots: u64, mut joined: AvTile) fails { heme.core.HemeError }
 }
 
 priv layer AvSerial: AvExecution {
@@ -340,7 +343,7 @@ priv layer AvSerial: AvExecution {
         result
     }
 
-    fn decode_tiles(f: AvFrame, d: [u8], offsets: [AvBox], mut joined: AvTile) fails { heme.core.HemeError } {
+    fn decode_tiles(f: AvFrame, d: [u8], offsets: [AvBox], slots: u64, mut joined: AvTile) fails { heme.core.HemeError } {
         for i in 0..offsets.len() {
             let tile = av_decode_tile(f, i, d[offsets[i].p..offsets[i].end])?
             av_join(mut joined, tile, f)
@@ -361,10 +364,10 @@ priv layer AvParallel: AvExecution needs { std.tasks.Tasks } {
         std.tasks.all_n(f.cols * f.rows, std.tasks.Tasks.width(), { i => try av_encode_tile(f, i, image, alpha) })?
     }
 
-    fn decode_tiles(f: AvFrame, d: [u8], offsets: [AvBox], mut joined: AvTile) fails { heme.core.HemeError } {
+    fn decode_tiles(f: AvFrame, d: [u8], offsets: [AvBox], slots: u64, mut joined: AvTile) fails { heme.core.HemeError } {
         // Joining releases each batch before the next one is decoded.
         // Even on a wide pool never retain a second complete frame.
-        let width = std.num.min(std.tasks.Tasks.width(), std.num.min(8u64, (offsets.len() + 1) / 2))
+        let width = std.num.min(slots, std.num.min(std.tasks.Tasks.width(), std.num.min(8u64, (offsets.len() + 1) / 2)))
         let first = 0u64
         while first < offsets.len() {
             let count = std.num.min(width, offsets.len() - first)

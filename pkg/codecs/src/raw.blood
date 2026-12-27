@@ -46,6 +46,17 @@ priv fn RawIfd.value(dir: RawIfd, d: [u8], id: u64) -> u64 {
     raw_value(dir.field(d, id), d, 0)
 }
 
+// DNG crop coordinates and black levels may be SHORT, LONG or RATIONAL.
+// Keep fractional black levels through linearization. Round only geometry.
+priv fn raw_number(f: TifField, d: [u8], i: u64, fallback: u64 = 0) -> f64 fails { heme.core.HemeError } {
+    if i >= f.count { return fallback.to_f64() }
+    if f.unit != 8 { return raw_value(f, d, i).to_f64() }
+    let p = f.at + 8 * i
+    let den = tif_long(d, p + 4, f.le)
+    if den == 0 { fail .MalformedInput { detail: "zero DNG rational denominator" } }
+    tif_long(d, p, f.le).to_f64() / den.to_f64()
+}
+
 priv fn raw_make_prefix(make: [u8], name: [u8]) -> bool {
     if make.len() < name.len() { return false }
     for i in 0..name.len() {
@@ -255,6 +266,12 @@ priv struct RawBayer {
     height: u64,
     left: u64,
     top: u64,
+    active_left: u64,
+    active_top: u64,
+    right: u64,
+    bottom: u64,
+    black: [f32; 4],
+    scale: [f32; 4],
     bits: u64,
     pattern: [u64; 4],
     offsets: TifField,
@@ -318,20 +335,44 @@ priv fn raw_bayer_info(d: [u8], dir: RawIfd) -> RawBayer fails { heme.core.HemeE
     let area = dir.field(d, 50829)
     let origin = dir.field(d, 50719)
     let crop = dir.field(d, 50720)
-    let left = raw_value(area, d, 1) + raw_value(origin, d, 0)
-    let top = raw_value(area, d, 0) + raw_value(origin, d, 1)
+    let active_left = raw_value(area, d, 1)
+    let active_top = raw_value(area, d, 0)
     let right = raw_value(area, d, 3, width)
     let bottom = raw_value(area, d, 2, height)
-    if right > width || bottom > height || left >= right || top >= bottom || crop.unit > 4 || origin.unit > 4 {
+    if (area.count != 0 && (area.count != 4 || area.unit > 4)) || right > width || bottom > height ||
+        active_left + 2 > right || active_top + 2 > bottom {
         fail .MalformedInput { detail: "invalid DNG active area" }
     }
-    let w = raw_value(crop, d, 0, right - left)
-    let h = raw_value(crop, d, 1, bottom - top)
+    let left = active_left + std.f64.round(raw_number(origin, d, 0)?).to_u64()
+    let top = active_top + std.f64.round(raw_number(origin, d, 1)?).to_u64()
+    if left >= right || top >= bottom || (origin.count != 0 && origin.count != 2) || (crop.count != 0 && crop.count != 2) {
+        fail .MalformedInput { detail: "invalid DNG crop origin or size" }
+    }
+    let w = std.f64.round(raw_number(crop, d, 0, right - left)?).to_u64()
+    let h = std.f64.round(raw_number(crop, d, 1, bottom - top)?).to_u64()
     if left + w > right || top + h > bottom {
         fail .MalformedInput { detail: "invalid DNG crop" }
     }
     let meta = heme.core.ImageMeta.rgb_u8(w.to_u32(), h.to_u32())?
-    RawBayer { meta, width, height, left, top, bits, pattern, offsets, lengths, block_width: bw, block_height: bh, tiled }
+    let dims = dir.field(d, 50713)
+    let rows = raw_value(dims, d, 0, 1)
+    let cols = raw_value(dims, d, 1, 1)
+    let levels = dir.field(d, 50714)
+    let white = raw_value(dir.field(d, 50717), d, 0, (1u64 << bits) - 1)
+    if (dims.count != 0 && dims.count != 2) || rows < 1 || rows > 2 || cols < 1 || cols > 2 ||
+        (levels.count != 0 && levels.count != rows * cols) || white == 0 || white > 65535 {
+        fail .MalformedInput { detail: "invalid DNG levels" }
+    }
+    let black = [0.0f32; 4]
+    let scale = [0.0f32; 4]
+    for i in 0..4u64 {
+        let k = (i / 2 % rows) * cols + i % cols
+        black[i] = raw_number(levels, d, k)?.to_f32()
+        if black[i] >= white.to_f32() { fail .MalformedInput { detail: "invalid DNG black level" } }
+        scale[i] = 1.0f32 / (white.to_f32() - black[i])
+    }
+    RawBayer { meta, width, height, left, top, active_left, active_top, right, bottom, black, scale,
+        bits, pattern, offsets, lengths, block_width: bw, block_height: bh, tiled }
 }
 
 priv fn raw_bayer_samples(d: [u8], info: RawBayer) -> Vec<u16>
@@ -385,29 +426,34 @@ priv fn raw_bayer_samples(d: [u8], info: RawBayer) -> Vec<u16>
     samples
 }
 
-// Bilinear reconstruction uses the four axial or diagonal neighbours
-// at red/blue sites and the two like-coloured neighbours at green sites.
-priv fn raw_bayer_pixel(v: [u16], w: u64, h: u64, x: u64, y: u64, pattern: [u64; 4]) -> [f32; 3] {
+@inline
+priv fn raw_linear(sample: u16, info: RawBayer, site: u64) -> f32 {
+    std.f32.max(0.0f32, sample.to_f32() - info.black[site]) * info.scale[site]
+}
+
+// Reflect neighbours at ActiveArea boundaries to preserve CFA parity without
+// reading masked pixels. The default crop only selects output coordinates.
+priv fn raw_bayer_pixel(v: [u16], info: RawBayer, x: u64, y: u64) -> [f32; 3] {
+    let w = info.width
     let at = y * w + x
-    let left = if x == 0 { at + 1 } else { at - 1 }
-    let right = if x + 1 == w { at - 1 } else { at + 1 }
-    let up = if y == 0 { at + w } else { at - w }
-    let down = if y + 1 == h { at - w } else { at + w }
-    let side = v[left].to_f32() + v[right].to_f32()
-    let vertical = v[up].to_f32() + v[down].to_f32()
-    let site = y % 2 * 2 + x % 2
-    let c = pattern[site]
+    let left = if x == info.active_left { x + 1 } else { x - 1 }
+    let right = if x + 1 == info.right { x - 1 } else { x + 1 }
+    let up = if y == info.active_top { at + w } else { at - w }
+    let down = if y + 1 == info.bottom { at - w } else { at + w }
+    let site = (y - info.active_top) % 2 * 2 + (x - info.active_left) % 2
+    let side = raw_linear(v[at - x + left], info, site ^ 1) + raw_linear(v[at - x + right], info, site ^ 1)
+    let vertical = raw_linear(v[up], info, site ^ 2) + raw_linear(v[down], info, site ^ 2)
+    let c = info.pattern[site]
     let rgb = [0.0f32; 3]
-    rgb[c] = v[at].to_f32()
+    rgb[c] = raw_linear(v[at], info, site)
     if c == 1 {
-        rgb[pattern[site ^ 1]] = side * 0.5f32
-        rgb[pattern[site ^ 2]] = vertical * 0.5f32
+        rgb[info.pattern[site ^ 1]] = side * 0.5f32
+        rgb[info.pattern[site ^ 2]] = vertical * 0.5f32
     } else {
         rgb[1] = (side + vertical) * 0.25f32
-        let l = left % w
-        let r = right % w
-        rgb[2 - c] = (v[up - x + l].to_f32() + v[up - x + r].to_f32()
-            + v[down - x + l].to_f32() + v[down - x + r].to_f32()) * 0.25f32
+        let other = site ^ 3
+        rgb[2 - c] = (raw_linear(v[up - x + left], info, other) + raw_linear(v[up - x + right], info, other)
+            + raw_linear(v[down - x + left], info, other) + raw_linear(v[down - x + right], info, other)) * 0.25f32
     }
     rgb
 }
@@ -455,12 +501,9 @@ priv fn raw_bayer_preview(d: [u8], dir: RawIfd, options: DecodeOptions) -> Decod
     needs { RawExecution } fails { heme.core.HemeError } {
     let info = raw_bayer_info(d, dir)?
     validate_decode_dims(info.width.to_u32(), info.height.to_u32(), options, "DNG sensor")?
-    let black = dir.value(d, 50714)
-    let saturation = dir.field(d, 50717)
-    let white = raw_value(saturation, d, 0, (1u64 << info.bits) - 1)
     let lut = dir.field(d, 50712)
-    if white <= black || white > 65535 || (lut.count != 0 && (lut.unit != 2 || lut.count != 1u64 << info.bits)) {
-        fail .MalformedInput { detail: "invalid DNG levels" }
+    if lut.count != 0 && (lut.unit != 2 || lut.count != 1u64 << info.bits) {
+        fail .MalformedInput { detail: "invalid DNG linearization table" }
     }
     let samples = raw_bayer_samples(d, info)?
     if lut.count != 0 {
@@ -477,15 +520,14 @@ priv fn raw_bayer_preview(d: [u8], dir: RawIfd, options: DecodeOptions) -> Decod
             if num != 0 && den != 0 { gain[c] = den.to_f32() / num.to_f32() }
         }
     }
-    let scale = gain[1] * (white - black).to_f32()
     let matrix = raw_camera_matrix(d, root)
     let image = heme.core.RasterImage.zeros(info.meta)?
     for y in 0..info.meta.height.to_u64() {
         for x in 0..info.meta.width.to_u64() {
-            let rgb = raw_bayer_pixel(samples, info.width, info.height, x + info.left, y + info.top, info.pattern)
+            let rgb = raw_bayer_pixel(samples, info, x + info.left, y + info.top)
             let p = y * info.meta.row_elems() + x * 3
             for c in 0..3u64 {
-                rgb[c] = std.f32.clamp((rgb[c] - black.to_f32()) * gain[c] / scale, 0.0f32, 1.0f32)
+                rgb[c] = std.f32.clamp(rgb[c] * gain[c] / gain[1], 0.0f32, 1.0f32)
             }
             for c in 0..3u64 {
                 let value = rgb[0] * matrix[3 * c] + rgb[1] * matrix[3 * c + 1] + rgb[2] * matrix[3 * c + 2]

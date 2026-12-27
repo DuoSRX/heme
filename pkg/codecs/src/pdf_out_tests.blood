@@ -64,23 +64,27 @@ test "PDF RGB density, padded rows, compression levels and exact cross reference
     image.tile.stride_elems = 11
     image.tile.u8_data = b"abcdefghi__ABCDEFGHI"
     check_pdf(encode_pdf(image, 72.0f32, 0)?, "3", "2", false, pixels, b"")?
-    check_pdf(encode_pdf(image, 150.0f32, 1)?, "1.44", "0.96", false, pixels, b"")?
-    check_pdf(encode_pdf(image, 216.0f32, 6)?, "1", "0.666666666", false, pixels, b"")?
-    check_pdf(encode_pdf(image, 300.0f32, 9)?, "0.72", "0.48", false, pixels, b"")?
+    check_pdf(encode_pdf(image, 150.0f32, 1)?, "1.439999999", "0.959999999", false, pixels, b"")?
+    check_pdf(encode_pdf(image, 216.0f32, 6)?, "1", "0.666666665", false, pixels, b"")?
+    check_pdf(encode_pdf(image, 300.0f32, 9)?, "0.719999999", "0.479999999", false, pixels, b"")?
 }
 
 test "PDF fractional points stay inside pixel boundaries and decimal DPI retains hundredths" {
     let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(431, 295)?)?
-    check_pdf(encode_pdf(image, 216.0f32, 6)?, "143.666666666", "98.333333333", false, image.tile.u8_data, b"")?
+    check_pdf(encode_pdf(image, 216.0f32, 6)?, "143.666666665", "98.333333332", false, image.tile.u8_data, b"")?
+    assert pdf_points(768, 30000.0) == "184.319999999"
+    assert pdf_points(2332, 30000.0) == "559.679999999"
+    assert pdf_points(5, 60000.0) == "0.599999999"
     let decimal = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(7201, 1)?)?
     let pdf = encode_image(decimal, .Pdf, ImageMetadata.empty(), EncodeOptions { density_x100: 7201 })?
-    assert pdf.view_of().find(0, pdf.len(), b"/MediaBox [0 0 7200 ") < pdf.len()
+    // Even 7200 whole points round up to 7202 pixels at 72.01 DPI.
+    assert pdf.view_of().find(0, pdf.len(), b"/MediaBox [0 0 7199.999999999 ") < pdf.len()
 }
 
 test "PDF grayscale, straight RGBA, premultiplied GrayAlpha U16 and RGBA F32 soft masks" {
     let gray = heme.core.ImageMeta.new(2, 1, .U8, .GraySrgb, .Gray)?
     let g = heme.core.RasterImage.from_u8(gray, [17, 255])?
-    check_pdf(encode_pdf(g, 10000.0f32, 6)?, "0.0144", "0.0072", true, [17, 255], b"")?
+    check_pdf(encode_pdf(g, 10000.0f32, 6)?, "0.014399999", "0.007199999", true, [17, 255], b"")?
     let rgba = heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgba_u8(3, 1)?,
         [12, 34, 56, 0, 200, 201, 202, 127, 255, 0, 255, 255])?
     check_pdf(encode_pdf(rgba, 72.0f32, 6)?, "3", "1", false,

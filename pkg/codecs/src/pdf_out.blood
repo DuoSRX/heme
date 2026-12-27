@@ -3,9 +3,17 @@ namespace heme.codecs
 // PDF numbers cannot use an exponent. Reuse the same decimal strings for the
 // page boundary and the image matrix so the two rectangles coincide.
 priv fn pdf_points(pixels: u32, density_x100: f64) -> str {
-    // Round inward at the last decimal. Even a tiny overshoot makes Poppler
-    // round the rendered page up by one pixel at the original resolution.
+    if density_x100 == 7200.0 { return "$pixels" }
+    // Poppler accumulates fractional digits separately, then rounds the
+    // pixel extent up. Even an exact decimal like 184.32 can overshoot.
+    // Preserve whole points and tenths that round-trip in one step.
     let scaled = std.f64.floor(pixels.to_f64() * 7200.0 * 1.0e9 / density_x100)
+    let tenths = std.f64.floor(scaled / 1.0e8)
+    let whole = std.f64.floor(tenths / 10.0)
+    let parsed = whole + (tenths - 10.0 * whole) * 0.1
+    if tenths * 1.0e8 != scaled || parsed * (density_x100 / 100.0) / 72.0 > pixels.to_f64() {
+        scaled -= 1.0
+    }
     let points = ""
     std.text.push_f64_trimmed(mut points, scaled / 1.0e9, 9)
     points

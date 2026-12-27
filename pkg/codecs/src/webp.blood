@@ -1200,27 +1200,26 @@ priv fn vp_alpha(d: [u8], w: u64, h: u64, mut pixels: Vec<u32>) fails { heme.cor
 @overflow(wrap)
 priv fn vp_encode_alpha(src: VpInput) -> Vec<u8> {
     let count = src.w * src.h
+    let uniform = src.uniform_alpha()
+    if uniform == .Some(255) { return [] }
     // Even five singleton trees need three bytes after the ALPH header.
     if count >= 3 {
-        let plane = Vec.with_capacity<u32>(count)
-        let first = src.alpha_at(0, 0)
-        let varied = 0u8
-        for y in 0..src.h {
-            let prev = if y == 0 { 0u8 } else { src.alpha_at(0, y - 1) }
-            for x in 0..src.w {
-                let a = src.alpha_at(x, y)
-                varied |= a ^ first
-                plane.push((a - prev).to_u32() << 8)
-                prev = a
-            }
-        }
         let b = LowBits { bytes: [1] }
         low_put(mut b, 0, 1) // No VP8L transforms.
-        if varied == 0 {
+        if uniform is .Some(value) {
             // With no filter, a single zero-bit literal fills the canvas.
-            vl_write_image(mut b, plane.view_of()[0..1], src.w, true)
+            vl_write_image(mut b, [value.to_u32() << 8], src.w, true)
         } else {
             b.bytes[0] |= 4 // Horizontal filter.
+            let plane = Vec.with_capacity<u32>(count)
+            for y in 0..src.h {
+                let prev = if y == 0 { 0u8 } else { src.alpha_at(0, y - 1) }
+                for x in 0..src.w {
+                    let a = src.alpha_at(x, y)
+                    plane.push((a - prev).to_u32() << 8)
+                    prev = a
+                }
+            }
             if count >= 4096 && vl_sparse_matches(plane.view_of()) {
                 vl_literals(mut b, plane.view_of(), src.w, src.h)
             } else { vl_write_image(mut b, plane.view_of(), src.w, true) }
@@ -1336,11 +1335,11 @@ pub fn encode_webp(image: heme.core.RasterImage, metadata: ImageMetadata, option
         channels: image.meta.channels().to_u64(), packed: pixels.view_of(),
     }
     if !lossless {
-        alpha = alpha && input.has_alpha()
         let parts = vp_encode(input, options.quality)?
         control = move parts.0
         payload = move parts.1
         if alpha { alpha_payload = vp_encode_alpha(input) }
+        alpha = !alpha_payload.is_empty()
     }
     let icc = !options.strip_metadata && metadata.icc.len() != 0
     // The chunk holds a bare TIFF block, without the JPEG APP1 signature.
@@ -2980,15 +2979,18 @@ priv fn VpInput.alpha_at(src: VpInput, x: u64, y: u64) -> u8 {
     src.data[y * src.stride + (x + 1) * src.channels - 1]
 }
 
-priv fn VpInput.has_alpha(src: VpInput) -> bool {
-    if src.packed.len() != 0 { return vp_has_alpha(src.packed) }
-    if src.channels == 4 { return !vl_opaque(src.data, src.w, src.h, src.stride) }
+priv fn VpInput.uniform_alpha(src: VpInput) -> Option<u8> {
+    let first = src.alpha_at(0, 0)
+    if first == 255 {
+        if src.packed.len() != 0 { return if vp_has_alpha(src.packed) { .None } else { .Some(first) } }
+        if src.channels == 4 { return if vl_opaque(src.data, src.w, src.h, src.stride) { .Some(first) } else { .None } }
+    }
     for y in 0..src.h {
         for x in 0..src.w {
-            if src.alpha_at(x, y) != 255 { return true }
+            if src.alpha_at(x, y) != first { return .None }
         }
     }
-    false
+    .Some(first)
 }
 
 @inline
@@ -3571,8 +3573,9 @@ priv fn anim_write_webp_pixels(mut out: Vec<u8>, data: [u8], stride: u64, rect: 
         let payload = vl_encode(move pixels, rect.w, rect.h, alpha, false)
         webp_chunk(mut out, "VP8L", payload.view_of())
     } else {
-        alpha = src.has_alpha()
-        if alpha { anim_write_alpha(mut out, src) }
+        let bytes = vp_encode_alpha(src)
+        alpha = !bytes.is_empty()
+        if alpha { webp_chunk(mut out, "ALPH", bytes) }
         let (control, payload) = vp_encode(src, options.quality)?
         let size = 10 + control.len() + payload.len()
         out.push_str("VP8 ")

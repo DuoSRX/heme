@@ -60,6 +60,7 @@ priv struct HcItem {
     size: u64 = 0,
     tiles: Vec<u64> = [],
     alpha: u64 = 0,
+    prem: u64 = 0,
     aux: bool = false,
     unknown: bool = false,
     w: u64 = 0,
@@ -219,15 +220,19 @@ priv fn hc_refs(d: [u8], refs: AvBox, main: u64, mut items: [HcItem]) -> u64 fai
     let total = 0u64
     while r.p < r.end {
         let b = hc_box(mut r, d)?
-        if !hc_is(b, b"dimg") && !hc_is(b, b"auxl") && !hc_is(b, b"cdsc") { continue }
+        if !hc_is(b, b"dimg") && !hc_is(b, b"auxl") && !hc_is(b, b"cdsc") && !hc_is(b, b"prem") { continue }
         let from = hc_take(mut b, d, size)?
         let src = hc_index(items, from)?
         let n = hc_take(mut b, d, 2)?
+        if hc_is(b, b"prem") && (n != 1 || b.end - b.p != size || items[src].prem != 0) {
+            fail .MalformedInput { detail: "HEIF premultiplied alpha reference" }
+        }
         total += n
         if n == 0 || total > 16384 { fail .LimitExceeded { detail: "HEIF references" } }
         for _ in 0..n {
             let to = hc_take(mut b, d, size)?
             let dst = hc_index(items, to)?
+            if hc_is(b, b"prem") { items[src].prem = dst + 1 }
             if hc_is(b, b"dimg") { items[src].tiles.push(dst) }
             if hc_is(b, b"auxl") && items[src].aux && from != to && (hc_is(items[src].kind, b"hvc1") ||
                 hc_is(items[src].kind, b"av01") || hc_is(items[src].kind, b"grid")) {
@@ -242,6 +247,22 @@ priv fn hc_refs(d: [u8], refs: AvBox, main: u64, mut items: [HcItem]) -> u64 fai
     exif
 }
 
+// prem points from color to alpha, auxl in the opposite direction. Resolve
+// both before checking the pair, since iref children can occur in either order.
+priv fn hc_premultiplied(items: [HcItem], root: u64) -> bool fails { heme.core.HemeError } {
+    for item in items {
+        if item.prem != 0 && item.prem != item.alpha {
+            fail .MalformedInput { detail: "HEIF prem does not reference the alpha auxiliary" }
+        }
+    }
+    let main = items[root]
+    if main.alpha != 0 || !hc_is(main.kind, b"grid") { return main.prem != 0 }
+    let count = 0u64
+    for tile in main.tiles.view_of() { if items[tile].prem != 0 { count += 1 } }
+    if count != 0 && count != main.tiles.len() { fail .MalformedInput { detail: "HEIF mixed grid alpha modes" } }
+    count != 0
+}
+
 @derive(Copy)
 priv struct HcView {
     x: u64 = 0,
@@ -250,6 +271,18 @@ priv struct HcView {
     h: u64 = 0,
     rotation: u64 = 0,
     mirror: u64 = 0,
+}
+
+priv fn hc_dimensions(v: HcView) -> (u64, u64) {
+    if v.rotation % 2 == 0 { (v.w, v.h) } else { (v.h, v.w) }
+}
+
+priv fn hc_raster_info(mut meta: heme.core.ImageMeta, metadata: ImageMetadata, rotation: u64, mirror: u64, prem: bool) {
+    // Leave the raw EXIF intact. Only a raster without an applied HEIF
+    // orientation still needs its EXIF transform at auto-orient time.
+    if rotation == 0 && mirror == 0 { meta.orientation = metadata.orientation }
+    meta.icc = profile_kind(metadata.icc)
+    if prem { meta.alpha = .Premultiplied }
 }
 
 priv fn hc_axis(size: u64, extent: u64, divisor: u64, offset: u64, den: u64) -> (u64, u64) fails { heme.core.HemeError } {
@@ -304,6 +337,8 @@ priv struct HcPlan {
     config_index: Map<(u64, u64), u64> = Map.new(),
     color_space: heme.core.ColorSpace = .Srgb,
     transform: HcView = HcView {},
+    alpha_transform: HcView = HcView {},
+    prem: bool = false,
     metadata: ImageMetadata,
     alpha: bool = false,
     mono: bool = false,
@@ -380,7 +415,14 @@ priv fn hc_coverage(w: u64, h: u64, tw: u64, th: u64, cols: u64, rows: u64) fail
 
 priv fn hc_layer(d: [u8], mut plan: HcPlan, root: u64, alpha: bool) fails { heme.core.HemeError } {
     let v = hc_view(d, plan.items[root])?
-    if !alpha { plan.transform = v }
+    if alpha {
+        if hc_dimensions(v) != hc_dimensions(plan.transform) { fail .MalformedInput { detail: "HEIF alpha dimensions" } }
+        plan.alpha_transform = v
+    } else {
+        plan.transform = v
+        // Per-tile alpha belongs to the same grid as the color tiles.
+        plan.alpha_transform = v
+    }
     if hc_is(plan.items[root].kind, b"hvc1") {
         hc_job(d, mut plan, root, root, 0, 0, alpha)?
         return
@@ -416,12 +458,12 @@ priv fn hc_layer(d: [u8], mut plan: HcPlan, root: u64, alpha: bool) fails { heme
 
 priv fn hc_meta(plan: HcPlan) -> heme.core.ImageMeta fails { heme.core.HemeError } {
     let v = plan.transform
-    let swap = v.rotation % 2 != 0
-    let w = if swap { v.h } else { v.w }
-    let h = if swap { v.w } else { v.h }
+    let (w, h) = hc_dimensions(v)
     let ch = 1 + 2 * av_flag(!plan.mono) + av_flag(plan.alpha)
-    heme.core.ImageMeta.new(w.to_u32(), h.to_u32(), if plan.depth == 8 { .U8 } else { .U16 },
+    let meta = heme.core.ImageMeta.new(w.to_u32(), h.to_u32(), if plan.depth == 8 { .U8 } else { .U16 },
         plan.color_space, heme.core.ChannelLayout.from_channels(ch.to_u8())?)?
+    hc_raster_info(mut meta, plan.metadata, v.rotation, v.mirror, plan.prem)
+    meta
 }
 
 priv fn hc_directory(d: [u8], mut items: Vec<HcItem>, limit: u64 = 32768) -> (u64, u64) fails { heme.core.HemeError } {
@@ -461,14 +503,10 @@ priv fn hc_plan(d: [u8], options: DecodeOptions) -> HcPlan fails { heme.core.Hem
     if !sniff_heic(d) { fail .MalformedInput { detail: "HEIF file type" } }
     let plan = HcPlan { metadata: ImageMetadata.empty() }
     let (root, exif) = hc_directory(d, mut plan.items)?
+    plan.prem = hc_premultiplied(plan.items, root)?
     hc_layer(d, mut plan, root, false)?
     let alpha = plan.items[root].alpha
-    if alpha != 0 {
-        if plan.items[root].w != plan.items[alpha - 1].w || plan.items[root].h != plan.items[alpha - 1].h {
-            fail .MalformedInput { detail: "HEIF alpha dimensions" }
-        }
-        hc_layer(d, mut plan, alpha - 1, true)?
-    }
+    if alpha != 0 { hc_layer(d, mut plan, alpha - 1, true)? }
     let output = hc_meta(plan)?
     validate_decode_dims(output.width, output.height, options, "HEIC")?
     // Permit padding to a minimum coding size or an incomplete grid tile,
@@ -538,7 +576,7 @@ priv fn hc_render(mut image: heme.core.RasterImage, v: HcView, depth: u64, job: 
             if v.mirror == 1 { yy = h - 1 - yy }
             let pos = (yy * w + xx) * ch
             let l = frame.pixels[sy * p.w + sx].to_i64()
-            let yq = if job.full || job.alpha { l * 65536 } else { (l - 16 * scale) * peak * 65536 / (219 * scale) }
+            let yq = if job.full || job.alpha || p.mono { l * 65536 } else { (l - 16 * scale) * peak * 65536 / (219 * scale) }
             let values: [i64; 3] = [yq,0,0]
             let color = !p.mono && !job.alpha
             if color {
@@ -603,7 +641,8 @@ priv fn hc_decode(data: [u8], options: DecodeOptions) -> DecodedImage needs { Hc
         let frames = HcExecution.decode_jobs(data, plan, first, count)?
         for i in 0..count {
             let job = plan.jobs[first + i]
-            hc_render(mut image, plan.transform, plan.depth, job, plan.configs[job.config], frames[i])
+            let v = if job.alpha { plan.alpha_transform } else { plan.transform }
+            hc_render(mut image, v, plan.depth, job, plan.configs[job.config], frames[i])
         }
         first += count
     }

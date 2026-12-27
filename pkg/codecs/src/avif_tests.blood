@@ -44,7 +44,7 @@ test "AVIF brand list, metadata associations and orientation" {
     assert !sniff_avif(b"\x00\x00\x00\x10ftypmif1avif")
     assert !sniff_avif(b"\x00\x00\x00\x0cftypavif")
     let image = webp_pattern(7, 13, 4)?
-    let md = ImageMetadata { exif: build_exif_orientation(.Normal), icc: b"profile" }
+    let md = ImageMetadata { exif: build_exif_orientation(.Rotate90), orientation: .Rotate90, icc: b"Display P3" }
     let file = encode_avif(image, md, EncodeOptions { lossless: true })?
     let items = av_parse(file.view_of(), DecodeOptions {})?
     assert items.metadata == md && items.alpha.len() > 0
@@ -60,6 +60,8 @@ test "AVIF brand list, metadata associations and orientation" {
             let meta = probe_avif(oriented.view_of(), DecodeOptions {})?
             let result = decode_avif_raw(oriented.view_of(), DecodeOptions {})?
             assert result.image.meta == meta && result.metadata == md
+            assert meta.icc == .DisplayP3
+            assert meta.orientation == if rotation == 0 && mirror == 0 { .Rotate90 } else { .Normal }
             let w = meta.width.to_u64()
             let h = meta.height.to_u64()
             assert w == if rotation % 2 == 0 { 7u64 } else { 13u64 }
@@ -400,7 +402,8 @@ test "AVIF heif-enc partial right edge, chroma from luma and deblocking" {
 }
 
 test "AVIF directional edge filtering leaves the replicated extension intact" {
-    let f = AvFrame { w: 23, h: 32, tile_w: 64, tile_h: 64, mono: true, edge: true }
+    // A 16x16 transform with right overhang requires a lossy frame.
+    let f = AvFrame { w: 23, h: 32, tile_w: 64, tile_h: 64, mono: true, edge: true, q: 80 }
     let t = av_tile(f, 0, false, b"")
     let stride = t.planes[0].stride
     t.planes[0].pixels[15 * stride + 23] = 128

@@ -999,17 +999,17 @@ priv fn gm_decode_primary(data: [u8], source: GmSource, id: u64, options: Decode
     decode_image(d, options)?
 }
 
-priv fn gm_avif_image(data: [u8], bytes: [u8], item: HcItem, options: DecodeOptions)
+priv fn gm_avif_image(data: [u8], bytes: [u8], move item: HcItem, options: DecodeOptions)
     -> heme.core.RasterImage fails { heme.core.HemeError } {
-    let a = AvItems { main: [], alpha: [], metadata: ImageMetadata.empty(), width: item.w.to_u32(),
-        height: item.h.to_u32(), rotation: item.rotation, mirror: item.mirror, nclx: item.matrix != 256,
-        matrix: item.matrix, full: item.full }
-    av_property(data, item.config, mut a, false, true)?
-    let desc = av_image_meta(a)?
-    validate_decode_dims(a.width, a.height, options, "AVIF gain map")?
+    let items: Vec<HcItem> = [move item]
+    let plan = AvPlan { config: AvItems { main: [], alpha: [], metadata: ImageMetadata.empty() } }
+    av_layer(data, items, mut plan, 0, false, options)?
+    let desc = av_image_meta(plan.config)?
     validate_decode_dims(desc.width, desc.height, options, "AVIF gain map")?
     let image = heme.core.RasterImage.zeros(desc)?
-    provide { AvSerial } { av_decode_obus(bytes, a, mut image, false)? }
+    let job = plan.jobs[0]
+    let pic = provide { AvSerial } { av_decode_frame(bytes, job)? }
+    av_render(pic.tile.planes.view_of(), pic.frame, job, mut image)?
     image
 }
 
@@ -1038,7 +1038,7 @@ pub fn decode_with_gain_map(data: [u8], options: DecodeOptions) -> Option<GainMa
     let opts = options
     opts.preserve_metadata = false
     let map = if jpeg { decode_jpeg(bytes, opts)?.image }
-        else if source.map_avif { gm_avif_image(data, bytes, source.item, opts)? }
+        else if source.map_avif { gm_avif_image(data, bytes, move source.item, opts)? }
         else { gm_decode_primary(data, source, source.item.id, opts)?.image }
     gm_check_map(map)?
     if source.apple { gm_normalize_apple(mut map, source.metadata.alternate_hdr_headroom) }

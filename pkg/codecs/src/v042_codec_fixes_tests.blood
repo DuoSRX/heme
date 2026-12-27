@@ -1,0 +1,267 @@
+namespace heme.codecs
+
+// heif-enc -L --premultiplied-alpha, 16x16 solid RGBA (100,50,20,128).
+test "HEIC and AVIF prem references select the associated alpha in either order" {
+    for packed in [
+        "eJxjYGCQSSupLMhIzaxgAILczDRDEDs3MzGNgYGpOje1JJEBAhQzUnKKoGyGgszkEgY0YJKZk58MYrg4MDAxMIJYTPMhNBDUA8WAgFkOLqIIxBaZmXlpYB5IVhTISQUrA6rJKEs2ZEARZEII8hVkluQyQFUyrsksKCoA0i2ZBcn5QLFyoDJnRhYOIHOeBUjR/w8Mf/7/+MHAwM+cANQh7sDIw/j/P0gBM1gFM1DJLiaHRKCclhMjI6rEBBYBhU13Qy/H3GExYRAAijFOAEkINCQBlXO4MB4sMEjYqAC0RTg5P6coLzmnAijOy8DQABQSySwuSIX61wGKNZJzEoGuBRkFDgsw/f///wsgL8JokHhBZkUmOMw4OEBeKUT4av4PmK/+4PAVSAWSr9TgvoJJHGhiEYtetSt7NhOIbwQimARAPmID+qiwWwgSyBAHMILsVE8srXAG8UqL8qxyC1LTrTJSy5KtjAwMTa2AUpkpVuCYUcgsyIUlGWAqYG1kYmZtYWBibWNm72gB+T6zKDUNKs8H1JcDTiuMYOuKUnPBbJDvV+SmJIKSWLUG43rWTXIPCi7osx7Z/P+/8D/lH/47n1XOS5/57Oe+/NkgYlaI/f8nftf//6+N+354fVWTp8okIPIX+QhDy+f/O2H5/7/9sx87Q0NDw2NLr8eW3mM5E3ZkI7fqsR08k8tK4h8kLroRleyQtJ/1vwJ3gv+D15/UeYDWy2owruNOKTsxQ0s9tNsg5m+o2YKG3HMs7wTUc+LWNwAAFyHNpQ==",
+        "eJxdUM1KAzEQnv1RFqml2IoeiqinHm3xsOypWH0CfQBDmrUDyTZkt6W9WVC8e/fgzSdQPPsO0nfwIXSS3VZ0IJlvvvmSST4AaKfFXLMppkChMO1arJBR7T0qUTAo42g0lKbCoJEX8C9OUY65Bed98MGzyHstM8UxcZZZrpk6rRgxc4Ndd5cKUcoA2PSkC39I/5esaywUVEr4QG005SfUfEy5xqbdweLQHWrysTQZlzNSbgPcEtXCXIvqEY3V0jhDSwRRFK2vgHY1rOx5thOzyWxgq4nJEqXFjdvOEo5cJ/k8L4TKE9KgRGbmCZN65Cw8QK1WXpI94cIPQvDD+2DzgZgOGpGujKHT0lnouelGKIftf2I1ZMUObEVx7XvZH/SjXss+v/X+9plfXuyJzt3L17O+JsXGPimuekEDmj/5jFj/",
+    ] {
+        let bytes = std.enc.base64_decode_vec(packed, .Standard)?
+        let d = std.compress.deflate.inflate_zlib(bytes, std.compress.deflate.Options { max_out: 1024 })?
+        let aux = d.view_of().find(0, d.len(), b"auxl")
+        let prem = d.view_of().find(0, d.len(), b"prem")
+        assert prem == aux + 14
+        for _ in 0..2u64 {
+            let opts = DecodeOptions { preserve_metadata: false }
+            let meta = if sniff_heic(d) { probe_heic(d, opts)? } else { probe_avif(d, opts)? }
+            let image = decode_image(d, opts)?.image
+            assert image.meta == meta && meta.alpha == .Premultiplied
+            assert image.tile.u8_data.view_of()[..4] == [100u8, 50, 20, 128]
+            let rgba = raster_rgba_straight(image, 0, 0)
+            for i in 0..3u64 {
+                assert (rgba[i].to_u32() * rgba[3].to_u32() + 127) / 255 == image.tile.u8_data[i].to_u32()
+            }
+            for i in 0..10u64 {
+                let old = d[aux + i]
+                d[aux + i] = d[prem + i]
+                d[prem + i] = old
+            }
+        }
+        d.put_u16_be(prem + 8, 1)
+        assert (try decode_image(d, DecodeOptions {})) is .Err(.MalformedInput { .. })
+        d.put_u16_be(prem + 8, 2)
+        d.put_u32_be(aux, 0x66726565) // free instead of auxl
+        assert (try decode_image(d, DecodeOptions {})) is .Err(.MalformedInput { .. })
+    }
+}
+
+test "HEIC alpha mirror is independent and rotated layer dimensions must match" {
+    let d = std.enc.base64_decode_vec(HC_TURN, .Standard)?
+    let original = decode_heic(d, DecodeOptions {})?.image
+    let props = av_find(d, gm_avif_meta(d)?, b"iprp")?
+    let end = av_find(d, props, b"ipma")?.end
+    assert d[end - 1] == 0x87 && d[end - 2] == 0x86
+    d[end - 1] = 0 // Drop imir on alpha only.
+    let changed = decode_heic(d, DecodeOptions {})?.image
+    assert changed.meta == original.meta && changed.tile != original.tile
+    for y in 0..17u64 {
+        for x in 0..19u64 {
+            let i = (y * 19 + x) * 4
+            for c in 0..3u64 { assert changed.tile.u8_data[i + c] == original.tile.u8_data[i + c] }
+            assert changed.tile.u8_data[i + 3] == original.tile.u8_data[((16 - y) * 19 + x) * 4 + 3]
+        }
+    }
+    d[end - 2] = 0 // Removing irot as well would give 17x19 alpha on 19x17 color.
+    assert (try probe_heic(d, DecodeOptions {})) is .Err(.MalformedInput { .. })
+    assert (try decode_heic(d, DecodeOptions {})) is .Err(.MalformedInput { .. })
+}
+
+test "HEIC limited-range monochrome retains the coded gray samples" {
+    // heif-enc -q 100 --full_range_flag 0 on a 32x32 gray PNG.
+    let d = std.enc.base64_decode_vec(
+        "AAAAHGZ0eXBoZWl4AAAAAG1pZjFoZWl4bWlhZgAAAXVtZXRhAAAAAAAAACFoZGxyAAAAAAAAAABwaWN0AAAAAAAAAAAAAAAAAAAAACJpbG9jAAAAAERAAAEAAQAAAAABmQABAAAAAAAAABMAAAAjaWluZgAAAAAAAQAAABVpbmZlAgAAAAABAABodmMxAAAAAA5waXRtAAAAAAABAAAA9WlwcnAAAADVaXBjbwAAAHBodmNDAQQIAAAAn/gAAAAAHvAA/Pz4+AAADwNgAAEAF0ABDAH//wQIAAADAJ/4AAADAAAeugJAYQABACVCAQEECAAAAwCf+AAAAwAAHsCCBBZbq5Ka5sCAAAAMgAAAAwCEYgABAAZEAcFzwIkAAAATY29scm5jbHgAAQANAAYAAAAAFGlzcGUAAAAAAAAAQAAAAEAAAAAoY2xhcAAAACAAAAABAAAAIAAAAAH////gAAAAAv///+AAAAACAAAADnBpeGkAAAAAAQgAAAAYaXBtYQAAAAAAAAABAAEFgQIDBYQAAAAbbWRhdAAAAA8oAa4NcLvWKf3B5L5YFMA=", .Standard)?
+    let image = decode_heic(d, DecodeOptions {})?.image
+    assert image.meta.layout == .Gray && image.tile.u8_data == Vec.filled<u8>(1024, 161)
+}
+
+test "AVIF gain map applies clean aperture before rotation" {
+    let base = gm_test_raster(8, 8, false, 33)?
+    let map = gm_test_raster(4, 4, true, 0)?
+    for i in 0..16u64 { map.tile.u8_data[i] = i.to_u8() }
+    let src = encode_avif_with_gain_map(base, map, GainMapMetadata {}, ImageMetadata.empty(), EncodeOptions { lossless: true })?
+    let meta = gm_avif_meta(src)?
+    let props = av_find(src, meta, b"iprp")?
+    let co = av_find(src, props, b"ipco")?
+    let ma = av_find(src, props, b"ipma")?
+    let loc = av_find(src, meta, b"iloc")?
+    // Add two properties and replace the secondary pixi and colr associations.
+    let d = src.slice(0, co.end)
+    let clap = av_begin(mut d, b"clap")
+    for v in [2u32, 1, 4, 1, 0, 1, 0, 1] { d.push_u32_be(v) }
+    av_end(mut d, clap)
+    let rotation = av_begin(mut d, b"irot")
+    d.push(1)
+    av_end(mut d, rotation)
+    let delta = d.len() - co.end
+    d.push_bytes(src.view_of()[co.end..])
+    for p in [meta.p - 12, props.p - 8, co.p - 8, loc.p + 14, loc.p + 28, loc.p + 42] {
+        d.put_u32_be(p, src.view_of().load_u32_be(p) + delta.to_u32())
+    }
+    d[ma.end + delta - 2] = 0x8b
+    d[ma.end + delta - 1] = 0x8c
+    let .Some(bundle) = decode_with_gain_map(d, DecodeOptions {})? else { assert false
+        return
+    }
+    assert bundle.base.image == base
+    assert bundle.gain_map.meta.width == 4 && bundle.gain_map.meta.height == 2
+    assert bundle.gain_map.tile.u8_data == [2u8, 6, 10, 14, 1, 5, 9, 13]
+    d.put_u32_be(clap + 12, 0)
+    assert (try decode_with_gain_map(d, DecodeOptions {})) is .Err(.MalformedInput { .. })
+}
+
+// A 6x6 packed sensor with a bright masked perimeter. The four sites inside
+// ActiveArea linearize to red 1, both greens ~0.25 and blue just above black.
+priv fn review_dng() -> Vec<u8> {
+    let d: Vec<u8> = b"II\x2a\x00\x08\x00\x00\x00"
+    let tags = 17u64
+    let p = 14 + 12 * tags
+    d.push_u16_le(tags.to_u16())
+    tif_tag(mut d, 256, 4, 1, 6)
+    tif_tag(mut d, 257, 4, 1, 6)
+    tif_tag(mut d, 258, 3, 1, 12)
+    tif_tag(mut d, 259, 3, 1, 1)
+    tif_tag(mut d, 262, 3, 1, 32803)
+    tif_tag(mut d, 273, 4, 1, p + 80)
+    tif_tag(mut d, 277, 3, 1, 1)
+    tif_tag(mut d, 279, 4, 1, 54)
+    tif_tag(mut d, 33421, 3, 2, 0x00020002)
+    tif_tag(mut d, 33422, 1, 4, 0x02010100)
+    tif_tag(mut d, 50706, 1, 4, 1)
+    tif_tag(mut d, 50713, 3, 2, 0x00020002)
+    tif_tag(mut d, 50714, 5, 4, p + 16)
+    tif_tag(mut d, 50717, 3, 1, 1024)
+    tif_tag(mut d, 50719, 5, 2, p + 48)
+    tif_tag(mut d, 50720, 5, 2, p + 64)
+    tif_tag(mut d, 50829, 4, 4, p)
+    d.push_u32_le(0)
+    for n in [1u32, 1, 5, 5] { d.push_u32_le(n) }
+    for n in [0u32, 256, 512, 1025, 0, 0, 8, 8] {
+        d.push_u32_le(n)
+        d.push_u32_le(2)
+    }
+    for y in 0..6u64 {
+        let row: [u32; 6] = if y == 0 || y == 5 { [4095u32; 6] }
+            else if y % 2 == 1 { [4095, 1024, 352, 1024, 352, 4095] }
+            else { [4095, 448, 513, 448, 513, 4095] }
+        for i in 0..3u64 { d.push_u24_be((row[i * 2] << 12) | row[i * 2 + 1]) }
+    }
+    d
+}
+
+test "DNG active-area parity and masked edges survive an odd rational default crop" {
+    let d = review_dng()
+    let p = 14 + 12 * 17u64
+    for origin in [0u32, 1] {
+        d.put_u32_le(p + 48, origin * 2)
+        d.put_u32_le(p + 56, origin * 2)
+        d.put_u32_le(p + 64, 8 - origin * 2)
+        d.put_u32_le(p + 72, 8 - origin * 2)
+        let image = decode_raw(d, DecodeOptions {})?.image
+        assert image.meta == probe_raw(d, DecodeOptions {})?
+        assert image.meta.width == 4 - origin && image.meta.height == 4 - origin
+        for i in 0..image.meta.total_samples() / 3 {
+            assert image.tile.u8_data.view_of()[i * 3..i * 3 + 3] == [255u8, 137, 3]
+        }
+    }
+}
+
+test "DNG rejects zero denominators for repeated black levels, crop origin and crop size" {
+    let d = review_dng()
+    let p = 14 + 12 * 17u64
+    for k in [44u64, 60, 76] {
+        d.put_u32_le(p + k, 0)
+        assert (try probe_raw(d, DecodeOptions {})).is_err()
+        assert (try decode_raw(d, DecodeOptions {})).is_err()
+        d.put_u32_le(p + k, 2)
+    }
+    d.put_u32_le(p + 12, 2) // A one-column ActiveArea cannot supply both CFA parities.
+    assert (try decode_raw(d, DecodeOptions {})).is_err()
+}
+
+test "BMP RGBQUAD follows three or four BITFIELDS masks" {
+    for alpha in [false, true] {
+        let d = audit_bmp(1, 1, 32, 0)
+        let offset = if alpha { 74u64 } else { 70u64 }
+        d.resize_u8(offset + 4, 0)
+        d.put_u32_le(2, d.len().to_u32())
+        d.put_u32_le(10, offset.to_u32())
+        d.put_u32_le(30, 3)
+        d.put_u32_le(46, 1)
+        d.put_u32_le(54, 0xff0000)
+        d.put_u32_le(58, 0xff00)
+        d.put_u32_le(62, 0xff)
+        if alpha { d.put_u32_le(66, 0xff000000) }
+        d.put_u32_le(offset - 4, 0x112233)
+        d.put_u32_le(offset, 0x80102030)
+        let image = decode_bmp(d, DecodeOptions {})?.image
+        assert image.tile.u8_data == [16u8, 32, 48, if alpha { 128u8 } else { 255u8 }]
+    }
+}
+
+test "VP8 uniform ALPH writes one literal without a full residual plane" {
+    let w = 1024u64
+    let h = 512u64
+    let stride = 4 * w + 4
+    let data = Vec.filled<u8>(stride * h, 128)
+    for y in 0..h { data[(y + 1) * stride - 1] = 17 }
+    let before = std.perf.heap_bytes()
+    let payload = vp_encode_alpha(VpInput { w, h, stride, channels: 4, data: data.view_of(), packed: [] })
+    assert std.perf.heap_bytes() - before < w * h
+    assert payload == [1u8, 40, 96, 68, 4]
+    let pixels = Vec.filled<u32>(w * h, 0xff112233)
+    assert vp_encode_alpha(VpInput { w, h, stride, channels: 4, data: [], packed: pixels.view_of() }).is_empty()
+    pixels[w * h - 1] = 0x00112233
+    let varied = vp_encode_alpha(VpInput { w, h, stride, channels: 4, data: [], packed: pixels.view_of() })
+    assert varied[0] == 5
+    vp_alpha(varied, w, h, mut pixels)?
+    assert pixels[0] == 0xff112233 && pixels[w * h - 1] == 0x00112233
+}
+
+test "AV1 budgets superblock padding, concurrent tiles and filter copies before allocation" {
+    let single: [AvBox; 1] = [AvBox { end: 100 }]
+    for sb in [64u64, 128] {
+        let f = AvFrame { w: 1, h: 65535, sb, sub: 0, tile_w: sb, tile_h: 65536 }
+        let budget = av_frame_budget(f.w, f.h, false, 100)
+        assert av_tile_slots(f, single, budget)? == 1
+        f.q = 80
+        assert (try av_tile_slots(f, single, budget)) is .Err(.LimitExceeded { .. })
+        f.rows = 64
+        f.tile_h = 1024
+        let offsets = [AvBox { end: 100 }; 64]
+        let slots = av_tile_slots(f, offsets, budget)?
+        let tile = av_tile_bytes(f, sb / 2, 1024, 100)
+        let joined = av_tile_bytes(f, 16, 65536, 0)
+        assert slots > 0 && slots * tile + joined <= budget
+        assert (try av_tile_slots(f, offsets, joined + tile - 1)) is .Err(.LimitExceeded { .. })
+    }
+    let f = AvFrame { w: 128, h: 128, q: 80, cdef: true, sub: 0 }
+    let base = av_tile_bytes(f, 128, 128, 100)
+    assert (try av_tile_slots(f, single, base)) is .Err(.LimitExceeded { .. })
+    assert av_tile_slots(f, single, base + 128 * 128 * 12)? == 1
+}
+
+// heif-enc -L and -q 75, one 1x65535 solid red tile. Include the
+// filtered 4:2:0 case as well as the lossless 4:4:4 path.
+test "AVIF single-tile narrow still stays inside its working memory budget" {
+    for entry in [
+        ("eJxjYGCQSSupLEgsy0xjAILczDRDEDs3MxHEf5WbWpLIAAGKGSk5RVA2Q0FmcgkDGlDKzMlPBjFcHBgYgRAIGPkgNAMDE4hQzszMA1sDFhUFclKZoLzEMgNDEJOvILMkF64kK7OgqABIe2cWJOcDaZ7EMkPnRnuwJuHk/JyivOScCqBKXgaGBqCQSGZxQSrUNUDt//8DaYGCzIpMkAAzBwcHkBLPLMhNhKthZGlkYmYBOo8jNyWxRIiBi9P+8P3/ZxQUF7AYfWAWYGDY0sTwbNKGn079jRJJIUWltzcGi76/Xa3Q7P/oxfWrpxVnJ73d96P4TlKCVuDTpJJ/eicDpqyamvH13lNfnVkbD31oZbA9XDL5KkPG1rcRdrfb1B/9z3rQUHJXcmbqDAGlV55M8T8nimUdiJl358XET4WKRY+Ubnz2VZE5+XDnyt9tj5KW2e9bN/HneyeV3W3MQpde1BYWi+wsvRZb+u1K37SFu+6eYqq19djzTF0oJuPljadT/mxs37tp/jQTdzGjnQclYx70rCtwC7dQ1p4jOPUcx6nnLKnFTaMSeCUMAJ/EHaY=", 255u8),
+        ("eJxjYGCQSSupLEgsy0xjAILczDRDEDs3MxHEf5WbWpLIAAGKGSk5RVA2Q0FmcgkDGlDKzMlPBjFcHBgYgRAIGPkgNAMDky2QUM7MzANbAxYVBXJSmaC8xDIDQxCTryCzJBeuJCuzoKgASHtnFiTnA2mexDJD50Z5HpC8cHJ+TlFeck4FUCUvA1sDUEgks7ggFeoaoPb//4G0QEFmRSZIgJmDgwNIiWcW5CbC1TCyNDIxswCd55qbklgixMDFJX/4/v+zAgIXMhyM1rAIJR8+bNTIIuCvAVR9dmXR/fcXqz7ekuV62TGhof7HszxltnS1c5dyHy++80H5wqmVi28oiTpXexW3L1aqNc2zycw0bGUwfMw3K1A29dZ6rSop9oW6D+KDtxustTJ6Ls8tdauyuW82Z3WIm5fyspuO2qLaSf9cdONXvsz48vu1zj4d34r4uTqb/qdxy8171zTNQ2jl6lntgjYiO67Xp02JCA358dBy45OzD6urH6tdautfGs1xLevVZfcFJzMn975U2fjsWPn5n9fZZ5x3/L/7p2JUT6Pxhq3tb/37JHuU5mrdLY59Zb1+25UXgcfqfz+0rNZgKJz/n12lqMD2fL/4w12lDx5vkPpekTe3wuIN29570svj+KwZVrw4sDCLM1LpitAm1xWqKd0BXifFFkydpOuorRLVFOa+9nBOkJ6d3et1NbXXY378Xrfz4/fY4sfvdj0/frf0fP+u1/PlS68Pa+kFAPTobr0=", 254u8),
+    ] {
+        let packed = std.enc.base64_decode_vec(entry.0, .Standard)?
+        let d = std.compress.deflate.inflate_zlib(packed, std.compress.deflate.Options { max_out: 1024 })?
+        let before = std.perf.heap_bytes()
+        let image = decode_avif(d, DecodeOptions {})?.image
+        assert std.perf.heap_bytes() - before < 36 * 1024 * 1024
+        assert image.meta == heme.core.ImageMeta.rgb_u8(1, 65535)?
+        for i in 0..65535u64 {
+            assert image.tile.u8_data.view_of()[3 * i..3 * i + 3] == [entry.1, 0, 0]
+        }
+    }
+}
+
+test "AVIF narrow animation limits active decoders and preserves six full frames" {
+    provide { std.tasks.PoolTasks } {
+        let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(1, 16383)?)?
+        let frames: Vec<AnimatedFrame> = []
+        for i in 0..6u64 {
+            image.tile.u8_data[0] = (i + 1).to_u8()
+            frames.push(AnimatedFrame { image: image.clone(), delay_ms: 20, offset_x: 0, offset_y: 0 })
+        }
+        let data = encode_avif_animated(frames, EncodeOptions { lossless: true })?
+        let index = avis_index(data, DecodeOptions {})?
+        assert avis_workers(index) == 1
+        let decoded = decode_avif_animated_parallel(data, DecodeOptions {})?
+        assert decoded.len() == 6
+        for i in 0..6u64 { assert decoded[i].image == anim_rgba(frames[i].image)? }
+    }
+}
