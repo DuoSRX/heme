@@ -1,0 +1,863 @@
+namespace heme.ops
+
+// SFNT offsets and counts are promoted before arithmetic. Every parser below
+// receives only the bytes of its own table or glyph, never the following one.
+priv fn sf16(d: [u8], at: u64) -> u64 { std.bytes.load_u16_be(d, at).to_u64() }
+priv fn sf32(d: [u8], at: u64) -> u64 { std.bytes.load_u32_be(d, at).to_u64() }
+priv fn sf_signed(d: [u8], at: u64) -> i32 { std.bytes.load_u16_be(d, at).to_i16().to_i32() }
+
+priv fn sf_table(d: [u8], tag: u64) -> [u8] {
+    for i in 0..sf16(d, 4) {
+        let at = 12 + 16 * i
+        if sf32(d, at) == tag {
+            let p = sf32(d, at + 8)
+            return d[p..p + sf32(d, at + 12)]
+        }
+    }
+    d[..0]
+}
+
+@derive(Copy)
+priv struct KernPairs { start: u64, count: u64, replace: bool }
+
+/// Immutable, owned SFNT data. Offsets, index arrays and metrics are checked
+/// once. Outline streams are decoded on demand for the glyphs in each layout.
+pub struct Font {
+    priv units: u64,
+    priv ascender: i32,
+    priv descender: i32,
+    priv gap: i32,
+    priv advance: Vec<u16>,
+    priv locations: Vec<u64>,
+    priv outlines: Vec<u8>,
+    priv bmp: Vec<u8>,
+    priv unicode: Vec<u8>,
+    priv legacy: Vec<u8>,
+    priv kern: Vec<u8>,
+    priv pairs: Vec<KernPairs>,
+}
+
+priv fn check_bmp(d: [u8]) fails { heme.core.HemeError } {
+    if d.len() < 16 || sf16(d, 6) % 2 != 0 { fail .MalformedInput { detail: "bad format 4 header" } }
+    let n = sf16(d, 6) / 2
+    let first = 16 + 8*n
+    if n == 0 || first > d.len() { fail .MalformedInput { detail: "short cmap segment arrays" } }
+    let next = 0u64
+    for i in 0..n {
+        let a = sf16(d, 16 + 2*n + 2*i)
+        let b = sf16(d, 14 + 2*i)
+        let pos = 16 + 6*n + 2*i
+        let off = sf16(d, pos)
+        if a < next || b < a || (off != 0 && (off % 2 != 0 || pos + off < first
+            || pos + off + 2 * (b - a + 1) > d.len())) {
+            fail .MalformedInput { detail: "bad format 4 segment" }
+        }
+        next = b + 1
+    }
+}
+
+priv fn check_unicode(d: [u8]) fails { heme.core.HemeError } {
+    if d.len() < 16 || 16 + 12 * sf32(d, 12) > d.len() {
+        fail .MalformedInput { detail: "short format 12 groups" }
+    }
+    let next = 0u64
+    for i in 0..sf32(d, 12) {
+        let p = 16 + 12*i
+        let a = sf32(d, p)
+        let b = sf32(d, p + 4)
+        if a < next || b < a || b > 0x10ffff || sf32(d, p + 8) + b - a > 65535 {
+            fail .MalformedInput { detail: "invalid format 12 group" }
+        }
+        next = b + 1
+    }
+}
+
+priv fn Font.read_maps(mut font: Font, d: [u8]) fails { heme.core.HemeError } {
+    if d.len() < 4 || sf16(d, 0) != 0 || 4 + 8 * sf16(d, 2) > d.len() {
+        fail .MalformedInput { detail: "bad cmap directory" }
+    }
+    // Prefer Unicode and Windows Unicode encodings over platform-specific
+    // encodings. Aliased records share the same validation and storage.
+    let scores = [0u64; 3]
+    let starts = [0u64; 3]
+    for i in 0..sf16(d, 2) {
+        let at = 4 + 8*i
+        let platform = sf16(d, at)
+        let encoding = sf16(d, at + 2)
+        let pos = sf32(d, at + 4)
+        if pos < 4 + 8 * sf16(d, 2) || pos + 2 > d.len() {
+            fail .MalformedInput { detail: "bad cmap offset" }
+        }
+        let kind = sf16(d, pos)
+        let slot = match kind { 0 => 0u64, 4 => 1u64, 12 => 2u64, _ => continue }
+        if pos + (if kind == 12 { 8u64 } else { 4u64 }) > d.len() {
+            fail .MalformedInput { detail: "missing cmap length" }
+        }
+        let n = if kind == 12 { sf32(d, pos + 4) } else { sf16(d, pos + 2) }
+        if pos + n > d.len() || n < 4 { fail .MalformedInput { detail: "bad cmap length" } }
+        let score = if platform == 0 || (platform == 3 && (encoding == 1 || encoding == 10)) { 2u64 } else { 1u64 }
+        if score > scores[slot] {
+            scores[slot] = score
+            starts[slot] = pos
+        }
+    }
+    if starts[0] != 0 {
+        let p = starts[0]
+        if sf16(d, p + 2) < 262 { fail .MalformedInput { detail: "short format 0 map" } }
+        font.legacy = std.slice.to_vec(d[p + 6..p + 262])
+    }
+    if starts[1] != 0 {
+        let p = starts[1]
+        let data = d[p..p + sf16(d, p + 2)]
+        check_bmp(data)?
+        font.bmp = std.slice.to_vec(data)
+    }
+    if starts[2] != 0 {
+        let p = starts[2]
+        let data = d[p..p + sf32(d, p + 4)]
+        check_unicode(data)?
+        font.unicode = std.slice.to_vec(data[..16 + 12 * sf32(data, 12)])
+    }
+    if scores[0] + scores[1] + scores[2] == 0 {
+        fail .UnsupportedFormat { detail: "font needs cmap format 0, 4 or 12" }
+    }
+}
+
+priv fn bmp_glyph(d: [u8], code: u64) -> u64 {
+    let n = sf16(d, 6) / 2
+    let lo = 0u64
+    let hi = n
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if sf16(d, 14 + 2*mid) < code { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == n { return 0 }
+    let start = sf16(d, 16 + 2*n + 2*lo)
+    if code < start { return 0 }
+    let delta = sf16(d, 16 + 4*n + 2*lo)
+    let pos = 16 + 6*n + 2*lo
+    let off = sf16(d, pos)
+    if off == 0 { return (code + delta) % 65536 }
+    let glyph = sf16(d, pos + off + 2 * (code - start))
+    if glyph == 0 { 0 } else { (glyph + delta) % 65536 }
+}
+
+priv fn unicode_glyph(d: [u8], code: u64) -> u64 {
+    let lo = 0u64
+    let hi = sf32(d, 12)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let p = 16 + 12*mid
+        let start = sf32(d, p)
+        if code < start { hi = mid }
+        else if code > sf32(d, p + 4) { lo = mid + 1 }
+        else { return sf32(d, p + 8) + code - start }
+    }
+    0
+}
+
+/// Resolve a Unicode scalar to a glyph index, returning .notdef (0) if absent.
+pub fn Font.glyph_index(font: Font, scalar: u32) -> u16 {
+    let code = scalar.to_u64()
+    let id = if font.unicode.is_empty() { 0u64 } else { unicode_glyph(font.unicode, code) }
+    if id == 0 && code <= 65535 && !font.bmp.is_empty() { id = bmp_glyph(font.bmp, code) }
+    if id == 0 && code < font.legacy.len() { id = font.legacy[code].to_u64() }
+    if id < font.advance.len() { id.to_u16() } else { 0 }
+}
+
+// Both Microsoft version 0 and Apple version 1 kern headers can carry
+// horizontal format 0 pairs. Vertical, cross-stream and minimum tables skip.
+priv fn Font.read_kern(mut font: Font, d: [u8]) fails { heme.core.HemeError } {
+    if d.is_empty() { return }
+    if d.len() < 4 { fail .MalformedInput { detail: "short kern table" } }
+    let apple = sf32(d, 0) == 65536
+    if apple && d.len() < 8 { fail .MalformedInput { detail: "short Apple kern table" } }
+    if !apple && sf16(d, 0) != 0 { return }
+    let count = if apple { sf32(d, 4) } else { sf16(d, 2) }
+    let p = if apple { 8u64 } else { 4u64 }
+    let header = if apple { 8u64 } else { 6u64 }
+    if count > 1024 { fail .LimitExceeded { detail: "too many kern subtables" } }
+    for i in 0..count {
+        if p + header > d.len() { fail .MalformedInput { detail: "short kern header" } }
+        let len = if apple { sf32(d, p) } else { sf16(d, p + 2) }
+        let flags = sf16(d, p + 4)
+        if len < header || p + len > d.len() { fail .MalformedInput { detail: "invalid kern length" } }
+        let horizontal = if apple { (flags & 0xe0ff) == 0 } else { (flags & 0xff07) == 1 }
+        if horizontal {
+            let base = p + header
+            if len < header + 8 || header + 8 + 6 * sf16(d, base) > len {
+                fail .MalformedInput { detail: "short kern pair array" }
+            }
+            let n = sf16(d, base)
+            if font.kern.len() + 6*n > 6*1048576 { fail .LimitExceeded { detail: "too many kerning pairs" } }
+            font.pairs.push(KernPairs { start: font.kern.len(), count: n, replace: !apple && (flags & 8) != 0 })
+            for b in d[base + 8..base + 8 + 6*n] { font.kern.push(b) }
+        }
+        p += len
+    }
+}
+
+priv fn Font.kerning(font: Font, left: u16, right: u16) -> i32 {
+    let key = left.to_u64() * 65536 + right.to_u64()
+    let value = 0i32
+    for table in font.pairs {
+        let lo = 0u64
+        let hi = table.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let at = table.start + 6*mid
+            let pair = sf32(font.kern, at)
+            if pair < key { lo = mid + 1 }
+            else if pair > key { hi = mid }
+            else {
+                if table.replace { value = 0 }
+                value += sf_signed(font.kern, at + 4)
+                break
+            }
+        }
+    }
+    value
+}
+
+pub fn Font.parse(bytes: [u8]) -> Font fails { heme.core.HemeError } {
+    if bytes.len() < 12 { fail .MalformedInput { detail: "short SFNT header" } }
+    let magic = sf32(bytes, 0)
+    if magic != 65536 && magic != 0x74727565 && magic != 0x4f54544f {
+        fail .UnsupportedFormat { detail: "expected TrueType or OpenType SFNT" }
+    }
+    let n = sf16(bytes, 4)
+    if n > 4096 || 12 + 16*n > bytes.len() { fail .MalformedInput { detail: "invalid SFNT directory" } }
+    let tags = Set.new<u64>()
+    for i in 0..n {
+        let p = 12 + 16*i
+        let off = sf32(bytes, p + 8)
+        let len = sf32(bytes, p + 12)
+        if (len > 0 && off < 12 + 16*n) || off + len > bytes.len() || !tags.insert(sf32(bytes, p)) {
+            fail .MalformedInput { detail: "invalid or duplicate SFNT table" }
+        }
+    }
+    if !tags.contains(0x676c7966) && (magic == 0x4f54544f || tags.contains(0x43464620) || tags.contains(0x43464632)) {
+        fail .UnsupportedFormat { detail: "CFF outlines are unsupported" }
+    }
+    let head = sf_table(bytes, 0x68656164)
+    let maxp = sf_table(bytes, 0x6d617870)
+    let hhea = sf_table(bytes, 0x68686561)
+    let hmtx = sf_table(bytes, 0x686d7478)
+    let loca = sf_table(bytes, 0x6c6f6361)
+    let glyf = sf_table(bytes, 0x676c7966)
+    let os2 = sf_table(bytes, 0x4f532f32)
+    if head.len() < 54 || sf32(head, 12) != 0x5f0f3cf5 || maxp.len() < 6 || hhea.len() < 36
+        || !tags.contains(0x676c7966) || (!os2.is_empty() && os2.len() < 78) {
+        fail .MalformedInput { detail: "missing or truncated TrueType tables" }
+    }
+    let units = sf16(head, 18)
+    let glyphs = sf16(maxp, 4)
+    let metrics = sf16(hhea, 34)
+    let format = sf16(head, 50)
+    if units < 16 || units > 16384 || metrics == 0 || metrics > glyphs || format > 1
+        || 2 * (metrics + glyphs) > hmtx.len() || (glyphs + 1) * (2 + 2*format) > loca.len() {
+        fail .MalformedInput { detail: "invalid TrueType metrics or location array" }
+    }
+    let ascender = sf_signed(hhea, 4)
+    let descender = sf_signed(hhea, 6)
+    let gap = sf_signed(hhea, 8)
+    if os2.len() >= 78 && (ascender <= descender || (sf16(os2, 62) & 128) != 0) {
+        if sf_signed(os2, 68) > sf_signed(os2, 70) {
+            ascender = sf_signed(os2, 68)
+            descender = sf_signed(os2, 70)
+            gap = sf_signed(os2, 72)
+        } else if ascender <= descender {
+            ascender = sf16(os2, 74).to_i32()
+            descender = -sf16(os2, 76).to_i32()
+        }
+    }
+    if ascender <= descender { fail .MalformedInput { detail: "invalid font vertical metrics" } }
+    let font = Font { units, ascender, descender, gap, advance: [], locations: [], outlines: [],
+        bmp: [], unicode: [], legacy: [], kern: [], pairs: [] }
+    let prev = 0u64
+    for i in 0..=glyphs {
+        let at = if format == 0 { 2 * sf16(loca, 2*i) } else { sf32(loca, 4*i) }
+        if at < prev || at > glyf.len() || (at != prev && at - prev < 10) {
+            fail .MalformedInput { detail: "invalid glyph location" }
+        }
+        font.locations.push(at)
+        prev = at
+        if i < glyphs { font.advance.push(sf16(hmtx, 4 * std.num.min(i, metrics - 1)).to_u16()) }
+    }
+    if prev > 134217728 { fail .LimitExceeded { detail: "font outlines exceed 128 MiB" } }
+    font.read_maps(sf_table(bytes, 0x636d6170))?
+    font.read_kern(sf_table(bytes, 0x6b65726e))?
+    font.outlines = std.slice.to_vec(glyf[..prev])
+    move font
+}
+
+@derive(Copy)
+priv struct FontPoint { pos: CanvasPoint, on: bool }
+
+priv struct GlyphData {
+    points: Vec<FontPoint>,
+    ends: Vec<u64>,
+    components: u64 = 0,
+}
+
+priv fn glyph_byte(mut r: std.bytes.Reader) -> u8 fails { heme.core.HemeError } {
+    r.u8() ?? fail .MalformedInput { detail: "short glyph stream" }
+}
+
+priv fn glyph_word(mut r: std.bytes.Reader) -> u16 fails { heme.core.HemeError } {
+    r.u16_be() ?? fail .MalformedInput { detail: "truncated glyph operand" }
+}
+
+priv fn skip_hints(mut r: std.bytes.Reader) fails { heme.core.HemeError } {
+    let len = glyph_word(mut r)?.to_u64()
+    let _ = r.skip(len) ?? fail .MalformedInput { detail: "short glyph instructions" }
+}
+
+priv fn glyph_delta(mut r: std.bytes.Reader, short: bool, same: bool) -> f64 fails { heme.core.HemeError } {
+    if short {
+        let n = glyph_byte(mut r)?.to_f64()
+        return if same { n } else { -n }
+    }
+    if same { 0.0 } else { glyph_word(mut r)?.to_i16().to_f64() }
+}
+
+priv fn GlyphData.simple(mut data: GlyphData, mut r: std.bytes.Reader, contours: u64)
+    fails { heme.core.HemeError } {
+    let base = data.points.len()
+    let n = 0u64
+    for i in 0..contours {
+        let end = glyph_word(mut r)?.to_u64() + 1
+        if end <= n { fail .MalformedInput { detail: "unordered glyph contour ends" } }
+        n = end
+        data.ends.push(base + n)
+    }
+    if base + n > 131072 { fail .LimitExceeded { detail: "too many composite points" } }
+    skip_hints(mut r)?
+    let flags = Vec.with_capacity<u8>(n)
+    while flags.len() < n {
+        let f = glyph_byte(mut r)?
+        let count = if (f & 8) != 0 { glyph_byte(mut r)?.to_u64() + 1 } else { 1u64 }
+        if count + flags.len() > n { fail .MalformedInput { detail: "excess glyph flag repeats" } }
+        for i in 0..count { flags.push(f) }
+    }
+    let x = 0.0f64
+    let y = 0.0f64
+    for f in flags {
+        x += glyph_delta(mut r, (f & 2) != 0, (f & 16) != 0)?
+        data.points.push(FontPoint { pos: canvas_xy(x, 0.0), on: (f & 1) != 0 })
+    }
+    for i in 0..n {
+        let f = flags[i]
+        y += glyph_delta(mut r, (f & 4) != 0, (f & 32) != 0)?
+        data.points[base + i].pos.y = y
+    }
+}
+
+priv fn glyph_scale(mut r: std.bytes.Reader) -> f64 fails { heme.core.HemeError } {
+    glyph_word(mut r)?.to_i16().to_f64() / 16384.0
+}
+
+priv fn GlyphData.load(mut data: GlyphData, font: Font, id: u64, depth: u64) fails { heme.core.HemeError } {
+    if id >= font.advance.len() { fail .MalformedInput { detail: "invalid component glyph" } }
+    data.components += 1
+    if depth > 16 || data.components > 1024 { fail .LimitExceeded { detail: "excessive composite glyph" } }
+    let d = font.outlines.view_of()[font.locations[id]..font.locations[id + 1]]
+    if d.is_empty() { return }
+    let contours = sf_signed(d, 0)
+    let r = std.bytes.Reader.new(d[10..])
+    if contours >= 0 {
+        if contours > 0 { data.simple(mut r, contours.to_u64())? }
+        else if !r.is_empty() { skip_hints(mut r)? }
+        return
+    }
+    let base = data.points.len()
+    let flags = 32u16
+    let instructions = false
+    while (flags & 32) != 0 {
+        flags = glyph_word(mut r)?
+        let child = glyph_word(mut r)?.to_u64()
+        if (flags & 0x1800) == 0x1800 { fail .MalformedInput { detail: "conflicting component offset flags" } }
+        let words = (flags & 1) != 0
+        let xy = (flags & 2) != 0
+        let a = if words { glyph_word(mut r)? } else { glyph_byte(mut r)?.to_u16() }
+        let b = if words { glyph_word(mut r)? } else { glyph_byte(mut r)?.to_u16() }
+        let xx = 1.0f64
+        let xy_scale = 0.0f64
+        let yx = 0.0f64
+        let yy = 1.0f64
+        match flags & 0xc8 {
+            0 => {},
+            8 => {
+                xx = glyph_scale(mut r)?
+                yy = xx
+            },
+            64 => {
+                xx = glyph_scale(mut r)?
+                yy = glyph_scale(mut r)?
+            },
+            128 => {
+                xx = glyph_scale(mut r)?
+                xy_scale = glyph_scale(mut r)?
+                yx = glyph_scale(mut r)?
+                yy = glyph_scale(mut r)?
+            },
+            _ => fail .MalformedInput { detail: "conflicting component transforms" },
+        }
+        let first = data.points.len()
+        data.load(font, child, depth + 1)?
+        for i in first..data.points.len() {
+            let p = data.points[i].pos
+            data.points[i].pos = canvas_xy(xx*p.x + yx*p.y, xy_scale*p.x + yy*p.y)
+        }
+        let offset = canvas_xy(0.0, 0.0)
+        if xy {
+            let dx = if words { a.to_i16().to_f64() } else { a.to_i8().to_f64() }
+            let dy = if words { b.to_i16().to_f64() } else { b.to_i8().to_f64() }
+            offset = if (flags & 0x800) != 0 {
+                canvas_xy(xx*dx + yx*dy, xy_scale*dx + yy*dy)
+            } else { canvas_xy(dx, dy) }
+        } else {
+            let parent_point = base + a.to_u64()
+            let child_point = first + b.to_u64()
+            if parent_point >= first || child_point >= data.points.len() {
+                fail .MalformedInput { detail: "invalid component point attachment" }
+            }
+            let p = data.points[parent_point].pos
+            let q = data.points[child_point].pos
+            offset = canvas_xy(p.x - q.x, p.y - q.y)
+        }
+        for i in first..data.points.len() {
+            data.points[i].pos.x += offset.x
+            data.points[i].pos.y += offset.y
+        }
+        if (flags & 256) != 0 { instructions = true }
+    }
+    if instructions { skip_hints(mut r)? }
+}
+
+@derive(Copy)
+priv struct InkBox {
+    left: f64 = 0.0,
+    top: f64 = 0.0,
+    right: f64 = 0.0,
+    bottom: f64 = 0.0,
+    empty: bool = true,
+}
+
+priv fn InkBox.include(mut box: InkBox, p: CanvasPoint) {
+    if box.empty {
+        box.left = p.x
+        box.top = p.y
+        box.right = p.x
+        box.bottom = p.y
+        box.empty = false
+    } else {
+        box.left = std.f64.min(box.left, p.x)
+        box.top = std.f64.min(box.top, p.y)
+        box.right = std.f64.max(box.right, p.x)
+        box.bottom = std.f64.max(box.bottom, p.y)
+    }
+}
+
+priv struct GlyphShape { points: Vec<CanvasPoint>, ends: Vec<u64>, bounds: InkBox }
+
+priv fn quad_point(a: CanvasPoint, b: CanvasPoint, c: CanvasPoint, t: f64) -> CanvasPoint {
+    let u = 1.0 - t
+    canvas_xy(u*u*a.x + 2.0*u*t*b.x + t*t*c.x, u*u*a.y + 2.0*u*t*b.y + t*t*c.y)
+}
+
+// Preserve exact quadratic extrema in the ink metrics independently of
+// flattening. At n steps the maximum chord error is |a - 2b + c| / (4n²).
+priv fn GlyphShape.curve(mut shape: GlyphShape, b: CanvasPoint, c: CanvasPoint) fails { heme.core.HemeError } {
+    let a = shape.points[shape.points.len() - 1]
+    let dx = a.x - 2.0*b.x + c.x
+    let dy = a.y - 2.0*b.y + c.y
+    if dx != 0.0 {
+        let t = (a.x - b.x) / dx
+        if t > 0.0 && t < 1.0 { shape.bounds.include(quad_point(a, b, c, t)) }
+    }
+    if dy != 0.0 {
+        let t = (a.y - b.y) / dy
+        if t > 0.0 && t < 1.0 { shape.bounds.include(quad_point(a, b, c, t)) }
+    }
+    let n = std.f64.ceil(std.f64.sqrt(8.0 * std.f64.sqrt(dx*dx + dy*dy))).to_u64()
+    if n > 4096 || shape.points.len() + n > 262144 {
+        fail .LimitExceeded { detail: "glyph curve too complex" }
+    }
+    for j in 1..n { shape.points.push(quad_point(a, b, c, j.to_f64() / n.to_f64())) }
+    shape.points.push(c)
+    shape.bounds.include(c)
+}
+
+priv fn glyph_mid(a: CanvasPoint, b: CanvasPoint) -> CanvasPoint {
+    canvas_xy((a.x + b.x) * 0.5, (a.y + b.y) * 0.5)
+}
+
+priv fn Font.shape(font: Font, id: u16, scale: f64) -> GlyphShape fails { heme.core.HemeError } {
+    let data = GlyphData { points: [], ends: [] }
+    data.load(font, id.to_u64(), 0)?
+    for p in mut data.points {
+        p.pos.x *= scale
+        p.pos.y *= -scale
+    }
+    let shape = GlyphShape { points: [], ends: [], bounds: InkBox {} }
+    let start = 0u64
+    for end in data.ends {
+        let first = data.points[start]
+        let last = data.points[end - 1]
+        let origin = if first.on { first.pos } else if last.on { last.pos } else { glyph_mid(last.pos, first.pos) }
+        let i = if first.on { start + 1 } else { start }
+        let stop = if !first.on && last.on { end - 1 } else { end }
+        start = end
+        if i == stop { continue }
+        shape.points.push(origin)
+        shape.bounds.include(origin)
+        while i < stop {
+            let p = data.points[i]
+            i += 1
+            if p.on {
+                shape.points.push(p.pos)
+                shape.bounds.include(p.pos)
+            } else {
+                let q = if i == stop { FontPoint { pos: origin, on: true } } else { data.points[i] }
+                if q.on {
+                    shape.curve(p.pos, q.pos)?
+                    i += 1
+                } else { shape.curve(p.pos, glyph_mid(p.pos, q.pos))? }
+            }
+        }
+        shape.ends.push(shape.points.len())
+    }
+    move shape
+}
+
+@derive(Copy, Eq, Show)
+pub enum TextAlign { Left, Center, Right }
+
+@derive(Copy, Eq, Show)
+pub enum WatermarkGravity {
+    TopLeft, TopCenter, TopRight, CenterLeft, Center, CenterRight,
+    BottomLeft, BottomCenter, BottomRight, TiledDiagonal,
+}
+
+/// Offset, hard-edged shadow of the text fill, in pixels.
+@derive(Copy, Show)
+pub struct TextShadow { pub dx: f32, pub dy: f32, pub color: RgbaColor }
+
+/// Sizes and spacing in pixels. A zero line height uses the font's native
+/// baseline distance. Alignment uses max_width, or the widest line if absent.
+@derive(Copy, Show)
+pub struct TextStyle {
+    pub size_px: f32 = 16.0f32,
+    pub color: RgbaColor = RgbaColor { r: 0, g: 0, b: 0 },
+    pub line_height: f32 = 0.0f32,
+    pub letter_spacing: f32 = 0.0f32,
+    pub max_width: Option<f32> = .None,
+    pub align: TextAlign = .Left,
+    pub antialias: bool = true,
+    pub stroke: Option<StrokeStyle> = .None,
+    pub shadow: Option<TextShadow> = .None,
+}
+
+/// Width is the longest line advance. Height spans the first ascent to the
+/// last descent (both positive). Ink bounds include stroke and shadow and are
+/// relative to the top-left layout origin. They may extend outside that box.
+@derive(Copy, Show)
+pub struct TextMetrics {
+    pub width: f32 = 0.0f32,
+    pub height: f32 = 0.0f32,
+    pub ascent: f32 = 0.0f32,
+    pub descent: f32 = 0.0f32,
+    pub line_count: u32 = 0,
+    pub x_min: f32 = 0.0f32,
+    pub y_min: f32 = 0.0f32,
+    pub x_max: f32 = 0.0f32,
+    pub y_max: f32 = 0.0f32,
+}
+
+@derive(Copy)
+priv struct TextGlyph {
+    id: u16, index: u64, advance: f64, space: bool, newline: bool,
+    x: f64 = 0.0, y: f64 = 0.0,
+}
+
+@derive(Copy)
+priv struct TextLine { first: u64, end: u64, width: f64 }
+
+priv struct TextLayout {
+    shapes: Vec<GlyphShape>,
+    glyphs: Vec<TextGlyph>,
+    lines: Vec<TextLine>,
+    ink: InkBox,
+    metrics: TextMetrics,
+    box_width: f64 = 0.0,
+}
+
+priv fn check_text(style: TextStyle) fails { heme.core.HemeError } {
+    if !std.f32.is_finite(style.size_px) || style.size_px <= 0.0f32
+        || !std.f32.is_finite(style.line_height) || style.line_height < 0.0f32
+        || !std.f32.is_finite(style.letter_spacing) {
+        fail .InvalidParameter { detail: "invalid text size or spacing" }
+    }
+    if style.max_width is .Some(w) {
+        if !std.f32.is_finite(w) || w <= 0.0f32 { fail .InvalidParameter { detail: "invalid wrap width" } }
+    }
+    if style.stroke is .Some(s) { check_stroke(s)? }
+    if style.shadow is .Some(s) {
+        if !std.f32.is_finite(s.dx) || !std.f32.is_finite(s.dy) {
+            fail .InvalidParameter { detail: "invalid shadow offset" }
+        }
+    }
+}
+
+// A line break rewinds to the first glyph of the overflowing word. Only
+// whitespace consumed by wrapping is dropped. Long words break at glyphs.
+priv fn TextLayout.wrap(mut layout: TextLayout, font: Font, scale: f64, style: TextStyle) {
+    let limit = if style.max_width is .Some(w) { w.to_f64() } else { std.f64.MAX }
+    let first = 0u64
+    let n = layout.glyphs.len()
+    while first <= n {
+        let pen = 0.0f64
+        let i = first
+        let word_end = first
+        let word_width = 0.0f64
+        let next = n + 1
+        while i < n {
+            let glyph = layout.glyphs[i]
+            if glyph.newline {
+                next = i + 1
+                break
+            }
+            if glyph.space && (i == first || !layout.glyphs[i - 1].space) {
+                word_end = i
+                word_width = pen
+            }
+            let x = pen
+            if i != first {
+                x += style.letter_spacing.to_f64() + scale * font.kerning(layout.glyphs[i - 1].id, glyph.id).to_f64()
+            }
+            if x + glyph.advance > limit && i > first {
+                if word_end > first {
+                    i = word_end
+                    pen = word_width
+                }
+                next = i
+                while next < n && layout.glyphs[next].space { next += 1 }
+                if next == n || layout.glyphs[next].newline { next += 1 }
+                break
+            }
+            layout.glyphs[i].x = x
+            pen = x + glyph.advance
+            i += 1
+        }
+        layout.lines.push(TextLine { first, end: i, width: pen })
+        layout.box_width = std.f64.max(layout.box_width, pen)
+        first = next
+    }
+    layout.metrics.width = layout.box_width.to_f32()
+    if style.max_width is .Some(w) { layout.box_width = std.f64.max(layout.box_width, w.to_f64()) }
+}
+
+priv fn TextLayout.position(mut layout: TextLayout, font: Font, scale: f64, style: TextStyle)
+    fails { heme.core.HemeError } {
+    let ascent = font.ascender.to_f64() * scale
+    let descent = -font.descender.to_f64() * scale
+    let step = if style.line_height > 0.0f32 { style.line_height.to_f64() }
+        else { std.f64.max(scale, ascent + descent + font.gap.to_f64() * scale) }
+    let radius = if style.stroke is .Some(s) { s.width.to_f64() * 0.5 } else { 0.0 }
+    let dx = if style.shadow is .Some(s) { s.dx.to_f64() } else { 0.0 }
+    let dy = if style.shadow is .Some(s) { s.dy.to_f64() } else { 0.0 }
+    let work = 0u64
+    for j in 0..layout.lines.len() {
+        let line = layout.lines[j]
+        let offset = layout.box_width - line.width
+        let x = match style.align { .Left => 0.0, .Center => offset * 0.5, .Right => offset }
+        let y = ascent + j.to_f64()*step
+        for i in line.first..line.end {
+            layout.glyphs[i].x += x
+            layout.glyphs[i].y = y
+            let g = layout.glyphs[i]
+            let shape = layout.shapes[g.index]
+            let b = shape.bounds
+            work += shape.points.len()
+            if work > 2097152 { fail .LimitExceeded { detail: "text path too complex" } }
+            if b.empty { continue }
+            layout.ink.include(canvas_xy(g.x + b.left + std.f64.min(-radius, dx), y + b.top + std.f64.min(-radius, dy)))
+            layout.ink.include(canvas_xy(g.x + b.right + std.f64.max(radius, dx), y + b.bottom + std.f64.max(radius, dy)))
+        }
+    }
+    let m = layout.metrics
+    m.ascent = ascent.to_f32()
+    m.descent = descent.to_f32()
+    m.height = (ascent + descent + step * (layout.lines.len() - 1).to_f64()).to_f32()
+    m.line_count = layout.lines.len().to_u32()
+    m.x_min = layout.ink.left.to_f32()
+    m.y_min = layout.ink.top.to_f32()
+    m.x_max = layout.ink.right.to_f32()
+    m.y_max = layout.ink.bottom.to_f32()
+    layout.metrics = m
+}
+
+priv fn text_layout(font: Font, text: str, style: TextStyle) -> TextLayout fails { heme.core.HemeError } {
+    check_text(style)?
+    let scale = style.size_px.to_f64() / font.units.to_f64()
+    let layout = TextLayout { shapes: [], glyphs: [], lines: [], ink: InkBox {}, metrics: TextMetrics {} }
+    let cache = Map.new<u16, u64>()
+    let points = 0u64
+    let cr = false
+    for code in text.chars() {
+        if layout.glyphs.len() >= 262144 { fail .LimitExceeded { detail: "too many text glyphs" } }
+        let skip = cr && code == 10
+        cr = code == 13
+        if skip { continue }
+        let newline = cr || code == 10
+        let space = code == 32 || code == 9 || code == 0x3000
+        if newline {
+            layout.glyphs.push(TextGlyph { id: 0, index: 0, advance: 0.0, space, newline })
+            continue
+        }
+        let id = font.glyph_index(if code == 9 { 32u32 } else { code })
+        let index = if cache.lookup(id) is .Some(k) { k } else {
+            let shape = font.shape(id, scale)?
+            points += shape.points.len()
+            if points > 1048576 { fail .LimitExceeded { detail: "text glyph cache full" } }
+            let k = layout.shapes.len()
+            layout.shapes.push(move shape)
+            cache.insert(id, k)
+            k
+        }
+        let advance = font.advance[id.to_u64()].to_f64() * scale * (if code == 9 { 4.0 } else { 1.0 })
+        layout.glyphs.push(TextGlyph { id, index, advance, space, newline })
+    }
+    layout.wrap(font, scale, style)
+    layout.position(font, scale, style)?
+    move layout
+}
+
+/// Invalid styles, corrupt glyph streams or excessive layouts return zero
+/// metrics (line_count == 0). The drawing functions report the specific error.
+pub fn measure_text(font: Font, text: str, style: TextStyle) -> TextMetrics {
+    let layout = text_layout(font, text, style) ?? return TextMetrics {}
+    layout.metrics
+}
+
+@derive(Copy)
+priv struct TextTransform { x: f64, y: f64, cos: f64 = 1.0, sin: f64 = 0.0 }
+
+priv fn TextTransform.apply(t: TextTransform, x: f64, y: f64) -> CanvasPoint {
+    canvas_xy(t.x + t.cos*x - t.sin*y, t.y + t.sin*x + t.cos*y)
+}
+
+priv fn TextLayout.layer(layout: TextLayout, mut image: heme.core.RasterImage, mut scan: CanvasScan,
+    t: TextTransform, color: RgbaColor, radius: f64) fails { heme.core.HemeError } {
+    if color.a == 0 { return }
+    let path = canvas_path(image, scan)
+    let coords: Vec<CanvasPoint> = []
+    for line in layout.lines {
+        for i in line.first..line.end {
+            let g = layout.glyphs[i]
+            let shape = layout.shapes[g.index]
+            let start = 0u64
+            for end in shape.ends {
+                coords.clear()
+                for j in start..end {
+                    let p = shape.points[j]
+                    coords.push(t.apply(g.x + p.x, g.y + p.y))
+                }
+                if radius > 0.0 { stroke_path(mut path, coords, true, radius, .Round)? }
+                else {
+                    let prev = coords[coords.len() - 1]
+                    for p in coords {
+                        canvas_edge(mut path, prev, p)?
+                        prev = p
+                    }
+                }
+                start = end
+            }
+        }
+    }
+    let paint = canvas_paint(image, color, .Over)
+    paint_path(mut path, mut image, mut scan, paint, .NonZero)
+}
+
+priv fn TextLayout.draw(layout: TextLayout, mut image: heme.core.RasterImage, mut scan: CanvasScan,
+    t: TextTransform, style: TextStyle) fails { heme.core.HemeError } {
+    if style.shadow is .Some(s) {
+        let p = t.apply(s.dx.to_f64(), s.dy.to_f64())
+        let shadow = TextTransform { x: p.x, y: p.y, cos: t.cos, sin: t.sin }
+        layout.layer(mut image, mut scan, shadow, s.color, 0.0)?
+    }
+    if style.stroke is .Some(s) {
+        layout.layer(mut image, mut scan, t, s.color, s.width.to_f64() * 0.5)?
+    }
+    layout.layer(mut image, mut scan, t, style.color, 0.0)?
+}
+
+/// Draw with (x,y) at the top-left layout origin, baseline at y + ascent.
+pub fn draw_text(mut image: heme.core.RasterImage, font: Font, text: str, x: f32, y: f32, style: TextStyle)
+    fails { heme.core.HemeError } {
+    check_canvas(image)?
+    let p = check_point(DrawPoint { x, y })?
+    let layout = text_layout(font, text, style)?
+    let scan = canvas_scan(image.meta.width, style.antialias)
+    layout.draw(mut image, mut scan, TextTransform { x: p.x, y: p.y }, style)?
+}
+
+/// Transparent RGBA8. Preserve line advances, alignment and any ink overhangs.
+pub fn render_text(font: Font, text: str, style: TextStyle) -> heme.core.RasterImage fails { heme.core.HemeError } {
+    let layout = text_layout(font, text, style)?
+    let x = -std.f64.floor(std.f64.min(0.0, layout.ink.left))
+    let y = -std.f64.floor(std.f64.min(0.0, layout.ink.top))
+    let w = std.f64.max(layout.box_width, layout.ink.right)
+    let h = std.f64.max(layout.metrics.height.to_f64(), layout.ink.bottom)
+    let width = std.num.max(1u32, std.f64.ceil(w + x).to_u32())
+    let height = std.num.max(1u32, std.f64.ceil(h + y).to_u32())
+    let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgba_u8(width, height)?)?
+    let scan = canvas_scan(width, style.antialias)
+    layout.draw(mut image, mut scan, TextTransform { x, y }, style)?
+    move image
+}
+
+/// Gravity anchors the actual ink. TiledDiagonal rotates outlines -30 degrees
+/// before rasterization, using margin as the gap between adjacent ink boxes.
+pub fn draw_watermark(mut image: heme.core.RasterImage, font: Font, text: str, gravity: WatermarkGravity,
+    margin: u32, style: TextStyle) fails { heme.core.HemeError } {
+    check_canvas(image)?
+    let layout = text_layout(font, text, style)?
+    let b = layout.ink
+    if b.empty { return }
+    let w = image.meta.width.to_f64()
+    let h = image.meta.height.to_f64()
+    let dx = b.right - b.left
+    let dy = b.bottom - b.top
+    let gap = margin.to_f64()
+    let scan = canvas_scan(image.meta.width, style.antialias)
+    if gravity is .TiledDiagonal {
+        let cos = 0.8660254037844386f64
+        let sx = std.f64.max(1.0, dx + gap)
+        let sy = std.f64.max(1.0, dy + gap)
+        let cols = std.f64.ceil((w*cos + h*0.5) / (2.0*sx)).to_i64()
+        let rows = std.f64.ceil((h*cos + w*0.5) / (2.0*sy)).to_i64()
+        if (2*cols + 1) * (2*rows + 1) > 1000000 { fail .LimitExceeded { detail: "too many watermark tiles" } }
+        let center = TextTransform { x: w*0.5, y: h*0.5, cos, sin: -0.5 }
+        for j in -rows..=rows {
+            for i in -cols..=cols {
+                let p = center.apply(i.to_f64()*sx - b.left - dx*0.5, j.to_f64()*sy - b.top - dy*0.5)
+                let t = TextTransform { x: p.x, y: p.y, cos, sin: -0.5 }
+                layout.draw(mut image, mut scan, t, style)?
+            }
+        }
+        return
+    }
+    let left = match gravity {
+        .TopLeft | .CenterLeft | .BottomLeft => gap,
+        .TopRight | .CenterRight | .BottomRight => w - gap - dx,
+        _ => (w - dx) * 0.5,
+    }
+    let top = match gravity {
+        .TopLeft | .TopCenter | .TopRight => gap,
+        .BottomLeft | .BottomCenter | .BottomRight => h - gap - dy,
+        _ => (h - dy) * 0.5,
+    }
+    layout.draw(mut image, mut scan, TextTransform { x: left - b.left, y: top - b.top }, style)?
+}

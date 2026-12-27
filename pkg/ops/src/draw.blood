@@ -1,0 +1,476 @@
+namespace heme.ops
+
+/// Straight, unassociated color in the destination's RGB space.
+@derive(Copy, Eq, Show)
+pub struct RgbaColor { pub r: u8, pub g: u8, pub b: u8, pub a: u8 = 255 }
+
+@derive(Copy, Show)
+pub struct DrawPoint { pub x: f32, pub y: f32 }
+
+@derive(Copy, Show)
+pub struct StrokeStyle { pub width: f32, pub color: RgbaColor }
+
+@derive(Copy, Show)
+pub struct DrawOptions {
+    pub blend: heme.core.BlendMode = .Over,
+    pub antialias: bool = true,
+}
+
+@derive(Copy, Eq, Show)
+pub enum LineCap { Round, Butt }
+
+@derive(Copy, Eq, Show)
+pub enum FillRule { NonZero, EvenOdd }
+
+priv fn check_canvas(image: heme.core.RasterImage) fails { heme.core.HemeError } {
+    let m = image.meta
+    m.validate()?
+    if !(m.layout is .Rgb | .Rgba) || !(m.format is .U8) || m.alpha is .Premultiplied {
+        fail .UnsupportedFormat { detail: "drawing requires straight RGB8 or RGBA8" }
+    }
+    let stride = image.tile.stride_elems
+    if image.tile.format != m.format || image.tile.channels != m.channels()
+        || image.tile.rect != m.bounds() || stride < m.row_elems()
+        || stride > image.tile.u8_data.len() / m.height.to_u64() {
+        fail .InvalidParameter { detail: "inconsistent canvas storage" }
+    }
+}
+
+priv fn check_stroke(s: StrokeStyle) fails { heme.core.HemeError } {
+    if !std.f32.is_finite(s.width) || s.width <= 0.0f32 {
+        fail .InvalidParameter { detail: "stroke width must be finite and positive" }
+    }
+}
+
+priv fn canvas_decode(b: u8, space: heme.core.ColorSpace) -> f32 {
+    if space is .Srgb | .DisplayP3 { return SRGB_DECODE[b.to_u64()] }
+    if space is .AdobeRgb { return ADOBE_RGB_DECODE[b.to_u64()] }
+    b.to_f32() / 255.0f32
+}
+
+@derive(Copy)
+priv struct CanvasPaint {
+    color: RgbaColor,
+    src: [f32; 4],
+    space: heme.core.ColorSpace,
+    channels: u64,
+    mode: heme.core.BlendMode,
+}
+
+priv fn canvas_paint(image: heme.core.RasterImage, color: RgbaColor, mode: heme.core.BlendMode) -> CanvasPaint {
+    let space = image.meta.color_space
+    let src = [canvas_decode(color.r, space), canvas_decode(color.g, space),
+        canvas_decode(color.b, space), color.a.to_f32() / 255.0f32]
+    CanvasPaint { color, src, space, channels: image.meta.channels().to_u64(), mode }
+}
+
+// Apply the mask to the *result* of Porter-Duff in premultiplied space.
+// Scaling source opacity instead would e.g. clear entire edge pixels for Clear.
+priv fn CanvasPaint.pixel(p: CanvasPaint, mut data: [u8], i: u64, mask: f32) {
+    if mask <= 0.0f32 || p.mode is .Dest { return }
+    let cov = std.f32.min(1.0f32, mask)
+    let rgba = p.channels == 4
+    if p.mode is .Over {
+        if p.color.a == 0 { return }
+        if (cov == 1.0f32 && p.color.a == 255) || (rgba && data[i + 3] == 0) {
+            data[i] = p.color.r
+            data[i + 1] = p.color.g
+            data[i + 2] = p.color.b
+            if rgba { data[i + 3] = (cov * p.color.a.to_f32() + 0.5f32).to_u8() }
+            return
+        }
+    }
+    let a = if rgba { data[i + 3].to_f32() / 255.0f32 } else { 1.0f32 }
+    let dst = [canvas_decode(data[i], p.space), canvas_decode(data[i + 1], p.space),
+        canvas_decode(data[i + 2], p.space), a]
+    let res = composite(p.mode, p.src, dst, 1.0f32)
+    let s = cov * res[3]
+    let d = (1.0f32 - cov) * a
+    let alpha = s + d
+    if rgba { data[i + 3] = heme.core.f32_to_u8_round(alpha) }
+    for c in 0..3u64 {
+        let v = if alpha > 0.0f32 { (res[c] * s + dst[c] * d) / alpha } else { 0.0f32 }
+        data[i + c] = if p.space is .Srgb | .DisplayP3 { srgb8(v) }
+            else { heme.core.f32_to_u8_round(transfer(v, p.space, false)) }
+    }
+}
+
+// Integrate x exactly and sample y at eight subpixel centers. As in the SVG
+// renderer, accumulate first differences so each interior span costs O(1).
+priv struct CanvasScan {
+    samples: u64,
+    width: u64,
+    delta: Vec<f64>,
+    left: u64,
+    right: u64 = 0,
+}
+
+priv fn canvas_scan(width: u32, aa: bool) -> CanvasScan {
+    let w = width.to_u64()
+    CanvasScan { samples: if aa { 8 } else { 1 }, width: w, delta: Vec.filled<f64>(w + 2, 0.0), left: w }
+}
+
+priv fn CanvasScan.span(mut scan: CanvasScan, x0: f64, x1: f64, sign: f64) {
+    let a = std.f64.max(0.0, x0)
+    let b = std.f64.min(scan.width.to_f64(), x1)
+    if scan.samples == 1 {
+        a = std.f64.ceil(a - 0.5)
+        b = std.f64.ceil(b - 0.5)
+    }
+    if !(a < b) { return }
+    let l = a.to_u64()
+    let r = b.to_u64()
+    let u = a - l.to_f64()
+    let v = b - r.to_f64()
+    scan.delta[l] += sign * (1.0 - u)
+    scan.delta[l + 1] += sign * u
+    scan.delta[r] -= sign * (1.0 - v)
+    scan.delta[r + 1] -= sign * v
+    scan.left = std.num.min(scan.left, l)
+    scan.right = std.num.max(scan.right, r + 2)
+}
+
+priv fn CanvasScan.flush(mut scan: CanvasScan, mut image: heme.core.RasterImage, y: u64, paint: CanvasPaint) {
+    let base = y * image.tile.stride_elems
+    let total = 0.0f64
+    for x in scan.left..scan.right {
+        total += scan.delta[x]
+        scan.delta[x] = 0.0
+        if x < scan.width && total > 1.0e-9 {
+            paint.pixel(mut image.tile.u8_data.view_of_mut(), base + x * paint.channels,
+                (total / scan.samples.to_f64()).to_f32())
+        }
+    }
+    scan.left = scan.width
+    scan.right = 0
+}
+
+@derive(Copy)
+priv struct CanvasPoint { x: f64, y: f64 }
+
+priv fn canvas_xy(x: f64, y: f64) -> CanvasPoint { CanvasPoint { x, y } }
+
+priv fn check_point(p: DrawPoint) -> CanvasPoint fails { heme.core.HemeError } {
+    if !std.f32.is_finite(p.x) || !std.f32.is_finite(p.y) {
+        fail .InvalidParameter { detail: "nonfinite drawing coordinates" }
+    }
+    canvas_xy(p.x.to_f64(), p.y.to_f64())
+}
+
+// A rectangle with elliptical corners includes ellipses as a special case.
+@derive(Copy)
+priv struct RoundBox { center: CanvasPoint, w: f64, h: f64, rx: f64, ry: f64 }
+
+priv fn RoundBox.expand(b: RoundBox, d: f64) -> RoundBox {
+    RoundBox { center: b.center, w: b.w + d, h: b.h + d,
+        rx: if b.rx == 0.0 { 0.0 } else { std.f64.max(0.0, b.rx + d) },
+        ry: if b.ry == 0.0 { 0.0 } else { std.f64.max(0.0, b.ry + d) } }
+}
+
+priv fn RoundBox.row(b: RoundBox, mut scan: CanvasScan, y: f64, sign: f64) {
+    let dy = y - b.center.y
+    if dy < -b.h || dy >= b.h || b.w <= 0.0 { return }
+    let q = std.f64.abs(dy) - (b.h - b.ry)
+    let half = b.w
+    if q > 0.0 && b.ry > 0.0 {
+        let t = q / b.ry
+        half -= b.rx * (1.0 - std.f64.sqrt(std.f64.max(0.0, 1.0 - t*t)))
+    }
+    scan.span(b.center.x - half, b.center.x + half, sign)
+}
+
+priv fn RoundBox.paint(b: RoundBox, mut image: heme.core.RasterImage, fill: Option<RgbaColor>,
+    stroke: Option<StrokeStyle>, options: DrawOptions) fails { heme.core.HemeError } {
+    check_canvas(image)?
+    if !std.f64.is_finite(b.w) || !std.f64.is_finite(b.h) || b.w < 0.0 || b.h < 0.0 {
+        fail .InvalidParameter { detail: "invalid shape dimensions" }
+    }
+    if stroke is .Some(s) { check_stroke(s)? }
+    if b.w == 0.0 || b.h == 0.0 { return }
+    let scan = canvas_scan(image.meta.width, options.antialias)
+    for outline in [false, true] {
+        let outer = b
+        let inner = b
+        let color = if outline {
+            let .Some(s) = stroke else { continue }
+            outer = b.expand(s.width.to_f64() * 0.5)
+            inner = b.expand(s.width.to_f64() * -0.5)
+            s.color
+        } else {
+            let .Some(c) = fill else { continue }
+            c
+        }
+        let paint = canvas_paint(image, color, options.blend)
+        let top = (b.center.y - outer.h).to_u64()
+        let bottom = std.num.min(std.f64.ceil(b.center.y + outer.h).to_u64(), image.meta.height.to_u64())
+        for y in top..bottom {
+            for k in 0..scan.samples {
+                let v = y.to_f64() + (k.to_f64() + 0.5) / scan.samples.to_f64()
+                outer.row(mut scan, v, 1.0)
+                if outline { inner.row(mut scan, v, -1.0) }
+            }
+            scan.flush(mut image, y, paint)
+        }
+    }
+}
+
+/// Top-left origin, centered stroke. Radius is clamped to half the shorter side.
+pub fn draw_rounded_rect(mut image: heme.core.RasterImage, x: f32, y: f32, width: f32, height: f32,
+    radius: f32, fill: Option<RgbaColor>, stroke: Option<StrokeStyle>, options: DrawOptions)
+    fails { heme.core.HemeError } {
+    let p = check_point(DrawPoint { x, y })?
+    if !std.f32.is_finite(radius) || radius < 0.0f32 { fail .InvalidParameter { detail: "invalid corner radius" } }
+    let w = width.to_f64() * 0.5
+    let h = height.to_f64() * 0.5
+    let r = std.f64.min(radius.to_f64(), std.f64.min(w, h))
+    let b = RoundBox { center: canvas_xy(p.x + w, p.y + h), w, h, rx: r, ry: r }
+    b.paint(mut image, fill, stroke, options)?
+}
+
+pub fn draw_rect(mut image: heme.core.RasterImage, x: f32, y: f32, width: f32, height: f32,
+    fill: Option<RgbaColor>, stroke: Option<StrokeStyle>, options: DrawOptions) fails { heme.core.HemeError } {
+    draw_rounded_rect(mut image, x, y, width, height, 0.0f32, fill, stroke, options)?
+}
+
+pub fn draw_ellipse(mut image: heme.core.RasterImage, center: DrawPoint, rx: f32, ry: f32,
+    fill: Option<RgbaColor>, stroke: Option<StrokeStyle>, options: DrawOptions) fails { heme.core.HemeError } {
+    let w = rx.to_f64()
+    let h = ry.to_f64()
+    let b = RoundBox { center: check_point(center)?, w, h, rx: w, ry: h }
+    b.paint(mut image, fill, stroke, options)?
+}
+
+pub fn draw_circle(mut image: heme.core.RasterImage, center: DrawPoint, radius: f32,
+    fill: Option<RgbaColor>, stroke: Option<StrokeStyle>, options: DrawOptions) fails { heme.core.HemeError } {
+    draw_ellipse(mut image, center, radius, radius, fill, stroke, options)?
+}
+
+@derive(Copy)
+priv struct CanvasEdge { lo: u64, hi: u64, x: f64, step: f64, wind: i32 }
+
+priv struct CanvasPath {
+    edges: Vec<CanvasEdge>,
+    samples: u64,
+    height: u64,
+    segments: u64 = 0,
+    visits: u64 = 0,
+}
+
+priv fn canvas_path(image: heme.core.RasterImage, scan: CanvasScan) -> CanvasPath {
+    CanvasPath { edges: [], samples: scan.samples, height: image.meta.height.to_u64() }
+}
+
+// Half-open vertical intervals count a vertex just once, including at a clip.
+priv fn canvas_edge(mut path: CanvasPath, a: CanvasPoint, b: CanvasPoint) fails { heme.core.HemeError } {
+    // Offscreen segments still cost work, especially for wide round joins.
+    path.segments += 1
+    if path.segments > 4194304 { fail .LimitExceeded { detail: "too many canvas segments" } }
+    let down = a.y < b.y
+    let p = if down { a } else { b }
+    let q = if down { b } else { a }
+    let scale = path.samples.to_f64()
+    let lo = std.f64.ceil(p.y * scale - 0.5).to_u64()
+    let hi = std.num.min(std.f64.ceil(q.y * scale - 0.5).to_u64(), path.height * path.samples)
+    if lo >= hi { return }
+    path.visits += hi - lo
+    if path.edges.len() >= 1048576 || path.visits > 134217728 {
+        fail .LimitExceeded { detail: "canvas path too complex" }
+    }
+    let step = (q.x - p.x) / ((q.y - p.y) * scale)
+    let x = p.x + (lo.to_f64() + 0.5 - p.y * scale) * step
+    path.edges.push(CanvasEdge { lo, hi, x, step, wind: if down { 1 } else { -1 } })
+}
+
+@derive(Copy)
+priv struct CanvasHit { index: u64, x: f64 }
+
+priv fn paint_path(mut path: CanvasPath, mut image: heme.core.RasterImage,
+    mut scan: CanvasScan, paint: CanvasPaint, rule: FillRule) {
+    if path.edges.is_empty() { return }
+    path.edges.sort_unstable_by({ a, b =>
+        if a.lo < b.lo { .Less } else if a.lo > b.lo { .Greater } else { .Equal }
+    })
+    let hits: Vec<CanvasHit> = []
+    let next = 0u64
+    let y = path.edges[0].lo / path.samples
+    while y < path.height {
+        for sub in y * path.samples..(y + 1) * path.samples {
+            let count = 0u64
+            for j in 0..hits.len() {
+                let index = hits[j].index
+                let e = path.edges[index]
+                if e.hi > sub {
+                    hits[count] = CanvasHit { index, x: e.x + (sub - e.lo).to_f64() * e.step }
+                    count += 1
+                }
+            }
+            hits.truncate(count)
+            while next < path.edges.len() && path.edges[next].lo == sub {
+                hits.push(CanvasHit { index: next, x: path.edges[next].x })
+                next += 1
+            }
+            if hits.len() > 1 {
+                hits.sort_unstable_by({ a, b =>
+                    if a.x < b.x { .Less } else if a.x > b.x { .Greater } else { .Equal }
+                })
+            }
+            let winding = 0i32
+            let start = 0.0f64
+            for hit in hits {
+                if winding == 0 { start = hit.x }
+                if rule is .EvenOdd { winding = 1 - winding }
+                else { winding += path.edges[hit.index].wind }
+                if winding == 0 { scan.span(start, hit.x, 1.0) }
+            }
+        }
+        scan.flush(mut image, y, paint)
+        y += 1
+        if hits.is_empty() {
+            if next == path.edges.len() { break }
+            y = path.edges[next].lo / path.samples
+        }
+    }
+}
+
+/// The closing segment from the last point back to the first is implicit.
+pub fn draw_polygon(mut image: heme.core.RasterImage, points: [DrawPoint], color: RgbaColor,
+    rule: FillRule, options: DrawOptions) fails { heme.core.HemeError } {
+    check_canvas(image)?
+    if points.len() < 3 { return }
+    let scan = canvas_scan(image.meta.width, options.antialias)
+    let path = canvas_path(image, scan)
+    let prev = check_point(points[points.len() - 1])?
+    for p in points {
+        let q = check_point(p)?
+        canvas_edge(mut path, prev, q)?
+        prev = q
+    }
+    let paint = canvas_paint(image, color, options.blend)
+    paint_path(mut path, mut image, mut scan, paint, rule)
+}
+
+// Consistently wound segment quads and round joins form a union under the
+// nonzero rule. Even a self-intersection gets a single application of paint.
+priv fn CanvasPath.disk(mut path: CanvasPath, c: CanvasPoint, r: f64) fails { heme.core.HemeError } {
+    if c.y + r <= 0.0 || c.y - r >= path.height.to_f64() { return }
+    let n = std.num.clamp(std.f64.ceil(9.0 * std.f64.sqrt(r)).to_u64(), 12u64, 4096u64)
+    let prev = canvas_xy(c.x + r, c.y)
+    for i in 1..=n {
+        let sc = std.f64.sin_cos(std.f64.TAU * i.to_f64() / n.to_f64())
+        let p = canvas_xy(c.x + r * sc.1, c.y + r * sc.0)
+        canvas_edge(mut path, prev, p)?
+        prev = p
+    }
+}
+
+priv fn stroke_path(mut path: CanvasPath, points: [CanvasPoint], closed: bool,
+    radius: f64, cap: LineCap) fails { heme.core.HemeError } {
+    if points.is_empty() { return }
+    let prev = if closed { points[points.len() - 1] } else { points[0] }
+    for i in 0..points.len() {
+        let p = points[i]
+        let dx = p.x - prev.x
+        let dy = p.y - prev.y
+        let len = std.f64.sqrt(dx*dx + dy*dy)
+        if len > 0.0 {
+            let nx = -dy * radius / len
+            let ny = dx * radius / len
+            let a = canvas_xy(prev.x - nx, prev.y - ny)
+            let b = canvas_xy(p.x - nx, p.y - ny)
+            let c = canvas_xy(p.x + nx, p.y + ny)
+            let d = canvas_xy(prev.x + nx, prev.y + ny)
+            canvas_edge(mut path, a, b)?
+            canvas_edge(mut path, b, c)?
+            canvas_edge(mut path, c, d)?
+            canvas_edge(mut path, d, a)?
+        }
+        if closed || cap is .Round || (i > 0 && i + 1 < points.len()) { path.disk(p, radius)? }
+        prev = p
+    }
+}
+
+pub fn draw_polyline(mut image: heme.core.RasterImage, points: [DrawPoint], stroke: StrokeStyle,
+    cap: LineCap, options: DrawOptions) fails { heme.core.HemeError } {
+    check_canvas(image)?
+    check_stroke(stroke)?
+    if points.len() > 1048576 { fail .LimitExceeded { detail: "too many polyline vertices" } }
+    let coords = Vec.with_capacity<CanvasPoint>(points.len())
+    for p in points { coords.push(check_point(p)?) }
+    let scan = canvas_scan(image.meta.width, options.antialias)
+    let path = canvas_path(image, scan)
+    stroke_path(mut path, coords, false, stroke.width.to_f64() * 0.5, cap)?
+    let paint = canvas_paint(image, stroke.color, options.blend)
+    paint_path(mut path, mut image, mut scan, paint, .NonZero)
+}
+
+pub fn draw_line(mut image: heme.core.RasterImage, start: DrawPoint, end: DrawPoint, stroke: StrokeStyle,
+    cap: LineCap, options: DrawOptions) fails { heme.core.HemeError } {
+    draw_polyline(mut image, [start, end], stroke, cap, options)?
+}
+
+@derive(Copy)
+priv struct FloodRun { start: u64, end: u64, y: u64 }
+
+priv struct FloodState {
+    width: u64,
+    seed: [u8; 4],
+    tolerance: i32,
+    seen: Vec<u8>,
+    stack: Vec<FloodRun>,
+    paint: CanvasPaint,
+}
+
+priv fn FloodState.matches(f: FloodState, tile: heme.core.TileBuffer, x: u64, y: u64) -> bool {
+    if f.seen[y * f.width + x] != 0 { return false }
+    let at = y * tile.stride_elems + x * f.paint.channels
+    for c in 0..f.paint.channels {
+        let d = tile.u8_data[at + c].to_i32() - f.seed[c].to_i32()
+        if d < -f.tolerance || d > f.tolerance { return false }
+    }
+    true
+}
+
+// Claim the entire run before enqueueing it. Every pixel belongs to at most
+// one queued run even when painting leaves the original color unchanged.
+priv fn FloodState.visit(mut f: FloodState, mut tile: heme.core.TileBuffer, y: u64, lo: u64, hi: u64)
+    fails { heme.core.HemeError } {
+    let x = lo
+    while x < hi {
+        if !f.matches(tile, x, y) {
+            x += 1
+            continue
+        }
+        let start = x
+        while start > 0 && f.matches(tile, start - 1, y) { start -= 1 }
+        while x < f.width && f.matches(tile, x, y) { x += 1 }
+        if f.stack.len() >= 1048576 { fail .LimitExceeded { detail: "flood fill stack limit" } }
+        f.stack.push(FloodRun { start, end: x, y })
+        for i in start..x {
+            f.seen[y * f.width + i] = 1
+            let at = y * tile.stride_elems + i * f.paint.channels
+            f.paint.pixel(mut tile.u8_data.view_of_mut(), at, 1.0f32)
+        }
+    }
+}
+
+/// Four-connected scanline flood. Tolerance is the largest permitted byte
+/// difference from the seed in any channel, including alpha when present.
+pub fn draw_flood(mut image: heme.core.RasterImage, x: u32, y: u32, color: RgbaColor,
+    tolerance: u8, options: DrawOptions) fails { heme.core.HemeError } {
+    check_canvas(image)?
+    if x >= image.meta.width || y >= image.meta.height { return }
+    let width = image.meta.width.to_u64()
+    let height = image.meta.height.to_u64()
+    let paint = canvas_paint(image, color, options.blend)
+    let at = y.to_u64() * image.tile.stride_elems + x.to_u64() * paint.channels
+    let seed = [0u8; 4]
+    for c in 0..paint.channels { seed[c] = image.tile.u8_data[at + c] }
+    let f = FloodState { width, seed, tolerance: tolerance.to_i32(), paint,
+        seen: Vec.filled<u8>(width * height, 0), stack: [] }
+    f.visit(mut image.tile, y.to_u64(), x.to_u64(), x.to_u64() + 1)?
+    while !f.stack.is_empty() {
+        let run = f.stack.pop() ?? break
+        if run.y > 0 { f.visit(mut image.tile, run.y - 1, run.start, run.end)? }
+        if run.y + 1 < height { f.visit(mut image.tile, run.y + 1, run.start, run.end)? }
+    }
+}

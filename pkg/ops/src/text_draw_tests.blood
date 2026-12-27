@@ -1,0 +1,424 @@
+namespace heme.ops
+
+// A tiny original SFNT, constructed without external files. Glyphs are
+// .notdef, space, A, V, a curved accent, a composite and a nested composite.
+priv fn fixture_words(mut d: std.bytes.Bytes, values: [i32]) {
+    for v in values { d.push_u16_be(v.to_u16()) }
+}
+
+priv fn fixture_simple(mut d: std.bytes.Bytes, w: i32, h: i32, flags: [u8], deltas: [i32]) {
+    fixture_words(mut d, [1, 0, 0, w, h, flags.len().to_i32() - 1, 0])
+    d.push_bytes(flags)
+    fixture_words(mut d, deltas)
+    if d.len() % 2 != 0 { d.push_byte(0) }
+}
+
+@overflow(wrap)
+priv fn fixture_checksum(d: [u8]) -> u32 {
+    let sum = 0u32
+    for i in 0..d.len() / 4 { sum += std.bytes.load_u32_be(d, 4*i) }
+    sum
+}
+
+priv fn fixture_table(mut sfnt: std.bytes.Bytes, index: u64, name: str, data: [u8]) {
+    let start = sfnt.len()
+    sfnt.push_bytes(data)
+    while sfnt.len() % 4 != 0 { sfnt.push_byte(0) }
+    let p = 12 + 16*index
+    sfnt.put_u32_be(p, std.bytes.load_u32_be(std.bytes.of_str(name), 0))
+    let checksum = fixture_checksum(sfnt.view_of()[start..])
+    sfnt.put_u32_be(p + 4, checksum)
+    sfnt.put_u32_be(p + 8, start.to_u32())
+    sfnt.put_u32_be(p + 12, data.len().to_u32())
+}
+
+@overflow(wrap)
+priv fn fixture_ttf(long_loca: bool) -> Vec<u8> {
+    let glyf = std.bytes.Bytes.new()
+    fixture_simple(mut glyf, 500, 700, [1,1,1,1], [0,0,500,0, 0,700,0,-700])
+    let ends = [0u64, glyf.len(), glyf.len(), 0, 0, 0, 0, 0]
+    fixture_simple(mut glyf, 500, 700, [1,1,1], [0,250,250, 0,700,-700])
+    ends[3] = glyf.len()
+    fixture_simple(mut glyf, 500, 700, [1,1,1], [0,250,250, 700,-700,700])
+    ends[4] = glyf.len()
+    fixture_simple(mut glyf, 400, 200, [1,0,0,1], [0,0,400,0, 0,200,0,-200])
+    ends[5] = glyf.len()
+    fixture_words(mut glyf, [-1,0,0,500,950, 35,2,0,0, 3,4,50,750])
+    ends[6] = glyf.len()
+    fixture_words(mut glyf, [-1,0,0,500,475, 43,5,0,0,8192, 131,3,250,0,8192,0,0,8192])
+    ends[7] = glyf.len()
+    let loca = std.bytes.Bytes.new()
+    for n in ends {
+        if long_loca { loca.push_u32_be(n.to_u32()) } else { loca.push_u16_be((n / 2).to_u16()) }
+    }
+
+    let head = std.bytes.Bytes.new()
+    head.resize(54, 0)
+    head.put_u32_be(0, 65536)
+    head.put_u32_be(4, 65536)
+    head.put_u32_be(12, 0x5f0f3cf5)
+    head.put_u16_be(18, 1000)
+    head.put_u16_be(40, 500)
+    head.put_u16_be(42, 950)
+    head.put_u16_be(46, 8)
+    head.put_u16_be(48, 2)
+    if long_loca { head.put_u16_be(50, 1) }
+    let hhea = std.bytes.Bytes.new()
+    fixture_words(mut hhea, [1,0,800,-200,100,700,0,0,500,1,0,0,0,0,0,0,0,6])
+    let hmtx = std.bytes.Bytes.new()
+    fixture_words(mut hmtx, [700,0,300,0,600,0,600,0,500,0,600,0,0])
+    let maxp = std.bytes.Bytes.new()
+    fixture_words(mut maxp, [1,0,7,4,1,10,3,1,0,0,0,0,0,0,2,2])
+    let os2 = std.bytes.Bytes.new()
+    os2.resize(78, 0)
+    os2.put_u16_be(4, 400)
+    os2.put_u16_be(6, 5)
+    os2.put_u16_be(68, 900)
+    os2.put_u16_be(70, (-100i32).to_u16())
+    os2.put_u16_be(74, 950)
+    os2.put_u16_be(76, 200)
+
+    let cmap = std.bytes.Bytes.new()
+    // Format 4 contains both delta and glyphIdArray segments. Format 12
+    // exercises BMP and supplementary scalars. '?' is only in format 0.
+    fixture_words(mut cmap, [0,3, 1,0,0,134, 3,1,0,28, 3,10,0,94])
+    fixture_words(mut cmap, [4,66,0,12,8,2,4,
+        32,65,86,193,233,65535,0, 32,65,86,193,233,65535,
+        -31,-63,-83,-188,1,1, 0,0,0,0,4,0, 4])
+    fixture_words(mut cmap, [12,0,0,40,0,0,0,2])
+    for value in [0x4e00u32,0x4e00,6,0x1f642,0x1f642,4] { cmap.push_u32_be(value) }
+    fixture_words(mut cmap, [0,262,0])
+    cmap.resize(396, 0)
+    cmap.put_u16_be(202, 3)
+    let kern = std.bytes.Bytes.new()
+    fixture_words(mut kern, [0,1, 0,20,1, 1,6,0,0, 2,3,-100])
+
+    let name = std.bytes.Bytes.new()
+    fixture_words(mut name, [0,1,18,3,1,0x409,1,8,0,72,101,109,101])
+    let post = std.bytes.Bytes.new()
+    post.resize(32, 0)
+    post.put_u32_be(0, 0x30000)
+    let d = std.bytes.Bytes.new()
+    fixture_words(mut d, [1,0,11,128,3,48])
+    d.resize(12 + 16*11, 0)
+    fixture_table(mut d, 0, "OS/2", os2)
+    fixture_table(mut d, 1, "cmap", cmap)
+    fixture_table(mut d, 2, "glyf", glyf)
+    let base = d.len()
+    fixture_table(mut d, 3, "head", head)
+    fixture_table(mut d, 4, "hhea", hhea)
+    fixture_table(mut d, 5, "hmtx", hmtx)
+    fixture_table(mut d, 6, "kern", kern)
+    fixture_table(mut d, 7, "loca", loca)
+    fixture_table(mut d, 8, "maxp", maxp)
+    fixture_table(mut d, 9, "name", name)
+    fixture_table(mut d, 10, "post", post)
+    let sum = fixture_checksum(d)
+    d.put_u32_be(base + 8, 0xb1b0afbAu32 - sum)
+    std.bytes.Bytes.into_vec(move d)
+}
+
+priv fn canvas_alpha(image: heme.core.RasterImage, x: u64, y: u64) -> u8 {
+    image.tile.u8_data[y * image.tile.stride_elems + 4*x + 3]
+}
+
+priv fn coverage_counts(image: heme.core.RasterImage) -> (u64, u64) {
+    let solid = 0u64
+    let partial = 0u64
+    for i in 0..image.tile.u8_data.len() / 4 {
+        let a = image.tile.u8_data[4*i + 3]
+        if a == 255 { solid += 1 }
+        else if a != 0 { partial += 1 }
+    }
+    (solid, partial)
+}
+
+test "canvas text cmap formats, metrics, kern, Unicode composites and both loca widths" {
+    for long_loca in [false,true] {
+        let bytes = fixture_ttf(long_loca)
+        assert fixture_checksum(bytes) == 0xb1b0afba
+        let font = Font.parse(bytes)?
+        assert font.glyph_index(65) == 2 && font.glyph_index(86) == 3
+        assert font.glyph_index(233) == 5 && font.glyph_index(193) == 5
+        assert font.glyph_index(0x4e00) == 6 && font.glyph_index(0x1f642) == 4
+        assert font.glyph_index(63) == 3 && font.glyph_index(0x10ffff) == 0
+        let style = TextStyle { size_px: 20.0f32 }
+        let m = measure_text(font, "AV", style)
+        assert m.width == 22.0f32 && m.height == 20.0f32
+        assert m.ascent == 16.0f32 && m.descent == 4.0f32 && m.line_count == 1
+        assert m.x_min == 0.0f32 && m.x_max == 20.0f32
+        assert m.y_min == 2.0f32 && m.y_max == 16.0f32
+        let accent = measure_text(font, "é", style)
+        assert accent.width == 12.0f32 && accent.y_min == -3.0f32
+        let nested = measure_text(font, "一", style)
+        assert nested.y_min == 6.5f32 && nested.width == 12.0f32
+        let bmp = render_text(font, "Á", style)?
+        assert bmp.meta.width == 12 && bmp.meta.height == 23
+        assert canvas_alpha(bmp, 5, 0) > 0 && canvas_alpha(bmp, 4, 12) == 255
+        assert coverage_counts(bmp).1 > 0
+        assert render_text(font, "é", style)? == bmp
+        assert measure_text(font, "🙂", style).width == 10.0f32
+        assert measure_text(font, "☂", style).width == 14.0f32
+        assert coverage_counts(render_text(font, "☂", style)?).0 == 140
+    }
+}
+
+test "canvas text wrapping, line metrics, alignment, letter spacing and overhang" {
+    let font = Font.parse(fixture_ttf(false))?
+    let style = TextStyle { size_px: 20.0f32, max_width: .Some(40.0f32), line_height: 30.0f32 }
+    let m = measure_text(font, "AV  AV\r\nA", style)
+    assert m.line_count == 3 && m.width == 22.0f32 && m.height == 80.0f32
+    assert measure_text(font, "AAAA", style).line_count == 2
+    assert measure_text(font, "A\n\n", style).line_count == 3
+    assert measure_text(font, "A", style).x_min == 0.0f32
+    style.align = .Center
+    assert measure_text(font, "A", style).x_min == 14.0f32
+    style.align = .Right
+    style.letter_spacing = 2.0f32
+    assert measure_text(font, "AV", style).width == 24.0f32
+    let bmp = render_text(font, "A", style)?
+    assert bmp.meta.width == 40 && canvas_alpha(bmp, 33, 12) == 255
+    assert canvas_alpha(bmp, 5, 12) == 0
+    style.antialias = false
+    assert coverage_counts(render_text(font, "A", style)?).1 == 0
+    style.stroke = .Some(StrokeStyle { width: 2.0f32, color: RgbaColor { r: 255, g: 0, b: 0 } })
+    style.shadow = .Some(TextShadow { dx: 7.0f32, dy: 8.0f32, color: RgbaColor { r: 0, g: 0, b: 255 } })
+    let stroked = render_text(font, "A", style)?
+    assert stroked.meta.width == 45 && stroked.meta.height == 24
+    assert stroked.tile.u8_data[(15*45 + 27)*4] == 255
+    assert stroked.tile.u8_data[(23*45 + 42)*4 + 2] == 255
+    let empty = render_text(font, "", TextStyle {})?
+    assert empty.meta.width == 1 && coverage_counts(empty).0 == 0
+}
+
+priv const CANVAS_RED: RgbaColor = RgbaColor { r: 255, g: 0, b: 0 }
+priv const CANVAS_BLUE: RgbaColor = RgbaColor { r: 0, g: 0, b: 255 }
+
+test "canvas clipping, linear light blending, straight alpha and Porter Duff coverage" {
+    let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgba_u8(5, 4)?)?
+    let over = DrawOptions {}
+    let red = RgbaColor { r: 255, g: 0, b: 0, a: 128 }
+    draw_rect(mut image, -5.0f32, -1.0f32, 7.5f32, 2.0f32, .Some(red), .None, over)?
+    assert canvas_alpha(image, 0, 0) == 128 && canvas_alpha(image, 2, 0) == 64
+    assert image.tile.u8_data[8] == 255 && canvas_alpha(image, 3, 0) == 0
+    draw_rect(mut image, 0.0f32, 0.0f32, 0.5f32, 1.0f32, .Some(CANVAS_BLUE), .None, DrawOptions { blend: .Clear })?
+    assert canvas_alpha(image, 0, 0) == 64 && image.tile.u8_data[0] == 255
+    draw_rect(mut image, 1.0f32, 0.0f32, 0.5f32, 1.0f32, .Some(CANVAS_BLUE), .None, DrawOptions { blend: .Source })?
+    assert canvas_alpha(image, 1, 0) == 192
+    assert image.tile.u8_data[4] > 150 && image.tile.u8_data[6] > 210
+    draw_rect(mut image, 4.0f32, 3.0f32, 5.0f32, 5.0f32, .Some(CANVAS_BLUE), .None, over)?
+    assert canvas_alpha(image, 4, 3) == 255
+    let before = image.clone()
+    draw_rect(mut image, 1.0e30f32, 1.0e30f32, 6.0f32, 4.0f32, .Some(red), .None, over)?
+    draw_circle(mut image, DrawPoint { x: -33.0f32, y: -40.0f32 }, 1.0f32, .Some(red), .None, over)?
+    assert image == before
+    let rgb = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(2, 1)?)?
+    draw_rect(mut rgb, 0.0f32, 0.0f32, 1.0f32, 1.0f32, .Some(red), .None, over)?
+    assert rgb.tile.u8_data[0] == 188 && rgb.tile.u8_data[3] == 0
+    draw_rect(mut rgb, 0.0f32, 0.0f32, 1.0f32, 1.0f32, .Some(CANVAS_BLUE), .None, DrawOptions { blend: .Multiply })?
+    assert rgb.tile.u8_data[0] == 0 && rgb.tile.u8_data[2] == 0
+    rgb.tile.stride_elems = std.u64.MAX
+    assert (try draw_flood(mut rgb, 0, 0, red, 0, over)).is_err()
+    let fp = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgba_f32(2, 2)?)?
+    assert (try draw_flood(mut fp, 0, 0, red, 0, over)).is_err()
+}
+
+test "canvas rounded corners, ellipse, circle, subpixel strokes and crisp mode" {
+    let meta = heme.core.ImageMeta.rgba_u8(32, 24)?
+    let image = heme.core.RasterImage.zeros(meta)?
+    let over = DrawOptions {}
+    let stroke = StrokeStyle { width: 2.0f32, color: CANVAS_RED }
+    draw_rounded_rect(mut image, 2.0f32, 2.0f32, 28.0f32, 20.0f32, 6.5f32,
+        .Some(CANVAS_BLUE), .Some(stroke), over)?
+    assert canvas_alpha(image, 2, 2) == 0 && canvas_alpha(image, 15, 1) == 255
+    assert image.tile.u8_data[4*(32*12 + 16) + 2] == 255 && coverage_counts(image).1 > 12
+    let center = DrawPoint { x: 16.0f32, y: 12.0f32 }
+    let ring = heme.core.RasterImage.zeros(meta)?
+    draw_circle(mut ring, center, 8.0f32, .None, .Some(stroke), over)?
+    assert canvas_alpha(ring, 16, 12) == 0 && canvas_alpha(ring, 16, 4) == 255
+    assert coverage_counts(ring).1 > 50
+    let ellipse = heme.core.RasterImage.zeros(meta)?
+    draw_ellipse(mut ellipse, center, 12.0f32, 4.0f32, .Some(CANVAS_RED), .None,
+        DrawOptions { antialias: false })?
+    assert coverage_counts(ellipse).1 == 0 && canvas_alpha(ellipse, 5, 12) == 255
+    assert canvas_alpha(ellipse, 16, 6) == 0
+    draw_rect(mut ellipse, 1.0f32, 1.0f32, 30.0f32, 22.0f32, .None, .Some(stroke), over)?
+    assert canvas_alpha(ellipse, 0, 0) == 255 && canvas_alpha(ellipse, 3, 3) == 0
+    assert (try draw_ellipse(mut ellipse, center, -1.0f32, 4.0f32, .Some(CANVAS_RED), .None, over)).is_err()
+}
+
+test "canvas polyline caps, joins and polygon winding" {
+    let meta = heme.core.ImageMeta.rgba_u8(20, 20)?
+    let a = DrawPoint { x: 4.0f32, y: 4.0f32 }
+    let b = DrawPoint { x: 16.0f32, y: 4.0f32 }
+    let c = DrawPoint { x: 16.0f32, y: 16.0f32 }
+    let d = DrawPoint { x: 4.0f32, y: 16.0f32 }
+    let over = DrawOptions {}
+    let stroke = StrokeStyle { width: 4.0f32, color: RgbaColor { r: 255, g: 0, b: 0, a: 128 } }
+    let line = heme.core.RasterImage.zeros(meta)?
+    draw_line(mut line, a, b, stroke, .Butt, over)?
+    assert canvas_alpha(line, 3, 4) == 0 && canvas_alpha(line, 4, 4) == 128
+    let path = heme.core.RasterImage.zeros(meta)?
+    draw_polyline(mut path, [a,b,c,d,b], stroke, .Round, over)?
+    assert canvas_alpha(path, 3, 4) == 128 && canvas_alpha(path, 15, 4) == 128
+    assert canvas_alpha(path, 10, 10) == 128
+    for i in 0..400u64 { assert path.tile.u8_data[4*i + 3] <= 128 }
+    let poly = heme.core.RasterImage.zeros(meta)?
+    draw_polygon(mut poly, [a,b,c,d,a,b,c,d], CANVAS_RED, .EvenOdd, over)?
+    assert coverage_counts(poly) == (0u64, 0u64)
+    draw_polygon(mut poly, [a,b,c,d,a,b,c,d], CANVAS_RED, .NonZero, over)?
+    assert coverage_counts(poly) == (144u64, 0u64)
+    draw_polygon(mut poly, [DrawPoint { x: -8.0f32, y: -1.0f32 }, b, d], CANVAS_BLUE, .EvenOdd, over)?
+    assert coverage_counts(poly).1 > 0 && canvas_alpha(poly, 0, 3) == 255
+}
+
+test "canvas bounded four-connected flood, tolerance and unchanged destination" {
+    let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(32, 1024)?)?
+    let over = DrawOptions {}
+    draw_rect(mut image, 8.0f32, 0.0f32, 1.0f32, 1024.0f32, .Some(CANVAS_BLUE), .None, over)?
+    for y in 0..1024u64 { image.tile.u8_data[y*96 + 12] = 5 }
+    draw_flood(mut image, 0, 0, CANVAS_RED, 4, over)?
+    assert image.tile.u8_data[96*1023] == 255 && image.tile.u8_data[15] == 0
+    draw_flood(mut image, 5, 1023, CANVAS_RED, 5, over)?
+    assert image.tile.u8_data[12] == 255 && image.tile.u8_data[21] == 255
+    assert image.tile.u8_data[26] == 255 && image.tile.u8_data[27] == 0
+    let unchanged = image.clone()
+    draw_flood(mut image, 0, 0, CANVAS_RED, 0, over)?
+    draw_flood(mut image, 1, 1, CANVAS_BLUE, 255, DrawOptions { blend: .Dest })?
+    draw_flood(mut image, std.u32.MAX, std.u32.MAX, CANVAS_BLUE, 255, over)?
+    assert unchanged == image
+}
+
+test "canvas direct text, nine ink anchors and diagonal watermark" {
+    let font = Font.parse(fixture_ttf(false))?
+    let style = TextStyle { size_px: 20.0f32, color: CANVAS_BLUE }
+    let meta = heme.core.ImageMeta.rgba_u8(60, 44)?
+    let anchors = [WatermarkGravity.TopLeft, .TopCenter, .TopRight, .CenterLeft, .Center,
+        .CenterRight, .BottomLeft, .BottomCenter, .BottomRight]
+    for i in 0..9u64 {
+        let image = heme.core.RasterImage.zeros(meta)?
+        draw_watermark(mut image, font, "☂", anchors[i], 3, style)?
+        let left = [3u64, 25, 47]
+        let top = [3u64, 15, 27]
+        assert canvas_alpha(image, left[i % 3], top[i / 3]) == 255
+        assert coverage_counts(image) == (140u64, 0u64)
+    }
+    let tiled = heme.core.RasterImage.zeros(meta)?
+    draw_watermark(mut tiled, font, "☂", .TiledDiagonal, 6, style)?
+    let counts = coverage_counts(tiled)
+    assert counts.0 > 400 && counts.1 > 100
+    let rgb = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(6, 10)?)?
+    draw_text(mut rgb, font, "☂", -4.0f32, -3.0f32, style)?
+    assert rgb.tile.u8_data[2] == 255 && rgb.tile.u8_data[179] == 255
+}
+
+test "canvas font rejects broken tables, CFF, recursion and excessive flag repeats" {
+    let bytes = fixture_ttf(false)
+    for cut in 0..bytes.len() { assert (try Font.parse(bytes.view_of()[..cut])).is_err() }
+    let cff = [79u8,84,84,79,0,0,0,0,0,0,0,0]
+    assert (try Font.parse(cff)) is .Err(heme.core.HemeError.UnsupportedFormat { .. })
+    let broken = bytes.clone()
+    let hhea = sf32(bytes, 20 + 16*4)
+    std.bytes.store_u32_be_slice(mut broken.view_of_mut(), hhea + 4, 0)
+    let fallback = Font.parse(broken)?
+    assert measure_text(fallback, "A", TextStyle { size_px: 20.0f32 }).ascent == 18.0f32
+    let glyf = sf32(bytes, 20 + 16*2)
+    let loca = sf32(bytes, 20 + 16*7)
+    let composite_start = glyf + 2*sf16(bytes, loca + 10)
+    std.bytes.store_u16_be_slice(mut broken.view_of_mut(), composite_start + 12, 5)
+    let recursive = Font.parse(broken)?
+    assert (try render_text(recursive, "é", TextStyle {})) is .Err(heme.core.HemeError.LimitExceeded { .. })
+    assert measure_text(recursive, "é", TextStyle {}).line_count == 0
+    broken[glyf + 14] = 9
+    broken[glyf + 15] = 255
+    assert (try render_text(Font.parse(broken)?, "☂", TextStyle {})).is_err()
+    std.bytes.store_u16_be_slice(mut broken.view_of_mut(), loca + 2, 65535)
+    assert (try Font.parse(broken)).is_err()
+    let map = sf32(bytes, 20 + 16)
+    std.bytes.store_u16_be_slice(mut bytes.view_of_mut(), map + 28 + 60, 65534)
+    assert (try Font.parse(bytes)).is_err()
+}
+
+test "canvas hostile font byte mutations are bounded through outline rasterization" {
+    let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgba_u8(16, 16)?)?
+    for long_loca in [false,true] {
+        let d = fixture_ttf(long_loca)
+        for i in 0..d.len() {
+            let old = d[i]
+            d[i] = old ^ 255
+            if (try Font.parse(d)) is .Ok(font) {
+                let _ = try draw_text(mut image, font, "☂ AéÁV?一🙂", -2.0f32, 0.0f32, TextStyle {})
+            }
+            d[i] = old
+        }
+    }
+}
+
+test "canvas text counters, short coordinate deltas, repeated flags and all off-curve points" {
+    let d = fixture_ttf(false)
+    let base = sf32(d, 20 + 16*2)
+    let loca = sf32(d, 20 + 16*7)
+    // Two opposite windings in .notdef. Both axes use short unsigned
+    // magnitudes with the sign encoded in each point's flags.
+    let counter = std.bytes.Bytes.new()
+    fixture_words(mut counter, [2,0,0,200,200, 3,7,0])
+    counter.push_bytes([49,53,51,21,39,53,35,21, 200,50,100, 200,200,50,100,100])
+    d.copy_from_slice(base, counter, 0, counter.len())
+    // All four accent points are controls, including the wraparound pair.
+    let curve = base + 2*sf16(d, loca + 8)
+    d[curve + 14] = 8
+    d[curve + 15] = 3
+    d.copy_within(curve + 16, curve + 18, 16)
+    let font = Font.parse(d)?
+    let style = TextStyle { size_px: 100.0f32 }
+    let square = render_text(font, "☂", style)?
+    assert coverage_counts(square) == (300u64, 0u64)
+    assert canvas_alpha(square, 10, 70) == 0 && canvas_alpha(square, 3, 70) == 255
+    let rounded = render_text(font, "🙂", style)?
+    assert canvas_alpha(rounded, 20, 70) == 255 && canvas_alpha(rounded, 0, 60) == 0
+    assert coverage_counts(rounded).1 > 30
+}
+
+test "canvas randomized SFNT word mutations and arbitrary bytes never trap" (seed: u64) {
+    let originals = [fixture_ttf(false), fixture_ttf(true)]
+    let target = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgba_u8(24, 24)?)?
+    verify.property(seed: 8800u64 + seed, trials: 300u64) { mut t =>
+        let salt = t.pick_any()
+        let noise_bytes = [noise(salt, i).to_u8() for i in 0u64..t.pick(256u64)]
+        let _ = try Font.parse(noise_bytes)
+        let bytes = originals[t.pick(2)].clone()
+        for _ in 0u64..t.uint_span(1, 6) {
+            let at = t.pick(bytes.len() - 3)
+            let word = if t.bool() { any_u32(mut t) } else { t.pick_any().to_u32() }
+            std.bytes.store_u32_be_slice(mut bytes.view_of_mut(), at, word)
+        }
+        let _ = try Font.parse(bytes.view_of()[..t.pick(bytes.len())])
+        if (try Font.parse(bytes)) is .Ok(font) {
+            let style = TextStyle { size_px: 12.0f32, max_width: .Some(24.0f32) }
+            let _ = measure_text(font, "AV ?é一🙂☂", style)
+            let dst = target.clone()
+            let _ = try draw_text(mut dst, font, "AV ?é一🙂☂", 0.0f32, 0.0f32, style)
+        }
+        true
+    }
+}
+
+test "canvas OpenType glyf matrix rotation with point attachment" {
+    let d = fixture_ttf(true)
+    std.bytes.store_u32_be_slice(mut d.view_of_mut(), 0, 0x4f54544f)
+    let glyf = sf32(d, 20 + 16*2)
+    let loca = sf32(d, 20 + 16*7)
+    let second = glyf + sf32(d, loca + 6*4) + 20
+    // Rotate V by 90 degrees, halve it, and put its first point on the
+    // second point of the preceding component instead of supplying dx/dy.
+    let component = std.bytes.Bytes.new()
+    fixture_words(mut component, [129,3,1,0,0,8192,-8192,0])
+    d.copy_from_slice(second, component, 0, component.len())
+    let font = Font.parse(d)?
+    let style = TextStyle { size_px: 20.0f32 }
+    let m = measure_text(font, "一", style)
+    assert m.x_max == 9.5f32 && m.y_min == 4.0f32
+    assert coverage_counts(render_text(font, "一", style)?).0 > 0
+    std.bytes.store_u16_be_slice(mut d.view_of_mut(), second + 4, 65535)
+    assert (try render_text(Font.parse(d)?, "一", style)).is_err()
+}
