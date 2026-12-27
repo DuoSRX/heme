@@ -12,6 +12,7 @@ pub struct Job {
     pub to_srgb: bool = false,
     pub lut: Option<heme.ops.CubeLut> = .None,
     pub lut_intensity: f32 = 1.0f32,
+    pub flatten_after_lut: Option<[u8; 3]> = .None,
 }
 
 priv fn decode_options(job: Job, shrink_factor: u32 = 1) -> heme.codecs.DecodeOptions {
@@ -229,21 +230,13 @@ priv fn decode_owned(
     let plan = shrink_plan(data, job.steps)
     let options = decode_options(job, plan.0)
     let detected = heme.codecs.sniff_format(data)
-    let page = options.page ?? 0u32
-    // GIF's still decoder already stops at the first displayed canvas.
-    // WebP animation and later GIF frames need disposal-aware compositing.
-    let decoded = if (detected == .Some(.Gif) && page > 0)
-        || ((detected == .Some(.Webp) || detected == .Some(.Avif)) && heme.codecs.is_animated(data)) {
-        let anim = if detected == .Some(.Avif) {
-            heme.codecs.decode_avif_animated_full_parallel(data, options)?
-        } else {
-            heme.codecs.decode_animated(data, options)?
-        }
-        let frame = anim.frames.swap_remove(page.to_u64()) ?? fail .InvalidParameter { detail: "frame out of range" }
-        heme.codecs.DecodedImage { image: move frame.image, metadata: move anim.metadata, format: anim.format }
-    } else if page != 0 && detected != .Some(.Tiff) && detected != .Some(.Ico) {
-        fail .InvalidParameter { detail: "page out of range for a still image" }
-    } else if detected == .Some(.Png) {
+    // Ask the registry for a displayed canvas. GIF and WebP start at
+    // the nearest independent frame and AVIF decodes the selected sample.
+    if options.page is .None && (detected == .Some(.Webp) || detected == .Some(.Avif))
+        && heme.codecs.is_animated(data) {
+        options.page = .Some(0)
+    }
+    let decoded = if detected == .Some(.Png) && options.page is .None {
         heme.codecs.decode_png_owned(move data, options)?
     } else {
         heme.codecs.decode_image_parallel(data, options)?
@@ -282,6 +275,17 @@ priv fn has_smartcrop(steps: Vec<Step>) -> bool {
     false
 }
 
+priv fn smartcrop_steps(image: heme.core.RasterImage, w: u32, h: u32, mode: heme.ops.SmartCropMode,
+    kernel: heme.core.ResizeKernel, limit: u64) -> Vec<Step> fails { heme.core.HemeError } {
+    check_pixels(w, h, limit)?
+    let sc = heme.ops.compute_smartcrop_aspect(image, w, h, mode)?
+    let steps: Vec<Step> = [.Crop(sc.rect)]
+    if sc.rect.w != w || sc.rect.h != h {
+        steps.push(.Scale(Resize { width: w, height: h, fit: .Force, kernel }))
+    }
+    move steps
+}
+
 priv fn render_image(
     move image: heme.core.RasterImage, mut metadata: heme.codecs.ImageMetadata, target: Option<Size>, job: Job,
 ) -> heme.core.RasterImage needs { std.tasks.Tasks } fails { heme.core.HemeError } {
@@ -301,12 +305,7 @@ priv fn render_image(
                     pending = []
                     first = .None
                 }
-                check_pixels(w, h, job.max_pixels)?
-                let sc = heme.ops.compute_smartcrop_aspect(cur, w, h, mode)?
-                let sc_steps: Vec<Step> = [.Crop(sc.rect)]
-                if sc.rect.w != w || sc.rect.h != h {
-                    sc_steps.push(.Scale(Resize { width: w, height: h, fit: .Force, kernel }))
-                }
+                let sc_steps = smartcrop_steps(cur, w, h, mode, kernel, job.max_pixels)?
                 cur = render_stage(move cur, mut metadata, .None, sc_steps, job)?
                 first = .None
             } else if step is .SharpenLab(sigma, amount, threshold) {
@@ -337,6 +336,9 @@ priv fn render_image(
     }
     if job.lut is .Some(lut) {
         out = heme.ops.apply_cube_lut_parallel(out, lut, job.lut_intensity)?
+        if job.flatten_after_lut is .Some(rgb) {
+            out = render_stage(move out, mut metadata, .None, [.Flatten(rgb)], job)?
+        }
     }
     move out
 }
@@ -358,33 +360,130 @@ priv fn render_animated_frame(move frame: heme.core.RasterImage, job: Job)
     render_image(move frame, mut meta, .None, job)?
 }
 
+// GIF and WebP expose a streaming transcode callback but no public frame
+// count. Walk container lengths only, skipping palettes and compressed
+// payloads. The decoders still validate the complete index before rendering.
+priv fn animation_info(data: [u8], fmt: heme.codecs.CodecFormat) -> (Size, u64) fails { heme.core.HemeError } {
+    if fmt == .Avif {
+        let info = heme.codecs.probe_avif_animated(data)?
+        return (Size { w: info.width, h: info.height }, info.frame_count)
+    }
+    let count = 0u64
+    if fmt == .Webp && data.len() >= 30 {
+        let end = 8 + data.load_u32_le(4).to_u64()
+        if end > data.len() || !data[12..].starts_with(b"VP8X") {
+            fail .MalformedInput { detail: "invalid WebP animation header" }
+        }
+        let pos = 12u64
+        while pos + 8 <= end {
+            if data[pos..].starts_with(b"ANMF") { count += 1 }
+            let n = data.load_u32_le(pos + 4).to_u64()
+            pos += 8 + n + n % 2
+        }
+        return (Size { w: 1 + data.load_u24_le(24), h: 1 + data.load_u24_le(27) }, count)
+    }
+    if fmt == .Gif && data.len() >= 13 {
+        let pos = 13u64
+        if data[10] & 128 != 0 { pos += 6u64 << (data[10] & 7).to_u64() }
+        while pos < data.len() {
+            let kind = data[pos]
+            pos += 1
+            if kind == 59 {
+                return (Size { w: data.load_u16_le(6).to_u32(), h: data.load_u16_le(8).to_u32() }, count)
+            }
+            if kind == 44 && pos + 10 <= data.len() {
+                count += 1
+                let flags = data[pos + 8]
+                pos += 10
+                if flags & 128 != 0 { pos += 6u64 << (flags & 7).to_u64() }
+            } else if kind == 33 { pos += 1 }
+            else { break }
+            while pos < data.len() {
+                let n = data[pos].to_u64()
+                pos += 1 + n
+                if n == 0 { break }
+            }
+        }
+    }
+    fail .MalformedInput { detail: "invalid animation framing" }
+}
+
+priv fn animation_image(frame: heme.core.RasterImage, profile: Option<heme.ops.IccTransform>)
+    -> heme.core.RasterImage needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    if profile is .Some(x) {
+        let image = heme.ops.apply_icc_transform_parallel(frame, x)?
+        image.meta.icc = .None
+        return move image
+    }
+    frame.clone()
+}
+
+// Resolve each data-dependent crop in the coordinates produced by all
+// preceding steps. A uniform frame contributes no bounds to the trim union.
+priv fn animation_steps(first: heme.core.RasterImage, rest: [heme.codecs.AnimatedFrame],
+    profile: Option<heme.ops.IccTransform>, job: Job) -> Vec<Step>
+    needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let prefix = Job { steps: [], strips: job.strips, max_pixels: job.max_pixels }
+    for step in job.steps {
+        if step is .SmartCrop(w, h, mode, kernel) {
+            let image = render_animated_frame(animation_image(first, profile)?, prefix)?
+            let fixed = smartcrop_steps(image, w, h, mode, kernel, job.max_pixels)?
+            prefix.steps.append_copy(fixed)
+        } else if step is .Trim(threshold) {
+            let bounds = heme.core.TileRect.empty()
+            for i in 0..=rest.len() {
+                let frame = if i == 0 { animation_image(first, profile)? }
+                    else { animation_image(rest[i - 1].image, profile)? }
+                let image = render_animated_frame(move frame, prefix)?
+                let pipe = heme.core.Pipeline.new()
+                let id = pipe.add_raster(move image)?
+                let rect = heme.ops.compute_trim_rect(heme.ops.FullBackend.new(), pipe, id, threshold)?
+                bounds = bounds.union_bounds(rect)
+            }
+            if !bounds.is_empty() { prefix.steps.push(.Crop(bounds)) }
+        } else {
+            prefix.steps.push(step)
+        }
+    }
+    move prefix.steps
+}
+
 priv fn transform_animated(move data: Vec<u8>, format: heme.codecs.CodecFormat, job: Job)
     -> Product needs { std.tasks.Tasks } fails { heme.core.HemeError } {
     let options = decode_options(job)
-    let src_fmt = heme.codecs.sniff_format(data)
+    let src_fmt = heme.codecs.sniff_format(data) ?? fail .UnsupportedFormat { detail: "unknown animation format" }
+    let (_, count) = animation_info(data, src_fmt)?
+    if count == 0 { fail .MalformedInput { detail: "empty animation" } }
+    if count > job.max_pixels { fail .LimitExceeded { detail: "animation exceeds pixel budget" } }
+    // DecodeOptions charges the input as a whole. Limit each output
+    // canvas separately, including allocations made by intermediate steps.
+    let per_frame = job.clone()
+    per_frame.max_pixels = job.max_pixels / count
     // The streaming callback has no container metadata. Build a single
     // transform for all profiled WebP frames, including AVIF destinations.
     let grayscale = false
+    let smart = false
+    let trim = false
     for step in job.steps {
         if step is .Grayscale { grayscale = true }
+        if step is .SmartCrop { smart = true }
+        if step is .Trim { trim = true }
     }
-    let manage_profile = src_fmt == .Some(.Webp) && (job.to_srgb || (grayscale && format == .Webp))
+    let manage_profile = src_fmt == .Webp && (job.to_srgb || (grayscale && format == .Webp))
         && data.view_of().find(0, data.len(), b"ICCP") < data.len()
-    if src_fmt == .Some(.Avif) || format == .Avif || manage_profile {
-        let anim = if src_fmt == .Some(.Avif) {
+    if src_fmt == .Avif || format == .Avif || manage_profile || trim {
+        let anim = if src_fmt == .Avif {
             heme.codecs.decode_avif_animated_full_parallel(data, options)?
         } else {
             heme.codecs.decode_animated(data, options)?
         }
         let profile: Option<heme.ops.IccTransform> = if !job.to_srgb || anim.metadata.icc.is_empty() { .None }
             else { .Some(srgb_transform(anim.metadata.icc)?) }
+        if smart || trim {
+            per_frame.steps = animation_steps(anim.frames[0].image, anim.frames.view_of()[1..], profile, per_frame)?
+        }
         let out = heme.codecs.map_animated_frames(anim, { frame =>
-            let image = match profile {
-                .Some(x) => heme.ops.apply_icc_transform_parallel(frame, x)?,
-                .None => frame.clone(),
-            }
-            if profile is .Some { image.meta.icc = .None }
-            render_animated_frame(move image, job)?
+            render_animated_frame(animation_image(frame, profile)?, per_frame)?
         })?
         if profile is .Some || grayscale { out.metadata.icc.clear() }
         let bytes = if format == .Avif {
@@ -395,7 +494,11 @@ priv fn transform_animated(move data: Vec<u8>, format: heme.codecs.CodecFormat, 
         return Product { bytes, format, width: out.width, height: out.height }
     }
     let (bytes, w, h) = heme.codecs.transcode_animated(data, options, format, job.encode, { move frame =>
-        render_animated_frame(move frame, job)?
+        if smart {
+            per_frame.steps = animation_steps(frame, [], .None, per_frame)?
+            smart = false
+        }
+        render_animated_frame(move frame, per_frame)?
     })?
     Product { bytes, format, width: w, height: h }
 }
@@ -742,6 +845,22 @@ priv fn render_to_raster(mut g: FileGraph, fd: std.os.Fd, job: Job) -> heme.core
     image
 }
 
+// Pull a small downscaled canvas once before adding a convolution.
+// Otherwise each output tile pulls the filter halo through the resize,
+// repeating hundreds of source rows on every adjacent tile.
+priv fn stage_downscale(mut g: FileGraph, fd: std.os.Fd, job: Job)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, heme.core.HemeError } {
+    let src = g.pipe.meta_of(g.source)?
+    let out = g.pipe.meta_of(g.root)?
+    if out.total_bytes() > 16777216 || (src.width / out.width < 2 && src.height / out.height < 2) { return }
+    let image = render_to_raster(mut g, fd, job)?
+    finish_sources(mut g, fd)?
+    let pipe = heme.core.Pipeline.new()
+    let source = pipe.add_raster(move image)?
+    g = FileGraph { pipe: move pipe, source, root: source, layout: .None,
+        metadata: std.mem.replace(mut g.metadata, heme.codecs.ImageMetadata.empty()) }
+}
+
 priv fn stream_config(g: FileGraph, job: Job) -> heme.core.RenderConfig
     needs { std.tasks.Tasks } fails { heme.core.HemeError } {
     if job.strips is .Some { return render_config(job) }
@@ -760,7 +879,10 @@ priv fn window_config(g: FileGraph, out: heme.core.ImageMeta) -> heme.core.Rende
     let src = g.pipe.meta_of(g.source)?
     let bytes = std.num.max(src.total_bytes(), out.total_bytes())
     let rows = std.num.max(1u64, 8388608u64 * out.height.to_u64() / bytes)
-    let workers = std.num.min(rows, std.num.max(std.tasks.Tasks.width(), 1u64))
+    // Avoid repeating the vertical Lanczos support for single-row tiles
+    // during steep reductions. Keep the same total window budget.
+    let slots = if src.height / out.height >= 4 { std.num.max(1u64, rows / 4) } else { rows }
+    let workers = std.num.min(slots, std.num.max(std.tasks.Tasks.width(), 1u64))
     let height = std.num.min(64u64, rows / workers).to_u32()
     let width = std.num.clamp(256u64 * out.width.to_u64() / src.width.to_u64(), 1u64, 192u64).to_u32()
     let config = heme.core.RenderConfig.tiles(width, height)

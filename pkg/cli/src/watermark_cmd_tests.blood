@@ -261,3 +261,32 @@ test "CLI watermark repeats an opaque logo across render tiles, including clippe
         assert result is .None && std.sys.Fs.read(out)? == prior
     }
 }
+
+test "CLI watermark and composite orient base and logo before gravity and normalize EXIF" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let base = temp.join("base.png")?
+        let logo = temp.join("logo.png")?
+        let out = temp.join("out.png")?
+        let doc = heme.codecs.ExifDocument.empty()
+        doc.set_make("Phone")
+        doc.set_orientation(.Rotate90)
+        let md = heme.codecs.ImageMetadata { exif: heme.codecs.serialize_exif(doc, false)?, icc: [] }
+        let canvas = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgba_u8(8, 5)?)?
+        let mark = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgba_u8(2, 1)?)?
+        mark.tile.u8_data = [255, 0, 0, 255, 0, 0, 255, 255]
+        std.sys.Fs.write(base, heme.codecs.encode_png(canvas, md, heme.codecs.EncodeOptions {})?)?
+        std.sys.Fs.write(logo, heme.codecs.encode_png(mark, md, heme.codecs.EncodeOptions {})?)?
+        let _ = watermark_command(["watermark", base.clone(), out.clone(), "--image", logo.clone(),
+            "--margin", "0", "--opacity", "1"])?
+        let got = heme.codecs.decode_png(std.sys.Fs.read(out)?, heme.codecs.DecodeOptions {})?
+        assert got.image.meta.width == 5 && got.image.meta.height == 8
+        assert stamp_pixel(got.image, 4, 6) == [255u8, 0, 0, 255]
+        assert stamp_pixel(got.image, 4, 7) == [0u8, 0, 255, 255]
+        let tags = heme.codecs.parse_exif(got.metadata.exif)?
+        assert tags.orientation() == .Normal && tags.camera_make() == .Some("Phone")
+        let _ = composite_command(["composite", base, logo, out.clone(), "--gravity", "se"])?
+        assert heme.codecs.decode_png(std.sys.Fs.read(out)?, heme.codecs.DecodeOptions {})? == got
+    }
+}

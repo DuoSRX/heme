@@ -394,6 +394,13 @@ pub fn vipsthumbnail_command(args: Vec<str>) -> str needs { std.sys.Fs, std.task
     ""
 }
 
+priv fn vips_scale(mut out: VipsOutput, size: Size, x: f32, y: f32, kernel: str) fails { heme.core.HemeError } {
+    let w = std.num.max(1u32, (size.w.to_f64() * x.to_f64() + 0.5).to_u32())
+    let h = std.num.max(1u32, (size.h.to_f64() * y.to_f64() + 0.5).to_u32())
+    out.job.steps.push(.Scale(resize_spec(w, h, "force", kernel)?))
+    out.finish_steps()
+}
+
 priv fn vips_resize(input: VipsTarget, move out: VipsOutput, a: VipsArgs)
     needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, heme.core.HemeError } {
     let x = real(a.pos[2])?
@@ -404,11 +411,16 @@ priv fn vips_resize(input: VipsTarget, move out: VipsOutput, a: VipsArgs)
         "linear" => "bilinear",
         other => other.clone(),
     }
-    let (d, _) = decode_owned(std.sys.Fs.read(input.path)?, out.job)?
-    let w = std.num.max(1u32, (d.image.meta.width.to_f64() * x.to_f64() + 0.5).to_u32())
-    let h = std.num.max(1u32, (d.image.meta.height.to_f64() * y.to_f64() + 0.5).to_u32())
-    out.job.steps.push(.Scale(resize_spec(w, h, "force", kernel)?))
-    out.finish_steps()
+    let data = std.sys.Fs.read(input.path)?
+    let detected = heme.codecs.sniff_format(data)
+    if keep_animation(data, detected, out.job.format, out.job) && detected is .Some(fmt) {
+        let (size, _) = animation_info(data, fmt)?
+        vips_scale(mut out, size, x, y, kernel)?
+        let product = transform(move data, out.job)?
+        return std.sys.Fs.write_atomic(out.path, product.bytes)?
+    }
+    let (d, _) = decode_owned(move data, out.job)?
+    vips_scale(mut out, Size { w: d.image.meta.width, h: d.image.meta.height }, x, y, kernel)?
     vips_save(out, move d.image, move d.metadata)?
 }
 

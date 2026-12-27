@@ -279,7 +279,8 @@ priv fn stamp_overlay(mut pipe: heme.core.Pipeline, base: heme.core.NodeId, o: S
         move decoded.0.image
     }
     let src = pipe.add_raster(move image)?
-    let id = stamp_canvas(mut pipe, src, o.rotate != 0.0f32 || o.spacing > 0)?
+    let oriented = heme.ops.add_auto_orient(mut pipe, src)?
+    let id = stamp_canvas(mut pipe, oriented, o.rotate != 0.0f32 || o.spacing > 0)?
     if o.width > 0 || o.height > 0 || o.scale > 0.0f32 {
         let w = o.width
         let h = o.height
@@ -326,7 +327,9 @@ priv fn write_stamp(input: str, output: str, o: StampOptions) -> str needs { std
     let pipe = heme.core.Pipeline.new()
     let src = pipe.add_raster(move decoded.0.image)?
     let alpha = o.blend is .Clear | .Source | .In | .Out | .DestIn | .DestOut | .DestAtop | .Xor
-    let base = stamp_canvas(mut pipe, src, alpha)?
+    let oriented = heme.ops.add_auto_orient(mut pipe, src)?
+    normalize_orientation(mut metadata)
+    let base = stamp_canvas(mut pipe, oriented, alpha)?
     if pipe.meta_of(src)?.color_space != pipe.meta_of(base)?.color_space { metadata.icc.clear() }
     let overlay = stamp_overlay(mut pipe, base, o)?
     let id = if o.tile { stamp_tiled(mut pipe, base, overlay, o)? } else {

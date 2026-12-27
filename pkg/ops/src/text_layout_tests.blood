@@ -118,7 +118,11 @@ test "text layout gravity anchors, asymmetric margins, signed offsets and fracti
 
 test "text layout RTL dates, telephone numbers, currencies and Arabic number separators" {
     assert reorder_bidi_line("אב 12/25/2026 03-1234567 $50 50%") == "50% $50 03-1234567 12/25/2026 בא"
-    assert reorder_bidi_line("אב €£¥#50°±% +42 -30") == "-30 +42 €£¥#50°±% בא"
+    assert reorder_bidi_line("אב €£¥#50°±% +42 -30") == "30- 42+ €£¥#50°±% בא"
+    assert reorder_bidi_line("ב-5") == "5-ב"
+    assert reorder_bidi_line("ב+5") == "5+ב"
+    assert reorder_bidi_line("אב ۱۲-۳۴") == "۱۲-۳۴ בא"
+    assert reorder_bidi_line("ب ۱۲-۳۴") == "۳۴-۱۲ ب"
     assert reorder_bidi_line("ب 12/25/2026 ١٢٫٣٤ ۵۶٬۷۸") == "۵۶٬۷۸ ١٢٫٣٤ 12/25/2026 ب"
     assert reorder_bidi_line("ب A 03-1234567 $50 50%") == "A 03-1234567 $50 50% ب"
     // W2 makes the ASCII digits after the Arabic letter AN, so the

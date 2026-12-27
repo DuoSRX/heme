@@ -15,7 +15,7 @@ priv fn test_product(id: u64, size: u64) -> heme.cli.Product {
 priv fn lookup_width(cache: ResponseCache, id: u64) -> Option<u32> {
     let .Some(shared) = cache_lookup(cache, test_key(id)) else { return .None }
     defer std.sync.Shared.release(move shared)
-    shared.with { product => Option.Some(product.width) }
+    shared.with { entry => Option.Some(entry.product.width) }
 }
 
 test "HTTP health, image representations, caching and path confinement" {
@@ -32,7 +32,7 @@ test "HTTP health, image representations, caching and path confinement" {
         std.sys.Fs.write("$root/bad.jpg", b"invalid")?
         let has_symlink = (try std.sys.Fs.symlink(temp.path(), "$root/outside")) is .Ok
         let config = Server { root, pixels: 10000, age: 600 }
-        provide { Images(move config), http.WorkerLane.None, ImageRoutes(2) } {
+        provide { Images(move config), http.WorkerLane.None, ImageRoutes(2, MAX_IN_FLIGHT) } {
             let health = http.call(.Get, "/health")
             assert health.status == 200 && health.content_type == "application/json"
             let path = "/rs:fit:32:24/blur:1.0/q:85/f:png/plain/sample.jpg"
@@ -100,7 +100,7 @@ test "HTTP server AVIF, JXL, SmartCrop and palette routes" {
         let png = heme.codecs.encode_png(heme.cli.pattern(64)?, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
         std.sys.Fs.write("$root/scene.png", png)?
         let config = Server { root, pixels: 100000, age: 600, cache_bytes: 4194304 }
-        provide { Images(move config), http.WorkerLane.None, ImageRoutes(2) } {
+        provide { Images(move config), http.WorkerLane.None, ImageRoutes(2, MAX_IN_FLIGHT) } {
             let avif_resp = http.call(.Get, "/sc:48x48:attention/f:auto/plain/scene.png", "Accept: image/avif,image/webp")
             assert avif_resp.status == 200 && avif_resp.content_type == "image/avif"
             assert avif_resp.header("X-Heme-Dims") == .Some("48x48")
@@ -163,7 +163,7 @@ test "response cache concurrent hits, misses and evictions retain live readers" 
         })
         for ok in results { assert ok }
         assert lookup_width(cache, 0) is .None
-        assert held.with { p => p.bytes.len() == 1024 && p.width == 0 }
+        assert held.with { e => e.product.bytes.len() == 1024 && e.product.width == 0 }
         let stats = cache_stats(cache)
         assert stats.entries + stats.evictions == 2049
         assert stats.hits + stats.misses == 4098
@@ -186,7 +186,7 @@ test "response cache cold 304, file timestamps, replacement and bypass" {
         let tag = ""
         for budget in [0u64, 4096u64] {
             let config = Server { root: root.clone(), cache_bytes: budget }
-            provide { Images(move config), http.WorkerLane.None, ImageRoutes(2) } {
+            provide { Images(move config), http.WorkerLane.None, ImageRoutes(2, MAX_IN_FLIGHT) } {
                 for _ in 0..2 {
                     let r = http.call(.Get, url)
                     assert r.status == 200 && r.header("X-Heme-Cache") == .Some("BYPASS")
@@ -196,7 +196,7 @@ test "response cache cold 304, file timestamps, replacement and bypass" {
             }
         }
         let config = Server { root }
-        provide { Images(move config), http.WorkerLane.None, ImageRoutes(2) } {
+        provide { Images(move config), http.WorkerLane.None, ImageRoutes(2, MAX_IN_FLIGHT) } {
             let cold = http.call(.Get, url, "If-None-Match: $tag")
             assert cold.status == 304 && cold.body is .Empty
             assert cold.header("X-Heme-Cache") == .Some("MISS")
@@ -258,7 +258,7 @@ test "HTTP filters have individual and cumulative budgets and auto negotiates th
         let root = std.sys.Fs.resolve(temp.path())?
         std.sys.Fs.write("$root/mislabeled.png", sample_jpeg()?)?
         let config = Server { root }
-        provide { Images(move config), http.WorkerLane.None, ImageRoutes(2) } {
+        provide { Images(move config), http.WorkerLane.None, ImageRoutes(2, MAX_IN_FLIGHT) } {
             for op in ["blur:51", "sh:50.1", "sharpen_lab:99", "blur:50/sharpen:35/shlab:0.34"] {
                 assert http.call(.Get, "/$op/plain/mislabeled.png").status == 422
             }
@@ -292,8 +292,17 @@ test "HTTP saturated worker gate still serves health, hits and conditional respo
         defer temp.close_quiet()
         let root = std.sys.Fs.resolve(temp.path())?
         std.sys.Fs.write("$root/a.jpg", sample_jpeg()?)?
+        // With no idle worker and space in the queue, a miss must pass
+        // the head gate. TestServer handles admitted work inline.
+        assert MAX_IN_FLIGHT == 16
+        let queued = Server { root: root.clone() }
+        provide { Images(move queued), http.WorkerLane.None, ImageRoutes(0, MAX_IN_FLIGHT), http.Exchange.FromAppGated } {
+            let server = http.TestServer.new()?
+            assert server.get("/img/a.jpg?w=17").status == 200
+            assert server.get("/img/a.jpg?w=17").header("X-Heme-Cache") == .Some("HIT")
+        }
         let config = Server { root }
-        provide { Images(move config), http.WorkerLane.None, ImageRoutes(0), http.Exchange.FromAppGated } {
+        provide { Images(move config), http.WorkerLane.None, ImageRoutes(0, 0), http.Exchange.FromAppGated } {
             let url = "/img/a.jpg?w=16"
             let first = http.call(.Get, url)
             assert first.status == 200
@@ -333,7 +342,7 @@ test "heme-server CLI version, sign-url, lut3d route and signed HTTP enforcement
         let signed = std.sys.Stdio.Capture.stdout_text()?.trim()
         let sig_cfg = SigningConfig { key: decode_hex_key(key_hex)?, salt: decode_hex_key(salt_hex)? }
         let config = Server { root, signing: .Some(sig_cfg) }
-        provide { Images(move config), http.WorkerLane.None, ImageRoutes(2) } {
+        provide { Images(move config), http.WorkerLane.None, ImageRoutes(2, MAX_IN_FLIGHT) } {
             let ok = http.call(.Get, signed)
             assert ok.status == 200 && ok.content_type == "image/png" && ok.header("X-Heme-Dims") == .Some("16x16")
             assert http.call(.Get, "/rs:fit:16:16/f:png/plain/a.png").status == 403
@@ -342,6 +351,65 @@ test "heme-server CLI version, sign-url, lut3d route and signed HTTP enforcement
             let remote_signed = sign_url_command(["sign-url", "--key", key_hex, "--salt", salt_hex,
                 "/f:png/plain/https://cdn.example.com/x.png"])?
             assert http.call(.Get, remote_signed).status == 403
+        }
+    }
+}
+
+test "HTTP explicit empty secrets cannot start an unsigned server" {
+    provide {
+        std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        std.sys.Dns.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.tasks.PoolTasks,
+    } {
+        // Omit a root so even a broken parser cannot block the test in listen.
+        let cases: Vec<Vec<str>> = [["--key", ""], ["--salt", ""], ["--key", "", "--salt", ""],
+            ["--key", "ff", "--salt", ""], ["--key", "", "--salt", "ff"]]
+        for args in cases {
+            let message = try { run_server(args)? } catch {
+                heme.core.HemeError.InvalidParameter { detail } => detail,
+                _ => ?,
+            }
+            assert message == "expected nonempty hex key or salt"
+        }
+        let message = try { run_server(["--key", "ab"])? } catch {
+            heme.core.HemeError.InvalidParameter { detail } => detail,
+            _ => ?,
+        }
+        assert message == "--key and --salt must be provided together"
+    }
+}
+
+test "response cache expiry removes a middle slot and permits a fresh representation" {
+    let cache = cache_new(8192)
+    defer close_cache(move cache)
+    for i in 1..=3u64 { assert cache_insert(cache, test_key(i), test_product(i, 128)) }
+    let key = test_key(2)
+    cache.state.with { mut state => state.slots[1].inserted_ns = std.perf.now_ns() - 2000000000 }
+    if cache_lookup(cache, key, 1) is .Some(shared) {
+        std.sync.Shared.release(move shared)
+        assert false
+    }
+    assert cache_insert(cache, key, test_product(8, 64), "fresh")
+    assert lookup_width(cache, 1) == .Some(1) && lookup_width(cache, 3) == .Some(3)
+    assert lookup_width(cache, 2) == .Some(8)
+    assert cache_stats(cache).evictions == 1
+}
+
+test "HTTP animation budget charges all resized frames" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+    } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let root = std.sys.Fs.resolve(temp.path())?
+        let frame = heme.codecs.AnimatedFrame { image: heme.cli.pattern(8)?, delay_ms: 100, offset_x: 0, offset_y: 0 }
+        let frames = [frame.clone(), move frame]
+        std.sys.Fs.write("$root/two.gif", heme.codecs.encode_gif_animated(frames, 0)?)?
+        let config = Server { root, pixels: 512 }
+        provide { Images(move config), http.WorkerLane.None, ImageRoutes(2, MAX_IN_FLIGHT) } {
+            assert http.call(.Get, "/img/two.gif?w=16").status == 200
+            assert http.call(.Get, "/img/two.gif?w=17").status == 413
         }
     }
 }

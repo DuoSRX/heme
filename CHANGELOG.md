@@ -29,7 +29,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Added `heme sign-url --key HEX --salt HEX [--signature-size N] /PATH` and `heme serve --key HEX --salt HEX [--signature-size N]` matching official `imgproxy` test vectors with constant-time verification prior to URL decoding (returning HTTP `403` on missing, tampered, or query-smuggled requests).
   - Added `heme serve --allow-origin ORIGINS [--max-remote-bytes N]` for HTTP/HTTPS remote image proxying with explicit origin allowlists, DNS-level RFC 6890 / loopback / link-local / metadata IP blocking, per-hop redirect validation, HTTPS downgrade prevention, streaming body caps, and LRU caching.
 - **Visual Diff, Heatmaps & Perceptual Hashing (`pkg/ops`, `pkg/cli`):**
-  - Added `heme diff A B [--out HEATMAP.png] [--delta-e N] [--threshold RATIO] [--ignore-alpha] [--json]` computing parallel pixel diffs, MAE/RMSE, RGB & luma PSNR, windowed SSIM, CIE76 ΔE, color-coded heatmaps, and CI-friendly exit code `1` on regression.
+  - Added `heme diff A B [--out HEATMAP.png] [--delta-e N] [--threshold RATIO] [--ignore-alpha] [--json]` computing parallel pixel diffs, MAE/RMSE, RGB & luma PSNR, windowed SSIM, scaled OKLab ΔE (0–100), color-coded heatmaps, and CI-friendly exit code `1` on regression.
   - Added `heme phash INPUT [--compare OTHER] [--json]` computing 64-bit `dHash` (gradient hash) and `pHash` (32×32 DCT hash) with Hamming distance and similarity reporting.
 - **Adobe/Resolve `.cube` 1D & 3D LUT Color Grading (`pkg/ops`, `pkg/cli`):**
   - Added pure-Blood `.cube` parser, serializer, and parallel Sakamoto tetrahedral 3D LUT evaluator with intensity blending and 5 built-in film presets (`warm_film`, `teal_orange`, `bleach_bypass`, `noir`, `vintage_fade`).
