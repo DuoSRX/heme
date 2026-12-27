@@ -91,7 +91,7 @@ p code { white-space: nowrap; }
 .bar-links a:hover { color: var(--ink); }
 
 /* Hero */
-.hero { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.02fr); gap: 32px var(--gap); align-items: end; padding-block: clamp(36px, 4.6vw, 60px) 40px; }
+.hero { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.02fr); gap: 32px var(--gap); align-items: start; padding-block: clamp(36px, 4.6vw, 60px) 40px; }
 .hero h1 { display: flex; align-items: center; gap: 18px; font-size: clamp(84px, 9.4vw, 132px); line-height: .8; letter-spacing: -.02em; }
 .hero h1 img { width: .86em; height: .86em; }
 .hero h1 span { padding-top: .07em; }
@@ -102,6 +102,10 @@ p code { white-space: nowrap; }
 .hero-start { min-width: 0; }
 .hero-start .note { margin-top: 10px; }
 .hero-start .actions { margin-top: 22px; }
+.qs-panels { display: grid; margin-top: 16px; }
+.qs-panels > [role="tabpanel"], #wave-panels > [role="tabpanel"] { grid-area: 1 / 1; min-width: 0; }
+.qs-panels > [role="tabpanel"][hidden], #wave-panels > [role="tabpanel"][hidden] { display: block !important; visibility: hidden; pointer-events: none; }
+#wave-panels { display: grid; }
 
 /* Tabs, in blood-lang.org's underlined manner */
 .tabs { display: flex; flex-wrap: wrap; gap: 6px 20px; }
