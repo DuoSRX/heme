@@ -11,7 +11,10 @@ priv fn sf_table(d: [u8], tag: u64) -> [u8] {
         let at = 12 + 16 * i
         if sf32(d, at) == tag {
             let p = sf32(d, at + 8)
-            return d[p..p + sf32(d, at + 12)]
+            let end = p + sf32(d, at + 12)
+            // Optional metadata can have an invalid directory entry.
+            if p < 12 + 16*sf16(d, 4) || end > d.len() { return d[..0] }
+            return d[p..end]
         }
     }
     d[..0]
@@ -27,6 +30,9 @@ pub struct Font {
     priv ascender: i32,
     priv descender: i32,
     priv gap: i32,
+    priv weight: u16,
+    priv italic: bool,
+    priv family: str,
     priv advance: Vec<u16>,
     priv locations: Vec<u64>,
     priv outlines: Vec<u8>,
@@ -36,6 +42,26 @@ pub struct Font {
     priv legacy_encoding: (u64, u64),
     priv kern: Vec<u8>,
     priv pairs: Vec<KernPairs>,
+}
+
+/// Native vertical metrics and optional SFNT face metadata.
+pub struct FontMetrics {
+    pub units_per_em: u64, pub ascender: i32, pub descender: i32, pub line_gap: i32,
+    pub weight: u16, pub italic: bool, pub family: str,
+}
+
+pub fn Font.metrics(font: Font) -> FontMetrics {
+    FontMetrics { units_per_em: font.units, ascender: font.ascender, descender: font.descender,
+        line_gap: font.gap, weight: font.weight, italic: font.italic, family: font.family.clone() }
+}
+
+/// Native em size for scaling individual glyphs without copying the family name.
+pub fn Font.units_per_em(font: Font) -> u64 { font.units }
+
+/// Horizontal advance in font units, or zero for an invalid index.
+pub fn Font.advance_width(font: Font, glyph_id: u16) -> u16 {
+    let i = glyph_id.to_u64()
+    if i < font.advance.len() { font.advance[i] } else { 0 }
 }
 
 priv fn check_bmp(d: [u8]) fails { heme.core.HemeError } {
@@ -252,6 +278,68 @@ pub fn Font.kerning(font: Font, left: u16, right: u16) -> i32 {
     value
 }
 
+// The name table is optional. Ignore malformed records independently so a
+// bad typographic name cannot hide a usable older family name.
+priv fn sf_name(d: [u8], mac: bool) -> str {
+    let name = ""
+    let i = 0u64
+    while i < d.len() {
+        let cp = d[i].to_u32()
+        if mac {
+            if cp >= 128 { cp = MAC_ROMAN[cp.to_u64()-128] }
+            i += 1
+        } else {
+            if i + 2 > d.len() { return "" }
+            cp = sf16(d, i).to_u32()
+            i += 2
+            if cp >= 0xd800 && cp <= 0xdbff {
+                if i + 2 > d.len() { return "" }
+                let low = sf16(d, i).to_u32()
+                if low < 0xdc00 || low > 0xdfff { return "" }
+                cp = 0x10000 + (cp - 0xd800)*1024 + (low - 0xdc00)
+                i += 2
+            } else if cp >= 0xdc00 && cp <= 0xdfff { return "" }
+        }
+        if cp < 32 || cp == 127 { return "" }
+        name.push_scalar(cp)
+        if name.len() > 128 { return "" }
+    }
+    name.trim().clone()
+}
+
+priv fn sf_family(d: [u8]) -> str {
+    if d.len() < 6 || sf16(d, 0) > 1 { return "" }
+    let count = sf16(d, 2)
+    let storage = sf16(d, 4)
+    if storage < 6 + 12*count || storage > d.len() { return "" }
+    let family = ""
+    let best = 0u64
+    for i in 0..count {
+        let p = 6 + 12*i
+        let platform = sf16(d, p)
+        let encoding = sf16(d, p+2)
+        let id = sf16(d, p+6)
+        if id != 1 && id != 16 { continue }
+        let score = match platform {
+            0 => 2u64,
+            3 => if encoding == 0 || encoding == 1 || encoding == 10 { 2u64 } else { continue },
+            1 => if encoding == 0 { 1u64 } else { continue },
+            _ => continue,
+        }
+        if id == 16 { score += 4 }
+        if sf16(d, p+4) == 0x409 { score += 1 }
+        let len = sf16(d, p+8)
+        let start = storage + sf16(d, p+10)
+        if score <= best || len == 0 || len > 128 || start + len > d.len() { continue }
+        let name = sf_name(d[start..start+len], platform == 1)
+        if name != "" {
+            best = score
+            family = move name
+        }
+    }
+    family
+}
+
 pub fn Font.parse(bytes: [u8]) -> Font fails { heme.core.HemeError } {
     if bytes.len() < 12 { fail .MalformedInput { detail: "short SFNT header" } }
     let magic = sf32(bytes, 0)
@@ -265,7 +353,9 @@ pub fn Font.parse(bytes: [u8]) -> Font fails { heme.core.HemeError } {
         let p = 12 + 16*i
         let off = sf32(bytes, p + 8)
         let len = sf32(bytes, p + 12)
-        if (len > 0 && off < 12 + 16*n) || off + len > bytes.len() || !tags.insert(sf32(bytes, p)) {
+        let tag = sf32(bytes, p)
+        if tag == 0x4f532f32 || tag == 0x6e616d65 { continue }
+        if (len > 0 && off < 12 + 16*n) || off + len > bytes.len() || !tags.insert(tag) {
             fail .MalformedInput { detail: "invalid or duplicate SFNT table" }
         }
     }
@@ -280,7 +370,7 @@ pub fn Font.parse(bytes: [u8]) -> Font fails { heme.core.HemeError } {
     let glyf = sf_table(bytes, 0x676c7966)
     let os2 = sf_table(bytes, 0x4f532f32)
     if head.len() < 54 || sf32(head, 12) != 0x5f0f3cf5 || maxp.len() < 6 || hhea.len() < 36
-        || !tags.contains(0x676c7966) || (!os2.is_empty() && os2.len() < 78) {
+        || !tags.contains(0x676c7966) {
         fail .MalformedInput { detail: "missing or truncated TrueType tables" }
     }
     let units = sf16(head, 18)
@@ -305,7 +395,17 @@ pub fn Font.parse(bytes: [u8]) -> Font fails { heme.core.HemeError } {
         }
     }
     if ascender <= descender { fail .MalformedInput { detail: "invalid font vertical metrics" } }
-    let font = Font { units, ascender, descender, gap, advance: [], locations: [], outlines: [],
+    let style = sf16(head, 44)
+    let weight = if (style & 1) != 0 { 700u16 } else { 400u16 }
+    let italic = (style & 2) != 0
+    if os2.len() >= 6 {
+        let w = sf16(os2, 4)
+        if w >= 1 && w <= 1000 { weight = w.to_u16() }
+    }
+    if os2.len() >= 64 { italic = (sf16(os2, 62) & 1) != 0 }
+    let family = sf_family(sf_table(bytes, 0x6e616d65))
+    let font = Font { units, ascender, descender, gap, weight, italic, family,
+        advance: [], locations: [], outlines: [],
         bmp: [], unicode: [], legacy: [], legacy_encoding: (0, 0), kern: [], pairs: [] }
     let prev = 0u64
     for i in 0..=glyphs {
@@ -325,10 +425,24 @@ pub fn Font.parse(bytes: [u8]) -> Font fails { heme.core.HemeError } {
 }
 
 @derive(Copy)
-priv struct FontPoint { pos: CanvasPoint, on: bool }
+pub struct GlyphPoint { pub x: f64, pub y: f64, pub on_curve: bool }
+
+priv fn GlyphPoint.pos(p: GlyphPoint) -> CanvasPoint { canvas_xy(p.x, p.y) }
+
+/// Unscaled, Y-up TrueType coordinates. Each contour end is exclusive.
+pub struct GlyphOutline { pub points: Vec<GlyphPoint>, pub contour_ends: Vec<u64> }
+
+/// Expand simple and composite glyphs. Missing glyphs contribute no ink.
+pub fn Font.glyph_outline(font: Font, glyph_id: u16) -> GlyphOutline fails { heme.core.HemeError } {
+    let data = GlyphData { points: [], ends: [] }
+    if glyph_id != 0 && glyph_id.to_u64() < font.advance.len() {
+        data.load(font, glyph_id.to_u64(), 0)?
+    }
+    GlyphOutline { points: move data.points, contour_ends: move data.ends }
+}
 
 priv struct GlyphData {
-    points: Vec<FontPoint>,
+    points: Vec<GlyphPoint>,
     ends: Vec<u64>,
     components: u64 = 0,
 }
@@ -377,12 +491,12 @@ priv fn GlyphData.simple(mut data: GlyphData, mut r: std.bytes.Reader, contours:
     let y = 0.0f64
     for f in flags {
         x += glyph_delta(mut r, (f & 2) != 0, (f & 16) != 0)?
-        data.points.push(FontPoint { pos: canvas_xy(x, 0.0), on: (f & 1) != 0 })
+        data.points.push(GlyphPoint { x, y: 0.0, on_curve: (f & 1) != 0 })
     }
     for i in 0..n {
         let f = flags[i]
         y += glyph_delta(mut r, (f & 4) != 0, (f & 32) != 0)?
-        data.points[base + i].pos.y = y
+        data.points[base + i].y = y
     }
 }
 
@@ -439,8 +553,9 @@ priv fn GlyphData.load(mut data: GlyphData, font: Font, id: u64, depth: u64) fai
         let first = data.points.len()
         data.load(font, child, depth + 1)?
         for i in first..data.points.len() {
-            let p = data.points[i].pos
-            data.points[i].pos = canvas_xy(xx*p.x + yx*p.y, xy_scale*p.x + yy*p.y)
+            let p = data.points[i]
+            data.points[i].x = xx*p.x + yx*p.y
+            data.points[i].y = xy_scale*p.x + yy*p.y
         }
         let offset = canvas_xy(0.0, 0.0)
         if xy {
@@ -455,13 +570,13 @@ priv fn GlyphData.load(mut data: GlyphData, font: Font, id: u64, depth: u64) fai
             if parent_point >= first || child_point >= data.points.len() {
                 fail .MalformedInput { detail: "invalid component point attachment" }
             }
-            let p = data.points[parent_point].pos
-            let q = data.points[child_point].pos
+            let p = data.points[parent_point]
+            let q = data.points[child_point]
             offset = canvas_xy(p.x - q.x, p.y - q.y)
         }
         for i in first..data.points.len() {
-            data.points[i].pos.x += offset.x
-            data.points[i].pos.y += offset.y
+            data.points[i].x += offset.x
+            data.points[i].y += offset.y
         }
         if (flags & 256) != 0 { instructions = true }
     }
@@ -530,17 +645,17 @@ priv fn Font.shape(font: Font, id: u16, scale: f64) -> GlyphShape fails { heme.c
     let data = GlyphData { points: [], ends: [] }
     data.load(font, id.to_u64(), 0)?
     for p in mut data.points {
-        p.pos.x *= scale
-        p.pos.y *= -scale
+        p.x *= scale
+        p.y *= -scale
     }
     let shape = GlyphShape { points: [], ends: [], bounds: InkBox {} }
     let start = 0u64
     for end in data.ends {
         let first = data.points[start]
         let last = data.points[end - 1]
-        let origin = if first.on { first.pos } else if last.on { last.pos } else { glyph_mid(last.pos, first.pos) }
-        let i = if first.on { start + 1 } else { start }
-        let stop = if !first.on && last.on { end - 1 } else { end }
+        let origin = if first.on_curve { first.pos() } else if last.on_curve { last.pos() } else { glyph_mid(last.pos(), first.pos()) }
+        let i = if first.on_curve { start + 1 } else { start }
+        let stop = if !first.on_curve && last.on_curve { end - 1 } else { end }
         start = end
         if i == stop { continue }
         shape.points.push(origin)
@@ -548,15 +663,15 @@ priv fn Font.shape(font: Font, id: u16, scale: f64) -> GlyphShape fails { heme.c
         while i < stop {
             let p = data.points[i]
             i += 1
-            if p.on {
-                shape.points.push(p.pos)
-                shape.bounds.include(p.pos)
+            if p.on_curve {
+                shape.points.push(p.pos())
+                shape.bounds.include(p.pos())
             } else {
-                let q = if i == stop { FontPoint { pos: origin, on: true } } else { data.points[i] }
-                if q.on {
-                    shape.curve(p.pos, q.pos)?
+                let q = if i == stop { GlyphPoint { x: origin.x, y: origin.y, on_curve: true } } else { data.points[i] }
+                if q.on_curve {
+                    shape.curve(p.pos(), q.pos())?
                     i += 1
-                } else { shape.curve(p.pos, glyph_mid(p.pos, q.pos))? }
+                } else { shape.curve(p.pos(), glyph_mid(p.pos(), q.pos()))? }
             }
         }
         shape.ends.push(shape.points.len())

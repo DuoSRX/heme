@@ -26,7 +26,7 @@ priv fn pdf_begin(mut out: Vec<u8>, mut offsets: Vec<u64>) {
 
 // Match the unprofiled CMYK conversion in heme.ops, quantizing only after
 // applying the black ink. K is never an alpha channel.
-priv fn pdf_cmyk(tile: heme.core.TileBuffer, x: i64, y: i64) -> [u8; 3] {
+priv fn cmyk_to_rgb8(tile: heme.core.TileBuffer, x: i64, y: i64) -> [u8; 3] {
     let white = 1.0f32 - tile.sample_f32(x, y, 3)
     let rgb = [0u8; 3]
     for i in 0u8..3 {
@@ -64,7 +64,7 @@ priv fn pdf_image(mut out: Vec<u8>, image: heme.core.RasterImage, mask: bool, le
         if mask {
             for x in 0..width { row.push(raster_byte(image.tile, base + (x + 1) * channels - 1)) }
         } else if m.layout == .Cmyk {
-            for x in 0..width { row.push_bytes(pdf_cmyk(image.tile, x.to_i64(), y.to_i64())) }
+            for x in 0..width { row.push_bytes(cmyk_to_rgb8(image.tile, x.to_i64(), y.to_i64())) }
         } else {
             for x in 0..width {
                 let p = raster_rgba_straight(image, x, y)

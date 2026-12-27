@@ -277,6 +277,91 @@ pub fn reorder_bidi_line(text: str) -> str {
     cluster_string(codes, line, false)
 }
 
+/// A caller-owned face. Explicit CSS descriptors can override SFNT metadata.
+pub struct FontFace { pub family: str, pub weight: u16, pub italic: bool, pub font: Font }
+
+/// Registration order breaks ties between equally suitable faces.
+pub struct FontRegistry { pub faces: Vec<FontFace> }
+
+pub fn FontRegistry.empty() -> FontRegistry { FontRegistry { faces: [] } }
+
+pub fn FontRegistry.is_empty(reg: FontRegistry) -> bool { reg.faces.is_empty() }
+
+pub fn FontRegistry.add_face(mut reg: FontRegistry, family: str, weight: u16, italic: bool, move font: Font) {
+    reg.faces.push(FontFace { family: family.trim().clone(), weight, italic, font: move font })
+}
+
+pub fn FontRegistry.add_font(mut reg: FontRegistry, move font: Font) {
+    let m = font.metrics()
+    reg.add_face(m.family, m.weight, m.italic, move font)
+}
+
+pub fn FontRegistry.parse_and_add(mut reg: FontRegistry, bytes: [u8]) fails { heme.core.HemeError } {
+    let font = Font.parse(bytes)?
+    reg.add_font(move font)
+}
+
+priv fn family_matches(name: str, requested: str) -> bool {
+    if requested == "" || name.eq_ignore_ascii_case(requested) { return true }
+    let family = std.text.lower(name)
+    let mono = family.contains("mono") || family.contains("code") || family.contains("courier")
+    let serif = (family.contains("serif") && !family.contains("sans")) ||
+        family.contains("georgia") || family.contains("times")
+    match requested {
+        "monospace" | "ui-monospace" => mono,
+        "serif" | "ui-serif" => serif && !mono,
+        "sans-serif" | "system-ui" | "ui-sans-serif" => !mono && !serif,
+        _ => family == requested,
+    }
+}
+
+priv fn FontRegistry.match_face(reg: FontRegistry, family: str, weight: u16, italic: bool, scalar: u32)
+    -> Option<(u64, u16)> {
+    let best: Option<(u64, u16)> = .None
+    let score = std.u32.MAX
+    for i in 0..reg.faces.len() {
+        let face = reg.faces[i]
+        let distance = (std.num.max(weight, face.weight) - std.num.min(weight, face.weight)).to_u32()
+        if face.italic != italic { distance += 65536 }
+        if distance >= score || !family_matches(face.family, family) { continue }
+        let glyph = face.font.glyph_index(scalar)
+        if glyph == 0 { continue }
+        if distance == 0 { return .Some((i, glyph)) }
+        best = .Some((i, glyph))
+        score = distance
+    }
+    best
+}
+
+/// Try each CSS family in order, then any face covering the scalar. Commas
+/// inside quoted family names do not separate entries.
+pub fn FontRegistry.resolve(reg: FontRegistry, families: str, weight: u16, italic: bool, scalar: u32)
+    -> Option<(u64, u16)> {
+    if reg.is_empty() { return .None }
+    let bytes: [u8] = families
+    let start = 0u64
+    let quote = 0u8
+    for i in 0..=bytes.len() {
+        if i < bytes.len() {
+            let c = bytes[i]
+            if quote != 0 {
+                if c == quote { quote = 0 }
+                continue
+            }
+            if c == 34 || c == 39 { quote = c }
+            if c != 44 { continue }
+        }
+        let name = families[start..i].trim()
+        start = i+1
+        if name.len() >= 2 && (name.starts_with("'") && name.ends_with("'") ||
+            name.starts_with("\"") && name.ends_with("\"")) { name = name[1..name.len()-1].trim() }
+        if name == "" { continue }
+        let found = reg.match_face(std.text.lower(name), weight, italic, scalar)
+        if found.is_some() { return found }
+    }
+    reg.match_face("", weight, italic, scalar)
+}
+
 /// The first font defines the common baseline and native line spacing.
 /// Each glyph uses its own font's units per em, including fallback glyphs.
 pub struct FontChain { priv fonts: Vec<Font> }

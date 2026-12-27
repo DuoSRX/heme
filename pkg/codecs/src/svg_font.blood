@@ -1,9 +1,12 @@
 namespace heme.codecs
 
-@derive(Copy)
 priv struct SvgFont {
     size: f64 = 16.0,
-    weight: bool = false,
+    family: str = "",
+    weight_num: u16 = 400,
+    line_height: f64 = 1.2,
+    inline_size: f64 = 0.0,
+    pre_wrap: bool = false,
     italic: bool = false,
     anchor: f64 = 0.0,
     baseline: f64 = 0.0,
@@ -11,10 +14,13 @@ priv struct SvgFont {
 }
 
 @derive(Copy)
-priv struct SvgGlyph { code: u32, x: f64, y: f64 }
+priv struct SvgGlyph {
+    code: u32, x: f64, y: f64, face: u64 = std.u64.MAX, id: u16 = 0, scale: f64 = 0.0,
+}
 
 priv struct SvgRun {
     root: u64,
+    font: SvgFont = SvgFont {},
     glyphs: Vec<SvgGlyph> = [],
 }
 
@@ -40,7 +46,37 @@ priv fn svg_font_update(mut f: SvgFont, t: SvgTag) {
         f.spacing = if v == "normal" { 0.0f64 } else { svg_length(v, f.size, t.units) ?? f.spacing }
     }
     if t.attrs.get_view("font-weight") is .Some(v) {
-        f.weight = v == "bold" || v == "bolder" || (std.num.parse_u64(v) ?? 400) >= 600
+        if v == "bold" || v == "bolder" { f.weight_num = 700 }
+        else if v == "normal" { f.weight_num = 400 }
+        else {
+            let weight = std.num.parse_u64(v) ?? 400
+            f.weight_num = std.num.clamp(weight, 100u64, 900u64).to_u16()
+        }
+    }
+    if t.attrs.get_view("font-family") is .Some(v) {
+        if v != "inherit" && v.len() <= 16384 { f.family = v.to_owned() }
+    }
+    if t.attrs.get_view("line-height") is .Some(raw) {
+        let v = raw.trim()
+        if v == "normal" { f.line_height = 1.2 }
+        else if f.size > 0.0 {
+            let i = 0u64
+            let value = svg_number(v, mut i) ?? -1.0
+            if value >= 0.0 {
+                match v[i..].trim().ascii_lower_str() {
+                    "" => f.line_height = value,
+                    "px" => f.line_height = value/f.size,
+                    "%" => f.line_height = value/100.0,
+                    _ => {},
+                }
+            }
+        }
+    }
+    if t.attrs.get_view("inline-size") is .Some(v) {
+        f.inline_size = svg_length(v, 100.0*t.units.vw, t.units) ?? 0.0
+    }
+    if t.attrs.get_view("white-space") is .Some(v) {
+        if v != "inherit" { f.pre_wrap = v == "pre-wrap" }
     }
     if t.attrs.get_view("font-style") is .Some(v) { f.italic = v == "italic" || v == "oblique" }
     if t.attrs.get_view("text-anchor") is .Some(v) {
@@ -66,12 +102,14 @@ priv fn svg_advance(code: u32, font: SvgFont) -> f64 {
         65 | 86 | 88 | 89 | 79 | 81 | 67 | 71 | 68 | 78 | 85 => 11.0f64,
         _ => 10.0f64,
     }
-    width*font.size/16.0 + font.spacing
+    width*font.size/16.0
 }
 
-// Anchor an entire text chunk (including differently styled tspans) before
-// emitting its outlines. Absolute positions start new chunks, dx/dy do not.
+// Absolute x/y coordinates start new text chunks. For fonts and wrapping,
+// retain the logical order until each line is ready for visual reordering.
 @derive(Copy)
+priv struct SvgLetter { code: u32, run: u64, dx: f64, dy: f64 }
+
 priv struct SvgCursor {
     x: f64 = 0.0,
     y: f64 = 0.0,
@@ -81,6 +119,9 @@ priv struct SvgCursor {
     offset: u64 = 0,
     count: u64 = 0,
     space: bool = false,
+    width: f64,
+    step: f64,
+    pending: Vec<SvgLetter> = [],
 }
 
 priv struct SvgPositions {
@@ -105,47 +146,152 @@ priv fn svg_anchor(mut runs: [SvgRun], c: SvgCursor, end: u64) {
     }
 }
 
+@derive(Copy)
+priv struct SvgPen {
+    x: f64 = 0.0,
+    face: u64 = std.u64.MAX,
+    id: u16 = 0,
+    spacing: f64 = 0.0,
+}
+
+// The same advance calculation drives break selection and final placement.
+// Letter spacing belongs between glyphs, and kerning never crosses faces.
+priv fn SvgPen.advance(mut pen: SvgPen, fonts: heme.ops.FontRegistry, font: SvgFont, letter: SvgLetter)
+    -> SvgGlyph {
+    let code = letter.code
+    pen.x += pen.spacing + letter.dx
+    let item = SvgGlyph { code, x: pen.x, y: 0.0 }
+    if fonts.resolve(font.family, font.weight_num, font.italic, code) is .Some(pair) {
+        let face = fonts.faces[pair.0]
+        item.face = pair.0
+        item.id = pair.1
+        item.scale = font.size / face.font.units_per_em().to_f64()
+        if pen.face == item.face {
+            item.x += face.font.kerning(pen.id, item.id).to_f64()*item.scale
+        }
+        pen.x = item.x + face.font.advance_width(item.id).to_f64()*item.scale
+    } else { pen.x += svg_advance(code, font) }
+    pen.face = item.face
+    pen.id = item.id
+    pen.spacing = font.spacing
+    item
+}
+
+priv fn svg_break_space(code: u32) -> bool { code == 32 || code == 0x3000 }
+
+priv fn svg_break(runs: [SvgRun], fonts: heme.ops.FontRegistry, letters: [SvgLetter], width: f64) -> (u64, u64) {
+    if width <= 0.0 { return (letters.len(), letters.len()) }
+    let pen = SvgPen {}
+    let word = 0u64
+    for i in 0..letters.len() {
+        let letter = letters[i]
+        if i > 0 && svg_break_space(letter.code) && !svg_break_space(letters[i-1].code) { word = i }
+        let _ = pen.advance(fonts, runs[letter.run].font, letter)
+        if i > 0 && pen.x > width {
+            let end = if word > 0 { word } else { i }
+            let next = end
+            while next < letters.len() && svg_break_space(letters[next].code) { next += 1 }
+            return (end, next)
+        }
+    }
+    (letters.len(), letters.len())
+}
+
+// Reorder runs only after wrapping so RTL words flow onto lines in reading
+// order. Position lists and paint remain attached to their original tspan.
+priv fn svg_visual(mut line: [SvgLetter]) {
+    let start = 0u64
+    while start < line.len() {
+        let text = ""
+        let end = start
+        while end < line.len() && line[end].run == line[start].run {
+            text.push_scalar(line[end].code)
+            end += 1
+        }
+        for code in heme.ops.reorder_bidi_line(text).chars() {
+            let scalar: u32 = code
+            line[start].code = scalar
+            start += 1
+        }
+    }
+}
+
+priv fn svg_flush(mut runs: [SvgRun], mut c: SvgCursor, fonts: heme.ops.FontRegistry, end: u64) {
+    if c.pending.is_empty() {
+        svg_anchor(mut runs, c, end)
+        return
+    }
+    let first = 0u64
+    while first < c.pending.len() {
+        let (count, next) = svg_break(runs, fonts, c.pending.view_of()[first..], c.width)
+        if !fonts.is_empty() { svg_visual(mut c.pending.slice_mut(first, first+count)) }
+        c.first = c.pending[first].run
+        c.offset = runs[c.first].glyphs.len()
+        let pen = SvgPen { x: c.start }
+        for i in first..first+count {
+            let letter = c.pending[i]
+            let font = runs[letter.run].font
+            let glyph = pen.advance(fonts, font, letter)
+            c.y += letter.dy
+            glyph.y = c.y + font.baseline*font.size
+            runs[letter.run].glyphs.push(glyph)
+        }
+        c.x = pen.x
+        svg_anchor(mut runs, c, c.pending[first+count-1].run+1)
+        first += next
+        if first < c.pending.len() { c.y += c.step }
+    }
+    c.pending.clear()
+}
+
 priv fn svg_place(mut runs: [SvgRun], mut c: SvgCursor, k: u64, code: u32, font: SvgFont,
-    stack: [SvgPositions]) fails { heme.core.HemeError } {
+    stack: [SvgPositions], fonts: heme.ops.FontRegistry) fails { heme.core.HemeError } {
     if c.count >= 32768 { fail .LimitExceeded { detail: "excessive SVG text" } }
-    let x = c.x
-    let y = c.y
+    let x: Option<f64> = .None
+    let y: Option<f64> = .None
     let dx = 0.0f64
     let dy = 0.0f64
-    let chunk = c.count == 0
     // A tspan overrides only the positions it supplies. Remaining entries
     // still use the parent list indexed by the global character position.
     for list in stack {
         let n = c.count-list.first
-        if n < list.x.len() {
-            x = list.x[n]
-            chunk = true
-        }
-        if n < list.y.len() {
-            y = list.y[n]
-            chunk = true
-        }
+        if n < list.x.len() { x = .Some(list.x[n]) }
+        if n < list.y.len() { y = .Some(list.y[n]) }
         if n < list.dx.len() { dx = list.dx[n] }
         if n < list.dy.len() { dy = list.dy[n] }
     }
-    if chunk {
-        svg_anchor(mut runs, c, k+1)
+    let chunk = c.count == 0 || x.is_some() || y.is_some()
+    if chunk || code == 10 {
+        svg_flush(mut runs, mut c, fonts, k+1)
+        if chunk {
+            c.start = (x ?? c.x) + dx
+            c.y = y ?? c.y
+            c.anchor = font.anchor
+            dx = 0.0
+        }
+        c.x = c.start
         c.first = k
         c.offset = runs[k].glyphs.len()
-        c.anchor = font.anchor
-        c.start = x+dx
     }
-    c.x = x+dx
-    c.y = y+dy
-    runs[k].glyphs.push(SvgGlyph { code, x: c.x, y: c.y+font.baseline*font.size })
-    c.x += svg_advance(code, font)
     c.count += 1
+    if code == 10 {
+        c.y += dy + c.step
+    } else if fonts.is_empty() && c.width <= 0.0 {
+        // Keep the original built-in font's direct path and spacing.
+        c.x += dx
+        c.y += dy
+        runs[k].glyphs.push(SvgGlyph { code, x: c.x, y: c.y+font.baseline*font.size })
+        c.x += svg_advance(code, font) + font.spacing
+    } else {
+        c.pending.push(SvgLetter { code, run: k, dx, dy })
+    }
 }
 
 priv fn svg_measure(doc: SvgDocument, mut budget: SvgBudget, mut runs: [SvgRun], mut c: SvgCursor,
     i: u64, font: SvgFont, size: SvgPoint, mut stack: Vec<SvgPositions>) fails { heme.core.HemeError } {
     let t = doc.nodes[i].tag
     let root = runs[0].root
+    let fonts = doc.svg.fonts
     stack.push(SvgPositions { first: c.count, x: svg_positions(t,"x",size.x)?, y: svg_positions(t,"y",size.y)?,
         dx: svg_positions(t,"dx",size.x)?, dy: svg_positions(t,"dy",size.y)? })
     let j = i+1
@@ -154,21 +300,46 @@ priv fn svg_measure(doc: SvgDocument, mut budget: SvgBudget, mut runs: [SvgRun],
         let child = doc.nodes[j].tag
         if child.name == "tspan" && svg_attr(child, "display", "") != "none" &&
             (!child.attrs.contains("systemLanguage") || svg_language(svg_attr(child,"systemLanguage",""))) {
-            let next = font
+            let next = font.clone()
             svg_font_update(mut next, child)
             svg_measure(doc, mut budget, mut runs, mut c, j, next, size, mut stack)?
         } else if child.name == "" {
+            let k = j-root
+            if !fonts.is_empty() || c.width > 0.0 { runs[k].font = font.clone() }
+            let text = ""
+            let cr = false
+            let count = c.count
             for scalar in doc.nodes[j].data.chars() {
                 let code: u32 = scalar
-                if code <= 32 {
-                    c.space = c.count > 0
+                if font.pre_wrap {
+                    if cr && code == 10 {
+                        cr = false
+                        continue
+                    }
+                    cr = code == 13
+                    if cr { code = 10 }
+                    if code == 9 { code = 32 }
+                } else if code <= 32 {
+                    c.space = count > 0
                     continue
                 }
                 if c.space {
-                    svg_place(mut runs, mut c, j-root, 32, font, stack)?
+                    if fonts.is_empty() { svg_place(mut runs, mut c, k, 32, font, stack, fonts)? }
+                    else { text.push_scalar(32) }
+                    count += 1
                     c.space = false
                 }
-                svg_place(mut runs, mut c, j-root, code, font, stack)?
+                count += 1
+                if count > 32768 { fail .LimitExceeded { detail: "excessive SVG text" } }
+                if fonts.is_empty() { svg_place(mut runs, mut c, k, code, font, stack, fonts)? }
+                else { text.push_scalar(code) }
+            }
+            if text != "" {
+                budget.bytes += (count-c.count)*font.family.len()
+                if budget.bytes > 67108864 { fail .LimitExceeded { detail: "excessive SVG font matching" } }
+                for code in heme.ops.shape_arabic(text).chars() {
+                    svg_place(mut runs, mut c, k, code, font, stack, fonts)?
+                }
             }
         }
         j = doc.nodes[j].end
@@ -183,10 +354,11 @@ priv fn svg_layout(doc: SvgDocument, mut budget: SvgBudget, i: u64, frame: SvgFr
     budget.nodes += n
     if budget.nodes > 50000 { fail .LimitExceeded { detail: "excessive SVG spans" } }
     let runs = Vec.filled<SvgRun>(n, SvgRun { root: i })
-    let c = SvgCursor {}
+    let font = frame.style.font
+    let c = SvgCursor { width: font.inline_size, step: font.size*font.line_height }
     let stack: Vec<SvgPositions> = []
-    svg_measure(doc, mut budget, mut runs.view_of_mut(), mut c, i, frame.style.font, frame.size, mut stack)?
-    svg_anchor(mut runs.view_of_mut(), c, n)
+    svg_measure(doc, mut budget, mut runs.view_of_mut(), mut c, i, font, frame.size, mut stack)?
+    svg_flush(mut runs.view_of_mut(), mut c, doc.svg.fonts, n)
     runs
 }
 

@@ -184,3 +184,94 @@ test "text layout reuses scanline across clipped and alternating fallback runs" 
     }
     assert dst == reference
 }
+
+test "font metrics and native outlines cover simple, composite, blank and missing glyphs" {
+    for long_loca in [false, true] {
+        let font = Font.parse(fixture_ttf(long_loca))?
+        let m = font.metrics()
+        assert m.units_per_em == 1000 && m.ascender == 800 && m.descender == -200 && m.line_gap == 100
+        assert m.family == "Heme" && m.weight == 400 && !m.italic
+        assert font.advance_width(1) == 300 && font.advance_width(6) == 600 && font.advance_width(65535) == 0
+        for id in [0u16, 1, 65535] {
+            let empty = font.glyph_outline(id)?
+            assert empty.points.is_empty() && empty.contour_ends.is_empty()
+        }
+        let a = font.glyph_outline(2)?
+        assert a.contour_ends == [3u64] && a.points.len() == 3
+        assert a.points[1].on_curve && a.points[1].x == 250.0 && a.points[1].y == 700.0
+        let accented = font.glyph_outline(5)?
+        assert accented.contour_ends == [3u64, 7] && !accented.points[4].on_curve
+        assert accented.points[4].x == 50.0 && accented.points[4].y == 950.0
+        let nested = font.glyph_outline(6)?
+        assert nested.contour_ends == [3u64, 7, 10] && nested.points[4].y == 475.0
+    }
+}
+
+test "font optional metadata prefers typographic names and tolerates malformed or absent tables" {
+    let bytes = fixture_ttf(false)
+    let head = sf32(bytes, 20 + 3*16)
+    let os2 = sf32(bytes, 20)
+    std.bytes.store_u16_be_slice(mut bytes.view_of_mut(), head+44, 3)
+    std.bytes.store_u16_be_slice(mut bytes.view_of_mut(), os2+4, 550)
+    let m = Font.parse(bytes)?.metrics()
+    assert m.weight == 550 && !m.italic
+    std.bytes.store_u16_be_slice(mut bytes.view_of_mut(), os2+62, 1)
+    let names = std.bytes.Bytes.new()
+    // A MacRoman family, followed by a Unicode typographic family with a surrogate pair.
+    fixture_words(mut names, [0,2,30, 1,0,0,1,4,0, 0,4,0,16,6,4])
+    names.push_bytes([72,101,109,142])
+    fixture_words(mut names, [65,0xd83d,0xde42])
+    let sfnt = std.bytes.Bytes.new()
+    sfnt.push_bytes(bytes)
+    fixture_table(mut sfnt, 9, "name", names)
+    let named = Font.parse(sfnt)?.metrics()
+    assert named.family == "A🙂" && named.italic && named.weight == 550
+    let start = sf32(sfnt, 20+9*16)
+    sfnt.put_u16_be(start+38, 0xd800)
+    assert Font.parse(sfnt)?.metrics().family == "Hemé"
+    sfnt.put_u16_be(start+28, 65535)
+    assert Font.parse(sfnt)?.metrics().family == "Hemé"
+    sfnt.put_u16_be(start+2, 65535)
+    assert Font.parse(sfnt)?.metrics().family == ""
+    sfnt.put_u32_be(24, 2)
+    sfnt.put_u32_be(20+9*16, 0xffffffff)
+    let bad = Font.parse(sfnt)?.metrics()
+    assert bad.family == "" && bad.weight == 700 && bad.italic
+    std.bytes.store_u32_be_slice(mut bytes.view_of_mut(), 12, 0)
+    std.bytes.store_u32_be_slice(mut bytes.view_of_mut(), 12+9*16, 1)
+    let minimal = Font.parse(bytes)?.metrics()
+    assert minimal.family == "" && minimal.weight == 700 && minimal.italic
+    std.bytes.store_u16_be_slice(mut bytes.view_of_mut(), head+44, 0)
+    assert Font.parse(bytes)?.metrics().weight == 400
+}
+
+test "font registry resolves CSS lists, generic families, style, weight and missing glyphs" {
+    let reg = FontRegistry.empty()
+    assert reg.is_empty() && reg.resolve("Heme", 400, false, 65).is_none()
+    let bytes = fixture_ttf(true)
+    let primary = bytes.clone()
+    let cmap = sf32(primary, 20 + 16)
+    std.bytes.store_u16_be_slice(mut primary.view_of_mut(), cmap+28+16+4*6+4, (-86i32).to_u16())
+    reg.parse_and_add(primary)?
+    reg.add_face("Heme", 700, false, Font.parse(primary)?)
+    reg.add_face("Heme", 400, true, Font.parse(primary)?)
+    reg.add_face("Courier Code", 400, false, Font.parse(bytes)?)
+    reg.add_face("Georgia", 400, false, Font.parse(bytes)?)
+    reg.add_face("Named, Sans", 450, false, Font.parse(bytes)?)
+    assert !reg.is_empty() && reg.faces[0].family == "Heme"
+    assert reg.resolve("missing, 'heME', Georgia", 600, false, 65) == .Some((1u64, 2u16))
+    assert reg.resolve("Heme", 700, true, 65) == .Some((2u64, 2u16))
+    assert reg.resolve("Heme, \"Georgia\"", 400, false, 86) == .Some((4u64, 3u16))
+    assert reg.resolve("'Named, Sans', Heme", 400, false, 65) == .Some((5u64, 2u16))
+    assert reg.resolve("unknown", 460, false, 65) == .Some((5u64, 2u16))
+    for family in ["system-ui", "ui-sans-serif", "sans-serif"] {
+        assert reg.resolve(family, 400, false, 65) == .Some((0u64, 2u16))
+    }
+    for family in ["monospace", "ui-monospace"] {
+        assert reg.resolve(family, 400, false, 65) == .Some((3u64, 2u16))
+    }
+    assert reg.resolve("serif", 400, false, 65) == .Some((4u64, 2u16))
+    assert reg.resolve("Heme", 400, false, 86) == .Some((3u64, 3u16))
+    assert reg.resolve("Heme", 400, false, 0x2602).is_none()
+    assert (try reg.parse_and_add(b"bad font")).is_err() && reg.faces.len() == 6
+}
