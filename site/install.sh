@@ -1,8 +1,8 @@
 #!/bin/sh
 # Heme installer — downloads a self-contained prebuilt `heme` binary from GitHub Releases.
 # Usage:
-#   curl -fsSL https://xavier-perez.com/heme/install.sh | sh
-#   curl -fsSL https://xavier-perez.com/heme/install.sh | sh -s -- --version v0.1.0 --dir ~/.local/bin
+#   curl -fsSL https://heme.cc/install.sh | sh
+#   curl -fsSL https://heme.cc/install.sh | sh -s -- --version v0.1.0 --dir ~/.local/bin
 
 set -eu
 

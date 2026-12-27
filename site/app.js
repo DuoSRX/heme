@@ -1,7 +1,7 @@
 // Local checkout preview fallback: GitHub Pages deploys ./playground/ alongside index.html.
 if (["localhost", "127.0.0.1", "[::1]", ""].includes(location.hostname)) {
   for (const link of document.querySelectorAll("[data-live]")) {
-    link.href = "https://xavier-perez.com/heme/playground/";
+    link.href = "https://heme.cc/playground/";
   }
 }
 

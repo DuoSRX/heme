@@ -1,7 +1,7 @@
 ﻿# Heme Windows installer — downloads a self-contained prebuilt `heme.exe` from GitHub Releases.
 # Usage:
-#   irm https://xavier-perez.com/heme/install.ps1 | iex
-#   $env:HEME_VERSION = "v0.1.0"; irm https://xavier-perez.com/heme/install.ps1 | iex
+#   irm https://heme.cc/install.ps1 | iex
+#   $env:HEME_VERSION = "v0.1.0"; irm https://heme.cc/install.ps1 | iex
 
 $ErrorActionPreference = "Stop"
 

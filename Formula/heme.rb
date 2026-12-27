@@ -1,6 +1,6 @@
 class Heme < Formula
   desc "Demand-driven streaming image engine and 15 built-in codecs in pure Blood"
-  homepage "https://xavier-perez.com/heme/"
+  homepage "https://heme.cc/"
   version "0.3.0"
   license "MIT"
 

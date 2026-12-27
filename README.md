@@ -6,7 +6,7 @@
 
 Ships as **1 standalone ~4.8 MB binary (~2 MB compressed) with 0 shared libraries** (vs 60 transitive `.dylib`s / 34.3 MB for Homebrew `libvips`), an `imgproxy`-style signed HTTP CDN (`heme serve`), drop-in `vips` CLI shims, `@heme/sharp` (Node & Bun) + C/Node/Python/Rust/Go bindings, `heme.wasm`, and a Split-Wipe visual workbench.
 
-[**Website**](https://xavier-perez.com/heme/) · [**Live Wasm Playground**](https://xavier-perez.com/heme/playground/) · [**Releases**](https://github.com/DuoSRX/heme/releases) · [**Benchmarks**](#benchmarks) · [**12-Corpus Conformance**](#conformance)
+[**Website**](https://heme.cc/) · [**Live Wasm Playground**](https://heme.cc/playground/) · [**Releases**](https://github.com/DuoSRX/heme/releases) · [**Benchmarks**](#benchmarks) · [**12-Corpus Conformance**](#conformance)
 
 ![Heme Workbench](assets/workbench-hero.png)
 
@@ -16,7 +16,7 @@ Download the verified single-file binary (~2 MB compressed, zero runtime depende
 
 ```sh
 # macOS (Apple Silicon) & Linux
-curl -fsSL https://xavier-perez.com/heme/install.sh | sh
+curl -fsSL https://heme.cc/install.sh | sh
 
 # Homebrew (macOS Apple Silicon & Linux)
 brew install DuoSRX/heme/heme
@@ -24,7 +24,7 @@ brew install DuoSRX/heme/heme
 
 ```powershell
 # Windows (PowerShell)
-irm https://xavier-perez.com/heme/install.ps1 | iex
+irm https://heme.cc/install.ps1 | iex
 ```
 
 Resize, transcode, pipe via `stdin`/`stdout`, grade with `.cube` 3D LUTs, diff visuals, drop in for `vips`, or run a signed HTTP image CDN:
@@ -62,7 +62,7 @@ Fresh-process wall-clock time and OS peak RSS measured via [`bench/compare.py`](
 | **`heme serve` HTTP CDN** (Apple M4, `c=8`) | **18,534 req/s** warm 64 MiB LRU (`p50 = 0.378 ms`, **15.7 MiB** RSS) | **1,061.5 req/s** HTTP `304` ETag · **40.0 req/s** live `4000×3000 → 400×300` (**17.3 MiB** RSS) |
 | **Binary & Dependency Footprint** | **1 standalone binary (~4.8 MB · ~2 MB compressed)** · **0 shared libs** | Homebrew `libvips`: **60 transitive `.dylib`s / 34.3 MB** |
 
-Full 17-workload tables, PSNR/SSIM breakdowns, methodology caveats, and reproduction commands: **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)** · **[Interactive Web Charts](https://xavier-perez.com/heme/#benchmarks)**
+Full 17-workload tables, PSNR/SSIM breakdowns, methodology caveats, and reproduction commands: **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)** · **[Interactive Web Charts](https://heme.cc/#benchmarks)**
 
 ## <a id="conformance"></a>Conformance & Testing
 
@@ -105,7 +105,7 @@ Pipelines compile ~45 linear-light and perceptual operators into an arena-indexe
 
 - **CLI, `vips` Shims & Signed HTTP CDN (`pkg/cli`):** `heme` (`info`, `stats`, `diff`, `phash`, `convert`, `resize`, `pipeline --batch`, `composite`, `watermark`, `sign-url`, `vips`/`vipsthumbnail`/`vipsheader` multi-call shims, `bench`, `serve`) with `-` stdin/stdout piping, HMAC-SHA256 signed URLs, SSRF-safe `--allow-origin` remote proxying, bounded-concurrency workers, 64 MiB LRU cache, `Accept` `avif`/`jxl`/`webp` negotiation, and `--lenient` recovery.
 - **Drop-In `@heme/sharp` & 5 Native Bindings (`pkg/ffi`, `bindings/`):** Zero-`std.Unsafe` `libheme` C ABI (`cdylib` & `staticlib`) with **[`@heme/sharp`](bindings/sharp-compat)** (zero-dep Node.js & Bun `bun:ffi` `sharp`-compatible API) plus **[C](bindings/c)**, **[Node.js](bindings/node)**, **[Python](bindings/python)**, **[Rust](bindings/rust)**, and **[Go](bindings/go)** bindings.
-- **WebAssembly & Split-Wipe Workbench (`pkg/wasm`, `pkg/workbench`):** ~1.6 MiB zero-import `heme.wasm` + ES module bridge (`heme-wasm.js`), native GPU desktop workbench (`--headless-render`), and [live browser playground](https://xavier-perez.com/heme/playground/).
+- **WebAssembly & Split-Wipe Workbench (`pkg/wasm`, `pkg/workbench`):** ~1.6 MiB zero-import `heme.wasm` + ES module bridge (`heme-wasm.js`), native GPU desktop workbench (`--headless-render`), and [live browser playground](https://heme.cc/playground/).
 
 ## Development
 

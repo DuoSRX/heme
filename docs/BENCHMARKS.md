@@ -1,6 +1,6 @@
 # Heme Benchmarks & Methodology
 
-[← Back to README](../README.md) · [Interactive Benchmarks on Website](https://xavier-perez.com/heme/#benchmarks)
+[← Back to README](../README.md) · [Interactive Benchmarks on Website](https://heme.cc/#benchmarks)
 
 Measured on an Apple M4 Mac Mini with [`bench/compare.py`](../bench/compare.py) (fresh OS processes against identical on-disk fixtures, 1 warmup followed by 3 interleaved timed runs, `/usr/bin/time -l` peak RSS, plus untimed NumPy BT.601 Luma/RGB PSNR and 8×8 SSIM on lossy/quantized workloads).
 
