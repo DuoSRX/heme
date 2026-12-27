@@ -46,6 +46,13 @@ priv struct Frame {
     meta_json: str,
 }
 
+priv fn try_icc_to_srgb(image: heme.core.RasterImage, icc: [u8])
+    -> heme.core.RasterImage fails { heme.core.HemeError } {
+    let profile = heme.ops.parse_icc_profile(icc)?
+    let xform = heme.ops.build_icc_transform(profile, heme.ops.IccProfile.srgb(), heme.ops.IccTransformOptions {})?
+    heme.ops.apply_icc_transform(image, xform)?
+}
+
 priv fn render(
     input: [u8], ops_spec: str, strip_height: u32, preview: bool, strip_profile: bool = false,
 ) -> Frame fails { heme.core.HemeError } {
@@ -54,9 +61,9 @@ priv fn render(
     let options = decode_options(input, plan.0)
     let decoded = heme.codecs.decode_image(input, options)?
     if (preview || strip_profile || decoded.image.meta.layout == .Cmyk) && !decoded.metadata.icc.is_empty() {
-        let profile = heme.ops.parse_icc_profile(decoded.metadata.icc)?
-        let xform = heme.ops.build_icc_transform(profile, heme.ops.IccProfile.srgb(), heme.ops.IccTransformOptions {})?
-        decoded.image = heme.ops.apply_icc_transform(decoded.image, xform)?
+        if (try try_icc_to_srgb(decoded.image, decoded.metadata.icc)) is .Ok(converted) {
+            decoded.image = move converted
+        }
         decoded.image.meta.icc = .None
         decoded.metadata.icc.clear()
     }
