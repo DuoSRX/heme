@@ -1,0 +1,17 @@
+Package {
+    name: "heme.ffi"
+    ffi: Ffi {
+        symbols: [
+            "malloc", "memcpy", "free",
+            "heme_abi_version", "heme_version_string", "heme_buffer_free",
+            "heme_probe", "heme_render_rgba", "heme_transcode"
+        ]
+    }
+    caps: [.Scheduler]
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "heme.core", source: .Path { path: "../core" }, caps: [.Scheduler] }
+        Dep { name: "heme.ops", source: .Path { path: "../ops" }, caps: [.Scheduler] }
+        Dep { name: "heme.codecs", source: .Path { path: "../codecs" }, caps: [.Scheduler] }
+    ]
+}

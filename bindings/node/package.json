@@ -1,0 +1,11 @@
+{
+  "name": "heme",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./index.mjs",
+  "types": "./index.d.ts",
+  "exports": { ".": { "types": "./index.d.ts", "import": "./index.mjs" } },
+  "engines": { "node": ">=18" },
+  "gypfile": true,
+  "scripts": { "test": "node --test test.mjs" }
+}

@@ -1,0 +1,132 @@
+namespace heme.ffi
+
+extern service Buffers {
+    fn alloc(n: std.ffi.CSize) -> std.ffi.MutPtr<u8> = "malloc";
+    fn copy(dst: std.ffi.MutPtr<u8>, @ptr src: [u8], n: std.ffi.CSize) -> std.ffi.MutPtr<u8> = "memcpy";
+    fn release(p: std.ffi.MutPtr<u8>) = "free";
+}
+
+@repr(C)
+pub struct HemeBuffer {
+    pub data: std.ffi.MutPtr<u8>,
+    pub len: std.ffi.CSize,
+    pub width: u32,
+    pub height: u32,
+    pub status: i32,
+}
+
+@export("heme_abi_version")
+pub fn heme_abi_version() -> u32 { 1 }
+
+@export("heme_version_string")
+pub fn heme_version_string() -> std.ffi.CStr { c"0.1.0" }
+
+@export("heme_buffer_free")
+pub fn heme_buffer_free(p: Option<std.ffi.MutPtr<u8>>) needs { Buffers } {
+    if p is .Some(ptr) { Buffers.release(ptr) }
+}
+
+// Only this copy crosses the allocator boundary. Blood owns and releases
+// all graph/codec allocations before returning to the host.
+priv fn result(bytes: [u8], width: u32, height: u32, status: i32) -> HemeBuffer needs { Buffers } {
+    let size = std.ffi.CSize.from_u64(bytes.len())
+    let data = Buffers.alloc(size)
+    if data.is_null() {
+        return HemeBuffer { data, len: std.ffi.CSize.from_u64(0), width: 0, height: 0, status: -2 }
+    }
+    let _ = Buffers.copy(data, bytes, size)
+    HemeBuffer { data, len: size, width, height, status }
+}
+
+priv fn error(message: str) -> HemeBuffer needs { Buffers } {
+    result(message, 0, 0, -1)
+}
+
+priv fn metadata(decoded: heme.codecs.DecodedImage) -> str {
+    let m = decoded.image.meta
+    let fmt = if decoded.format == .Jpeg { "jpeg" } else { decoded.format.extension() }
+    let color = match m.color_space {
+        .Srgb => "srgb",
+        .LinearSrgb => "linear-srgb",
+        .DisplayP3 => "display-p3",
+        .LinearDisplayP3 => "linear-display-p3",
+        .AdobeRgb => "adobe-rgb",
+        .LinearAdobeRgb => "linear-adobe-rgb",
+        .GraySrgb => "gray-srgb",
+        .GrayLinear => "gray-linear",
+        .Cmyk => "cmyk",
+    }
+    let icc = !decoded.metadata.icc.is_empty()
+    let json = "{\"format\":\"$fmt\",\"width\":${m.width},\"height\":${m.height}"
+    json.push(",\"channels\":${m.channels()},\"color_space\":\"$color\"")
+    json.push(",\"orientation\":${m.orientation.to_tag()},\"icc\":$icc}")
+    json
+}
+
+@export("heme_probe")
+pub fn heme_probe(input: [u8]) -> HemeBuffer {
+    provide { std.tasks.PoolTasks, Buffers } {
+        try {
+            let decoded = heme.codecs.decode_image_parallel(input, heme.codecs.DecodeOptions {})?
+            let m = decoded.image.meta
+            result(metadata(decoded), m.width, m.height, 1)
+        } catch { err => error(std.text.show(err)) }
+    }
+}
+
+priv fn rgba_bytes(move image: heme.core.RasterImage) -> Vec<u8> {
+    let rgba = move image.tile.u8_data
+    if image.meta.layout == .Rgb {
+        // Expand in reverse to reuse the RGB allocation.
+        let pixels = image.meta.bounds().area()
+        rgba.reserve(pixels)
+        for i in 0..pixels { rgba.push(255) }
+        for i in 0..pixels {
+            let p = pixels - 1 - i
+            rgba[4 * p + 3] = 255
+            rgba[4 * p + 2] = rgba[3 * p + 2]
+            rgba[4 * p + 1] = rgba[3 * p + 1]
+            rgba[4 * p] = rgba[3 * p]
+        }
+    }
+    move rgba
+}
+
+@export("heme_render_rgba")
+pub fn heme_render_rgba(input: [u8], ops: [u8]) -> HemeBuffer {
+    provide { std.tasks.PoolTasks, Buffers } {
+        try {
+            let frame = render(input, ops, true)?
+            let m = frame.image.meta
+            result(rgba_bytes(move frame.image), m.width, m.height, 1)
+        } catch { err => error(std.text.show(err)) }
+    }
+}
+
+priv fn encode_options(quality: u8, flags: u32) -> heme.codecs.EncodeOptions fails { heme.core.HemeError } {
+    if quality == 0 || quality > 100 { fail .InvalidParameter { detail: "quality must be 1..100" } }
+    if flags > 63 { fail .InvalidParameter { detail: "unknown encoder flags" } }
+    heme.codecs.EncodeOptions {
+        quality, lossless: (flags & 1) != 0, progressive: (flags & 2) != 0,
+        palette: (flags & 4) != 0, trellis: (flags & 8) != 0,
+        overshoot_deringing: (flags & 16) != 0, strip_metadata: (flags & 32) != 0,
+    }
+}
+
+@export("heme_transcode")
+pub fn heme_transcode(input: [u8], ops: [u8], format: [u8], quality: u8, flags: u32)
+    -> HemeBuffer {
+    provide { std.tasks.PoolTasks, Buffers } {
+        let name = std.text.from_utf8_slice(format) ?? return error("format must be UTF-8")
+        let .Some(fmt) = heme.codecs.format_from_name(name) else { return error("unknown output format") }
+        if fmt == .Svg { return error("encoding to SVG is not supported") }
+        try {
+            let options = encode_options(quality, flags)?
+            let frame = render(input, ops, false)?
+            let m = frame.image.meta
+            heme.codecs.update_exif_dimensions(mut frame.metadata.exif, m.width, m.height)
+            let bytes = heme.codecs.encode_image_parallel(frame.image, fmt, frame.metadata, options)?
+            result(bytes, m.width, m.height, 1)
+        } catch { err => error(std.text.show(err)) }
+    }
+}

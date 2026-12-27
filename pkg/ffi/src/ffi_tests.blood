@@ -1,0 +1,41 @@
+namespace heme.ffi
+
+test "native metadata, straight alpha and RGB expansion" {
+    provide { std.tasks.PoolTasks } {
+        let image = heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgba_u8(1, 1)?, [17, 40, 180, 77])?
+        let input = heme.codecs.encode_qoi(image)?
+        let frame = render(input, b"", true)?
+        let json = std.json.Cursor.new(metadata(frame))
+        assert json.field("channels")?.as_u64()? == 4
+        assert json.field("orientation")?.as_u64()? == 1
+        assert !json.field("icc")?.as_bool()?
+        assert rgba_bytes(move frame.image) == image.tile.u8_data
+        let rgb = heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgb_u8(2, 1)?, [1,2,3,4,5,6])?
+        assert rgba_bytes(move rgb) == [1u8,2,3,255,4,5,6,255]
+    }
+}
+
+test "native staged operations and input validation" {
+    provide { std.tasks.PoolTasks } {
+        let source = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(32, 16)?)?
+        let data = heme.codecs.encode_qoi(source)?
+        let frame = render(data, b"resize:20x10,smartcrop:8x8:entropy,sharpen_lab:1,resize:6x0", true)?
+        assert frame.image.meta.width == 6 && frame.image.meta.height == 6
+        assert rgba_bytes(move frame.image).len() == 144
+        assert (try render(data, b"\xff", true)).is_err()
+        assert (try render(data, Vec.filled<u8>(8193, 32), true)).is_err()
+        assert (try render(data, b"sharpen_lab:-1", true)).is_err()
+        assert (try render(data, b"resize:0x0", true)).is_err()
+        assert (try render(b"broken", b"", false)).is_err()
+    }
+}
+
+test "native flags map to codec options" {
+    assert encode_options(85, 0)? == heme.codecs.EncodeOptions {}
+    let options = encode_options(100, 63)?
+    assert options.quality == 100 && options.lossless && options.progressive
+    assert options.palette && options.trellis && options.overshoot_deringing && options.strip_metadata
+    assert (try encode_options(0, 0)).is_err()
+    assert (try encode_options(101, 0)).is_err()
+    assert (try encode_options(85, 64)).is_err()
+}
