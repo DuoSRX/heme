@@ -14,6 +14,10 @@ pub enum CodecFormat {
     Avif,
     Jxl,
     Heic,
+    Ico,
+    Tga,
+    Psd,
+    Raw,
 }
 
 /// Shared decode options across all codecs.
@@ -123,6 +127,9 @@ pub fn sniff_format(data: [u8]) -> Option<CodecFormat> {
     {
         return .Some(.Gif)
     }
+    if sniff_raw(data) {
+        return .Some(.Raw)
+    }
     if n >= 4u64 {
         let is_ii = data[0u64] == 0x49u8 && data[1u64] == 0x49u8 && data[2u64] == 0x2Au8 && data[3u64] == 0x00u8
         let is_mm = data[0u64] == 0x4Du8 && data[1u64] == 0x4Du8 && data[2u64] == 0x00u8 && data[3u64] == 0x2Au8
@@ -136,6 +143,9 @@ pub fn sniff_format(data: [u8]) -> Option<CodecFormat> {
     if n >= 2u64 && data[0u64] == 0x42u8 && data[1u64] == 0x4Du8 {
         return .Some(.Bmp)
     }
+    if sniff_psd(data) {
+        return .Some(.Psd)
+    }
     if is_jxl(data) {
         return .Some(.Jxl)
     }
@@ -147,6 +157,12 @@ pub fn sniff_format(data: [u8]) -> Option<CodecFormat> {
     }
     if sniff_svg(data) {
         return .Some(.Svg)
+    }
+    if sniff_ico(data) {
+        return .Some(.Ico)
+    }
+    if sniff_tga(data) {
+        return .Some(.Tga)
     }
     .None
 }
@@ -188,6 +204,10 @@ pub fn decode_image(data: [u8], options: DecodeOptions) -> DecodedImage fails { 
         .Avif => decode_avif(data, options)?,
         .Jxl => decode_jxl(data, options)?,
         .Heic => decode_heic(data, options)?,
+        .Ico => decode_ico(data, options)?,
+        .Tga => decode_tga(data, options)?,
+        .Psd => decode_psd(data, options)?,
+        .Raw => decode_raw(data, options)?,
     }
 }
 
@@ -218,6 +238,10 @@ pub fn encode_image(
         .Avif => encode_avif(image, metadata, options)?,
         .Jxl => encode_jxl(image, metadata, options)?,
         .Heic => fail .UnsupportedFormat { detail: "encoding to HEIC is not supported" },
+        .Ico => encode_ico(image)?,
+        .Tga => encode_tga(image, options.compression_level > 0u8)?,
+        .Psd => fail .UnsupportedFormat { detail: "encoding to PSD is not supported" },
+        .Raw => fail .UnsupportedFormat { detail: "encoding to RAW is not supported" },
     }
 }
 
@@ -234,6 +258,7 @@ pub fn decode_image_parallel(data: [u8], options: DecodeOptions) -> DecodedImage
         .Avif => decode_avif_parallel(data, options)?,
         .Jxl => decode_jxl_parallel(data, options)?,
         .Heic => decode_heic_parallel(data, options)?,
+        .Raw => decode_raw_parallel(data, options)?,
         _ => decode_image(data, options)?,
     }
 }
@@ -289,6 +314,10 @@ pub fn format_from_name(raw: str) -> Option<CodecFormat> {
         "avif" => .Some(.Avif),
         "jxl" => .Some(.Jxl),
         "heic" | "heif" => .Some(.Heic),
+        "ico" | "cur" => .Some(.Ico),
+        "tga" => .Some(.Tga),
+        "psd" | "psb" => .Some(.Psd),
+        "raw" | "cr2" | "nef" | "arw" | "dng" | "orf" | "rw2" => .Some(.Raw),
         _ => .None,
     }
 }
@@ -327,6 +356,10 @@ pub fn CodecFormat.mime_type(fmt: CodecFormat) -> str {
         .Avif => "image/avif",
         .Jxl => "image/jxl",
         .Heic => "image/heic",
+        .Ico => "image/vnd.microsoft.icon",
+        .Tga => "image/x-tga",
+        .Psd => "image/vnd.adobe.photoshop",
+        .Raw => "image/x-raw",
     }
 }
 
@@ -344,5 +377,9 @@ pub fn CodecFormat.extension(fmt: CodecFormat) -> str {
         .Avif => "avif",
         .Jxl => "jxl",
         .Heic => "heic",
+        .Ico => "ico",
+        .Tga => "tga",
+        .Psd => "psd",
+        .Raw => "raw",
     }
 }

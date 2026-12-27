@@ -145,7 +145,7 @@ pub fn decode_tga(data: [u8], options: DecodeOptions) -> DecodedImage fails { he
             pixel += 1
         }
     }
-    DecodedImage { image, metadata: ImageMetadata.empty(), format: .Bmp } // TODO switch to .Tga when registered.
+    DecodedImage { image, metadata: ImageMetadata.empty(), format: .Tga }
 }
 
 priv fn tga_equal(row: [u8], p: u64, unit: u64) -> bool {

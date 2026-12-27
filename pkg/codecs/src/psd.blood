@@ -191,5 +191,5 @@ pub fn decode_psd(data: [u8], options: DecodeOptions) -> DecodedImage fails { he
             }
         }
     }
-    DecodedImage { image, metadata: move info.metadata, format: .Tiff } // TODO switch to .Psd when registered.
+    DecodedImage { image, metadata: move info.metadata, format: .Psd }
 }

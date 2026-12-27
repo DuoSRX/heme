@@ -147,7 +147,7 @@ priv fn icon_dib(d: [u8], entry: IconEntry) -> heme.core.RasterImage fails { hem
 pub fn decode_ico_page(data: [u8], page: Option<u32>, options: DecodeOptions) -> DecodedImage fails { heme.core.HemeError } {
     let entry = icon_select(data, page, options)?
     let frame = data[entry.start..entry.end]
-    let format = CodecFormat.Bmp // TODO switch to .Ico when registered.
+    let format = CodecFormat.Ico
     if entry.png {
         let decoded = decode_png(frame, options)?
         decoded.format = format
@@ -157,7 +157,7 @@ pub fn decode_ico_page(data: [u8], page: Option<u32>, options: DecodeOptions) ->
 }
 
 pub fn decode_ico(data: [u8], options: DecodeOptions) -> DecodedImage fails { heme.core.HemeError } {
-    decode_ico_page(data, .None, options)?
+    decode_ico_page(data, options.page, options)?
 }
 
 pub fn encode_ico(img: heme.core.RasterImage) -> Vec<u8> fails { heme.core.HemeError } {

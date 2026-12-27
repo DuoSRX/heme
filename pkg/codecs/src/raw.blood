@@ -265,7 +265,7 @@ priv fn raw_decode(data: [u8], options: DecodeOptions) -> DecodedImage
                 decoded.image.meta.icc = profile_kind(decoded.metadata.icc)
             }
         }
-        decoded.format = .Tiff // TODO switch to .Raw when registered.
+        decoded.format = .Raw
         return decoded
     }
     fail .MalformedInput { detail: "corrupt RAW JPEG previews" }
