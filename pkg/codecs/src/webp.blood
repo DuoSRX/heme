@@ -1194,6 +1194,48 @@ priv fn vp_alpha(d: [u8], w: u64, h: u64, mut pixels: Vec<u32>) fails { heme.cor
     }
 }
 
+// Method 1 carries alpha in the green channel of a headerless VP8L
+// stream. A horizontal ALPH filter avoids a separate VP8L predictor pass.
+// As in vp_alpha, the first pixel of each row uses the pixel above it.
+@overflow(wrap)
+priv fn vp_encode_alpha(src: VpInput) -> Vec<u8> {
+    let count = src.w * src.h
+    // Even five singleton trees need three bytes after the ALPH header.
+    if count >= 3 {
+        let plane = Vec.with_capacity<u32>(count)
+        let first = src.alpha_at(0, 0)
+        let varied = 0u8
+        for y in 0..src.h {
+            let prev = if y == 0 { 0u8 } else { src.alpha_at(0, y - 1) }
+            for x in 0..src.w {
+                let a = src.alpha_at(x, y)
+                varied |= a ^ first
+                plane.push((a - prev).to_u32() << 8)
+                prev = a
+            }
+        }
+        let b = LowBits { bytes: [1] }
+        low_put(mut b, 0, 1) // No VP8L transforms.
+        if varied == 0 {
+            // With no filter, a single zero-bit literal fills the canvas.
+            vl_write_image(mut b, plane.view_of()[0..1], src.w, true)
+        } else {
+            b.bytes[0] |= 4 // Horizontal filter.
+            if count >= 4096 && vl_sparse_matches(plane.view_of()) {
+                vl_literals(mut b, plane.view_of(), src.w, src.h)
+            } else { vl_write_image(mut b, plane.view_of(), src.w, true) }
+        }
+        low_finish(mut b)
+        if b.bytes.len() <= count + 1 { return b.bytes }
+    }
+    let raw = Vec.with_capacity<u8>(count + 1)
+    raw.push(0)
+    for y in 0..src.h {
+        for x in 0..src.w { raw.push(src.alpha_at(x, y)) }
+    }
+    raw
+}
+
 priv fn webp_chunk_size(n: u64) -> u64 {
     8 + n + n % 2
 }
@@ -1238,7 +1280,7 @@ priv fn vl_opaque(data: [u8], w: u64, h: u64, stride: u64) -> bool {
 }
 
 /// VP8L preserves RGB under transparent pixels. VP8 stores non-opaque
-/// alpha separately in an uncompressed ALPH plane.
+/// alpha in a separate losslessly compressed or raw ALPH chunk.
 pub fn encode_webp(image: heme.core.RasterImage, metadata: ImageMetadata, options: EncodeOptions) -> Vec<u8> fails { heme.core.HemeError } {
     let w = image.meta.width.to_u64()
     let h = image.meta.height.to_u64()
@@ -1285,6 +1327,7 @@ pub fn encode_webp(image: heme.core.RasterImage, metadata: ImageMetadata, option
         }
     } else { pixels = ext_pixels(image)? }
     let alpha = image.meta.layout.has_alpha()
+    let alpha_payload: Vec<u8> = []
     let control: Vec<u8> = []
     let payload: Vec<u8> = []
     if lossless { payload = vl_encode(std.mem.take(mut pixels), w, h, alpha, average) }
@@ -1297,6 +1340,7 @@ pub fn encode_webp(image: heme.core.RasterImage, metadata: ImageMetadata, option
         let parts = vp_encode(input, options.quality)?
         control = move parts.0
         payload = move parts.1
+        if alpha { alpha_payload = vp_encode_alpha(input) }
     }
     let icc = !options.strip_metadata && metadata.icc.len() != 0
     // The chunk holds a bare TIFF block, without the JPEG APP1 signature.
@@ -1307,13 +1351,13 @@ pub fn encode_webp(image: heme.core.RasterImage, metadata: ImageMetadata, option
     let info = if orientation.len() != 0 { orientation.view_of()[6..] }
         else { metadata.exif.view_of()[exif_prefix(metadata.exif)..] }
     let exif = !options.strip_metadata && info.len() != 0
-    let extended = icc || exif || (alpha && !lossless)
+    let extended = icc || exif || !alpha_payload.is_empty()
     let body = if lossless { payload.len() } else { 10 + control.len() + payload.len() }
     let capacity = 12 + webp_chunk_size(body)
     if extended { capacity += 18 }
     if icc { capacity += webp_chunk_size(metadata.icc.len()) }
     if exif { capacity += webp_chunk_size(info.len()) }
-    if !lossless && alpha { capacity += webp_chunk_size(w * h + 1) }
+    if !alpha_payload.is_empty() { capacity += webp_chunk_size(alpha_payload.len()) }
     if capacity - 8 > 0xfffffffeu64 { fail .LimitExceeded { detail: "WebP RIFF size" } }
     let out = Vec.with_capacity<u8>(capacity)
     out.push_str("RIFF")
@@ -1334,15 +1378,7 @@ pub fn encode_webp(image: heme.core.RasterImage, metadata: ImageMetadata, option
     if lossless {
         webp_chunk(mut out, "VP8L", payload.view_of())
     } else {
-        if alpha {
-            out.push_str("ALPH")
-            out.push_u32_le((w * h + 1).to_u32())
-            out.push(0)
-            for y in 0..h {
-                for x in 0..w { out.push(input.alpha_at(x, y)) }
-            }
-            if out.len() % 2 != 0 { out.push(0) }
-        }
+        if alpha { webp_chunk(mut out, "ALPH", alpha_payload.view_of()) }
         out.push_str("VP8 ")
         out.push_u32_le(body.to_u32())
         out.push_u24_le((control.len().to_u32() << 5) | 16)
@@ -2945,6 +2981,8 @@ priv fn VpInput.alpha_at(src: VpInput, x: u64, y: u64) -> u8 {
 }
 
 priv fn VpInput.has_alpha(src: VpInput) -> bool {
+    if src.packed.len() != 0 { return vp_has_alpha(src.packed) }
+    if src.channels == 4 { return !vl_opaque(src.data, src.w, src.h, src.stride) }
     for y in 0..src.h {
         for x in 0..src.w {
             if src.alpha_at(x, y) != 255 { return true }
@@ -3507,29 +3545,8 @@ priv fn vp_encode(input: VpInput, quality: u8) -> (Vec<u8>, Vec<u8>) fails { hem
     (move control.bytes, std.mem.take(mut parts[0].bytes))
 }
 
-// ALPH compression method 1 is a headerless VP8L stream carrying alpha
-// in green. Keep the raw plane when compression would increase its size.
 priv fn anim_write_alpha(mut out: Vec<u8>, src: VpInput) {
-    let count = src.w * src.h
-    if count >= 32 {
-        let plane = Vec.with_capacity<u32>(count)
-        for y in 0..src.h {
-            for x in 0..src.w { plane.push(0xff000000 | (src.alpha_at(x, y).to_u32() << 8)) }
-        }
-        let packed = vl_encode(move plane, src.w, src.h, false, false)
-        if packed.len() < count + 5 {
-            packed[4] = 1
-            webp_chunk(mut out, "ALPH", packed.view_of()[4..])
-            return
-        }
-    }
-    out.push_str("ALPH")
-    out.push_u32_le((count + 1).to_u32())
-    out.push(0)
-    for y in 0..src.h {
-        for x in 0..src.w { out.push(src.alpha_at(x, y)) }
-    }
-    if out.len() % 2 != 0 { out.push(0) }
+    webp_chunk(mut out, "ALPH", vp_encode_alpha(src).view_of())
 }
 
 // Borrow a strided rectangle of the full canvas. Only VP8L needs a

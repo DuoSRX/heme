@@ -785,7 +785,10 @@ test "audit WebP rejects inconsistent containers" {
     let options = DecodeOptions.default()
     assert (try decode_webp(file.view_of(), options)).is_ok()
     // VP8X canvas, VP8X size, ALPH size and VP8 size, each made to lie.
-    for edit in [[24u64, 9u64], [16u64, 9u64], [34u64, 15u64], [16u64, 255u64]] {
+    let alpha_size = file.view_of().load_u32_le(34).to_u64()
+    let vp8 = 30 + webp_chunk_size(alpha_size)
+    assert file.view_of()[vp8..vp8 + 4] == b"VP8 "
+    for edit in [[24u64, 9u64], [16u64, 9u64], [34u64, alpha_size - 1], [vp8 + 4, 0u64]] {
         let bad = file.clone()
         bad[edit[0]] = edit[1].to_u8()
         assert (try decode_webp(bad.view_of(), options)).is_err()
