@@ -190,7 +190,7 @@ Pipelines compile into an arena-indexed lazy DAG (`heme.core.Pipeline`, includin
 ## Building and Testing
 
 ```sh
-# Fetch locked packages, typecheck, run all 559 release tests (including 100k+ pkg/verify seam trials), and lint
+# Fetch locked packages, typecheck, run all 623 release tests (including 100k+ pkg/verify seam trials), and lint
 blood pkg fetch && blood check && blood test --release && blood lint
 
 # Build and run the native Split-Wipe Workbench (or render a headless frame)
@@ -204,7 +204,7 @@ python3 -m http.server 8000
 # Open http://localhost:8000/pkg/workbench/web/
 ```
 
-All 8 workspace packages compile with zero `std.Unsafe`, zero C sources, and 0 `blood lint` findings. `559/559` tests pass in `--release` mode, including 22 `pkg/verify` differential tile-seam and boundary properties (100,480 trials per run; 1.88M trials in the release sweep; ThreadSanitizer clean).
+All 8 workspace packages compile with zero `std.Unsafe`, zero C sources, and 0 `blood lint` findings. `623/623` tests pass in `--release` mode, including 22 `pkg/verify` differential tile-seam and boundary properties (100,480 trials per run; 1.88M trials in the release sweep; ThreadSanitizer clean).
 
 Decoders have been fuzzed against 540M+ malformed inputs across PNG, JPEG, QOI, BMP, and EXIF plus hundreds of thousands of mutation inputs across WebP, GIF, TIFF, AVIF, JXL, HEIC, metadata, and TrueType fonts with 0 traps. Codec interoperability is verified against `libpng` (624/624), `libwebp` (3,000/3,000), `libtiff`, `libjpeg-turbo` (702/702 within ±3 across 1/2, 1/4, and 1/8 DCT shrink-on-load), `heif-enc`/`aomenc` AVIF (1,342/1,342 within ±1), `cjxl`/`djxl` JPEG XL (90/90), and `x265`/`heif-dec` HEIC (224/224 within ±1).
 

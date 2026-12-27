@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-26
+
+### Security & Reliability
+- **`heme serve` saturation & blur DoS hardening (`pkg/cli`):** Offloaded heavy transforms off the reactor with bounded concurrency (immediate `503` when saturated while `/health` and cache hits remain responsive), capped HTTP `sigma <= 50` and cumulative halo budget `<= 256 px`, and fixed `Accept` negotiation to respect `;q=0` rejections (`406 Not Acceptable`).
+- **Decoder resource bounds (`pkg/codecs`):** Eliminated AVIF quadratic ICC profile copying before dimension checks, cached HEIC `hvcC` across grid tiles and capped VPS NALs, enforced `anim_budget()` unconditionally on GIF animations, enforced 16 MiB `PROFILE_LIMIT` on TIFF & still WebP ICC/EXIF, borrowed contiguous JXL `jxlc` streams without pre-check duplication, eliminated VP8L constant-color 4px tile allocation storms, streamed multi-tile AVIF plane joins to halve peak RAM, and rejected unsupported `trellis: true` in `JpegStreamWriter.start` cleanly.
+- **Core & Wasm boundary safety (`pkg/core`, `pkg/wasm`):** Validated `TileBuffer` backing storage in `Pipeline.add_raster` and snapshotted Wasm-memory-backed caller views in `heme-wasm.js` before `blood_alloc` to prevent buffer detachment on `memory.grow`.
+
+### Fixed
+- **Large-radius blur & streaming performance (`pkg/core`, `pkg/ops`, `pkg/cli`):** Added reduced-grid Gaussian blur & Lab sharpening for `σ > 16` (3000×2000 `blur:200` dropped from >10 min CPU to ~180 ms; `sharpen_lab:200` from 14 s to 183 ms while staying exact through `σ = 16`), fixed `Nearest` downscale demand (1 pixel instead of full frame), and applied the 8 MiB `stream_config` source-window budget to streaming JPEG output.
+- **Codec correctness (`pkg/codecs`):** Fixed AVIF `imir` mirror axis (matching ISO 23008-12 / `heic.blood`), AVIF EXIF `cdsc` selection and TIFF offset skip, AVIF/HEIC CICP & JXL AdobeRGB color tagging, animated AVIF finite `loop_count` & metadata preservation, PSD saved-alpha vs transparency detection + white-matte removal + indexed `0x0417` transparency, TGA 2.0 premultiplied alpha, high-precision U16/F32 unpremultiplication, streaming PNG empty dynamic DEFLATE blocks, and `options.page` selection in `probe_ico` & `decode_image`.
+- **SVG rasterizer (`pkg/codecs`):** Fixed `<linearGradient>`/`<radialGradient>` `href` template inheritance, `<symbol>` viewport clipping for overhanging strokes, nested `<svg>` viewports, per-primitive filter subregions, and O(1) 3-pass sliding box approximation for large Gaussian blurs (`σ > 21.3`).
+- **CLI, FFI, Wasm, ICC & BiDi (`pkg/cli`, `pkg/ffi`, `pkg/wasm`, `pkg/ops`):** Fixed `extend:mirror`/`wrap` on forward-only PNG/JPEG streams, CLI streaming JPEG pixel-format guard (16-bit / GrayAlpha8 fallback) and late PNG `eXIf`, animated WebP→AVIF `--to-srgb`, `grayscale` ICC clearing across CLI/FFI/Wasm, in-place EXIF `orient` patching, `sharpen_lab` CLI validation, `watermark --flatten` parity, JPEG late-EXIF shrink guard, FFI & Wasm embedded ICC→sRGB rendering, Wasm `blur_linear` / EXIF dimension updates / `smartcrop` raster reuse, ICC flat-TRC byte cache, BiDi UAX #9 W2/W4/W5 numbers (`12/25/2026`, `03-1234567`, `$50`, `50%`), wrapped `fit_font_size`, reusable `CanvasScan`, and MacRoman format-0 cmap lookup.
+
 ## [0.2.2] - 2026-12-26
 
 ### Added
