@@ -145,10 +145,10 @@ priv fn attach_profile(mut meta: heme.core.ImageMeta, mut metadata: ImageMetadat
 }
 
 // Encoders accept padded rows, but must never read past a manually built tile.
-priv fn check_raster(image: heme.core.RasterImage) fails { heme.core.HemeError } {
+priv fn check_raster(image: heme.core.RasterImage, allow_cmyk: bool = false) fails { heme.core.HemeError } {
     let m = image.meta
     m.validate()?
-    if m.layout == .Cmyk {
+    if m.layout == .Cmyk && !allow_cmyk {
         fail .UnsupportedFormat { detail: "convert CMYK before encoding" }
     }
     let stride = image.tile.stride_elems

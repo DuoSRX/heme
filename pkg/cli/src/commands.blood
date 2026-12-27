@@ -21,6 +21,14 @@ priv fn quality(s: str) -> u8 fails { heme.core.HemeError } {
     number(s, 1, 100)?.to_u8()
 }
 
+priv fn density_x100(s: str) -> u32 fails { heme.core.HemeError } {
+    let dpi = std.num.parse_f64(s) ?? fail .InvalidParameter { detail: "invalid --density '$s'" }
+    if !std.f64.is_finite(dpi) || dpi < 1.0 || dpi > 10000.0 {
+        fail .InvalidParameter { detail: "--density must be between 1 and 10000 DPI" }
+    }
+    (dpi * 100.0 + 0.5).to_u32()
+}
+
 priv fn argument(args: Vec<str>, mut i: u64) -> str fails { heme.core.HemeError } {
     if i >= args.len() || args[i].starts_with("--") {
         fail .InvalidParameter { detail: "missing argument after '${args[i - 1]}'" }
@@ -89,6 +97,7 @@ priv fn run(args: Vec<str>) -> str needs {
             "--to-srgb" => job.to_srgb = true,
             "--lenient" => job.lenient = true,
             "--format" => job.format = .Some(format_name(argument(args, mut i)?)?),
+            "--density" => job.encode.density_x100 = density_x100(argument(args, mut i)?)?,
             "--quality" => job.encode.quality = quality(argument(args, mut i)?)?,
             "--compression" => job.encode.compression_level = number(argument(args, mut i)?, 0, 9)?.to_u8(),
             "--strip" => job.encode.strip_metadata = true,
@@ -304,7 +313,9 @@ priv fn process_batch(input: str, output: str, job: Job) -> str needs { std.sys.
     let destinations = Set.new<str>()
     let files: Vec<(str, str)> = []
     for entry in entries {
-        if entry.kind != .File || heme.codecs.format_from_path(entry.name) is .None { continue }
+        if entry.kind != .File { continue }
+        let .Some(src) = heme.codecs.format_from_path(entry.name) else { continue }
+        if src == .Pdf { continue } // Output only.
         let name = entry.name.clone()
         if job.format is .Some(f) {
             let pair = name.rsplit_once(".") ?? fail .InvalidParameter { detail: "missing extension" }

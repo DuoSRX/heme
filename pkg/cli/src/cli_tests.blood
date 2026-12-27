@@ -1155,3 +1155,60 @@ test "CLI watermark and composite flatten match a separate convert in sRGB" {
         assert stamp_read(got)? == reference
     }
 }
+
+test "CLI PDF convert, watermark and composite preserve a transparent overlay at 216 DPI" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let base = temp.join("base.png")?
+        let logo = temp.join("logo.png")?
+        let overlay = temp.join("overlay.png")?
+        let pdf = temp.join("overlay.pdf")?
+        let explicit = temp.join("explicit.bin")?
+        stamp_png(base, 36, 18, STAMP_EMPTY)?
+        stamp_png(logo, 9, 6, STAMP_RED)?
+        let _ = run(["watermark", base.clone(), overlay.clone(), "--image", logo.clone(), "--margin", "0"])?
+        let _ = run(["convert", overlay, pdf.clone(), "--density", "216.0"])?
+        let expected = std.sys.Fs.read(pdf)?
+        assert expected.view_of().starts_with(b"%PDF-1.4\n")
+        assert expected.view_of().find(0, expected.len(), b"/MediaBox [0 0 12 6]") < expected.len()
+        assert expected.view_of().find(0, expected.len(), b"/SMask 6 0 R") < expected.len()
+        std.sys.Fs.remove(pdf)?
+        let _ = run(["watermark", base.clone(), pdf.clone(), "--image", logo.clone(), "--margin", "0",
+            "--density", "216.0"])?
+        assert std.sys.Fs.read(pdf)? == expected
+        let _ = run(["composite", base, logo, explicit.clone(), "--gravity", "se", "--opacity", "0.5",
+            "--density", "216", "--format", "pdf"])?
+        assert std.sys.Fs.read(explicit)? == expected
+    }
+}
+
+test "CLI PDF resize, pipeline, batch output and density validation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let input = temp.join("input")?
+        std.sys.Fs.create_dir(input)?
+        let src = "$input/overlay.png"
+        let out = "$input/overlay.pdf"
+        let batch = temp.join("batch")?
+        stamp_png(src, 30, 15, STAMP_RED)?
+        assert execute(["resize", src.clone(), out.clone(), "--width", "20", "--density", "150"]) == 0
+        let resized = std.sys.Fs.read(out)?
+        assert resized.view_of().find(0, resized.len(), b"/MediaBox [0 0 9.6 4.8]") < resized.len()
+        assert execute(["pipeline", src.clone(), out.clone(), "--ops", "flip", "--density", "300"]) == 0
+        let flipped = std.sys.Fs.read(out)?
+        assert flipped.view_of().find(0, flipped.len(), b"/MediaBox [0 0 7.2 3.6]") < flipped.len()
+        assert execute(["pipeline", "--batch", input, batch.clone(), "--ops", "flip",
+            "--format", "pdf", "--density", "300.0"]) == 0
+        assert std.sys.Fs.read("$batch/overlay.pdf")? == flipped
+        assert density_x100("150.5")? == 15050 && density_x100("72.126")? == 7213
+        for bad in ["0", "-1", "0.999", "10000.01", "nan", "inf", "bad"] {
+            assert execute(["convert", src.clone(), out.clone(), "--density", bad.clone()]) == 2
+        }
+        assert execute(["convert", src, out.clone(), "--density"]) == 2
+        assert std.sys.Fs.read(out)? == flipped
+    }
+}

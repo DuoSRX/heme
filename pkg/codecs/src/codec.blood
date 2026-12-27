@@ -18,6 +18,7 @@ pub enum CodecFormat {
     Tga,
     Psd,
     Raw,
+    Pdf,
 }
 
 /// Shared decode options across all codecs.
@@ -52,6 +53,8 @@ pub struct EncodeOptions {
     pub trellis: bool = false,
     pub overshoot_deringing: bool = false,
     pub subsampling: Option<JpegSubsampling> = .None,
+    /// PDF page density in hundredths of a pixel per inch. Zero also selects 72 DPI.
+    pub density_x100: u32 = 7200u32,
 }
 
 pub fn EncodeOptions.default() -> EncodeOptions {
@@ -90,6 +93,7 @@ pub struct AnimatedFrame {
 /// Fast magic-byte format sniffer (zero allocation, bounds-checked).
 pub fn sniff_format(data: [u8]) -> Option<CodecFormat> {
     let n = data.len()
+    if data.starts_with(b"%PDF-") { return .Some(.Pdf) }
     if n >= 8u64
         && data[0u64] == 0x89u8
         && data[1u64] == 0x50u8
@@ -190,7 +194,7 @@ priv fn selected_page(data: [u8], format: CodecFormat, options: DecodeOptions)
     -> Option<DecodedImage> fails { heme.core.HemeError } {
     let .Some(p) = options.page else { return .None }
     let page = p.to_u64()
-    if format == .Tiff || format == .Ico { return .None }
+    if format == .Tiff || format == .Ico || format == .Pdf { return .None }
     if format == .Gif {
         let index = gif_index(data, options, false, true)?
         return .Some(anim_page(data, move index, page)?)
@@ -236,6 +240,7 @@ pub fn decode_image(data: [u8], options: DecodeOptions) -> DecodedImage fails { 
         .Tga => decode_tga(data, options)?,
         .Psd => decode_psd(data, options)?,
         .Raw => decode_raw(data, options)?,
+        .Pdf => fail .UnsupportedFormat { detail: "decoding PDF is not supported" },
     }
 }
 
@@ -270,6 +275,10 @@ pub fn encode_image(
         .Tga => encode_tga(image, options.compression_level > 0u8)?,
         .Psd => fail .UnsupportedFormat { detail: "encoding to PSD is not supported" },
         .Raw => fail .UnsupportedFormat { detail: "encoding to RAW is not supported" },
+        .Pdf => {
+            let dpi = if options.density_x100 == 0 { 72.0f32 } else { options.density_x100.to_f32() / 100.0f32 }
+            encode_pdf(image, dpi, options.compression_level)?
+        },
     }
 }
 
@@ -347,6 +356,7 @@ pub fn format_from_name(raw: str) -> Option<CodecFormat> {
         "tga" => .Some(.Tga),
         "psd" | "psb" => .Some(.Psd),
         "raw" | "cr2" | "nef" | "arw" | "dng" | "orf" | "rw2" => .Some(.Raw),
+        "pdf" => .Some(.Pdf),
         _ => .None,
     }
 }
@@ -389,6 +399,7 @@ pub fn CodecFormat.mime_type(fmt: CodecFormat) -> str {
         .Tga => "image/x-tga",
         .Psd => "image/vnd.adobe.photoshop",
         .Raw => "image/x-raw",
+        .Pdf => "application/pdf",
     }
 }
 
@@ -410,5 +421,6 @@ pub fn CodecFormat.extension(fmt: CodecFormat) -> str {
         .Tga => "tga",
         .Psd => "psd",
         .Raw => "raw",
+        .Pdf => "pdf",
     }
 }

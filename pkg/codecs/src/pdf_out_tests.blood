@@ -1,0 +1,124 @@
+namespace heme.codecs
+
+priv fn pdf_test_number(d: [u8]) -> u64 {
+    assert d.len() > 0
+    let n = 0u64
+    for c in d {
+        assert c >= 48 && c <= 57
+        n = n * 10 + (c - 48).to_u64()
+    }
+    n
+}
+
+// Locate each object through the xref and use /Length to delimit binary data.
+// This also catches stray line breaks counted as part of a compressed stream.
+priv fn check_pdf(d: [u8], w: str, h: str, gray: bool, color: [u8], alpha: [u8])
+    fails { std.compress.deflate.Error } {
+    assert d.starts_with(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    let size = if alpha.len() == 0 { 6u64 } else { 7u64 }
+    let xref = (d.rfind(b"\nxref\n") ?? 0u64) + 1
+    let header = "xref\n0 $size\n"
+    assert d[xref..].starts_with(header)
+    let table = xref + header.len()
+    assert d[table..].starts_with(b"0000000000 65535 f \n")
+    let trailer: [u8] = "trailer\n<< /Size $size /Root 1 0 R >>\nstartxref\n$xref\n%%EOF\n"
+    assert d[table + 20 * size..] == trailer
+    let offsets = [xref; 8]
+    for i in 1..size {
+        let row = table + 20 * i
+        assert d[row + 10..row + 20] == b" 00000 n \n"
+        offsets[i] = pdf_test_number(d[row..row + 10])
+        assert d[offsets[i]..].starts_with("$i 0 obj\n")
+    }
+    let page = d[offsets[3]..offsets[4]]
+    assert page.find(0, page.len(), "/MediaBox [0 0 $w $h]") < page.len()
+    assert page.find(0, page.len(), b"/Im0 5 0 R") < page.len()
+    for i in 4..size {
+        let obj = d[offsets[i]..offsets[i + 1]]
+        let start = obj.find(0, obj.len(), b"\nstream\n") + 8
+        let at = obj.find(0, start, b"/Length ") + 8
+        let n = pdf_test_number(obj[at..obj.find_byte(at, start, 32)])
+        let body = obj[start..start + n]
+        assert obj[start + n..] == b"\nendstream\nendobj\n"
+        if i == 4 {
+            let draw: [u8] = "q $w 0 0 $h 0 0 cm /Im0 Do Q"
+            assert body == draw
+            continue
+        }
+        let dict = obj[..start]
+        let space = if gray || i == 6 { "DeviceGray" } else { "DeviceRGB" }
+        assert dict.find(0, start, "/ColorSpace /$space") < start
+        assert dict.find(0, start, b"/BitsPerComponent 8") < start
+        assert dict.find(0, start, b"/Filter /FlateDecode") < start
+        assert (dict.find(0, start, b"/SMask 6 0 R") < start) == (i == 5 && size == 7)
+        let expected = if i == 5 { color } else { alpha }
+        let raw = std.compress.deflate.inflate_zlib(body, std.compress.deflate.Options { max_out: expected.len() })?
+        assert raw.view_of() == expected
+    }
+}
+
+test "PDF RGB density, padded rows, compression levels and exact cross references" {
+    let m = heme.core.ImageMeta.rgb_u8(3, 2)?
+    let pixels: Vec<u8> = b"abcdefghiABCDEFGHI"
+    let image = heme.core.RasterImage.from_u8(m, pixels.clone())?
+    image.tile.stride_elems = 11
+    image.tile.u8_data = b"abcdefghi__ABCDEFGHI"
+    check_pdf(encode_pdf(image, 72.0f32, 0)?, "3", "2", false, pixels, b"")?
+    check_pdf(encode_pdf(image, 150.0f32, 1)?, "1.44", "0.96", false, pixels, b"")?
+    check_pdf(encode_pdf(image, 216.0f32, 6)?, "1", "0.666666666", false, pixels, b"")?
+    check_pdf(encode_pdf(image, 300.0f32, 9)?, "0.72", "0.48", false, pixels, b"")?
+}
+
+test "PDF fractional points stay inside pixel boundaries and decimal DPI retains hundredths" {
+    let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(431, 295)?)?
+    check_pdf(encode_pdf(image, 216.0f32, 6)?, "143.666666666", "98.333333333", false, image.tile.u8_data, b"")?
+    let decimal = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(7201, 1)?)?
+    let pdf = encode_image(decimal, .Pdf, ImageMetadata.empty(), EncodeOptions { density_x100: 7201 })?
+    assert pdf.view_of().find(0, pdf.len(), b"/MediaBox [0 0 7200 ") < pdf.len()
+}
+
+test "PDF grayscale, straight RGBA, premultiplied GrayAlpha U16 and RGBA F32 soft masks" {
+    let gray = heme.core.ImageMeta.new(2, 1, .U8, .GraySrgb, .Gray)?
+    let g = heme.core.RasterImage.from_u8(gray, [17, 255])?
+    check_pdf(encode_pdf(g, 10000.0f32, 6)?, "0.0144", "0.0072", true, [17, 255], b"")?
+    let rgba = heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgba_u8(3, 1)?,
+        [12, 34, 56, 0, 200, 201, 202, 127, 255, 0, 255, 255])?
+    check_pdf(encode_pdf(rgba, 72.0f32, 6)?, "3", "1", false,
+        [12, 34, 56, 200, 201, 202, 255, 0, 255], [0, 127, 255])?
+    let ga = heme.core.ImageMeta.new(3, 1, .U16, .GraySrgb, .GrayAlpha)?.with_alpha(.Premultiplied)
+    let g16 = heme.core.RasterImage.from_u16(ga, [0, 0, 8192, 32768, 257, 65535])?
+    check_pdf(encode_pdf(g16, 72.0f32, 0)?, "3", "1", true, [0, 64, 1], [0, 128, 255])?
+    let f = heme.core.ImageMeta.rgba_f32(1, 1)?.with_alpha(.Premultiplied)
+    let f32_image = heme.core.RasterImage.from_f32(f, [0.125f32, 0.25f32, 0.5f32, 0.5f32])?
+    check_pdf(encode_pdf(f32_image, 1.0f32, 9)?, "72", "72", false, [64, 128, 255], [128])?
+}
+
+test "PDF converts CMYK to RGB without treating the black channel as alpha" {
+    let meta = heme.core.ImageMeta.new(2, 1, .U8, .Cmyk, .Cmyk)?
+    let image = heme.core.RasterImage.from_u8(meta, [255, 0, 0, 0, 0, 255, 0, 128])?
+    check_pdf(encode_pdf(image, 72.0f32, 6)?, "2", "1", false, [0, 255, 255, 127, 0, 127], b"")?
+    assert (try encode_png(image, ImageMetadata.empty(), EncodeOptions {})) is .Err(.UnsupportedFormat { .. })
+}
+
+test "PDF registration, density defaults, parallel dispatch and invalid inputs" {
+    provide { std.tasks.PoolTasks } {
+        assert format_from_name(".PdF") == .Some(.Pdf)
+        assert format_from_path("some.dir/overlay.pdf") == .Some(.Pdf)
+        assert CodecFormat.Pdf.extension() == "pdf" && CodecFormat.Pdf.mime_type() == "application/pdf"
+        let image = sample_raster(.Rgb, .U8)?
+        let md = ImageMetadata.empty()
+        let default_pdf = encode_image(image, .Pdf, md, EncodeOptions {})?
+        assert default_pdf == encode_pdf(image, 72.0f32, 6)?
+        assert default_pdf == encode_image(image, .Pdf, md, EncodeOptions { density_x100: 0 })?
+        let opts = EncodeOptions { density_x100: 15050, compression_level: 1 }
+        assert encode_image_parallel(image, .Pdf, md, opts)? == encode_pdf(image, 150.5f32, 1)?
+        assert sniff_format(default_pdf) == .Some(.Pdf)
+        assert (try decode_image(default_pdf, DecodeOptions {})) is .Err(.UnsupportedFormat { .. })
+        assert (try decode_image_parallel(default_pdf, DecodeOptions { page: .Some(1) })) is .Err(.UnsupportedFormat { .. })
+        for bad in [std.f32.NAN, std.f32.INFINITY, -1.0f32, 0.0f32, 0.99f32, 10001.0f32] {
+            assert (try encode_pdf(image, bad, 6)) is .Err(.InvalidParameter { .. })
+        }
+        image.tile.u8_data.clear()
+        assert (try encode_pdf(image, 72.0f32, 6)) is .Err(.BufferTooSmall { .. })
+    }
+}

@@ -138,6 +138,7 @@ priv fn stamp_options(args: Vec<str>, watermark: bool, output: str) -> StampOpti
         i += 1
         match flag {
             "--format" => o.job.format = .Some(format_name(argument(args, mut i)?)?),
+            "--density" => o.job.encode.density_x100 = density_x100(argument(args, mut i)?)?,
             "--quality" => o.job.encode.quality = quality(argument(args, mut i)?)?,
             "--compression" => o.job.encode.compression_level = number(argument(args, mut i)?, 0, 9)?.to_u8(),
             "--strip" => o.job.encode.strip_metadata = true,
