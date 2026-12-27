@@ -5,6 +5,7 @@ priv const VERSION: str = "0.2.1"
 priv fn usage() -> str {
     let s = "heme $VERSION  |  Image processing and HTTP delivery\n\n"
     s.push("  heme info INPUT [--json]\n")
+    s.push("  heme stats INPUT [--json] [--palette N] [--thumbhash] [--blurhash [X,Y]] [--histogram]\n")
     s.push("  heme convert INPUT OUTPUT [encoding options]\n")
     s.push("  heme resize INPUT OUTPUT --width W [--height H] [--fit contain|cover|fill] [--smartcrop attention|entropy|centre] [--kernel K]\n")
     s.push("  heme pipeline INPUT OUTPUT --ops STEPS [--strips H]\n")

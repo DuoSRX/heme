@@ -43,6 +43,7 @@ priv fn run(args: Vec<str>) -> str needs {
     if cmd == "bench" { return bench_command(args)? }
     if cmd == "composite" { return composite_command(args)? }
     if cmd == "watermark" { return watermark_command(args)? }
+    if cmd == "stats" { return stats_command(args)? }
     if cmd == "info" {
         if args.len() == 2 { return info(args[1], false)? }
         if args.len() == 3 && args[2] == "--json" { return info(args[1], true)? }
