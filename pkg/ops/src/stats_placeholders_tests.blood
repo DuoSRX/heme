@@ -1,0 +1,276 @@
+namespace heme.ops
+
+test "image stats constant, checkerboard and full ramp moments" {
+    let meta = heme.core.ImageMeta.new(16, 16, .U8, .GraySrgb, .Gray)?
+    let image = heme.core.RasterImage.from_u8(meta, Vec.filled<u8>(256, 81))?
+    let flat = compute_image_stats(image, 5)?
+    assert flat.is_opaque && flat.sharpness == 0.0f64 && flat.channels == 1
+    assert flat.palette.len() == 1 && flat.dominant.hex == "#515151" && flat.dominant.fraction == 1.0f32
+    let c = flat.channel_stats[0]
+    assert c.min == 81.0f64 && c.max == c.min && c.mean == c.min && c.sum == 20736.0f64
+    assert c.stddev == 0.0f64 && c.entropy == 0.0f64 && c.histogram[81] == 256
+    for i in 0..256u64 { image.tile.u8_data[i] = if (i + i / 16) % 2 == 0 { 0u8 } else { 255u8 } }
+    let checker = compute_image_stats(image, 2)?
+    let binary = checker.channel_stats[0]
+    assert binary.histogram[0] == 128 && binary.histogram[255] == 128
+    assert binary.entropy == 1.0f64 && binary.stddev == 127.5f64
+    // Corners, edges and interior have 2, 3 and 4 contrasting neighbors.
+    assert checker.sharpness == 928638.28125f64
+    for i in 0..256u64 { image.tile.u8_data[i] = i.to_u8() }
+    let ramp = compute_image_stats(image, 4)?
+    let r = ramp.channel_stats[0]
+    assert r.min == 0.0f64 && r.max == 255.0f64 && r.sum == 32640.0f64 && r.mean == 127.5f64
+    assert r.entropy == 8.0f64 && r.histogram.len() == 256
+    for n in r.histogram { assert n == 1 }
+    assert std.f64.abs(r.stddev - std.f64.sqrt(65535.0f64 / 12.0f64)) < 1e-12f64
+}
+
+test "image stats striped palette, alpha weighting and fully transparent fallback" {
+    let img = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgba_u8(12, 8)?)?
+    for i in 0..96u64 {
+        let x = i % 12
+        let c = if x < 5 { 0u64 } else if x < 9 { 1u64 } else { 2u64 }
+        img.tile.u8_data[i * 4 + c] = 255
+        img.tile.u8_data[i * 4 + 3] = if x < 5 { 255u8 } else if x < 9 { 128u8 } else if x == 9 { 255u8 } else { 0u8 }
+    }
+    let s = compute_image_stats(img, 3)?
+    assert !s.is_opaque && s.dominant.hex == "#FF0000" && s.palette.len() == 3
+    assert s.palette[1].hex == "#00FF00" && s.palette[2].hex == "#0000FF"
+    assert std.f32.abs(s.dominant.fraction - 1275.0f32 / 2042.0f32) < 1e-6f32
+    assert compute_image_stats(img, 1)?.dominant.hex == s.dominant.hex
+    for i in 0..96u64 { img.tile.u8_data[i * 4 + 3] = 0 }
+    let hidden = compute_image_stats(img, 3)?
+    assert !hidden.is_opaque && hidden.dominant.hex == "#FF0000" && hidden.channel_stats[3].sum == 0.0f64
+    assert hidden.palette[2].fraction == 0.25f32
+}
+
+test "image stats native units, gray alpha, F32, stride and invalid rasters" {
+    let m = heme.core.ImageMeta.new(1, 2, .U16, .GraySrgb, .GrayAlpha)?
+    let img = heme.core.RasterImage.from_u16(m, [65535, 0, 789, 32768, 65535])?
+    img.tile.stride_elems = 3
+    let s = compute_image_stats(img, 5)?
+    assert !s.is_opaque && s.dominant.hex == "#808080" && s.palette.len() == 1
+    assert s.channel_stats[0].mean == 49151.5f64 && s.channel_stats[0].histogram[128] == 1
+    assert s.channel_stats[1].stddev == 32767.5f64
+    img.tile.stride_elems = std.u64.MAX
+    assert (try compute_image_stats(img, 5)).is_err()
+    let fp = heme.core.RasterImage.from_f32(heme.core.ImageMeta.rgba_f32(2, 1)?,
+        [-0.25f32, 0.5, 1.0, 1.0, 1.25, 0.5, 1.0, 1.0])?
+    let f = compute_image_stats(fp, 2)?
+    assert f.is_opaque && f.channel_stats[0].mean == 0.5f64 && f.channel_stats[0].stddev == 0.75f64
+    assert f.channel_stats[0].histogram[0] == 1 && f.channel_stats[0].histogram[255] == 1
+    assert f.dominant.g == 188 && f.dominant.b == 255
+    fp.tile.f32_data[0] = std.f32.NAN
+    assert (try compute_image_stats(fp, 1)).is_err()
+}
+
+test "image stats deterministic sampling, sparse transparency, premultiplication and ink" {
+    let meta = heme.core.ImageMeta.rgba_u8(512, 128)?.with_alpha(.Premultiplied)
+    let image = heme.core.RasterImage.zeros(meta)?
+    let last = meta.total_samples() - 4
+    image.tile.u8_data[last] = 64
+    image.tile.u8_data[last + 3] = 128
+    let sparse = compute_image_stats(image, 5)?
+    assert sparse.palette.len() == 1 && sparse.dominant.hex == "#800000"
+    assert sparse.channel_stats[0].sum == 64.0f64 && sparse.dominant.fraction == 1.0f32
+    // A fixed step of four would miss three of the four columns in each group.
+    for i in 0..meta.bounds().area() {
+        image.tile.u8_data[i * 4] = if i % 4 == 0 { 255u8 } else { 0u8 }
+        image.tile.u8_data[i * 4 + 3] = 255
+    }
+    let a = compute_image_stats(image, 2)?
+    let b = compute_image_stats(image, 2)?
+    assert a.is_opaque && a.dominant.hex == "#000000" && a.palette[1].hex == "#FF0000"
+    assert a.dominant.fraction == b.dominant.fraction
+    assert std.f32.abs(a.dominant.fraction - 0.75f32) < 0.015f32
+    let ink = heme.core.ImageMeta.new(1, 1, .U8, .Cmyk, .Cmyk)?
+    let cyan = heme.core.RasterImage.from_u8(ink, [255u8, 0, 0, 0])?
+    let s = compute_image_stats(cyan, 1)?
+    assert s.is_opaque && s.channels == 4 && s.dominant.hex == "#00FFFF"
+    assert (try compute_image_stats(cyan, 0)).is_err()
+    assert (try compute_image_stats(cyan, std.u32.MAX)).is_err()
+}
+
+// Byte formulas give the same fixture in Blood and the reference JavaScript.
+priv fn hash_fixture(w: u32, h: u32, alpha: bool) -> heme.core.RasterImage fails { heme.core.HemeError } {
+    let bytes: Vec<u8> = []
+    for i in 0..w.to_u64() * h.to_u64() {
+        bytes.push((i * 73 + 19).to_u8())
+        bytes.push((i * 37 + 75).to_u8())
+        bytes.push((i * 137 + 6).to_u8())
+        bytes.push(if alpha { (i * 47 + 143).to_u8() } else { 255u8 })
+    }
+    heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgba_u8(w, h)?, move bytes)?
+}
+
+test "ThumbHash exact Evan Wallace JS vectors, DC and full decoded bytes" {
+    // rgbaToThumbHash / thumbHashToRGBA in github.com/evanw/thumbhash/js/thumbhash.js.
+    let landscape = hash_fixture(7, 4, false)?
+    let portrait = hash_fixture(6, 9, true)?
+    let a = encode_thumbhash(landscape)?
+    let b = encode_thumbhash(portrait)?
+    assert encode_base64(a.view_of()) == "3xcKPJIFtHaGh3h3h4UJiQmMiA=="
+    assert encode_base64(b.view_of()) == "3weGCwIXaFZpUFkDRN/2P5eIqW/Wc5U="
+    assert thumbhash_aspect_ratio(a.view_of())? == 1.75f32
+    assert thumbhash_aspect_ratio(b.view_of())? == 0.6f32
+    assert thumbhash_average_rgba(a.view_of())? == [130u8, 118, 128, 255]
+    assert thumbhash_average_rgba(b.view_of())? == [126u8, 122, 128, 119]
+    let x = decode_thumbhash(a.view_of())?
+    let y = decode_thumbhash(b.view_of())?
+    assert x.meta == heme.core.ImageMeta.rgba_u8(32, 18)?
+    assert y.meta == heme.core.ImageMeta.rgba_u8(19, 32)?
+    assert std.hash.crc32(x.tile.u8_data.view_of()) == 3426785592u32
+    assert std.hash.crc32(y.tile.u8_data.view_of()) == 1404467831u32
+    let thin = decode_thumbhash(decode_base64("Hgg+MYR3h2eIiAiI+IhmgDg=")?.view_of())?
+    assert thin.meta == heme.core.ImageMeta.rgba_u8(32, 5)?
+    assert std.hash.crc32(thin.tile.u8_data.view_of()) == 4240302890u32
+}
+
+test "BlurHash Wolt reference decode and re-encode at a fixed resolution" {
+    // Wolt blurhash 2.0.5, with the constant alpha byte removed before CRC.
+    let a = decode_blurhash("LEHV6nWB2yk8pyo0adR*.7kCMdnj", 32, 24, 1.0f32)?
+    let b = decode_blurhash("LGFFaXYk^6#M@-5c,1J5@[or[Q6.", 32, 24, 1.0f32)?
+    assert a.meta == heme.core.ImageMeta.rgb_u8(32, 24)?
+    assert std.hash.crc32(a.tile.u8_data.view_of()) == 3754713322u32
+    assert std.hash.crc32(b.tile.u8_data.view_of()) == 3276411707u32
+    // Quantization and sampling make decode-encode lossy, even in the
+    // reference. Compare the exact re-encoded strings instead of the inputs.
+    assert encode_blurhash(a, 4, 3)? == "LJHV6ot875tR*0j[WBWq%gj[VsjZ"
+    assert encode_blurhash(b, 4, 3)? == "LKFO{0uP=y,k[4I_whR*:loH#iJW"
+    assert encode_blurhash(hash_fixture(16, 16, false)?, 4, 3)? == "L7HV9w_3j0~WpwjFW#o@ajtPaOTa"
+    let flat = decode_blurhash("LEHV6nWB2yk8pyo0adR*.7kCMdnj", 9, 7, 0.0f32)?
+    for i in 3..flat.tile.u8_data.len() { assert flat.tile.u8_data[i] == flat.tile.u8_data[i % 3] }
+    let dc = encode_blurhash(flat, 1, 1)?
+    assert dc == "00HV6n" && decode_blurhash(dc, 9, 7, 1.0f32)? == flat
+    let max_hash = encode_blurhash(a, 9, 9)?
+    assert max_hash.len() == 166 && decode_blurhash(max_hash, 32, 24, 1.0f32)?.meta == a.meta
+}
+
+priv fn smooth_fixture(w: u32, h: u32, alpha: bool) -> heme.core.RasterImage fails { heme.core.HemeError } {
+    let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgba_u8(w, h)?)?
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            let i = 4 * (y * w.to_u64() + x)
+            let u = x.to_f64() / (w - 1).to_f64()
+            let v = y.to_f64() / (h - 1).to_f64()
+            let value = (45.0f64 + 60.0f64 * u + 50.0f64 * v).to_u8()
+            image.tile.u8_data[i] = value
+            image.tile.u8_data[i + 1] = value + 35
+            image.tile.u8_data[i + 2] = value + 60
+            image.tile.u8_data[i + 3] = if alpha { (255.0f64 * u).to_u8() } else { 255u8 }
+        }
+    }
+    move image
+}
+
+priv fn hash_rmse(source: heme.core.RasterImage, decoded: heme.core.RasterImage, c: u64) -> f64 {
+    let n = source.meta.bounds().area()
+    let error = 0.0f64
+    for i in 0..n {
+        let d = source.tile.u8_data[i * 4 + c].to_f64() - decoded.tile.u8_data[i * decoded.meta.channels().to_u64() + c].to_f64()
+        error += d * d
+    }
+    std.f64.sqrt(error / n.to_f64())
+}
+
+test "ThumbHash and BlurHash smooth image round trips, portrait landscape square and alpha" {
+    for alpha in [false, true] {
+        let side = if alpha { 19u32 } else { 18u32 }
+        for size in [(32u32, side), (side, 32u32), (32u32, 32u32)] {
+            let img = smooth_fixture(size.0, size.1, alpha)?
+            let hash = encode_thumbhash(img)?
+            let thumb = decode_thumbhash(hash.view_of())?
+            assert thumb.meta == img.meta
+            let blur = decode_blurhash(encode_blurhash(img, 4, 3)?, size.0, size.1, 1.0f32)?
+            for c in 0..3u64 {
+                assert hash_rmse(img, thumb, c) < (if alpha { 18.0f64 } else { 11.0f64 })
+                assert hash_rmse(img, blur, c) < 9.0f64
+            }
+            assert hash_rmse(img, thumb, 3) < 19.0f64
+        }
+    }
+}
+
+test "ThumbHash reduction uses premultiplied linear light and preserves aspect" {
+    let rgba = heme.core.ImageMeta.rgba_u8(201, 101)?
+    let image = heme.core.RasterImage.zeros(rgba)?
+    for i in 0..rgba.bounds().area() {
+        // Transparent red must not bleed into the visible blue.
+        if i % 2 == 0 {
+            image.tile.u8_data[4 * i] = 255
+        } else {
+            image.tile.u8_data[4 * i + 2] = 255
+            image.tile.u8_data[4 * i + 3] = 255
+        }
+    }
+    let hash = encode_thumbhash(image)?
+    let color = thumbhash_average_rgba(hash.view_of())?
+    assert color[0] < 5 && color[1] < 5 && color[2] > 250 && color[3] >= 119 && color[3] <= 136
+    assert thumbhash_aspect_ratio(hash.view_of())? == 5.0f32 / 3.0f32
+    let gray = heme.core.ImageMeta.new(200, 100, .U16, .GraySrgb, .Gray)?
+    let pixels = [if i % 2 == 0 { 0u16 } else { 65535u16 } for i in 0..20000u64]
+    let ramp = heme.core.RasterImage.from_u16(gray, move pixels)?
+    let avg = thumbhash_average_rgba(encode_thumbhash(ramp)?.view_of())?
+    assert avg[0] >= 185 && avg[0] <= 193 && avg[3] == 255
+    let native = heme.core.RasterImage.from_f32(heme.core.ImageMeta.rgba_f32(1, 1)?, [0.5f32, 0.0, 1.0, 1.0])?
+    let rgb = decode_blurhash(encode_blurhash(native, 1, 1)?, 1, 1, 1.0f32)?
+    assert rgb.tile.u8_data == [188u8, 0, 255]
+}
+
+test "placeholder validation, strict Base64 and truncated or impossible bit patterns" {
+    assert encode_base64(b"") == "" && decode_base64("")?.len() == 0
+    assert encode_base64([251u8, 255]) == "+/8=" && decode_base64("+/8=")? == [251u8, 255]
+    for bad in ["AA", "AA=A", "AB==", "!!!!", "é==", "AAAA="] { assert (try decode_base64(bad)).is_err() }
+    let hash = decode_base64("3weGCwIXaFZpUFkDRN/2P5eIqW/Wc5U=")?
+    for cut in 0..hash.len() { assert (try decode_thumbhash(hash.view_of()[..cut])).is_err() }
+    hash.push(0)
+    assert (try decode_thumbhash(hash.view_of())).is_err()
+    hash[3] = 0
+    assert (try thumbhash_aspect_ratio(hash.view_of())).is_err()
+    hash[3] = 7
+    assert (try decode_thumbhash(hash.view_of())).is_err()
+    assert (try thumbhash_average_rgba([0, 0, 128, 1, 0])).is_err()
+    for bad in ["", "00000", "0000000", "~00000", "00~~~~", "100000~~", "00/000", "0000é", "1000000!"] {
+        assert (try decode_blurhash(bad, 1, 1, 1.0f32)).is_err()
+    }
+    assert (try decode_blurhash("000000", 0, 1, 1.0f32)).is_err()
+    assert (try decode_blurhash("000000", 1000000, 1000000, 1.0f32)).is_err()
+    assert (try decode_blurhash("000000", 2, 3, std.f32.NAN)).is_err()
+    let image = hash_fixture(3, 5, false)?
+    assert (try encode_blurhash(image, 0, 2)).is_err()
+    assert (try encode_blurhash(image, 1, 10)).is_err()
+    image.tile.u8_data.clear()
+    assert (try encode_blurhash(image, 4, 3)).is_err()
+    assert (try encode_thumbhash(image)).is_err()
+}
+
+test "placeholder hostile arbitrary bytes and mutated valid structures never trap" (seed: u64) {
+    let thumb = decode_base64("3weGCwIXaFZpUFkDRN/2P5eIqW/Wc5U=")?
+    let blur = "LEHV6nWB2yk8pyo0adR*.7kCMdnj"
+    verify.property(seed: 54800u64 + seed, trials: 500u64) { mut t =>
+        let n = t.pick(80u64)
+        let bytes = [t.pick(256u64).to_u8() for _ in 0..n]
+        let random = std.text.from_utf8_lossy(bytes.view_of())
+        let _ = try decode_base64(random)
+        let _ = try thumbhash_average_rgba(bytes.view_of())
+        let _ = try thumbhash_aspect_ratio(bytes.view_of())
+        let _ = try decode_thumbhash(bytes.view_of())
+        let _ = try decode_blurhash(random, 3, 7, 1.0f32)
+        // Keep lengths and most fields valid to exercise the inverse transforms too.
+        let changed = thumb.clone()
+        let text: Vec<u8> = []
+        for i in 0..blur.len() { text.push(blur.byte(i)) }
+        for _ in 0..t.uint_span(1u64, 5u64) {
+            changed[t.pick(changed.len())] = t.pick(256u64).to_u8()
+            text[t.pick(text.len())] = BLUR_DIGITS.byte(t.pick(83u64))
+        }
+        if (try decode_thumbhash(changed.view_of())) is .Ok(image) {
+            if image.meta.width > 32 || image.meta.height > 32 || image.meta.channels() != 4 { return false }
+        }
+        let punch = std.f32.from_bits(t.pick(4294967296u64).to_u32())
+        if (try decode_blurhash(std.text.from_utf8_lossy(text.view_of()), 5, 4, punch)) is .Ok(image) {
+            if image.tile.u8_data.len() != 60 { return false }
+        }
+        true
+    }
+}

@@ -1,0 +1,123 @@
+namespace heme.cli
+
+@derive(std.Json)
+priv struct StatsReport {
+    @std.Json(flatten)
+    stats: heme.ops.ImageStats,
+    @std.Json(omit_empty)
+    thumbhash: str,
+    @std.Json(omit_empty)
+    blurhash: str,
+}
+
+priv fn stats_text(report: StatsReport, layout: heme.core.ChannelLayout) -> str {
+    let s = report.stats
+    let names = match layout {
+        .Gray | .GrayAlpha => ["Gray", "Alpha", "", ""],
+        .Rgb | .Rgba => ["Red", "Green", "Blue", "Alpha"],
+        .Cmyk => ["Cyan", "Magenta", "Yellow", "Black"],
+    }
+    let text = "${s.width}x${s.height}  ${s.channels} channels  opaque ${s.is_opaque}"
+    text.push("  sharpness ${std.text.fmt_f64_fixed(s.sharpness, 3)}")
+    for i in 0..s.channel_stats.len() {
+        let c = s.channel_stats[i]
+        text.push("\n${names[i]}  min ${c.min}  max ${c.max}  mean ${std.text.fmt_f64_fixed(c.mean, 3)}")
+        text.push("  stddev ${std.text.fmt_f64_fixed(c.stddev, 3)}  entropy ${std.text.fmt_f64_fixed(c.entropy, 3)} bits")
+        if !c.histogram.is_empty() { text.push("\n  histogram ${std.json.encode(c.histogram)}") }
+    }
+    text.push("\nDominant  ${s.dominant.hex}\nPalette")
+    for color in s.palette {
+        text.push("  ${color.hex} ${std.text.fmt_f32_fixed(color.fraction * 100.0f32, 1)}%")
+    }
+    if report.thumbhash != "" { text.push("\nThumbHash  ${report.thumbhash}") }
+    if report.blurhash != "" { text.push("\nBlurHash  ${report.blurhash}") }
+    text
+}
+
+/// Report both hashes by default. Explicit hash flags select which to
+/// include, so requesting only ThumbHash also skips the full BlurHash pass.
+pub fn stats_command(args: Vec<str>) -> str needs { std.sys.Fs, std.tasks.Tasks }
+    fails { heme.core.HemeError, std.sys.IoError } {
+    if args.len() < 2 || args[1].starts_with("--") || args[1] == "" {
+        fail .InvalidParameter { detail: "expected stats INPUT [--json] [--palette N] [--thumbhash] [--blurhash [X,Y]] [--histogram]" }
+    }
+    let json = false
+    let histograms = false
+    let palette_size = 5u32
+    let thumb = false
+    let blur = false
+    let nx = 4u32
+    let ny = 3u32
+    let i = 2u64
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        match flag {
+            "--json" => json = true,
+            "--histogram" => histograms = true,
+            "--palette" => palette_size = number(argument(args, mut i)?, 1, 256)?.to_u32(),
+            "--thumbhash" => thumb = true,
+            "--blurhash" => {
+                blur = true
+                if i < args.len() && !args[i].starts_with("--") {
+                    let pair = args[i].split_once(",") ?? fail .InvalidParameter { detail: "expected --blurhash X,Y" }
+                    nx = number(pair.before, 1, 9)?.to_u32()
+                    ny = number(pair.after, 1, 9)?.to_u32()
+                    i += 1
+                }
+            },
+            _ => fail .InvalidParameter { detail: "invalid stats option '$flag'" },
+        }
+    }
+    let fd = std.sys.Fs.open(args[1], .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let (decoded, _) = decode_owned(read_input(fd)?, Job { steps: [] })?
+    let stats = heme.ops.compute_image_stats(decoded.image, palette_size)?
+    if !histograms {
+        for channel in mut stats.channel_stats { channel.histogram.clear() }
+    }
+    let thumbhash = if thumb || !blur {
+        let bytes = heme.ops.encode_thumbhash(decoded.image)?
+        heme.ops.encode_base64(bytes.view_of())
+    } else { "" }
+    let blurhash = if blur || !thumb { heme.ops.encode_blurhash(decoded.image, nx, ny)? } else { "" }
+    let report = StatsReport { stats: move stats, thumbhash, blurhash }
+    if json { std.json.encode(report) } else { stats_text(report, decoded.image.meta.layout) }
+}
+
+test "CLI stats text, compact JSON, histogram, hash selection and argument errors" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let path = temp.join("stats.qoi")?
+        let image = pattern(16)?
+        std.sys.Fs.write(path, heme.codecs.encode_qoi(image)?)?
+        let text = stats_command(["stats", path.clone()])?
+        assert text.contains("16x16  3 channels  opaque true") && text.contains("sharpness")
+        assert text.contains("Red  min") && text.contains("entropy") && text.contains("stddev")
+        assert text.contains("Dominant  #") && text.contains("Palette  #")
+        assert text.contains("ThumbHash  ") && text.contains("BlurHash  ") && !text.contains("histogram")
+        let json = stats_command(["stats", path.clone(), "--json"])?
+        assert !json.contains("histogram") && json.contains("\"width\":16")
+        let report = std.json.decode<StatsReport>(json)?
+        assert report.stats.palette.len() == 5 && report.stats.channel_stats.len() == 3
+        assert report.stats.dominant.hex == report.stats.palette[0].hex
+        assert report.blurhash == heme.ops.encode_blurhash(image, 4, 3)?
+        assert heme.ops.decode_base64(report.thumbhash)? == heme.ops.encode_thumbhash(image)?
+        let full = stats_command(["stats", path.clone(), "--json", "--palette", "2", "--histogram", "--blurhash", "2,3"])?
+        let detail = std.json.decode<StatsReport>(full)?
+        assert detail.stats.palette.len() == 2 && detail.stats.channel_stats[0].histogram.len() == 256
+        assert detail.blurhash.len() == 16 && !full.contains("thumbhash")
+        let only_thumb = stats_command(["stats", path.clone(), "--thumbhash"])?
+        assert only_thumb.contains(report.thumbhash) && !only_thumb.contains("BlurHash")
+        let both = stats_command(["stats", path.clone(), "--blurhash", "--thumbhash"])?
+        assert both == text
+        assert (stats_command(["stats"]) ?? "") == ""
+        assert (stats_command(["stats", path.clone(), "--unknown"]) ?? "") == ""
+        assert (stats_command(["stats", path.clone(), "--palette"]) ?? "") == ""
+        assert (stats_command(["stats", path.clone(), "--palette", "0"]) ?? "") == ""
+        for invalid in ["10,1", "0,2", "4", "2,", "1,2,3"] {
+            assert (stats_command(["stats", path.clone(), "--blurhash", invalid.clone()]) ?? "") == ""
+        }
+    }
+}

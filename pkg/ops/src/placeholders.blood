@@ -1,0 +1,427 @@
+namespace heme.ops
+
+pub fn encode_base64(bytes: [u8]) -> str { std.enc.base64_str(bytes, .Standard) }
+
+pub fn decode_base64(s: str) -> Vec<u8> fails { heme.core.HemeError } {
+    std.enc.base64_decode_vec(s, .Standard) ?? fail .MalformedInput { detail: "invalid Base64" }
+}
+
+// Both formats consume straight, 8-bit sRGB. Preserve the original bytes
+// for the common case, including hidden RGB in BlurHash (which has no alpha).
+priv fn hash_rgba(img: heme.core.RasterImage, x: u64, y: u64) -> [u8; 4] {
+    let m = img.meta
+    if m.format is .U8 && m.color_space is .Srgb && m.layout is .Rgb | .Rgba && !(m.alpha is .Premultiplied) {
+        let i = y * img.tile.stride_elems + x * m.channels().to_u64()
+        let src = img.tile.u8_data.view_of()
+        return [src[i], src[i + 1], src[i + 2], if m.layout is .Rgba { src[i + 3] } else { 255u8 }]
+    }
+    let p = display_rgba(read_pixel(img.tile, m, x.to_i64(), y.to_i64()), m.color_space)
+    [heme.core.f32_to_u8_round(p[0]), heme.core.f32_to_u8_round(p[1]),
+        heme.core.f32_to_u8_round(p[2]), heme.core.f32_to_u8_round(p[3])]
+}
+
+// Spatial-major tables. ThumbHash samples at pixel centers, BlurHash at
+// integer coordinates. Keep f64 through the transform and quantize once.
+priv fn hash_cosines(size: u64, terms: u64, centered: bool) -> Vec<f64> {
+    let table = Vec.with_capacity<f64>(size * terms)
+    for x in 0..size {
+        for i in 0..terms {
+            let phase = if centered {
+                std.f64.PI / size.to_f64() * i.to_f64() * (x.to_f64() + 0.5f64)
+            } else {
+                std.f64.PI * i.to_f64() * x.to_f64() / size.to_f64()
+            }
+            table.push(std.f64.cos(phase))
+        }
+    }
+    move table
+}
+
+// Box-filter the exact source footprint of each thumbnail pixel in
+// premultiplied linear light. Integer overlaps avoid gaps at fractional edges.
+priv fn thumb_pixel(img: heme.core.RasterImage, x: u64, y: u64, w: u64, h: u64) -> [u8; 4] {
+    let sw = img.meta.width.to_u64()
+    let sh = img.meta.height.to_u64()
+    if w == sw && h == sh { return hash_rgba(img, x, y) }
+    let x0 = x * sw
+    let x1 = x0 + sw
+    let y0 = y * sh
+    let y1 = y0 + sh
+    let sum = [0.0f64; 4]
+    for sy in y0 / h..(y1 + h - 1) / h {
+        let dy = std.num.min(y1, (sy + 1) * h) - std.num.max(y0, sy * h)
+        for sx in x0 / w..(x1 + w - 1) / w {
+            let dx = std.num.min(x1, (sx + 1) * w) - std.num.max(x0, sx * w)
+            let p = hash_rgba(img, sx, sy)
+            let weight = (dx * dy * p[3].to_u64()).to_f64()
+            for c in 0..3u64 { sum[c] += weight * SRGB_DECODE[p[c].to_u64()].to_f64() }
+            sum[3] += weight
+        }
+    }
+    let out = [0u8; 4]
+    if sum[3] > 0.0f64 {
+        for c in 0..3u64 { out[c] = srgb8((sum[c] / sum[3]).to_f32()) }
+        out[3] = (sum[3] / (sw * sh).to_f64() + 0.5f64).to_u8()
+    }
+    out
+}
+
+@derive(Copy)
+priv struct ThumbTerm {
+    channel: u64,
+    x: u64,
+    y: u64,
+    value: f64 = 0.0,
+}
+
+// Evan Wallace's triangular scan, shared by the encoder and decoder.
+// The short side in the header may be 1 or 2 even though luma uses >= 3.
+priv fn thumb_terms(lx: u64, ly: u64, alpha: bool) -> Vec<ThumbTerm> {
+    let terms: Vec<ThumbTerm> = []
+    let channels = if alpha { 4u64 } else { 3u64 }
+    for c in 0..channels {
+        let nx = if c == 0 { std.num.max(3u64, lx) } else if c == 3 { 5u64 } else { 3u64 }
+        let ny = if c == 0 { std.num.max(3u64, ly) } else if c == 3 { 5u64 } else { 3u64 }
+        for y in 0..ny {
+            let x = if y == 0 { 1u64 } else { 0u64 }
+            while x * ny < nx * (ny - y) {
+                terms.push(ThumbTerm { channel: c, x, y })
+                x += 1
+            }
+        }
+    }
+    move terms
+}
+
+priv fn thumb_side(size: u64, longest: u64, limit: u64) -> u64 {
+    std.num.max(1u64, (size * limit + longest / 2) / longest)
+}
+
+priv fn thumb_round(value: f64) -> u32 { (value + 0.5f64).to_u32() }
+
+/// Encode ThumbHash, reducing the longer axis to at most 100 pixels.
+pub fn encode_thumbhash(img: heme.core.RasterImage) -> Vec<u8> fails { heme.core.HemeError } {
+    validate_color_image(img)?
+    let longest = std.num.max(img.meta.width, img.meta.height).to_u64()
+    let w = thumb_side(img.meta.width.to_u64(), longest, std.num.min(100u64, longest))
+    let h = thumb_side(img.meta.height.to_u64(), longest, std.num.min(100u64, longest))
+    let count = (w * h).to_f64()
+    let pixels = Vec.with_capacity<[f64; 4]>(w * h)
+    let avg = [0.0f64; 4]
+    for y in 0..h {
+        for x in 0..w {
+            let p = thumb_pixel(img, x, y, w, h)
+            let a = p[3].to_f64() / 255.0f64
+            let rgb = [0.0f64, 0.0f64, 0.0f64, a]
+            for c in 0..3u64 {
+                rgb[c] = a / 255.0f64 * p[c].to_f64()
+                avg[c] += rgb[c]
+            }
+            avg[3] += a
+            pixels.push(rgb)
+        }
+    }
+    if avg[3] > 0.0f64 {
+        for c in 0..3u64 { avg[c] /= avg[3] }
+    }
+    let alpha = avg[3] < count
+    let limit = if alpha { 5u64 } else { 7u64 }
+    let lx = thumb_side(w, std.num.max(w, h), limit)
+    let ly = thumb_side(h, std.num.max(w, h), limit)
+    let dc = [0.0f64; 4]
+    for p in mut pixels {
+        let gap = 1.0f64 - p[3]
+        let r = p[0] + avg[0] * gap
+        let g = p[1] + avg[1] * gap
+        let b = p[2] + avg[2] * gap
+        p = [(r + g + b) / 3.0f64, (r + g) / 2.0f64 - b, r - g, p[3]]
+        for c in 0..4u64 { dc[c] += p[c] }
+    }
+    for c in 0..4u64 { dc[c] /= count }
+    let fx = hash_cosines(w, limit, true)
+    let fy = hash_cosines(h, limit, true)
+    let terms = thumb_terms(lx, ly, alpha)
+    let scale = [0.0f64; 4]
+    for term in mut terms {
+        let sum = 0.0f64
+        for y in 0..h {
+            let basis_y = fy[y * limit + term.y]
+            for x in 0..w {
+                sum += pixels[y * w + x][term.channel] * fx[x * limit + term.x] * basis_y
+            }
+        }
+        term.value = sum / count
+        scale[term.channel] = std.f64.max(scale[term.channel], std.f64.abs(term.value))
+    }
+    let header24 = thumb_round(63.0f64 * dc[0])
+        | (thumb_round(31.5f64 + 31.5f64 * dc[1]) << 6)
+        | (thumb_round(31.5f64 + 31.5f64 * dc[2]) << 12)
+        | (thumb_round(31.0f64 * scale[0]) << 18)
+        | (if alpha { 0x800000u32 } else { 0u32 })
+    let header16 = std.num.min(lx, ly).to_u32()
+        | (thumb_round(63.0f64 * scale[1]) << 3)
+        | (thumb_round(63.0f64 * scale[2]) << 9)
+        | (if w > h { 0x8000u32 } else { 0u32 })
+    let bytes: Vec<u8> = [header24.to_u8(), (header24 >> 8).to_u8(), (header24 >> 16).to_u8(),
+        header16.to_u8(), (header16 >> 8).to_u8()]
+    if alpha {
+        bytes.push((thumb_round(15.0f64 * dc[3]) | (thumb_round(15.0f64 * scale[3]) << 4)).to_u8())
+    }
+    let start = bytes.len()
+    for i in 0..terms.len() {
+        let t = terms[i]
+        let s = scale[t.channel]
+        let ac = if s == 0.0f64 { 0.0f64 } else { 0.5f64 + 0.5f64 / s * t.value }
+        let nibble = thumb_round(15.0f64 * ac).to_u8()
+        if i % 2 == 0 { bytes.push(nibble) } else { bytes[start + i / 2] |= nibble << 4 }
+    }
+    move bytes
+}
+
+priv struct ThumbHeader {
+    lx: u64,
+    ly: u64,
+    alpha: bool,
+    dc: [f64; 4],
+    scale: [f64; 4],
+}
+
+priv fn thumb_header(hash: [u8]) -> ThumbHeader fails { heme.core.HemeError } {
+    if hash.len() < 5 { fail .MalformedInput { detail: "truncated ThumbHash header" } }
+    let a = hash[0].to_u32() | (hash[1].to_u32() << 8) | (hash[2].to_u32() << 16)
+    let b = hash[3].to_u32() | (hash[4].to_u32() << 8)
+    let alpha = a >> 23 != 0
+    if alpha && hash.len() < 6 { fail .MalformedInput { detail: "missing ThumbHash alpha" } }
+    let wide = b >> 15 != 0
+    let long_axis = if alpha { 5u64 } else { 7u64 }
+    let short_axis = (b & 7).to_u64()
+    if short_axis == 0 || short_axis > long_axis { fail .MalformedInput { detail: "invalid ThumbHash aspect ratio" } }
+    ThumbHeader {
+        lx: if wide { long_axis } else { short_axis },
+        ly: if wide { short_axis } else { long_axis },
+        alpha,
+        dc: [
+            (a & 63).to_f64() / 63.0f64,
+            ((a >> 6) & 63).to_f64() / 31.5f64 - 1.0f64,
+            ((a >> 12) & 63).to_f64() / 31.5f64 - 1.0f64,
+            if alpha { (hash[5] & 15).to_f64() / 15.0f64 } else { 1.0f64 },
+        ],
+        scale: [
+            ((a >> 18) & 31).to_f64() / 31.0f64,
+            ((b >> 3) & 63).to_f64() / 63.0f64 * 1.25f64,
+            ((b >> 9) & 63).to_f64() / 63.0f64 * 1.25f64,
+            if alpha { (hash[5] >> 4).to_f64() / 15.0f64 } else { 0.0f64 },
+        ],
+    }
+}
+
+priv fn thumb_rgba(v: [f64; 4], rounding: f64) -> [u8; 4] {
+    let b = v[0] - (2.0f64 / 3.0f64) * v[1]
+    let r = (3.0f64 * v[0] - b + v[2]) / 2.0f64
+    let rgb = [r, r - v[2], b, v[3]]
+    let bytes = [0u8; 4]
+    for i in 0..4u64 { bytes[i] = (255.0f64 * std.f64.clamp(rgb[i], 0.0f64, 1.0f64) + rounding).to_u8() }
+    bytes
+}
+
+/// Only the header is needed to extract the approximate width / height.
+pub fn thumbhash_aspect_ratio(hash: [u8]) -> f32 fails { heme.core.HemeError } {
+    let header = thumb_header(hash)?
+    header.lx.to_f32() / header.ly.to_f32()
+}
+
+/// Return the DC color rounded to the nearest byte, without decoding AC.
+pub fn thumbhash_average_rgba(hash: [u8]) -> [u8; 4] fails { heme.core.HemeError } {
+    thumb_rgba(thumb_header(hash)?.dc, 0.5f64)
+}
+
+pub fn decode_thumbhash(hash: [u8]) -> heme.core.RasterImage fails { heme.core.HemeError } {
+    let header = thumb_header(hash)?
+    let terms = thumb_terms(header.lx, header.ly, header.alpha)
+    let start = if header.alpha { 6u64 } else { 5u64 }
+    if hash.len() != start + (terms.len() + 1) / 2 { fail .MalformedInput { detail: "invalid ThumbHash length" } }
+    for i in 0..terms.len() {
+        let packed = hash[start + i / 2]
+        let q = if i % 2 == 0 { packed & 15 } else { packed >> 4 }
+        terms[i].value = (q.to_f64() / 7.5f64 - 1.0f64) * header.scale[terms[i].channel]
+    }
+    let limit = std.num.max(header.lx, header.ly)
+    let w = thumb_side(header.lx, limit, 32)
+    let h = thumb_side(header.ly, limit, 32)
+    let fx = hash_cosines(w, limit, true)
+    let fy = hash_cosines(h, limit, true)
+    let bytes = Vec.with_capacity<u8>(w * h * 4)
+    for y in 0..h {
+        for x in 0..w {
+            let v = header.dc
+            for t in terms {
+                v[t.channel] += t.value * fx[x * limit + t.x] * (2.0f64 * fy[y * limit + t.y])
+            }
+            // The reference writes directly into Uint8Array (truncation).
+            for byte in thumb_rgba(v, 0.0f64) { bytes.push(byte) }
+        }
+    }
+    heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgba_u8(w.to_u32(), h.to_u32())?, move bytes)?
+}
+
+priv const BLUR_DIGITS: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz#$%*+,-.:;=?@[]^_{|}~"
+
+priv fn write83(mut s: str, value: u64, count: u64) {
+    let divisor = 1u64
+    for _ in 1..count { divisor *= 83 }
+    for _ in 0..count {
+        s.push_scalar(BLUR_DIGITS.byte(value / divisor % 83).to_u32())
+        divisor /= 83
+    }
+}
+
+priv fn read83(bytes: [u8]) -> u64 fails { heme.core.HemeError } {
+    let value = 0u64
+    for byte in bytes {
+        let digit = 0u64
+        while digit < 83 && BLUR_DIGITS.byte(digit) != byte { digit += 1 }
+        if digit == 83 { fail .MalformedInput { detail: "invalid BlurHash Base83 character" } }
+        value = value * 83 + digit
+    }
+    value
+}
+
+priv fn blurhash_linear(byte: u8) -> f64 {
+    let v = byte.to_f64() / 255.0f64
+    if v <= 0.04045f64 { v / 12.92f64 } else { std.f64.pow((v + 0.055f64) / 1.055f64, 2.4f64) }
+}
+
+priv fn blurhash_srgb(value: f64) -> u8 {
+    let x = std.f64.clamp(value, 0.0f64, 1.0f64)
+    let v = if x <= 0.0031308f64 { 12.92f64 * x } else { 1.055f64 * std.f64.pow(x, 1.0f64 / 2.4f64) - 0.055f64 }
+    (v * 255.0f64 + 0.5f64).to_u8()
+}
+
+// Separable transform. Project one row onto all horizontal components,
+// then accumulate its vertical contribution without a linear frame buffer.
+priv fn blur_factors(img: heme.core.RasterImage, nx: u64, ny: u64) -> Vec<[f64; 3]> {
+    let w = img.meta.width.to_u64()
+    let h = img.meta.height.to_u64()
+    let fx = hash_cosines(w, nx, false)
+    let fy = hash_cosines(h, ny, false)
+    let linear = [0.0f64; 256]
+    for i in 0..256u64 { linear[i] = blurhash_linear(i.to_u8()) }
+    let factors = Vec.filled<[f64; 3]>(nx * ny, [0.0f64; 3])
+    for y in 0..h {
+        let row = [[0.0f64; 3]; 9]
+        for x in 0..w {
+            let p = hash_rgba(img, x, y)
+            let r = linear[p[0].to_u64()]
+            let g = linear[p[1].to_u64()]
+            let b = linear[p[2].to_u64()]
+            for i in 0..nx {
+                let basis = fx[x * nx + i]
+                row[i][0] += r * basis
+                row[i][1] += g * basis
+                row[i][2] += b * basis
+            }
+        }
+        for j in 0..ny {
+            let basis = fy[y * ny + j]
+            for i in 0..nx {
+                for c in 0..3u64 { factors[j * nx + i][c] += row[i][c] * basis }
+            }
+        }
+    }
+    for i in 0..factors.len() {
+        let scale = (if i == 0 { 1.0f64 } else { 2.0f64 }) / (w * h).to_f64()
+        for c in 0..3u64 { factors[i][c] *= scale }
+    }
+    move factors
+}
+
+/// Encode the full-resolution sRGB image. BlurHash discards alpha.
+pub fn encode_blurhash(
+    img: heme.core.RasterImage, components_x: u32, components_y: u32,
+) -> str fails { heme.core.HemeError } {
+    validate_color_image(img)?
+    let nx = components_x.to_u64()
+    let ny = components_y.to_u64()
+    if nx < 1 || nx > 9 || ny < 1 || ny > 9 {
+        fail .InvalidParameter { detail: "BlurHash component counts must be in 1..9" }
+    }
+    let factors = blur_factors(img, nx, ny)
+    // Wolt's C encoder uses the largest absolute AC across all three colors.
+    let peak = 0.0f64
+    for i in 1..factors.len() {
+        for c in 0..3u64 { peak = std.f64.max(peak, std.f64.abs(factors[i][c])) }
+    }
+    let q = std.f64.clamp(peak * 166.0f64 - 0.5f64, 0.0f64, 82.0f64).to_u64()
+    let maximum = (q + 1).to_f64() / 166.0f64
+    let hash = ""
+    write83(mut hash, nx - 1 + 9 * (ny - 1), 1)
+    write83(mut hash, q, 1)
+    let dc = 0u64
+    for c in 0..3u64 { dc = dc * 256 + blurhash_srgb(factors[0][c]).to_u64() }
+    write83(mut hash, dc, 4)
+    for i in 1..factors.len() {
+        let ac = 0u64
+        for c in 0..3u64 {
+            let v = factors[i][c] / maximum
+            let signed = if v < 0.0f64 { -std.f64.sqrt(-v) } else { std.f64.sqrt(v) }
+            ac = ac * 19 + std.f64.clamp(signed * 9.0f64 + 9.5f64, 0.0f64, 18.0f64).to_u64()
+        }
+        write83(mut hash, ac, 2)
+    }
+    hash
+}
+
+/// Decode to packed RGB8. Punch scales only the AC terms, with 1 for
+/// normal contrast and 0 for the uniform average color.
+pub fn decode_blurhash(
+    hash: str, width: u32, height: u32, punch: f32,
+) -> heme.core.RasterImage fails { heme.core.HemeError } {
+    if !std.f32.is_finite(punch) || punch < 0.0f32 {
+        fail .InvalidParameter { detail: "BlurHash punch must be nonnegative and finite" }
+    }
+    let meta = heme.core.ImageMeta.rgb_u8(width, height)?
+    let bytes: [u8] = hash
+    if bytes.len() < 6 { fail .MalformedInput { detail: "truncated BlurHash" } }
+    let size = read83(bytes[..1])?
+    let nx = size % 9 + 1
+    let ny = size / 9 + 1
+    if ny > 9 || bytes.len() != 4 + 2 * nx * ny { fail .MalformedInput { detail: "invalid BlurHash size or length" } }
+    let maximum = (read83(bytes[1..2])? + 1).to_f64() / 166.0f64 * punch.to_f64()
+    let dc = read83(bytes[2..6])?
+    if dc > 0xffffff { fail .MalformedInput { detail: "invalid BlurHash DC color" } }
+    let factors = Vec.with_capacity<[f64; 3]>(nx * ny)
+    factors.push([blurhash_linear((dc >> 16).to_u8()), blurhash_linear((dc >> 8).to_u8()), blurhash_linear(dc.to_u8())])
+    for i in 1..nx * ny {
+        let ac = read83(bytes[4 + 2 * i..6 + 2 * i])?
+        if ac >= 6859 { fail .MalformedInput { detail: "invalid BlurHash AC color" } }
+        let rgb = [0.0f64; 3]
+        for c in 0..3u64 {
+            let v = ((ac % 19).to_f64() - 9.0f64) / 9.0f64
+            rgb[2 - c] = v * std.f64.abs(v) * maximum
+            ac /= 19
+        }
+        factors.push(rgb)
+    }
+    // Validate sample limits via RasterImage before allocating cosine tables.
+    let image = heme.core.RasterImage.zeros(meta)?
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let fx = hash_cosines(w, nx, false)
+    let fy = hash_cosines(h, ny, false)
+    for y in 0..h {
+        let row = [[0.0f64; 3]; 9]
+        for j in 0..ny {
+            for i in 0..nx {
+                for c in 0..3u64 { row[i][c] += factors[j * nx + i][c] * fy[y * ny + j] }
+            }
+        }
+        for x in 0..w {
+            let rgb = [0.0f64; 3]
+            for i in 0..nx {
+                for c in 0..3u64 { rgb[c] += row[i][c] * fx[x * nx + i] }
+            }
+            for c in 0..3u64 { image.tile.u8_data[(y * w + x) * 3 + c] = blurhash_srgb(rgb[c]) }
+        }
+    }
+    move image
+}
