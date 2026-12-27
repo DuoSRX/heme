@@ -82,7 +82,7 @@ priv fn icon_select(d: [u8], page: Option<u32>, options: DecodeOptions) -> IconE
 }
 
 pub fn probe_ico(data: [u8], options: DecodeOptions) -> heme.core.ImageMeta fails { heme.core.HemeError } {
-    let entry = icon_select(data, .None, options)?
+    let entry = icon_select(data, options.page, options)?
     if !entry.png { return heme.core.ImageMeta.rgba_u8(entry.w, entry.h)? }
     let chunks = png_parse(data[entry.start..entry.end], options)?
     let gray = chunks.hdr.color == 0 || chunks.hdr.color == 4

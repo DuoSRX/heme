@@ -1,0 +1,577 @@
+namespace heme.codecs
+
+test "codec audit AVIF repeated ICC associations borrow one range across ipma boxes" {
+    let data: Vec<u8> = []
+    let co = av_begin(mut data, b"ipco")
+    av_config(mut data, 5, false, true)
+    let colr = av_begin(mut data, b"colr")
+    data.push_bytes(b"profDisplay P3")
+    av_end(mut data, colr)
+    av_end(mut data, co)
+    let a = AvItems { main: [], alpha: [], metadata: ImageMetadata.empty() }
+    for part in 0..3u64 {
+        let ma = av_begin(mut data, b"ipma")
+        data.push_u32_be(0)
+        data.push_u32_be(32)
+        for i in 0..32u64 {
+            data.push_u16_be(1)
+            data.push(128)
+            data.push(if i == 0 { 1u8 } else { 3u8 })
+            for _ in 1..128u64 { data.push(3) }
+        }
+        av_end(mut data, ma)
+        let result = try av_properties(data, AvBox { end: data.len() }, 1, [], mut a, true)
+        if part < 2 {
+            assert result is .Ok(0)
+            assert a.metadata.icc.is_empty() && a.icc_start == colr + 12 && a.icc_end == colr + 22
+        } else { assert result is .Err(.LimitExceeded { .. }) }
+    }
+    let huge: Vec<u8> = b"rICC"
+    huge.resize_u8(4 + PROFILE_LIMIT + 1, 0)
+    let box = AvBox { tag: 0x636f6c72, end: huge.len() }
+    assert (try av_property(huge, box, mut a, true, false)) is .Err(.LimitExceeded { .. })
+    av_property(huge, box, mut a, false, false)?
+}
+
+test "codec audit AVIF imir axes agree with heif-enc flip-v and flip-h" {
+    let image = heme.core.RasterImage.from_u8(heme.core.ImageMeta.new(3, 2, .U8, .GraySrgb, .Gray)?, [1, 2, 3, 4, 5, 6])?
+    let encoded = encode_avif(image, ImageMetadata.empty(), EncodeOptions { lossless: true })?
+    let a = av_parse(encoded, DecodeOptions {})?
+    for axis in [0u8, 1] {
+        a.mirror = 1 + axis.to_u64()
+        let d = av_file(a)
+        let pos = d.view_of().find(0, d.len(), b"imir")
+        assert d[pos + 4] == axis
+        let expected: Vec<u8> = if axis == 0 { [4, 5, 6, 1, 2, 3] } else { [3, 2, 1, 6, 5, 4] }
+        assert decode_avif(d, DecodeOptions {})?.image.tile.u8_data == expected
+    }
+}
+
+test "codec audit AVIF cdsc selects the primary Exif and applies the TIFF offset" {
+    let image = webp_pattern(7, 3, 4)?
+    let exif = build_exif_orientation(.Rotate90)
+    let md = ImageMetadata { icc: [], exif: exif.clone(), orientation: .Rotate90 }
+    let d = encode_avif(image, md, EncodeOptions { lossless: true })?
+    assert decode_avif(d, DecodeOptions {})?.metadata == md
+    // Make the second infe describe Exif 3 and the last Exif 2. The
+    // original cdsc and iloc still link item 3 to the primary.
+    let first = d.view_of().find(0, d.len(), b"infe")
+    let second = d.view_of().find(first + 4, d.len(), b"infe")
+    let third = d.view_of().find(second + 4, d.len(), b"infe")
+    d.put_u16_be(second + 8, 3)
+    d.put_u32_be(second + 12, 0x45786966)
+    d.put_u16_be(third + 8, 2)
+    let at = d.len() - exif.len()
+    d[at] = 0 // Six bytes of private padding instead of an Exif prefix.
+    let read = decode_avif(d, DecodeOptions {})?
+    assert read.metadata.exif == exif.slice(6, exif.len()) && read.metadata.orientation == .Rotate90
+    d.put_u32_be(at - 4, 0xffffffff)
+    assert (try decode_avif(d, DecodeOptions {})) is .Err(.MalformedInput { .. })
+    assert decode_avif(d, DecodeOptions { preserve_metadata: false })?.metadata == ImageMetadata.empty()
+}
+
+test "codec audit AVIF multi-batch tile join preserves edge pixels in serial and parallel" {
+    provide { std.tasks.PoolTasks } {
+        // 17 superblock columns and a partial bottom row force multiple batches.
+        let image = webp_pattern(1025, 513, 1)?
+        let file = encode_avif(image, ImageMetadata.empty(), EncodeOptions { lossless: true })?
+        assert decode_avif(file, DecodeOptions {})?.image == image
+        assert decode_avif_parallel(file, DecodeOptions {})?.image == image
+    }
+}
+
+test "codec audit AVIF and HEIC use nclx primaries and transfer even without metadata" {
+    let image = webp_pattern(8, 7, 3)?
+    let heic = std.enc.base64_decode_vec(HC_MAIN10, .Standard)?
+    let pos = heic.view_of().find(0, heic.len(), b"nclx")
+    let options = DecodeOptions { preserve_metadata: false }
+    for entry in [(12u16, 13u16, heme.core.ColorSpace.DisplayP3), (12, 1, .DisplayP3),
+        (12, 8, .LinearDisplayP3), (1, 8, .LinearSrgb), (1, 13, .Srgb)] {
+        image.meta.color_space = entry.2
+        let d = encode_avif(image, ImageMetadata.empty(), EncodeOptions { lossless: true })?
+        let at = d.view_of().find(0, d.len(), b"nclx")
+        assert d.view_of().load_u16_be(at + 4) == entry.0
+        d.put_u16_be(at + 6, entry.1)
+        assert probe_avif(d, options)?.color_space == entry.2
+        assert decode_avif(d, options)?.image == image
+        heic.put_u16_be(pos + 4, entry.0)
+        heic.put_u16_be(pos + 6, entry.1)
+        assert probe_heic(heic, options)?.color_space == entry.2
+        assert decode_heic(heic, options)?.image.meta.color_space == entry.2
+    }
+    assert cicp_color(1, 8, true) == .GrayLinear
+}
+
+test "codec audit JXL Adobe RGB cannot silently lose its profile" {
+    let image = webp_pattern(8, 7, 3)?
+    let md = ImageMetadata { icc: b"Adobe RGB", exif: [] }
+    for space in [heme.core.ColorSpace.AdobeRgb, .LinearAdobeRgb] {
+        image.meta.color_space = space
+        assert (try encode_jxl(image, ImageMetadata.empty(), EncodeOptions {})) is .Err(.UnsupportedFormat { .. })
+        assert (try encode_jxl(image, md, EncodeOptions { strip_metadata: true })) is .Err(.UnsupportedFormat { .. })
+        let d = encode_jxl(image, md, EncodeOptions { lossless: true })?
+        assert decode_jxl(d, DecodeOptions {})?.metadata == md
+    }
+}
+
+test "codec audit AVIF finite plays, wide durations, poster metadata and parallel mux" {
+    provide { std.tasks.PoolTasks } {
+        let a = anim_sample(5, 3, 0x12345678, 3)?
+        a.frames[1].delay_ms = std.u32.MAX
+        anim_edit(mut a, 2, 1, 0, 0xabcdef80)
+        a.metadata = ImageMetadata { icc: b"Display P3", exif: build_exif_orientation(.Rotate90), orientation: .Rotate90 }
+        let opt = EncodeOptions { lossless: true }
+        for loops in [0u16, 1, 7, 65535] {
+            a.loop_count = loops
+            let bytes = encode_animated(a, .Avif, opt)?
+            assert bytes == encode_avif_animated_full_parallel(a, opt)?
+            let (info, md) = probe_avif_animated_full(bytes, DecodeOptions {})?
+            assert info.loop_count == loops && info.has_alpha && md == a.metadata
+            assert probe_avif_animated(bytes)? == info
+            assert decode_avif(bytes, DecodeOptions {})?.metadata == a.metadata
+            let result = decode_animated(bytes, DecodeOptions {})?
+            assert result.metadata == a.metadata && result.loop_count == loops
+            assert decode_avif_animated_full_parallel(bytes, DecodeOptions {})? == result
+            for i in 0..3u64 {
+                assert result.frames[i].image.tile == a.frames[i].image.tile
+                assert result.frames[i].delay_ms == a.frames[i].delay_ms
+                assert result.frames[i].image.meta.icc == .DisplayP3 && result.frames[i].image.meta.orientation == .Rotate90
+            }
+            for j in 0..2u64 {
+                let track = avis_test_track(bytes, j)?
+                let edits = av_find(bytes, track, b"edts")?
+                assert (edits.end == 0) == (loops == 0)
+                let header = av_find(bytes, track, b"tkhd")?
+                assert avis_loops(bytes, track, bytes.view_of().load_u64_be(header.p + 28))? == loops
+            }
+            let clean = decode_animated(bytes, DecodeOptions { preserve_metadata: false })?
+            assert clean.metadata == ImageMetadata.empty() && clean.frames == a.frames
+        }
+        let stripped = encode_avif_animated_full(a, EncodeOptions { lossless: true, strip_metadata: true })?
+        assert decode_animated(stripped, DecodeOptions {})?.metadata == ImageMetadata.empty()
+        assert decode_avif(stripped, DecodeOptions {})?.metadata == ImageMetadata.empty()
+        assert probe_avif_animated(stripped)?.loop_count == 65535
+        a.metadata.icc.resize_u8(PROFILE_LIMIT + 1, 0)
+        assert (try encode_avif_animated_full(a, opt)) is .Err(.LimitExceeded { .. })
+    }
+}
+
+test "codec audit HEIC shares one hvcC across grid jobs and rejects repeated VPS" {
+    let d = std.enc.base64_decode_vec(HC_GRID, .Standard)?
+    let plan = hc_plan(d, DecodeOptions {})?
+    assert plan.jobs.len() == 4 && plan.configs.len() == 1
+    for job in plan.jobs.view_of() { assert job.config == 0 }
+    let box = plan.items[plan.jobs[0].index].config
+    assert (d[box.p + 23] & 63) == 32
+    let stop = box.p + 28 + d.view_of().load_u16_be(box.p + 26).to_u64()
+    let config = d.slice(box.p, box.end)
+    config[22] += 1
+    config.push_bytes(d.view_of()[box.p + 23..stop])
+    assert (try hv_config(config, AvBox { end: config.len() })) is .Err(.UnsupportedFormat { .. })
+    d.put_u16_be(box.p + 24, 2)
+    assert (try probe_heic(d, DecodeOptions {})) is .Err(.UnsupportedFormat { .. })
+}
+
+priv fn audit_psd_header(mode: u16, planes: u16, depth: u16) -> Vec<u8> {
+    let d: Vec<u8> = b"8BPS\x00\x01\x00\x00\x00\x00\x00\x00"
+    d.push_u16_be(planes)
+    d.push_u32_be(1)
+    d.push_u32_be(3)
+    d.push_u16_be(depth)
+    d.push_u16_be(mode)
+    d
+}
+
+priv fn audit_psd_alpha(mode: u16, depth: u16, count: u16, key: [u8]) -> Vec<u8> {
+    let d = audit_psd_header(mode, mode + 1, depth)
+    d.push_u64_be(0) // Color mode data and resources.
+    let mask = d.len()
+    d.push_u32_be(0)
+    d.push_u32_be(2)
+    d.push_u16_be(if key.is_empty() { count } else { 0u16 })
+    d.push_u32_be(0)
+    if !key.is_empty() {
+        d.push_bytes(b"8BIMtest\x00\x00\x00\x01A\x00\x00\x00")
+        d.push_bytes(b"8BIM")
+        d.push_bytes(key)
+        d.push_u32_be(2)
+        d.push_u16_be(count)
+        d.push_u16_be(0)
+    }
+    d.put_u32_be(mask, (d.len() - mask - 4).to_u32())
+    d.push_u16_be(0)
+    for _ in 0..mode {
+        if depth == 8 { d.push_bytes([191u8, 255, 45]) }
+        else {
+            d.push_u16_be(49151)
+            d.push_u16_be(65535)
+            d.push_u16_be(12345)
+        }
+    }
+    if depth == 8 { d.push_bytes([128u8, 0, 255]) }
+    else {
+        d.push_u16_be(32768)
+        d.push_u16_be(0)
+        d.push_u16_be(65535)
+    }
+    d
+}
+
+test "codec audit PSD distinguishes matted transparency, saved alpha and flat channels" {
+    for mode in [1u16, 3] {
+        for depth in [8u16, 16] {
+            for count in [0u16, 1, 65535] {
+                let d = audit_psd_alpha(mode, depth, count, b"")
+                let image = decode_psd(d, DecodeOptions {})?.image
+                assert image.meta == probe_psd(d, DecodeOptions {})?
+                let ch = image.meta.channels().to_u64()
+                assert ch == mode.to_u64() + av_flag(count != 1)
+                assert image.meta.layout.has_alpha() == (count != 1)
+                for k in 0..mode.to_u64() {
+                    if depth == 8 {
+                        let v = image.tile.u8_data.view_of()
+                        assert v[k] == if count == 65535 { 128u8 } else { 191u8 }
+                        assert v[ch + k] == if count == 65535 { 0u8 } else { 255u8 }
+                        assert v[2 * ch + k] == 45
+                    } else {
+                        let v = image.tile.u16_data.view_of()
+                        assert v[k] == if count == 65535 { 32768u16 } else { 49151u16 }
+                        assert v[ch + k] == if count == 65535 { 0u16 } else { 65535u16 }
+                        assert v[2 * ch + k] == 12345
+                    }
+                }
+                if depth == 16 && count != 0 {
+                    for key in [b"Lr16", b"Lr32"] {
+                        let other = audit_psd_alpha(mode, depth, count, key)
+                        assert decode_psd(other, DecodeOptions {})?.image == image
+                    }
+                }
+            }
+        }
+    }
+    assert psd_unmatte(1, 2, 65535) == 0 && psd_unmatte(65535, 1, 65535) == 65535
+}
+
+test "codec audit PSD ImageMagick unmatted composite with and without its single layer" {
+    // magick -size 2x1 xc:'#20406080' -depth 8 -compress none [ -define psd:write-layers=false ] psd:-
+    let header = std.text.from_hex("38425053000100000000000000040000000100000002000800030000000000000000")?
+    for layered in [false, true] {
+        let d = header.clone()
+        if layered {
+            d.append_move(std.text.from_hex("0000006000000058ffff000000000000000000000001000000020004000000000004000100000004000200000004")?)
+            d.append_move(std.text.from_hex("ffff000000043842494d6e6f726dff0000000000000c0000000000000000024c31000000202000004040000060600000808000000000")?)
+        } else { d.push_u32_be(0) }
+        d.append_move(std.text.from_hex("00002020404060608080")?)
+        let pixels: Vec<u8> = [32, 64, 96, 128, 32, 64, 96, 128]
+        assert decode_psd(d, DecodeOptions {})?.image.tile.u8_data == pixels
+    }
+}
+
+test "codec audit indexed PSD transparency index is independent of preserved resources" {
+    let d = audit_psd_header(2, 1, 8)
+    d.push_u32_be(768)
+    for i in 0..768u64 { d.push((i % 256 + i / 256).to_u8()) }
+    let resources: Vec<u8> = []
+    extra_resource(mut resources, 0x0417, [0u8, 1])
+    d.push_u32_be(resources.len().to_u32())
+    d.append_move(move resources)
+    d.push_u32_be(0)
+    d.push_u16_be(0)
+    d.push_bytes([0u8, 1, 2])
+    for keep in [false, true] {
+        let options = DecodeOptions { preserve_metadata: keep }
+        assert probe_psd(d, options)?.layout == .Rgba
+        let expected: Vec<u8> = [0, 1, 2, 255, 1, 2, 3, 0, 2, 3, 4, 255]
+        assert decode_psd(d, options)?.image.tile.u8_data == expected
+    }
+}
+
+test "codec audit GIF legacy animation API charges every canvas and caps frame count" {
+    let d = audit_screen(2, 1)
+    let one: Vec<u8> = []
+    audit_frame(mut one, 0, [0, 0, 1, 1], 0, [1])
+    for _ in 0..2u64 { d.append_copy(one) }
+    d.push(59)
+    assert decode_gif_animated(d, DecodeOptions { max_pixels: 4 })?.len() == 2
+    assert (try decode_gif_animated(d, DecodeOptions { max_pixels: 3 })) is .Err(.LimitExceeded { .. })
+    d.truncate(d.len() - 1)
+    for _ in 2..=ANIM_MAX_FRAMES { d.append_copy(one) }
+    d.push(59)
+    assert (try decode_gif_animated(d, DecodeOptions {})) is .Err(.LimitExceeded { .. })
+    assert decode_gif(d, DecodeOptions {})?.image.meta.width == 2
+}
+
+test "codec audit TIFF memory and file probes bound profiles before reading them" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let src = webp_pattern(1, 1, 3)?
+        let d = encode_tiff(src, ImageMetadata { icc: b"small", exif: [] }, EncodeOptions { compression_level: 0 })?
+        let at = d.len()
+        audit_patch(mut d, 34675, 4, PROFILE_LIMIT.to_u32() + 1)
+        audit_patch(mut d, 34675, 8, at.to_u32())
+        d.resize_u8(at + PROFILE_LIMIT + 1, 0)
+        assert (try decode_tiff(d, DecodeOptions {})) is .Err(.LimitExceeded { .. })
+        let clean = DecodeOptions { preserve_metadata: false }
+        assert decode_tiff(d, clean)?.image == src
+        std.sys.Fs.write("profile.tif", d)?
+        let fd = std.sys.Fs.open("profile.tif", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let rejected = try {
+            let _ = probe_uncompressed_tiff_fd(fd, DecodeOptions {})?
+            false
+        } catch {
+            heme.core.HemeError.LimitExceeded { .. } => true,
+            _ => ?,
+        }
+        assert rejected && probe_uncompressed_tiff_fd(fd, clean)? is .Some(_)
+    }
+}
+
+test "codec audit still WebP metadata bounds apply to both ICCP and EXIF" {
+    let src = webp_pattern(2, 1, 3)?
+    let d = encode_webp(src, ImageMetadata.empty(), EncodeOptions { lossless: true })?
+    let at = d.len()
+    d.push_bytes(b"ICCP")
+    d.push_u32_le(PROFILE_LIMIT.to_u32() + 1)
+    d.resize_u8(d.len() + PROFILE_LIMIT + 2, 0)
+    d.put_u32_le(4, (d.len() - 8).to_u32())
+    for tag in [0x49434350u32, 0x45584946] {
+        d.put_u32_be(at, tag)
+        assert (try decode_webp(d, DecodeOptions {})) is .Err(.LimitExceeded { .. })
+        assert decode_webp(d, DecodeOptions { preserve_metadata: false })?.image.tile.u8_data == src.tile.u8_data
+    }
+}
+
+test "codec audit VP8L four-pixel constant groups grow in chunks" {
+    let bits = LowBits { bytes: [] }
+    low_put(mut bits, 0, 2)
+    low_put(mut bits, 1, 1)
+    low_put(mut bits, 0, 3) // Four-pixel groups with a constant map.
+    low_put(mut bits, 0, 1)
+    for v in [0u64, 0, 0, 255, 0] { vl_test_channel(mut bits, v, false) }
+    for v in [34u64, 17, 51, 255, 0] { vl_test_channel(mut bits, v, false) }
+    low_finish(mut bits)
+    let before = std.perf.heap_allocs()
+    let out = vl_decode(bits.bytes, 513, 257)?
+    // The old loop allocated over 16,000 short-lived vectors here.
+    assert std.perf.heap_allocs() - before < 512
+    assert out == Vec.filled<u32>(513 * 257, 0xff112233)
+}
+
+test "codec audit streaming JPEG refuses trellis before writing the header" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let fd = std.sys.Fs.open("trellis.jpg", .Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let meta = heme.core.ImageMeta.rgb_u8(17, 8)?
+        let rejected = try {
+            let _ = JpegStreamWriter.start(fd, meta, ImageMetadata.empty(), EncodeOptions { trellis: true }, 16)?
+            false
+        } catch {
+            heme.core.HemeError.UnsupportedFormat { detail } => detail == "streaming JPEG writer does not support trellis quantization",
+            _ => ?,
+        }
+        assert rejected && std.sys.Fs.stat_fd(fd)?.len == 0
+    }
+}
+
+test "codec audit streaming PNG accepts an empty dynamic block with a lone EOB" {
+    let z = std.text.from_hex("780104c0810800000000207feb130200fdff007000720071")?
+    let raw: Vec<u8> = [0, 112]
+    assert zlib_stream_all(z, 2, 1)? == raw
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let d: Vec<u8> = b"\x89PNG\r\n\x1a\n"
+        png_chunk(mut d, b"IHDR", [0u8, 0, 0, 1, 0, 0, 0, 1, 8, 0, 0, 0, 0])
+        png_chunk(mut d, b"IDAT", z.view_of()[..12])
+        png_chunk(mut d, b"IDAT", z.view_of()[12..])
+        png_chunk(mut d, b"IEND", b"")
+        std.sys.Fs.write("empty.png", d)?
+        let fd = std.sys.Fs.open("empty.png", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let .Some(reader) = PngStreamReader.probe_fd(fd, DecodeOptions {})? else {
+            fail heme.core.HemeError.InvalidSource { id: 0 }
+        }
+        let prior = heme.core.TileBuffer.zeros(heme.core.TileRect.empty(), .U8, 1)?
+        let tile = reader.read_window(fd, reader.meta().bounds(), move prior)?
+        assert tile.u8_data[0] == 112
+        let _ = PngStreamReader.finish(move reader, fd)?
+    }
+}
+
+priv fn audit_display_pages(d: [u8]) needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let animation = decode_animated(d, DecodeOptions {})?
+    for i in 0..animation.frames.len() {
+        let opts = DecodeOptions { page: .Some(i.to_u32()) }
+        let displayed = decode_image(d, opts)?
+        assert displayed.image == animation.frames[i].image
+        assert displayed.metadata == animation.metadata && displayed.format == animation.format
+        assert decode_image_parallel(d, opts)? == displayed
+    }
+    let past = DecodeOptions { page: .Some(animation.frames.len().to_u32()) }
+    assert (try decode_image(d, past)) is .Err(.InvalidParameter { .. })
+    assert (try decode_image_parallel(d, past)) is .Err(.InvalidParameter { .. })
+}
+
+test "codec audit requested pages match GIF restore previous, WebP disposal and AVIF timing" {
+    provide { std.tasks.PoolTasks } {
+        let gif = audit_screen(4, 2)
+        audit_frame(mut gif, 5, [0, 0, 1, 1], 0, [1])
+        audit_frame(mut gif, 13, [1, 0, 1, 1], 0, [1])
+        audit_frame(mut gif, 9, [2, 0, 1, 1], 0, [1])
+        audit_frame(mut gif, 5, [3, 1, 1, 1], 0, [1])
+        gif.push(59)
+        audit_display_pages(gif)?
+        let chunks: Vec<u8> = []
+        webp_chunk(mut chunks, "VP8X", [18, 0, 0, 0, 4, 0, 0, 2, 0, 0])
+        webp_chunk(mut chunks, "ANIM", [90, 70, 50, 255, 0, 0])
+        anim_test_patch(mut chunks, 0, 0, 0x112233ff, 2)?
+        anim_test_patch(mut chunks, 2, 2, 0xff000080, 2)?
+        anim_test_patch(mut chunks, 2, 2, 0x0000ff80, 1)?
+        anim_test_patch(mut chunks, 4, 0, 0xff000000, 0)?
+        webp_chunk(mut chunks, "EXIF", build_exif_orientation(.Rotate90))
+        audit_display_pages(audit_riff(chunks))?
+        let a = anim_sample(5, 3, 0x102030ff, 3)?
+        anim_edit(mut a, 1, 0, 1, 0xaabbcc44)
+        anim_edit(mut a, 2, 2, 2, 0x123456ff)
+        a.metadata.icc = b"profile"
+        let bytes = encode_avif_animated_full(a, EncodeOptions { lossless: true })?
+        audit_display_pages(bytes)?
+        assert (try decode_image(bytes, DecodeOptions { page: .Some(0), max_pixels: 44 })) is .Err(.LimitExceeded { .. })
+    }
+}
+
+test "codec audit ICO probe honors page and still formats reject nonzero pages" {
+    provide { std.tasks.PoolTasks } {
+        let src = webp_pattern(5, 3, 3)?
+        let png = encode_png(src, ImageMetadata.empty(), EncodeOptions {})?
+        let ico = extra_icon([extra_dib(24, false), png.clone()])
+        ico[22] = 5
+        ico[23] = 3
+        let zero = DecodeOptions { page: .Some(0) }
+        let one = DecodeOptions { page: .Some(1) }
+        assert probe_ico(ico, zero)?.width == 2 && probe_ico(ico, one)?.width == 5
+        assert probe_ico(ico, zero)? == decode_image(ico, zero)?.image.meta
+        assert probe_ico(ico, one)? == decode_image_parallel(ico, one)?.image.meta
+        assert (try probe_ico(ico, DecodeOptions { page: .Some(2) })) is .Err(.InvalidParameter { .. })
+        for format in [CodecFormat.Png, .Jpeg, .Webp, .Avif, .Jxl, .Tga, .Qoi, .Gif, .Bmp] {
+            let d = encode_image(src, format, ImageMetadata.empty(), EncodeOptions { lossless: true })?
+            assert decode_image(d, zero)?.image.meta.width == 5
+            assert (try decode_image(d, one)) is .Err(.InvalidParameter { .. })
+            assert (try decode_image_parallel(d, one)) is .Err(.InvalidParameter { .. })
+        }
+    }
+}
+
+test "codec audit JXL contiguous streams are borrowed and split headers checked before assembly" {
+    let src = webp_pattern(128, 96, 3)?
+    let md = ImageMetadata { icc: [], exif: build_exif_orientation(.Normal) }
+    let d = encode_jxl(src, md, EncodeOptions { lossless: true })?
+    let file = jxl_unbox(d, DecodeOptions {}, false)?
+    assert file.stream.is_empty() && file.start > 0 && file.end == d.len()
+    assert decode_jxl(d, DecodeOptions {})?.image == src
+    let raw = d.view_of()[file.start..file.end]
+    assert raw.len() > 2048
+    let single = d.slice(0, file.start - 8)
+    let part = av_begin(mut single, b"jxlp")
+    single.push_u32_be(0x80000000)
+    single.push_bytes(raw)
+    av_end(mut single, part)
+    assert jxl_unbox(single, DecodeOptions {}, false)?.stream.is_empty()
+    assert decode_jxl(single, DecodeOptions {})?.image == src
+    // Split the two-byte signature itself. A huge tail cannot trigger
+    // assembly before the header has passed the caller's dimension limit.
+    let parts = d.slice(0, file.start - 8)
+    let first = av_begin(mut parts, b"jxlp")
+    parts.push_u32_be(0)
+    parts.push(raw[0])
+    av_end(mut parts, first)
+    let last = av_begin(mut parts, b"jxlp")
+    parts.push_u32_be(0x80000001)
+    parts.push_bytes(raw[1..])
+    av_end(mut parts, last)
+    assert decode_jxl(parts, DecodeOptions {})?.image == src
+    assert probe_jxl(parts)?.meta == src.meta
+    assert jxl_unbox(parts, DecodeOptions {}, true)?.stream.len() == 2048
+    parts.resize_u8(parts.len() + 1048576, 0)
+    av_end(mut parts, last)
+    assert (try jxl_unbox(parts, DecodeOptions { max_width: 63 }, false)) is .Err(.LimitExceeded { .. })
+}
+
+test "codec audit low-alpha U16 and F32 unpremultiply before eight-bit conversion" {
+    let m = heme.core.ImageMeta.new(2, 1, .U16, .Srgb, .Rgba)?
+    m.alpha = .Premultiplied
+    let integer = heme.core.RasterImage.from_u16(m, [25, 50, 100, 100, 111, 222, 333, 444])?
+    assert raster_rgba_straight(integer, 0, 0) == [64u8, 128, 255, 0]
+    assert raster_rgba_straight(integer, 1, 0) == [64u8, 128, 191, 2]
+    m.format = .F32
+    let floats = heme.core.RasterImage.from_f32(m, [0.00025, 0.0005, 0.001, 0.001, 0.005, 0.0025, 0.01, 0.01])?
+    assert raster_rgba_straight(floats, 0, 0) == [64u8, 128, 255, 0]
+    assert raster_rgba_straight(floats, 1, 0) == [128u8, 64, 255, 3]
+    let gray = heme.core.ImageMeta.new(1, 1, .U16, .GraySrgb, .GrayAlpha)?
+    gray.alpha = .Premultiplied
+    let ga = heme.core.RasterImage.from_u16(gray, [75, 100])?
+    assert raster_rgba_straight(ga, 0, 0) == [191u8, 191, 191, 0]
+}
+
+test "codec audit TGA 2.0 extension marks premultiplied pixels only for a valid type 4" {
+    let d = extra_tga(2, 32, 40, 1, 1, [16u8, 32, 64, 128])
+    let at = d.len()
+    d.resize_u8(at + 495, 0)
+    d.put_u16_le(at, 495)
+    d[at + 494] = 4
+    d.push_u32_le(at.to_u32())
+    d.push_u32_le(0)
+    d.push_str(TGA_SIGNATURE)
+    let decoded = decode_tga(d, DecodeOptions {})?
+    assert decoded.image.meta == probe_tga(d, DecodeOptions {})?
+    assert decoded.image.meta.alpha == .Premultiplied
+    assert raster_rgba_straight(decoded.image, 0, 0) == [128u8, 64, 32, 128]
+    for size in [494u16, 496] {
+        d.put_u16_le(at, size)
+        assert probe_tga(d, DecodeOptions {})?.alpha == .Straight
+    }
+    d.put_u16_le(at, 495)
+    d[at + 494] = 3
+    assert probe_tga(d, DecodeOptions {})?.alpha == .Straight
+}
+
+// heif-enc -A -L --flip-v on a 16x16 JPEG with red, green, blue and
+// white quadrants. --flip-h produced identical bytes except for imir.
+test "codec audit AVIF libheif mirror fixtures match ImageMagick corner samples" {
+    let d = std.enc.base64_decode_vec("AAAAHGZ0eXBhdmlmAAAAAG1pZjFhdmlmbWlhZgAAAPRtZXRhAAAAAAAAACFoZGxyAAAAAAAAAABwaWN0AAAAAAAAAAAAAAAAAAAAACJpbG9jAAAAAERAAAEAAQAAAAABGAABAAAAAAAAACUAAAAjaWluZgAAAAAAAQAAABVpbmZlAgAAAAABAABhdjAxAAAAAA5waXRtAAAAAAABAAAAdGlwcnAAAABUaXBjbwAAAAxhdjFDgSACAAAAABNjb2xybmNseAABAA0ABoAAAAAUaXNwZQAAAAAAAAAQAAAAEAAAABBwaXhpAAAAAAMICAgAAAAJaW1pcgAAAAAYaXBtYQAAAAAAAAABAAEFgQIDBIUAAAAtbWRhdBIACgU4DP/YJDIaRAAAhsj1HRXUKtsSxyF0XOuB8tyR9sTPn7s=", .Standard)?
+    let at = d.view_of().find(0, d.len(), b"imir") + 4
+    for axis in [0u8, 1] {
+        d[at] = axis
+        let image = decode_avif(d, DecodeOptions {})?.image
+        let rgb = image.tile.u8_data.view_of()
+        let corners: [u32; 4] = if axis == 0 { [0x0000fe, 0xffffff, 0xfe0000, 0x00ff01] }
+            else { [0x00ff01, 0xfe0000, 0xffffff, 0x0000fe] }
+        for i in 0..4u64 {
+            let pos = 3 * (15 * (i % 2) + 240 * (i / 2))
+            assert rgb.load_u24_be(pos) == corners[i]
+        }
+    }
+}
+
+test "codec audit AVIF poster ICC fallback and bounded EXIF on a zero-delay sequence" {
+    let a = anim_sample(3, 2, 0xffffffff, 1)?
+    a.metadata.icc = b"sRGB"
+    a.metadata.orientation = .Rotate270
+    let d = encode_avif_animated_full(a, EncodeOptions { lossless: true })?
+    let movie = av_find(d, AvBox { end: d.len() }, b"moov")?
+    let track_icc = d.view_of().find(movie.p, movie.end, b"rICC")
+    d.put_u32_be(track_icc, 0)
+    let result = decode_animated(d, DecodeOptions {})?
+    assert result.metadata.icc == a.metadata.icc && result.metadata.orientation == .Rotate270
+    assert result.loop_count == a.loop_count && result.frames[0].delay_ms == 0
+    let meta = av_find(d, AvBox { end: d.len() }, b"meta")?
+    meta.p += 4
+    let loc = av_find(d, meta, b"iloc")?
+    let mdat = av_find(d, AvBox { end: d.len() }, b"mdat")?
+    // The second item is EXIF. Extend it past the cap with in-bounds data.
+    d.put_u32_be(loc.p + 32, PROFILE_LIMIT.to_u32() + 5)
+    d.resize_u8(d.len() + PROFILE_LIMIT, 0)
+    av_end(mut d, mdat.p - 8)
+    assert (try decode_animated(d, DecodeOptions {})) is .Err(.LimitExceeded { .. })
+    assert (try decode_avif(d, DecodeOptions {})) is .Err(.LimitExceeded { .. })
+    let bare = decode_animated(d, DecodeOptions { preserve_metadata: false })?
+    assert bare.metadata == ImageMetadata.empty() && bare.frames == a.frames
+}

@@ -281,8 +281,8 @@ priv fn jxl_modular(d: [u8], h: JxlHeader, f: JxlFrame, mut reference: Vec<f32>)
 }
 
 priv fn jxl_decode(data: [u8], options: DecodeOptions) -> DecodedImage needs { JxlDecoding } fails { heme.core.HemeError } {
-    let file = jxl_unbox(data, options.preserve_metadata)?
-    let d = if file.stream.len() == 0 { data } else { file.stream.view_of() }
+    let file = jxl_unbox(data, options, false)?
+    let d = if file.stream.len() == 0 { data[file.start..file.end] } else { file.stream.view_of() }
     let r = JxlBits {}
     let h = jxl_header(d, mut r, options)?
     if h.icc { let icc = jxl_read_icc(d, mut r)?

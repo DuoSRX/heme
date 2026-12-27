@@ -372,6 +372,9 @@ priv fn hv_config(d: [u8], box: AvBox) -> HvParams fails { heme.core.HemeError }
     for _ in 0..arrays {
         let kind = hc_take(mut c, d, 1)? & 63
         let count = hc_take(mut c, d, 2)?
+        if kind == 32 && count > av_flag(vps == 16) {
+            fail .UnsupportedFormat { detail: "HEVC multiple VPS parameter sets" }
+        }
         for _ in 0..count {
             let len = hc_take(mut c, d, 2)?
             if len > c.end - c.p { fail .MalformedInput { detail: "HEVC parameter length" } }

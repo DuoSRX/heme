@@ -30,6 +30,8 @@ priv struct AvFrame {
     mono: bool = false,
     sub: u64 = 1,
     depth: u64 = 8,
+    primaries: u64 = 1,
+    transfer: u64 = 13,
     matrix: u64 = 2,
     full: bool = true,
     reduced: bool = true,
@@ -129,8 +131,8 @@ priv fn av_seq(mut b: AvBits, mut f: AvFrame) fails { heme.core.HemeError } {
     let cp = 2u64
     let tr = 2u64
     if b.bits(1, 1)? != 0 {
-        cp = b.bits(8, 1)?
-        tr = b.bits(8, 13)?
+        cp = b.bits(8, f.primaries)?
+        tr = b.bits(8, f.transfer)?
         f.matrix = b.bits(8, f.matrix)?
     }
     f.sub = av_flag(profile == 0)
@@ -1317,14 +1319,13 @@ priv fn av_decode_obus(data: [u8], a: AvItems, mut image: heme.core.RasterImage,
             av_post(mut t, f)
             av_render(t, f, a, mut image, alpha)?
         } else {
-            let tiles = AvExecution.decode_tiles(f, data, offsets.view_of())?
             let single = f.clone()
             single.starts_x.clear()
             single.starts_y.clear()
             single.tile_w = f.w
             single.tile_h = f.h
             let joined = av_tile(single, 0, false, b"")
-            for t in tiles.view_of() { av_join(mut joined, t, f) }
+            AvExecution.decode_tiles(f, data, offsets.view_of(), mut joined)?
             av_post(mut joined, f)
             av_render(joined, f, a, mut image, alpha)?
         }

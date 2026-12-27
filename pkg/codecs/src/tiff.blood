@@ -148,7 +148,10 @@ priv fn tif_description(data: [u8], t: Vec<TifField>, options: DecodeOptions)
     if options.preserve_metadata {
         metadata.orientation = heme.core.ExifOrientation.from_tag(t[274].get(data, 0, 1).to_u16())
         meta.orientation = metadata.orientation
-        if t[0].unit == 1 { metadata.icc.push_bytes(data[t[0].at..t[0].at + t[0].count]) }
+        if t[0].unit == 1 {
+            metadata_limit(t[0].count)?
+            metadata.icc.push_bytes(data[t[0].at..t[0].at + t[0].count])
+        }
         meta.icc = profile_kind(metadata.icc.view_of())
     }
     (meta, move metadata)
@@ -493,7 +496,7 @@ pub fn probe_uncompressed_tiff_fd(fd: std.os.Fd, options: DecodeOptions) -> Opti
     }
     if options.preserve_metadata && t[0].unit == 1 && t[0].count > 4 {
         let field = t[0]
-        if field.count > heme.core.MAX_BUFFER_SAMPLES { fail .LimitExceeded { detail: "TIFF profile too large" } }
+        metadata_limit(field.count)?
         t[0].at = buf.len()
         tif_read_exact(fd, field.at, field.count, mut buf)?
     }

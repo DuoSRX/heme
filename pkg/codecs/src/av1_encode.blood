@@ -561,6 +561,10 @@ priv fn av_encode_obus(image: heme.core.RasterImage, q: u64, mono: bool, alpha: 
     }
     let out: Vec<u8> = []
     let seq = AvBits { enc: true, data: [] }
+    if !alpha {
+        f.primaries = av_primaries(image.meta.color_space)
+        f.transfer = av_transfer(image.meta.color_space)
+    }
     av_seq(mut seq, mut f)?
     av_obu(mut out, 1, seq.data.view_of())
     let frame = AvBits { enc: true, data: [] }

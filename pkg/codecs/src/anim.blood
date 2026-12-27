@@ -99,15 +99,27 @@ priv struct AnimCanvas {
     clear: AnimRect = AnimRect {},
 }
 
-priv fn anim_read(data: [u8], index: AnimIndex, i: u64, mut canvas: AnimCanvas, background: Option<[u8; 4]>)
+priv fn anim_read(data: [u8], index: AnimIndex, i: u64, mut canvas: AnimCanvas, background: Option<[u8; 4]>, last: bool = false)
     -> AnimatedFrame fails { heme.core.HemeError } {
     let entry = index.entries[i]
-    let keep = i + 1 < index.entries.len() && !index.entries[i + 1].independent
+    let keep = !last && i + 1 < index.entries.len() && !index.entries[i + 1].independent
     if index.format == .Gif {
         return gif_frame(data, index, entry, keep, mut canvas.pixels)?
     }
     let end = entry.at + 8 + data.load_u32_le(entry.at + 4).to_u64()
     anim_webp_frame(data[entry.at + 8..end], index.meta, background ?? index.background_rgba, keep, mut canvas)?
+}
+
+// Decode only the dependency chain ending at the requested display
+// canvas. Disposal and blending are identical to full animation playback.
+priv fn anim_page(data: [u8], move index: AnimIndex, page: u64) -> DecodedImage fails { heme.core.HemeError } {
+    if page >= index.entries.len() { fail .InvalidParameter { detail: "animation frame out of range" } }
+    let first = page
+    while first > 0 && !index.entries[first].independent { first -= 1 }
+    let canvas = AnimCanvas { pixels: [] }
+    for i in first..page { let _ = anim_read(data, index, i, mut canvas, .None)? }
+    let frame = anim_read(data, index, page, mut canvas, .None, true)?
+    DecodedImage { image: move frame.image, metadata: move index.metadata, format: index.format }
 }
 
 priv fn anim_collect(data: [u8], move index: AnimIndex, background: Option<[u8; 4]>)
@@ -129,19 +141,7 @@ pub fn decode_animated(data: [u8], options: DecodeOptions) -> AnimatedImage fail
     match sniff_format(data) {
         .Some(.Gif) => decode_gif_animated_full(data, options)?,
         .Some(.Webp) => decode_webp_animated(data, options)?,
-        .Some(.Avif) => {
-            let info = probe_avif_animated(data)?
-            let frames = decode_avif_animated(data, options)?
-            AnimatedImage {
-                width: info.width,
-                height: info.height,
-                loop_count: info.loop_count,
-                background_rgba: [0, 0, 0, 0],
-                frames: move frames,
-                format: .Avif,
-                metadata: ImageMetadata.empty(),
-            }
-        },
+        .Some(.Avif) => decode_avif_animated_full(data, options)?,
         _ => fail .UnsupportedFormat { detail: "expected GIF, WebP or AVIF animation" },
     }
 }
@@ -149,6 +149,8 @@ pub fn decode_animated(data: [u8], options: DecodeOptions) -> AnimatedImage fail
 priv fn anim_rgba(image: heme.core.RasterImage) -> heme.core.RasterImage fails { heme.core.HemeError } {
     check_raster(image)?
     let m = heme.core.ImageMeta.rgba_u8(image.meta.width, image.meta.height)?
+    if image.meta.channels() >= 3 { m.color_space = image.meta.color_space }
+    else if image.meta.color_space == .GrayLinear { m.color_space = .LinearSrgb }
     m.orientation = image.meta.orientation
     m.icc = image.meta.icc
     let raw = Vec.with_capacity<u8>(m.total_samples())
@@ -946,7 +948,7 @@ pub fn encode_animated(anim: AnimatedImage, format: CodecFormat, options: Encode
     match format {
         .Gif => encode_gif_animated_full(anim, options)?,
         .Webp => encode_webp_animated(anim, options)?,
-        .Avif => encode_avif_animated(anim.frames, options)?,
+        .Avif => encode_avif_animated_full(anim, options)?,
         _ => fail .UnsupportedFormat { detail: "animation output requires GIF, WebP or AVIF" },
     }
 }

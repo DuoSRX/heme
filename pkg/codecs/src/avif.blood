@@ -6,13 +6,32 @@ pub struct AvifDecoded {
     pub metadata: ImageMetadata,
 }
 
+// Heme represents the SDR and linear variants of these CICP spaces.
+priv fn cicp_color(primaries: u64, transfer: u64, mono: bool) -> heme.core.ColorSpace {
+    if mono { return if transfer == 8 { .GrayLinear } else { .GraySrgb } }
+    if primaries == 12 {
+        if transfer == 8 { return .LinearDisplayP3 }
+        if transfer == 13 || transfer == 1 { return .DisplayP3 }
+    }
+    if primaries == 1 && transfer == 8 { return .LinearSrgb }
+    .Srgb
+}
+
+priv fn av_primaries(space: heme.core.ColorSpace) -> u64 {
+    if space.to_gamma() == .DisplayP3 { 12 } else { 1 }
+}
+
+priv fn av_transfer(space: heme.core.ColorSpace) -> u64 {
+    if space.is_linear() { 8 } else { 13 }
+}
+
 priv fn av_image_meta(a: AvItems) -> heme.core.ImageMeta fails { heme.core.HemeError } {
     if a.depth != 8 && a.depth != 10 { fail .UnsupportedFormat { detail: "AVIF bit depth" } }
     let swap = a.rotation % 2 != 0
     let w = if swap { a.height } else { a.width }
     let h = if swap { a.width } else { a.height }
     let ch = 1 + 2 * av_flag(!a.mono) + av_flag(a.alpha.len() != 0)
-    heme.core.ImageMeta.new(w, h, if a.depth == 8 { .U8 } else { .U16 }, if a.mono { .GraySrgb } else { .Srgb },
+    heme.core.ImageMeta.new(w, h, if a.depth == 8 { .U8 } else { .U16 }, cicp_color(a.primaries, a.transfer, a.mono),
         heme.core.ChannelLayout.from_channels(ch.to_u8())?)?
 }
 
@@ -38,8 +57,8 @@ priv fn av_render(t: AvTile, f: AvFrame, a: AvItems, mut image: heme.core.Raster
             let y = t.y + i
             let xx = match a.rotation { 1 => y, 2 => w - 1 - x, 3 => w - 1 - y, _ => x }
             let yy = match a.rotation { 1 => h - 1 - x, 2 => h - 1 - y, 3 => x, _ => y }
-            if a.mirror == 1 { xx = w - 1 - xx }
-            if a.mirror == 2 { yy = h - 1 - yy }
+            if a.mirror == 2 { xx = w - 1 - xx }
+            if a.mirror == 1 { yy = h - 1 - yy }
             let pos = (yy * w + xx) * ch
             let l = t.planes[0].pixels[i * t.planes[0].stride + j].to_i64()
             let yq = if f.full { l * 65536 } else { (l - 16 * scale) * maxval * 65536 / (219 * scale) }
@@ -89,6 +108,10 @@ pub fn decode_avif(data: [u8], options: DecodeOptions) -> DecodedImage fails { h
 
 priv fn av_encode(image: heme.core.RasterImage, metadata: ImageMetadata, options: EncodeOptions) -> Vec<u8> needs { AvExecution } fails { heme.core.HemeError } {
     check_raster(image)?
+    if !options.strip_metadata {
+        metadata_limit(metadata.icc.len())?
+        metadata_limit(metadata.exif.len())?
+    }
     if image.meta.width > 65535 || image.meta.height > 65535 { fail .LimitExceeded { detail: "AVIF dimensions" } }
     let mono = image.meta.channels() <= 2
     let quality = std.num.clamp(options.quality.to_u64(), 1u64, 100u64)
@@ -116,6 +139,7 @@ priv fn av_encode(image: heme.core.RasterImage, metadata: ImageMetadata, options
         if transparent { alpha = av_encode_obus(image, 0, true, true, false)? }
     }
     let a = AvItems { width: image.meta.width, height: image.meta.height, mono, main: move main, alpha: move alpha,
+        primaries: av_primaries(image.meta.color_space), transfer: av_transfer(image.meta.color_space),
         matrix: if rgb { 0u64 } else { 6u64 }, metadata: if options.strip_metadata { ImageMetadata.empty() } else { metadata.clone() } }
     if a.main.len() + a.alpha.len() + a.metadata.icc.len() + a.metadata.exif.len() > 4294966271 {
         fail .LimitExceeded { detail: "AVIF exceeds 32-bit file offsets" }
@@ -125,7 +149,7 @@ priv fn av_encode(image: heme.core.RasterImage, metadata: ImageMetadata, options
 
 priv service AvExecution {
     fn encode_tiles(f: AvFrame, image: heme.core.RasterImage, alpha: bool) -> Vec<Vec<u8>> fails { heme.core.HemeError }
-    fn decode_tiles(f: AvFrame, d: [u8], offsets: [AvBox]) -> Vec<AvTile> fails { heme.core.HemeError }
+    fn decode_tiles(f: AvFrame, d: [u8], offsets: [AvBox], mut joined: AvTile) fails { heme.core.HemeError }
 }
 
 priv layer AvSerial: AvExecution {
@@ -135,10 +159,11 @@ priv layer AvSerial: AvExecution {
         result
     }
 
-    fn decode_tiles(f: AvFrame, d: [u8], offsets: [AvBox]) -> Vec<AvTile> fails { heme.core.HemeError } {
-        let result: Vec<AvTile> = []
-        for i in 0..offsets.len() { result.push(av_decode_tile(f, i, d[offsets[i].p..offsets[i].end])?) }
-        result
+    fn decode_tiles(f: AvFrame, d: [u8], offsets: [AvBox], mut joined: AvTile) fails { heme.core.HemeError } {
+        for i in 0..offsets.len() {
+            let tile = av_decode_tile(f, i, d[offsets[i].p..offsets[i].end])?
+            av_join(mut joined, tile, f)
+        }
     }
 }
 
@@ -147,8 +172,20 @@ priv layer AvParallel: AvExecution needs { std.tasks.Tasks } {
         std.tasks.all_n(f.cols * f.rows, std.tasks.Tasks.width(), { i => try av_encode_tile(f, i, image, alpha) })?
     }
 
-    fn decode_tiles(f: AvFrame, d: [u8], offsets: [AvBox]) -> Vec<AvTile> fails { heme.core.HemeError } {
-        std.tasks.all_n(offsets.len(), std.tasks.Tasks.width(), { i => try av_decode_tile(f, i, d[offsets[i].p..offsets[i].end]) })?
+    fn decode_tiles(f: AvFrame, d: [u8], offsets: [AvBox], mut joined: AvTile) fails { heme.core.HemeError } {
+        // Joining releases each batch before the next one is decoded.
+        // Even on a wide pool never retain a second complete frame.
+        let width = std.num.min(std.tasks.Tasks.width(), std.num.min(8u64, (offsets.len() + 1) / 2))
+        let first = 0u64
+        while first < offsets.len() {
+            let count = std.num.min(width, offsets.len() - first)
+            let tiles = std.tasks.all_n(count, width, { k =>
+                let i = first + k
+                try av_decode_tile(f, i, d[offsets[i].p..offsets[i].end])
+            })?
+            for tile in tiles.view_of() { av_join(mut joined, tile, f) }
+            first += count
+        }
     }
 }
 

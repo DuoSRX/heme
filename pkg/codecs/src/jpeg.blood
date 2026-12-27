@@ -3650,6 +3650,9 @@ pub fn JpegStreamWriter.start(fd: std.os.Fd, meta: heme.core.ImageMeta, metadata
     if meta.format != .U8 || (meta.layout != .Gray && meta.layout != .Rgb && meta.layout != .Rgba) {
         fail .UnsupportedFormat { detail: "streaming JPEG requires 8-bit gray, RGB or RGBA" }
     }
+    if options.trellis {
+        fail .UnsupportedFormat { detail: "streaming JPEG writer does not support trellis quantization" }
+    }
     if band_rows == 0 { fail .InvalidParameter { detail: "zero JPEG band height" } }
     let header: Vec<u8> = []
     let enc = jpeg_header(mut header, meta, metadata, jpeg_config(meta, options), .EachRow)?

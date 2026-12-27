@@ -18,17 +18,20 @@ pub fn is_jxl(data: [u8]) -> bool {
 }
 
 priv struct JxlFile {
+    start: u64 = 0,
+    end: u64,
     stream: Vec<u8>,
     metadata: ImageMetadata,
 }
 
-priv fn jxl_unbox(data: [u8], preserve: bool) -> JxlFile fails { heme.core.HemeError } {
+priv fn jxl_unbox(data: [u8], options: DecodeOptions, probe: bool) -> JxlFile fails { heme.core.HemeError } {
     if !is_jxl(data) { fail jxl_bad("bad signature") }
-    let file = JxlFile { stream: [], metadata: ImageMetadata.empty() }
+    let file = JxlFile { end: data.len(), stream: [], metadata: ImageMetadata.empty() }
     if data.starts_with(b"\xff\x0a") { return file }
     let p = 12u64
     let index = 0u64
     let done = false
+    let total = 0u64
     while p < data.len() {
         if data.len() - p < 8 { fail jxl_bad("short box") }
         let size = data.load_u32_be(p).to_u64()
@@ -58,9 +61,29 @@ priv fn jxl_unbox(data: [u8], preserve: bool) -> JxlFile fails { heme.core.HemeE
                 if index != 0 { fail jxl_bad("mixed jxlc and jxlp") }
                 done = true
             }
-            if file.stream.len() + payload.len() - start > 536870912 { fail .LimitExceeded { detail: "JXL stream" } }
-            for byte in payload[start..] { file.stream.push(byte) }
-        } else if preserve && file.metadata.exif.len() == 0 {
+            total += payload.len() - start
+            if total > 536870912 { fail .LimitExceeded { detail: "JXL stream" } }
+            if done && index <= 1 {
+                // A jxlc or single final jxlp can use the original storage.
+                file.start = p + header + start
+                file.end = p + size
+            } else {
+                // The supported header includes at most one 1071-byte name.
+                // Validate it before copying a large part, even if split at
+                // a byte boundary. Probes need only this bounded prefix.
+                let prefix = 2048u64
+                if file.stream.len() < prefix {
+                    let stop = std.num.min(payload.len(), start + prefix - file.stream.len())
+                    file.stream.push_bytes(payload[start..stop])
+                    start = stop
+                    if file.stream.len() == prefix {
+                        let r = JxlBits {}
+                        let _ = jxl_header(file.stream.view_of(), mut r, options)?
+                    }
+                }
+                if !probe { file.stream.push_bytes(payload[start..]) }
+            }
+        } else if !probe && options.preserve_metadata && file.metadata.exif.len() == 0 {
             if tag == 0x45786966 { file.metadata.exif = jxl_exif(payload)? }
             else if tag == 0x62726f62 && payload.starts_with(b"Exif") {
                 let expanded = jxl_brob(payload[4..])?
@@ -70,7 +93,7 @@ priv fn jxl_unbox(data: [u8], preserve: bool) -> JxlFile fails { heme.core.HemeE
         // xml and unknown boxes have no representation in ImageMetadata.
         p += size
     }
-    if !done || !file.stream.view_of().starts_with(b"\xff\x0a") { fail jxl_bad("missing codestream") }
+    if !done || total < 2 { fail jxl_bad("missing codestream") }
     file
 }
 
@@ -234,9 +257,9 @@ priv fn jxl_header(d: [u8], mut r: JxlBits, options: DecodeOptions) -> JxlHeader
 }
 
 pub fn probe_jxl(data: [u8]) -> ProbeInfo fails { heme.core.HemeError } {
-    let file = jxl_unbox(data, false)?
+    let file = jxl_unbox(data, DecodeOptions {}, true)?
     let r = JxlBits {}
-    let h = jxl_header(if file.stream.len() == 0 { data } else { file.stream.view_of() }, mut r, DecodeOptions {})?
+    let h = jxl_header(if file.stream.len() == 0 { data[file.start..file.end] } else { file.stream.view_of() }, mut r, DecodeOptions {})?
     ProbeInfo { meta: h.meta, width: h.meta.width, height: h.meta.height, bit_depth: h.depth.to_u8(), has_icc: h.icc }
 }
 

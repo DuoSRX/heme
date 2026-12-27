@@ -186,12 +186,40 @@ pub fn validate_decode_dims(
     }
 }
 
+priv fn selected_page(data: [u8], format: CodecFormat, options: DecodeOptions)
+    -> Option<DecodedImage> fails { heme.core.HemeError } {
+    let .Some(p) = options.page else { return .None }
+    let page = p.to_u64()
+    if format == .Tiff || format == .Ico { return .None }
+    if format == .Gif {
+        let index = gif_index(data, options, false, true)?
+        return .Some(anim_page(data, move index, page)?)
+    }
+    if format == .Webp && is_animated(data) {
+        let end = 8 + data.load_u32_le(4).to_u64()
+        let index = anim_webp_index(data[..end], options)?
+        return .Some(anim_page(data, move index, page)?)
+    }
+    if format == .Avif {
+        let file = AvBox { end: data.len() }
+        if avis_brand(data, mut file)? && av_find(data, file, b"moov")?.end != 0 {
+            let index = avis_index(data, options)?
+            if page >= index.color.len() { fail .InvalidParameter { detail: "AVIF frame out of range" } }
+            let frame = avis_frame(data, index, page)?
+            return .Some(DecodedImage { image: move frame.image, metadata: move index.metadata, format })
+        }
+    }
+    if page != 0 { fail .InvalidParameter { detail: "image page out of range" } }
+    .None
+}
+
 /// Auto-detect format via magic bytes and decode any supported pure-Blood codec.
 pub fn decode_image(data: [u8], options: DecodeOptions) -> DecodedImage fails { heme.core.HemeError } {
     let fmt = match sniff_format(data) {
         .Some(f) => f,
         .None => fail .UnsupportedFormat { detail: "unrecognized image magic bytes" },
     }
+    if selected_page(data, fmt, options)? is .Some(decoded) { return decoded }
     match fmt {
         .Png => decode_png(data, options)?,
         .Jpeg => decode_jpeg(data, options)?,
@@ -251,6 +279,7 @@ pub fn decode_image_parallel(data: [u8], options: DecodeOptions) -> DecodedImage
         .Some(f) => f,
         .None => fail .UnsupportedFormat { detail: "unrecognized image magic bytes" },
     }
+    if selected_page(data, fmt, options)? is .Some(decoded) { return decoded }
     match fmt {
         .Jpeg => decode_jpeg_parallel(data, options)?,
         .Webp => decode_webp_parallel(data, options)?,

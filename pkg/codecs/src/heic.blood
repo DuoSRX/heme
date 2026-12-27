@@ -67,6 +67,8 @@ priv struct HcItem {
     depth: u64 = 0,
     config: AvBox = AvBox {},
     icc: AvBox = AvBox {},
+    primaries: u64 = 2,
+    transfer: u64 = 2,
     matrix: u64 = 256,
     full: bool = false,
     crop: AvBox = AvBox {},
@@ -143,7 +145,8 @@ priv fn hc_prop(d: [u8], box: AvBox, mut item: HcItem, essential: bool) fails { 
     } else if hc_is(b, b"colr") {
         let kind = AvBox { tag: hc_take(mut b, d, 4)? }
         if hc_is(kind, b"nclx") {
-            hc_take(mut b, d, 4)?
+            item.primaries = hc_take(mut b, d, 2)?
+            item.transfer = hc_take(mut b, d, 2)?
             item.matrix = hc_take(mut b, d, 2)?
             item.full = hc_take(mut b, d, 1)? >= 128
         } else if hc_is(kind, b"prof") || hc_is(kind, b"rICC") { item.icc = b }
@@ -273,12 +276,17 @@ priv struct HcJob {
     crop_x: u64,
     crop_y: u64,
     alpha: bool,
-    params: HvParams,
+    config: u64,
+    matrix: u64,
+    full: bool,
 }
 
 priv struct HcPlan {
     items: Vec<HcItem> = [],
     jobs: Vec<HcJob> = [],
+    configs: Vec<HvParams> = [],
+    config_index: Map<(u64, u64), u64> = Map.new(),
+    color_space: heme.core.ColorSpace = .Srgb,
     transform: HcView = HcView {},
     metadata: ImageMetadata,
     alpha: bool = false,
@@ -291,24 +299,31 @@ priv struct HcPlan {
 priv fn hc_job(d: [u8], mut plan: HcPlan, root: u64, idx: u64, col: u64, row: u64, alpha: bool) fails { heme.core.HemeError } {
     if !hc_is(plan.items[idx].kind, b"hvc1") { fail .UnsupportedFormat { detail: "HEIF requires hvc1 image tiles" } }
     let v = hc_view(d, plan.items[idx])?
-    let p = hv_config(d, plan.items[idx].config)?
+    let box = plan.items[idx].config
+    let key = (box.p, box.end - box.p)
+    let config = if (try plan.config_index.get(key)) is .Ok(k) { k } else {
+        let k = plan.configs.len()
+        plan.configs.push(hv_config(d, box)?)
+        plan.config_index.insert(key, k)
+        k
+    }
+    let p = plan.configs[config]
     if p.width != plan.items[idx].w || p.height != plan.items[idx].h ||
         (plan.items[idx].depth != 0 && plan.items[idx].depth != p.depth) {
         fail .MalformedInput { detail: "HEIF inconsistent coded image properties" }
     }
-    if plan.items[root].matrix != 256 {
-        p.matrix = plan.items[root].matrix
-        p.full = plan.items[root].full
-    } else if plan.items[idx].matrix != 256 {
-        p.matrix = plan.items[idx].matrix
-        p.full = plan.items[idx].full
-    }
+    // Container overrides belong to the job, never to the shared hvcC.
+    let color = if plan.items[root].matrix != 256 { root } else { idx }
+    let override = plan.items[color].matrix != 256
+    let matrix = if override { plan.items[color].matrix } else { p.matrix }
+    let full = if override { plan.items[color].full } else { p.full }
     if !alpha {
         if plan.depth == 0 { plan.depth = p.depth
             plan.mono = p.mono
+            plan.color_space = cicp_color(plan.items[color].primaries, plan.items[color].transfer, p.mono)
         }
         if plan.depth != p.depth || plan.mono != p.mono { fail .MalformedInput { detail: "HEIF inconsistent tile formats" } }
-        if !p.mono && p.matrix != 0 && p.matrix != 1 && p.matrix != 2 && p.matrix != 5 && p.matrix != 6 && p.matrix != 9 {
+        if !p.mono && matrix != 0 && matrix != 1 && matrix != 2 && matrix != 5 && matrix != 6 && matrix != 9 {
             fail .UnsupportedFormat { detail: "HEIF matrix coefficients" }
         }
     } else { plan.alpha = true }
@@ -322,7 +337,7 @@ priv fn hc_job(d: [u8], mut plan: HcPlan, root: u64, idx: u64, col: u64, row: u6
         fail .LimitExceeded { detail: "HEIF aggregate decode size" }
     }
     plan.jobs.push(HcJob { index: idx, x: col * width, y: row * height, width, height,
-        crop_x: if tile { v.x } else { 0u64 }, crop_y: if tile { v.y } else { 0u64 }, alpha, params: move p })
+        crop_x: if tile { v.x } else { 0u64 }, crop_y: if tile { v.y } else { 0u64 }, alpha, config, matrix, full })
 }
 
 priv fn hc_layer(d: [u8], mut plan: HcPlan, root: u64, alpha: bool) fails { heme.core.HemeError } {
@@ -378,7 +393,7 @@ priv fn hc_meta(plan: HcPlan) -> heme.core.ImageMeta fails { heme.core.HemeError
     let h = if swap { v.w } else { v.h }
     let ch = 1 + 2 * av_flag(!plan.mono) + av_flag(plan.alpha)
     heme.core.ImageMeta.new(w.to_u32(), h.to_u32(), if plan.depth == 8 { .U8 } else { .U16 },
-        if plan.mono { .GraySrgb } else { .Srgb }, heme.core.ChannelLayout.from_channels(ch.to_u8())?)?
+        plan.color_space, heme.core.ChannelLayout.from_channels(ch.to_u8())?)?
 }
 
 priv fn hc_plan(d: [u8], options: DecodeOptions) -> HcPlan fails { heme.core.HemeError } {
@@ -464,8 +479,7 @@ priv fn hc_chroma(samples: [u16], base: u64, x: u64, y: u64, p: HvParams, interp
     (9 * here + 3 * (a + b) + c + 8) >> 4
 }
 
-priv fn hc_render(mut image: heme.core.RasterImage, v: HcView, depth: u64, job: HcJob, frame: HvFrame) {
-    let p = job.params
+priv fn hc_render(mut image: heme.core.RasterImage, v: HcView, depth: u64, job: HcJob, p: HvParams, frame: HvFrame) {
     let w = image.meta.width.to_u64()
     let h = image.meta.height.to_u64()
     let ch = image.meta.channels().to_u64()
@@ -474,8 +488,8 @@ priv fn hc_render(mut image: heme.core.RasterImage, v: HcView, depth: u64, job: 
     // Odd mirrored or rotated planes cannot retain the original 4:2:0
     // sample positions. Interpolate at luma resolution before reordering.
     let interpolate = p.sub == 1 && (v.rotation != 0 || v.mirror != 0) && ((v.w | v.h) & 1) != 0
-    let matrix: [i64; 4] = if p.matrix == 1 { [103206,12276,30679,121609] }
-        else if p.matrix == 9 { [96639,10784,37444,123299] } else { [91881,22554,46802,116130] }
+    let matrix: [i64; 4] = if job.matrix == 1 { [103206,12276,30679,121609] }
+        else if job.matrix == 9 { [96639,10784,37444,123299] } else { [91881,22554,46802,116130] }
     for j in 0..job.height {
         if job.y + j < v.y || job.y + j >= v.y + v.h { continue }
         let y = job.y + j - v.y
@@ -490,15 +504,15 @@ priv fn hc_render(mut image: heme.core.RasterImage, v: HcView, depth: u64, job: 
             if v.mirror == 1 { yy = h - 1 - yy }
             let pos = (yy * w + xx) * ch
             let l = frame.pixels[sy * p.w + sx].to_i64()
-            let yq = if p.full || job.alpha { l * 65536 } else { (l - 16 * scale) * peak * 65536 / (219 * scale) }
+            let yq = if job.full || job.alpha { l * 65536 } else { (l - 16 * scale) * peak * 65536 / (219 * scale) }
             let values: [i64; 3] = [yq,0,0]
             let color = !p.mono && !job.alpha
             if color {
                 let u = hc_chroma(frame.pixels.view_of(), hv_plane(p, 1), sx, sy, p, interpolate)
                 let r = hc_chroma(frame.pixels.view_of(), hv_plane(p, 2), sx, sy, p, interpolate)
-                if p.matrix == 0 { values = [r * 65536,l * 65536,u * 65536] }
+                if job.matrix == 0 { values = [r * 65536,l * 65536,u * 65536] }
                 else {
-                    let range = if p.full { peak } else { 224 * scale }
+                    let range = if job.full { peak } else { 224 * scale }
                     let cb = (u - 128 * scale) * peak
                     let cr = (r - 128 * scale) * peak
                     values[0] = yq + matrix[0] * cr / range
@@ -519,7 +533,7 @@ priv fn hc_render(mut image: heme.core.RasterImage, v: HcView, depth: u64, job: 
 priv fn hc_decode_job(d: [u8], plan: HcPlan, idx: u64) -> HvFrame fails { heme.core.HemeError } {
     let job = plan.jobs[idx]
     let data = hc_payload(d, plan.items[job.index], 268435456)?
-    hv_decode(data.view_of(), job.params)?
+    hv_decode(data.view_of(), plan.configs[job.config])?
 }
 
 priv service HcExecution {
@@ -548,12 +562,15 @@ priv fn hc_decode(data: [u8], options: DecodeOptions) -> DecodedImage needs { Hc
         let count = 0u64
         let pixels = 0u64
         while first + count < plan.jobs.len() && count < 16 && pixels < 4194304 {
-            let p = plan.jobs[first + count].params
+            let p = plan.configs[plan.jobs[first + count].config]
             pixels += p.w * p.h
             count += 1
         }
         let frames = HcExecution.decode_jobs(data, plan, first, count)?
-        for i in 0..count { hc_render(mut image, plan.transform, plan.depth, plan.jobs[first + i], frames[i]) }
+        for i in 0..count {
+            let job = plan.jobs[first + i]
+            hc_render(mut image, plan.transform, plan.depth, job, plan.configs[job.config], frames[i])
+        }
         first += count
     }
     DecodedImage { image: move image, metadata: move plan.metadata, format: .Heic }

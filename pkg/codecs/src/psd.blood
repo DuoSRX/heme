@@ -17,7 +17,8 @@ priv fn psd_section(d: [u8], mut p: u64, wide: bool) -> u64 fails { heme.core.He
     start
 }
 
-priv fn psd_resources(d: [u8], mut metadata: ImageMetadata, keep: bool) fails { heme.core.HemeError } {
+priv fn psd_resources(d: [u8], mut metadata: ImageMetadata, keep: bool) -> u16 fails { heme.core.HemeError } {
+    let transparent = 256u16
     let p = 0u64
     while p < d.len() {
         if p + 7 > d.len() || !d[p..].starts_with(b"8BIM") {
@@ -30,6 +31,8 @@ priv fn psd_resources(d: [u8], mut metadata: ImageMetadata, keep: bool) fails { 
         if p > d.len() { fail .MalformedInput { detail: "short PSD resource name" } }
         let start = psd_section(d, mut p, false)?
         let len = p - start
+        // The index affects raster samples even when metadata is discarded.
+        if id == 0x0417 && len == 2 { transparent = d.load_u16_be(start) }
         if keep && id == 0x040f && metadata.icc.is_empty() {
             metadata_limit(len)?
             metadata.icc.push_bytes(d[start..p])
@@ -41,12 +44,72 @@ priv fn psd_resources(d: [u8], mut metadata: ImageMetadata, keep: bool) fails { 
         p += len % 2
         if p > d.len() { fail .MalformedInput { detail: "missing PSD resource padding" } }
     }
+    transparent
+}
+
+// The primary Layer Info can be empty in high-depth documents. Walk
+// additional layer information by its declared lengths, including PSB's
+// selected 64-bit lengths, without scanning compressed data for tags.
+priv fn psd_layers(d: [u8], psb: bool, depth: u16) -> (u64, u64) fails { heme.core.HemeError } {
+    let p = 0u64
+    if d.len() < (if psb { 8u64 } else { 4u64 }) + 2 { return (0, 0) }
+    let start = psd_section(d, mut p, psb)?
+    if p - start >= 2 && d.load_u16_be(start) != 0 { return (start, p) }
+    if depth == 8 || d.len() - p < 4 { return (0, 0) }
+    if !d[p..].starts_with(b"8BIM") && !d[p..].starts_with(b"8B64") {
+        let _ = psd_section(d, mut p, false)? // Global layer mask.
+    }
+    while p + 12 <= d.len() {
+        if !d[p..].starts_with(b"8BIM") && !d[p..].starts_with(b"8B64") { break }
+        let key = d[p + 4..p + 8]
+        let layers = key.starts_with(b"Lr16") || key.starts_with(b"Lr32")
+        let wide = psb && (layers || key.starts_with(b"LMsk") || key.starts_with(b"Layr")
+            || key.starts_with(b"Mt16") || key.starts_with(b"Mt32") || key.starts_with(b"Mtrn")
+            || key.starts_with(b"Alph") || key.starts_with(b"FMsk") || key.starts_with(b"lnk2")
+            || key.starts_with(b"FEid") || key.starts_with(b"FXid") || key.starts_with(b"PxSD"))
+        p += 8
+        let at = psd_section(d, mut p, wide)?
+        if layers && p - at >= 2 && d.load_u16_be(at) != 0 { return (at, p) }
+        p += (4 - (p - at) % 4) % 4
+    }
+    (0, 0)
+}
+
+// ImageMagick can write a single full-canvas layer and a byte-identical
+// straight composite with a negative count. Only waive matte removal when
+// the stored plane data (including PackBits row counts) actually agrees.
+priv fn psd_straight_copy(layer: [u8], composite: [u8], w: u32, h: u32, planes: u64, psb: bool) -> bool {
+    let stride = if psb { 10u64 } else { 6u64 }
+    let blend = 20 + stride * planes
+    if layer.len() < blend + 16 || layer.load_u64_be(2) != 0 || layer.load_u32_be(10) != h
+        || layer.load_u32_be(14) != w || layer.load_u16_be(18).to_u64() != planes
+        || !layer[blend..].starts_with(b"8BIMnorm\xff\x00\x00") { return false }
+    let p = blend + 16 + layer.load_u32_be(blend + 12).to_u64()
+    let compression = composite.load_u16_be(0)
+    let rows = if compression == 0 { 0u64 } else { h.to_u64() * (if psb { 4u64 } else { 2u64 }) }
+    let at = 2 + rows * planes
+    if at > composite.len() { return false }
+    for c in 0..planes {
+        let desc = 20 + c * stride
+        let id = if c + 1 == planes { 65535u64 } else { c }
+        if layer.load_u16_be(desc).to_u64() != id { return false }
+        let n = if psb { layer.load_u64_be(desc + 2) } else { layer.load_u32_be(desc + 2).to_u64() }
+        if p > layer.len() || n > layer.len() - p || n < 2 + rows || layer.load_u16_be(p) != compression { return false }
+        let size = n - 2 - rows
+        if size > composite.len() - at || !composite[2 + c * rows..].starts_with(layer[p + 2..p + 2 + rows])
+            || !composite[at..].starts_with(layer[p + 2 + rows..p + n]) { return false }
+        p += n
+        at += size
+    }
+    at == composite.len()
 }
 
 priv struct PsdComposite {
     meta: heme.core.ImageMeta,
     metadata: ImageMetadata,
     palette: u64,
+    transparent: u16,
+    matted: bool,
     planes: u64,
     table: u64,
     count_bytes: u64,
@@ -65,36 +128,48 @@ priv fn psd_composite(d: [u8], options: DecodeOptions) -> PsdComposite fails { h
     validate_decode_dims(width, height, options, "PSD")?
     if planes == 0 || planes > 56 { fail .MalformedInput { detail: "PSD channel count" } }
     if depth != 8 && depth != 16 { fail .UnsupportedFormat { detail: "PSD sample depth" } }
-    // Retain the first extra gray/RGB plane as alpha. Further spot channels
-    // are outside the raster layout, but still contribute to the row table.
-    let layout: heme.core.ChannelLayout = match mode {
-        1 => if planes == 1 { .Gray } else { .GrayAlpha },
-        2 => .Rgb,
-        3 => if planes == 3 { .Rgb } else { .Rgba },
-        4 => .Cmyk,
-        _ => fail .UnsupportedFormat { detail: "PSD color mode" },
-    }
     if (mode == 3 && planes < 3) || (mode == 4 && planes < 4) {
         fail .MalformedInput { detail: "missing PSD color channels" }
     }
     let cs: heme.core.ColorSpace = match mode { 1 => .GraySrgb, 4 => .Cmyk, _ => .Srgb }
-    let meta = heme.core.ImageMeta.new(width, height, if depth == 8 { .U8 } else { .U16 }, cs, layout)?
     let p = 26u64
     let color = psd_section(d, mut p, false)?
     let palette = if mode == 2 { color } else { 0u64 }
     if mode == 2 && p - color != 768 { fail .MalformedInput { detail: "PSD indexed palette length" } }
     let resources = psd_section(d, mut p, false)?
     let metadata = ImageMetadata.empty()
-    psd_resources(d[resources..p], mut metadata, options.preserve_metadata)?
-    attach_profile(mut meta, mut metadata)
-    let _ = psd_section(d, mut p, psb)?
+    let transparent = psd_resources(d[resources..p], mut metadata, options.preserve_metadata)?
+    let mask = psd_section(d, mut p, psb)?
     if p + 2 > d.len() { fail .MalformedInput { detail: "missing PSD composite" } }
     let count_bytes = match d.load_u16_be(p) {
         0 => 0u64,
         1 => if psb { 4u64 } else { 2u64 },
         _ => fail .UnsupportedFormat { detail: "PSD composite compression" },
     }
-    PsdComposite { meta, metadata, palette, planes, table: p + 2, count_bytes }
+    let extra = (mode == 1 && planes > 1) || (mode == 3 && planes > 3)
+    let alpha = extra
+    let matted = false
+    if extra {
+        let (start, end) = psd_layers(d[mask..p], psb, depth)?
+        if end > start {
+            let layer = d[mask + start..mask + end]
+            let count = layer.load_u16_be(0).to_i16()
+            // Positive counts describe saved selections. Flat writers
+            // without layer data store an unmatted first extra channel.
+            alpha = count < 0
+            matted = alpha && !(count == -1 && psd_straight_copy(layer, d[p..], width, height, planes, psb))
+        }
+    }
+    let layout: heme.core.ChannelLayout = match mode {
+        1 => if alpha { .GrayAlpha } else { .Gray },
+        2 => if transparent < 256 { .Rgba } else { .Rgb },
+        3 => if alpha { .Rgba } else { .Rgb },
+        4 => .Cmyk,
+        _ => fail .UnsupportedFormat { detail: "PSD color mode" },
+    }
+    let meta = heme.core.ImageMeta.new(width, height, if depth == 8 { .U8 } else { .U16 }, cs, layout)?
+    attach_profile(mut meta, mut metadata)
+    PsdComposite { meta, metadata, palette, transparent, matted, planes, table: p + 2, count_bytes }
 }
 
 pub fn probe_psd(data: [u8], options: DecodeOptions) -> heme.core.ImageMeta fails { heme.core.HemeError } {
@@ -127,7 +202,13 @@ priv fn psd_unpack(src: [u8], size: u64, mut row: Vec<u8>) fails { heme.core.Hem
     if row.len() != size { fail .MalformedInput { detail: "short PSD PackBits row" } }
 }
 
-priv fn psd_store_row(mut image: heme.core.RasterImage, row: [u8], plane: u64, y: u64, palette: [u8])
+@inline
+priv fn psd_unmatte(c: u32, a: u32, peak: u32) -> u32 {
+    if a == 0 || c + a <= peak { return 0 }
+    ((c + a - peak) * peak + a / 2) / a
+}
+
+priv fn psd_store_row(mut image: heme.core.RasterImage, row: [u8], plane: u64, y: u64, palette: [u8], info: PsdComposite)
     fails { heme.core.HemeError } {
     let ch = image.meta.channels().to_u64()
     let wide = image.meta.format == .U16
@@ -142,11 +223,24 @@ priv fn psd_store_row(mut image: heme.core.RasterImage, row: [u8], plane: u64, y
                 if wide { image.tile.u16_data[dst + k] = c.to_u16() * 257 }
                 else { image.tile.u8_data[dst + k] = c }
             }
+            if ch == 4 {
+                if wide { image.tile.u16_data[dst + 3] = if v == info.transparent { 0u16 } else { 65535u16 } }
+                else { image.tile.u8_data[dst + 3] = if v == info.transparent { 0u8 } else { 255u8 } }
+            }
         } else {
             // The merged PSD stores the complement of each ink coverage.
             if cmyk { v = if wide { 65535 - v } else { 255 - v } }
             if wide { image.tile.u16_data[dst + plane] = v }
             else { image.tile.u8_data[dst + plane] = v.to_u8() }
+            if info.matted && plane + 1 == ch {
+                for k in dst..dst + plane {
+                    if wide {
+                        image.tile.u16_data[k] = psd_unmatte(image.tile.u16_data[k].to_u32(), v.to_u32(), 65535).to_u16()
+                    } else {
+                        image.tile.u8_data[k] = psd_unmatte(image.tile.u8_data[k].to_u32(), v.to_u32(), 255).to_u8()
+                    }
+                }
+            }
         }
         dst += ch
     }
@@ -181,12 +275,12 @@ pub fn decode_psd(data: [u8], options: DecodeOptions) -> DecodedImage fails { he
     for plane in 0..used {
         for y in 0..h {
             if info.count_bytes == 0 {
-                psd_store_row(mut image, data[p..p + size], plane, y, palette)?
+                psd_store_row(mut image, data[p..p + size], plane, y, palette, info)?
                 p += size
             } else {
                 let len = psd_row_length(data, info, plane * h + y)
                 psd_unpack(data[p..p + len], size, mut row)?
-                psd_store_row(mut image, row, plane, y, palette)?
+                psd_store_row(mut image, row, plane, y, palette, info)?
                 p += len
             }
         }

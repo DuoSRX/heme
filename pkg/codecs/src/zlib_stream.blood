@@ -239,10 +239,10 @@ priv fn zlib_build_table(
         left = (left << 1i64) - counts[l].to_i64()
         if left < 0i64 { fail .MalformedInput { detail: "oversubscribed PNG deflate tree" } }
     }
-    if left > 0i64 {
-        // RFC 1951 / zlib permits an incomplete single-symbol distance tree of length 1.
-        let single_dist = is_dist && total_syms == 1u32 && max_len == 1u32
-        if !single_dist { fail .MalformedInput { detail: "incomplete PNG deflate tree" } }
+    // Either alphabet may have a single one-bit code. The literal
+    // alphabet must still include EOB, even for an empty block.
+    if left > 0i64 && !(total_syms == 1u32 && max_len == 1u32) {
+        fail .MalformedInput { detail: "incomplete PNG deflate tree" }
     }
 
     let next_code: [u32; 16] = [0u32; 16]

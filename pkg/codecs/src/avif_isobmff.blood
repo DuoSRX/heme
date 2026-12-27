@@ -67,6 +67,8 @@ priv struct AvItems {
     matrix: u64 = 2,
     full: bool = false,
     nclx: bool = false,
+    icc_start: u64 = 0,
+    icc_end: u64 = 0,
     rotation: u64 = 0,
     mirror: u64 = 0,
     main: Vec<u8>,
@@ -100,8 +102,9 @@ priv fn av_property(d: [u8], box: AvBox, mut a: AvItems, preserve: bool, essenti
             a.matrix = b.take(d, 2)?
             a.full = b.take(d, 1)? >= 128
         } else if preserve && (kind.is_box(b"prof") || kind.is_box(b"rICC")) {
-            a.metadata.icc = []
-            a.metadata.icc.push_bytes(d[b.p..b.end])
+            metadata_limit(b.end - b.p)?
+            a.icc_start = b.p
+            a.icc_end = b.end
         }
     } else if b.is_box(b"irot") {
         let r = b.take(d, 1)? & 3
@@ -115,7 +118,7 @@ priv fn av_property(d: [u8], box: AvBox, mut a: AvItems, preserve: bool, essenti
     } else if essential { fail .UnsupportedFormat { detail: "AVIF essential item property" } }
 }
 
-priv fn av_properties(d: [u8], iprp: AvBox, primary: u64, aux: [u64], mut a: AvItems, preserve: bool) -> u64 fails { heme.core.HemeError } {
+priv fn av_properties(d: [u8], iprp: AvBox, primary: u64, aux: [u64], mut a: AvItems, preserve: bool, color_only: bool = false) -> u64 fails { heme.core.HemeError } {
     let ipco = av_find(d, iprp, b"ipco")?
     let props: Vec<AvBox> = []
     while ipco.p < ipco.end {
@@ -125,16 +128,21 @@ priv fn av_properties(d: [u8], iprp: AvBox, primary: u64, aux: [u64], mut a: AvI
     let boxes = iprp
     let alpha = 0u64
     let config = false
+    let entries = 0u64
+    let associations = 0u64
     while boxes.p < boxes.end {
         let b = boxes.next_box(d)?
         if !b.is_box(b"ipma") { continue }
         let version = b.take(d, 1)?
         let size = 1 + (b.take(d, 3)? & 1)
         let count = b.take(d, 4)?
-        if count > 4096 { fail .LimitExceeded { detail: "AVIF item associations" } }
+        entries += count
+        if version > 1 || count > 4096 || entries > 8192 { fail .LimitExceeded { detail: "AVIF item associations" } }
         for _ in 0..count {
             let id = b.take(d, if version == 0 { 2u64 } else { 4u64 })?
             let n = b.take(d, 1)?
+            associations += n
+            if associations > 8192 { fail .LimitExceeded { detail: "AVIF property associations" } }
             let is_aux = false
             for k in aux { if k == id { is_aux = true } }
             for _ in 0..n {
@@ -143,6 +151,7 @@ priv fn av_properties(d: [u8], iprp: AvBox, primary: u64, aux: [u64], mut a: AvI
                 if index == 0 { continue }
                 if index > props.len() { fail .MalformedInput { detail: "AVIF property index" } }
                 let prop = props[index - 1]
+                if color_only && !prop.is_box(b"colr") { continue }
                 if id == primary {
                     if prop.is_box(b"av1C") { config = true }
                     av_property(d, prop, mut a, preserve, entry != index)?
@@ -153,11 +162,11 @@ priv fn av_properties(d: [u8], iprp: AvBox, primary: u64, aux: [u64], mut a: AvI
             }
         }
     }
-    if !config { fail .MalformedInput { detail: "AVIF missing av1C" } }
+    if !color_only && !config { fail .MalformedInput { detail: "AVIF missing av1C" } }
     alpha
 }
 
-priv fn av_item(d: [u8], loc: AvBox, idat: AvBox, target: u64) -> Vec<u8> fails { heme.core.HemeError } {
+priv fn av_item(d: [u8], loc: AvBox, idat: AvBox, target: u64, exif: bool = false) -> Vec<u8> fails { heme.core.HemeError } {
     let b = loc
     let v = b.take(d, 4)? >> 24
     if v > 2 { fail .UnsupportedFormat { detail: "AVIF iloc version" } }
@@ -193,11 +202,76 @@ priv fn av_item(d: [u8], loc: AvBox, idat: AvBox, target: u64) -> Vec<u8> fails 
             let p = src.p + base + offset
             if len == 0 { len = src.end - p }
             if len > src.end - p || len > d.len() - out.len() { fail .MalformedInput { detail: "AVIF extent length" } }
+            // The four-byte offset field is outside the retained EXIF.
+            if exif && out.len() + len > 4 { metadata_limit(out.len() + len - 4)? }
             out.push_bytes(d[p..p + len])
         }
     }
     if out.len() == 0 { fail .MalformedInput { detail: "missing AVIF item payload" } }
     out
+}
+
+// Track-level metadata can describe the entire track without a pitm.
+// For a poster, only an Exif item linked to the primary via cdsc applies.
+priv fn av_directory(d: [u8], meta: AvBox, main: u64, require_image: bool)
+    -> (Vec<u64>, u64) fails { heme.core.HemeError } {
+    let info = av_find(d, meta, b"iinf")?
+    let iv = info.take(d, 4)? >> 24
+    let n = info.take(d, 2 + 2 * av_flag(iv != 0))?
+    if n > 4096 { fail .LimitExceeded { detail: "AVIF item count" } }
+    let images = Set.new<u64>()
+    let exifs = Set.new<u64>()
+    let exif = 0u64
+    let found = false
+    for _ in 0..n {
+        let b = info.next_box(d)?
+        if !b.is_box(b"infe") { fail .MalformedInput { detail: "AVIF item info" } }
+        let v = b.take(d, 4)? >> 24
+        if v != 2 && v != 3 { continue }
+        let id = b.take(d, 2 * (v - 1))?
+        let protection = b.take(d, 2)?
+        let kind = AvBox { tag: b.take(d, 4)? }
+        if kind.is_box(b"av01") && protection == 0 {
+            let _ = images.insert(id)
+            if id == main { found = true }
+        }
+        if kind.is_box(b"Exif") && protection == 0 {
+            let _ = exifs.insert(id)
+            if main == 0 && exif == 0 { exif = id }
+        }
+    }
+    if require_image && !found { fail .UnsupportedFormat { detail: "AVIF primary must be an unprotected av01 item" } }
+    let refs = av_find(d, meta, b"iref")?
+    let aux: Vec<u64> = []
+    if refs.end != 0 {
+        let size = 2 + 2 * av_flag(refs.take(d, 4)? >> 24 != 0)
+        while refs.p < refs.end {
+            let b = refs.next_box(d)?
+            let from = b.take(d, size)?
+            let count = b.take(d, 2)?
+            for _ in 0..count {
+                if b.take(d, size)? == main {
+                    if b.is_box(b"auxl") && from != main {
+                        if aux.len() >= 64 { fail .LimitExceeded { detail: "AVIF auxiliary count" } }
+                        if images.contains(from) { aux.push(from) }
+                    }
+                    if b.is_box(b"cdsc") && exif == 0 && exifs.contains(from) { exif = from }
+                }
+            }
+        }
+    }
+    (move aux, exif)
+}
+
+priv fn av_exif(d: [u8], meta: AvBox, id: u64, mut metadata: ImageMetadata) fails { heme.core.HemeError } {
+    let bytes = av_item(d, av_find(d, meta, b"iloc")?, av_find(d, meta, b"idat")?, id, true)?
+    if bytes.len() < 4 { fail .MalformedInput { detail: "AVIF Exif item" } }
+    let skip = bytes.view_of().load_u32_be(0).to_u64()
+    if skip > bytes.len() - 4 { fail .MalformedInput { detail: "AVIF Exif offset" } }
+    let pos = if skip == 6 && exif_prefix(bytes.view_of()[4..]) == 6 { 4u64 } else { 4 + skip }
+    metadata_limit(bytes.len() - pos)?
+    metadata.exif.push_bytes(bytes.view_of()[pos..])
+    metadata.orientation = parse_exif_orientation(metadata.exif.view_of())
 }
 
 priv fn av_parse(d: [u8], options: DecodeOptions) -> AvItems fails { heme.core.HemeError } {
@@ -211,48 +285,7 @@ priv fn av_parse(d: [u8], options: DecodeOptions) -> AvItems fails { heme.core.H
     let pv = pitm.take(d, 4)? >> 24
     let main = pitm.take(d, 2 + 2 * av_flag(pv != 0))?
     if main == 0 || pv > 1 { fail .MalformedInput { detail: "AVIF primary item" } }
-    let info = av_find(d, meta, b"iinf")?
-    let iv = info.take(d, 4)? >> 24
-    let n = info.take(d, 2 + 2 * av_flag(iv != 0))?
-    if n > 4096 { fail .LimitExceeded { detail: "AVIF item count" } }
-    let images: Vec<u64> = []
-    let exif = 0u64
-    let found = false
-    for _ in 0..n {
-        let b = info.next_box(d)?
-        if !b.is_box(b"infe") { fail .MalformedInput { detail: "AVIF item info" } }
-        let v = b.take(d, 4)? >> 24
-        if v != 2 && v != 3 { continue }
-        let id = b.take(d, 2 * (v - 1))?
-        let protection = b.take(d, 2)?
-        let kind = AvBox { tag: b.take(d, 4)? }
-        if kind.is_box(b"av01") && protection == 0 {
-            images.push(id)
-            if id == main { found = true }
-        }
-        if kind.is_box(b"Exif") { exif = id }
-    }
-    if !found { fail .UnsupportedFormat { detail: "AVIF primary must be an unprotected av01 item" } }
-    let refs = av_find(d, meta, b"iref")?
-    let aux: Vec<u64> = []
-    let described = false
-    if refs.end != 0 {
-        let size = 2 + 2 * av_flag(refs.take(d, 4)? >> 24 != 0)
-        while refs.p < refs.end {
-            let b = refs.next_box(d)?
-            let from = b.take(d, size)?
-            let count = b.take(d, 2)?
-            for _ in 0..count {
-                if b.take(d, size)? == main {
-                    if b.is_box(b"auxl") && from != main {
-                        if aux.len() >= 64 { fail .LimitExceeded { detail: "AVIF auxiliary count" } }
-                        for id in images.view_of() { if id == from { aux.push(id) } }
-                    }
-                    if b.is_box(b"cdsc") && from == exif { described = true }
-                }
-            }
-        }
-    }
+    let (aux, exif) = av_directory(d, meta, main, true)?
     let a = AvItems { main: [], alpha: [], metadata: ImageMetadata.empty() }
     let props = av_find(d, meta, b"iprp")?
     let alpha = av_properties(d, props, main, aux.view_of(), mut a, options.preserve_metadata)?
@@ -262,11 +295,9 @@ priv fn av_parse(d: [u8], options: DecodeOptions) -> AvItems fails { heme.core.H
     let idat = av_find(d, meta, b"idat")?
     a.main = av_item(d, loc, idat, main)?
     if alpha != 0 { a.alpha = av_item(d, loc, idat, alpha)? }
-    if options.preserve_metadata && exif != 0 && described {
-        let bytes = av_item(d, loc, idat, exif)?
-        if bytes.len() < 4 || bytes.view_of().load_u32_be(0).to_u64() > bytes.len() - 4 { fail .MalformedInput { detail: "AVIF Exif offset" } }
-        a.metadata.exif.push_bytes(bytes.view_of()[4..])
-        a.metadata.orientation = parse_exif_orientation(a.metadata.exif.view_of())
+    if options.preserve_metadata {
+        a.metadata.icc.push_bytes(d[a.icc_start..a.icc_end])
+        if exif != 0 { av_exif(d, meta, exif, mut a.metadata)? }
     }
     a
 }
@@ -307,18 +338,30 @@ priv fn av_level(w: u64, h: u64) -> u64 {
     else { 31u64 }
 }
 
-priv fn av_file(a: AvItems) -> Vec<u8> {
-    let d: Vec<u8> = []
-    let alpha = a.alpha.len() != 0
-    let exif = a.metadata.exif.len() != 0
-    let icc = a.metadata.icc.len() != 0
+priv fn av_write_color(mut d: Vec<u8>, primaries: u64, transfer: u64, matrix: u64, icc: [u8]) {
+    let color = av_begin(mut d, b"colr")
+    d.push_bytes(b"nclx")
+    d.push_u16_be(primaries.to_u16())
+    d.push_u16_be(transfer.to_u16())
+    d.push_u16_be(matrix.to_u16())
+    d.push(128)
+    av_end(mut d, color)
+    if !icc.is_empty() {
+        let c = av_begin(mut d, b"colr")
+        d.push_bytes(b"rICC")
+        d.push_bytes(icc)
+        av_end(mut d, c)
+    }
+}
+
+// Returns the first extent offset field. Each item has one 14-byte
+// iloc entry, patched by the still or sequence muxer at mdat time.
+priv fn av_write_meta(mut d: Vec<u8>, a: AvItems, profile: [u8], exif_bytes: [u8], alpha: bool) -> u64 {
+    let exif = !exif_bytes.is_empty()
+    let icc = !profile.is_empty()
     let rgb = a.matrix == 0 && !a.mono
     let n = 1 + av_flag(alpha) + av_flag(exif)
     let level = av_level(a.width.to_u64(), a.height.to_u64())
-    let f = av_begin(mut d, b"ftyp")
-    d.push_bytes(b"avif\x00\x00\x00\x00avifmif1miaf")
-    if rgb { d.push_bytes(b"MA1A") } else if level <= 13 { d.push_bytes(b"MA1B") }
-    av_end(mut d, f)
     let meta = av_begin(mut d, b"meta")
     d.push_u32_be(0)
     let h = av_begin(mut d, b"hdlr")
@@ -341,7 +384,7 @@ priv fn av_file(a: AvItems) -> Vec<u8> {
         d.push_u16_be(0)
         d.push_u16_be(1)
         d.push_u32_be(0)
-        let len = if i == 1 { a.main.len() } else if i == 2 && alpha { a.alpha.len() } else { 4 + a.metadata.exif.len() }
+        let len = if i == 1 { a.main.len() } else if i == 2 && alpha { a.alpha.len() } else { 4 + exif_bytes.len() }
         d.push_u32_be(len.to_u32())
     }
     av_end(mut d, loc)
@@ -378,19 +421,7 @@ priv fn av_file(a: AvItems) -> Vec<u8> {
     d.push_u32_be(a.height)
     av_end(mut d, size)
     av_config(mut d, level, a.mono, rgb)
-    let color = av_begin(mut d, b"colr")
-    d.push_bytes(b"nclx")
-    d.push_u16_be(1)
-    d.push_u16_be(13)
-    d.push_u16_be(a.matrix.to_u16())
-    d.push(128)
-    av_end(mut d, color)
-    if icc {
-        let c = av_begin(mut d, b"colr")
-        d.push_bytes(b"rICC")
-        d.append_copy(a.metadata.icc)
-        av_end(mut d, c)
-    }
+    av_write_color(mut d, a.primaries, a.transfer, a.matrix, profile)
     if a.rotation != 0 {
         let r = av_begin(mut d, b"irot")
         d.push(a.rotation.to_u8())
@@ -427,10 +458,24 @@ priv fn av_file(a: AvItems) -> Vec<u8> {
     av_end(mut d, ma)
     av_end(mut d, props)
     av_end(mut d, meta)
+    loc + 22
+}
+
+priv fn av_file(a: AvItems) -> Vec<u8> {
+    let d: Vec<u8> = []
+    let alpha = a.alpha.len() != 0
+    let n = 1 + av_flag(alpha) + av_flag(!a.metadata.exif.is_empty())
+    let rgb = a.matrix == 0 && !a.mono
+    let level = av_level(a.width.to_u64(), a.height.to_u64())
+    let f = av_begin(mut d, b"ftyp")
+    d.push_bytes(b"avif\x00\x00\x00\x00avifmif1miaf")
+    if rgb { d.push_bytes(b"MA1A") } else if level <= 13 { d.push_bytes(b"MA1B") }
+    av_end(mut d, f)
+    let loc = av_write_meta(mut d, a, a.metadata.icc, a.metadata.exif, alpha)
     let mdat = av_begin(mut d, b"mdat")
     for i in 1..=n {
         let offset = d.len().to_u32()
-        std.bytes.store_u32_be_slice(mut d.view_of_mut(), loc + 22 + 14 * (i - 1), offset)
+        std.bytes.store_u32_be_slice(mut d.view_of_mut(), loc + 14 * (i - 1), offset)
         if i == 1 { d.append_copy(a.main) } else if alpha && i == 2 { d.append_copy(a.alpha) }
         else {
             d.push_u32_be(exif_prefix(a.metadata.exif.view_of()).to_u32())

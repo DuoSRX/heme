@@ -291,10 +291,7 @@ priv fn gif_index(data: [u8], options: DecodeOptions, first_only: bool, strict: 
         if fw == 0 || fh == 0 || x + fw > w || y + fh > h {
             fail .MalformedInput { detail: "GIF frame outside screen" }
         }
-        if meta.total_samples() * (result.entries.len() + 1) > heme.core.MAX_BUFFER_SAMPLES {
-            fail .LimitExceeded { detail: "GIF animation too large" }
-        }
-        if strict { anim_budget(meta.width, meta.height, result.entries.len() + 1, options.max_pixels)? }
+        anim_budget(meta.width, meta.height, result.entries.len() + 1, options.max_pixels)?
         // A full, opaque image overwrites the canvas. Restore-previous
         // still needs its predecessor, even when it covers the screen.
         let independent = fw == w && fh == h && transparent == 256 && disposal != 3

@@ -259,6 +259,9 @@ priv fn jxl_encode(image: heme.core.RasterImage, metadata: ImageMetadata, option
     let w = JxlWriter { data: [] }
     let orientation = if options.strip_metadata { 1u64 } else { metadata.orientation.to_tag().to_u64() }
     let icc = !options.strip_metadata && metadata.icc.len() != 0
+    if !icc && m.color_space.to_gamma() == .AdobeRgb {
+        fail .UnsupportedFormat { detail: "JXL Adobe RGB requires an embedded ICC profile" }
+    }
     let padded = ((m.width.to_u64() + 7) / 8) * ((m.height.to_u64() + 7) / 8) * 64
     let vardct = !options.lossless && options.quality < 100 && padded <= 33554432
         && !icc && m.color_space.to_gamma() != .DisplayP3

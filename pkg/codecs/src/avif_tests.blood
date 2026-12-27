@@ -53,8 +53,8 @@ test "AVIF brand list, metadata associations and orientation" {
             let h = meta.height.to_u64()
             assert w == if rotation % 2 == 0 { 7u64 } else { 13u64 }
             for i in 0..w * h {
-                let x = if mirror == 1 { w - 1 - i % w } else { i % w }
-                let y = if mirror == 2 { h - 1 - i / w } else { i / w }
+                let x = if mirror == 2 { w - 1 - i % w } else { i % w }
+                let y = if mirror == 1 { h - 1 - i / w } else { i / w }
                 let original = match rotation {
                     1 => 7 * x + 6 - y,
                     2 => 90 - y * 7 - x,

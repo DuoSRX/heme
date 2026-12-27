@@ -13,6 +13,7 @@ priv struct TgaHeader {
     indexed: bool,
     gray: bool,
     alpha: bool,
+    premultiplied: bool,
     rle: bool,
 }
 
@@ -55,12 +56,18 @@ priv fn tga_header(d: [u8]) -> Option<TgaHeader> {
     let end = if footer { d.len() - 26 } else { d.len() }
     if start > end { return .None }
     // A v2 extension area and developer directory follow the pixel stream.
+    let premultiplied = false
     if footer {
         for i in [26u64, 22u64] {
             let off = d.load_u32_le(d.len() - i).to_u64()
             if off != 0 {
                 if off < start || off >= d.len() - 26 { return .None }
                 end = std.num.min(end, off)
+                if i == 26 && available != 0 && d.len() - 26 - off >= 495 {
+                    let size = d.load_u16_le(off).to_u64()
+                    premultiplied = size >= 495 && size <= d.len() - 26 - off && d[off + 494] == 4
+                    if premultiplied { alpha = true }
+                }
             }
         }
     }
@@ -76,7 +83,7 @@ priv fn tga_header(d: [u8]) -> Option<TgaHeader> {
         }
     } else { p += remaining * unit }
     if p > end || (!footer && p != end) { return .None }
-    .Some(TgaHeader { start, end: p, unit, depth, width, height, indexed, gray, alpha, rle })
+    .Some(TgaHeader { start, end: p, unit, depth, width, height, indexed, gray, alpha, premultiplied, rle })
 }
 
 pub fn sniff_tga(data: [u8]) -> bool { tga_header(data) is .Some(_) }
@@ -88,6 +95,7 @@ priv fn tga_info(d: [u8], options: DecodeOptions) -> (TgaHeader, heme.core.Image
         if t.alpha { .GrayAlpha } else { .Gray }
     } else if t.alpha { .Rgba } else { .Rgb }
     let meta = heme.core.ImageMeta.new(t.width, t.height, .U8, if t.gray { .GraySrgb } else { .Srgb }, layout)?
+    if t.premultiplied { meta.alpha = .Premultiplied }
     (t, meta)
 }
 

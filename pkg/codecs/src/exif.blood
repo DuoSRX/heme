@@ -199,13 +199,32 @@ priv fn unpremul_u16(v: u16, a: u16) -> u16 {
 
 @inline
 priv fn raster_rgba_straight(image: heme.core.RasterImage, x: u64, y: u64) -> [u8; 4] {
-    let c = raster_rgba(image.tile, x, y)
-    if image.meta.layout.has_alpha() && image.meta.alpha == .Premultiplied {
-        let a = c[3]
-        [unpremul_u8(c[0], a), unpremul_u8(c[1], a), unpremul_u8(c[2], a), a]
-    } else {
-        c
+    if !image.meta.layout.has_alpha() || image.meta.alpha != .Premultiplied {
+        return raster_rgba(image.tile, x, y)
     }
+    let channels = image.tile.channels.to_u64()
+    let p = y * image.tile.stride_elems + x * channels
+    let last = p + channels - 1
+    let c = [0u8; 4]
+    c[3] = raster_byte(image.tile, last)
+    for i in 0..channels - 1 {
+        c[i] = match image.tile.format {
+            .U8 => unpremul_u8(image.tile.u8_data[p + i], c[3]),
+            .U16 => {
+                let a = image.tile.u16_data[last].to_u32()
+                let v = image.tile.u16_data[p + i].to_u32()
+                if a == 0 { 0u8 } else { std.num.min(255u32, (v * 255 + a / 2) / a).to_u8() }
+            },
+            .F32 => {
+                let a = image.tile.f32_data[last]
+                if a > 0.0f32 { heme.core.f32_to_u8_round(image.tile.f32_data[p + i] / a) } else { 0u8 }
+            },
+        }
+    }
+    if channels == 2 { c[1] = c[0]
+        c[2] = c[0]
+    }
+    c
 }
 
 // Editable classic TIFF metadata. Directory links are derived from membership,
