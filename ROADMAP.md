@@ -10,7 +10,6 @@ Planned work for Heme in priority order. Completed milestones are documented in 
    - JPEG CMYK/YCCK encoding, arithmetic-coded JPEG, and custom progressive scan scripts.
    - Multi-page, pyramidal, tiled, Zstd/JPEG/WebP-compressed, `F32`/`F64`, and BigTIFF (>4 GB) writing.
    - Deep Zoom tile pyramid writer (`dzsave` — DZI, Google, Zoomify, IIIF).
-   - Single-page PDF overlay wrapper (`--format pdf --density DPI`).
 
 ## Later
 

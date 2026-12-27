@@ -67,13 +67,14 @@ jobs:
           # 2. Python binding
           HEME_LIB_PATH="$PWD/libheme.so" PYTHONPATH=bindings/python python3 -m unittest discover -s bindings/python/tests -v
 
-          # 3. Node.js N-API binding
+          # 3. Node.js N-API binding + @heme/sharp drop-in compatibility layer
           mkdir -p bindings/node/build/Release
           cc -std=c11 -O2 -Wall -Wextra -Werror -fPIC -shared \
             -I"$(node -p 'process.config.variables.node_prefix')/include/node" -Ibindings/c \
             bindings/node/src/heme_napi.c -L"$PWD" -lheme -Wl,-rpath,"$PWD" \
             -o bindings/node/build/Release/heme.node
           node --test bindings/node/test.mjs
+          HEME_LIB_PATH="$PWD/libheme.so" node --test bindings/sharp-compat/test.mjs
 
           # 4. Rust binding + Clippy
           (cd bindings/rust && HEME_LIB_DIR="$PWD/../.." RUSTFLAGS="-C link-arg=-Wl,-rpath,$PWD/../.." cargo test && HEME_LIB_DIR="$PWD/../.." cargo clippy --all-targets -- -D warnings)

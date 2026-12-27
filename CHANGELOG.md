@@ -6,6 +6,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-27
+
+### Added
+- **Pure-Blood Single-Page PDF Overlay Writer (`pkg/codecs`, `pkg/cli`):** Added `--format pdf` and `--density DPI` (`1..10000`, default `72`) across `convert`, `resize`, `pipeline` (including `--batch`), `composite`, and `watermark`. Emits PDF 1.4 with FlateDecode RGB/Gray image XObjects, `/SMask` soft-mask transparency, and exact `/MediaBox` page sizing (verified byte-identical at 216 DPI with Poppler and `libvips`, including US Letter `612×792 pt` overlays).
+- **Drop-In `sharp`-Compatible Package (`bindings/sharp-compat`, `@heme/sharp`):** Zero-dependency fluent `sharp(input)` API for **Node.js 18+** (via `bindings/node` N-API) and **Bun 1.4.5+** (via `bun:ffi` + built-in `bun:ffi` C compiler — zero `node-gyp` or external compiler needed), including TypeScript definitions, `.resize()`, `.extract()`, `.rotate()`, `.flip()`/`.flop()`, `.blur()`, `.sharpen()`, `.grayscale()`, `.flatten()`, `.negate()`, `.normalize()`, `.trim()`, `.modulate()`, `.gamma()`, `.jpeg()`/`.png()`/`.webp()`/`.avif()`/`.tiff()`/`.raw()`, `.metadata()`, `.clone()`, `.toBuffer()`, and atomic `.toFile()` (15/15 tests passing on Node 18/25 & Bun 1.4.5/1.5).
+- **`stdin`/`stdout` Pipe I/O & Drop-In `vips` CLI Shims (`pkg/cli`):**
+  - Added `-` stdin/stdout streaming support across `info`, `convert`, `resize`, and `pipeline` (e.g. `cat photo.png | heme convert - - --format webp > out.webp`).
+  - Added drop-in `heme vips`, `heme vipsthumbnail`, and `heme vipsheader` shims — plus BusyBox-style `argv[0]` multi-call dispatch so symlinking `vips`/`vipsthumbnail`/`vipsheader` → `heme` works transparently, including `[Q=85,strip,optimize_coding]` bracket option syntax.
+- **`imgproxy`-Compatible HMAC-SHA256 Signed URLs & SSRF-Safe Remote Origin Proxy (`pkg/cli`):**
+  - Added `heme sign-url --key HEX --salt HEX [--signature-size N] /PATH` and `heme serve --key HEX --salt HEX [--signature-size N]` matching official `imgproxy` test vectors with constant-time verification prior to URL decoding (returning HTTP `403` on missing, tampered, or query-smuggled requests).
+  - Added `heme serve --allow-origin ORIGINS [--max-remote-bytes N]` for HTTP/HTTPS remote image proxying with explicit origin allowlists, DNS-level RFC 6890 / loopback / link-local / metadata IP blocking, per-hop redirect validation, HTTPS downgrade prevention, streaming body caps, and LRU caching.
+- **Visual Diff, Heatmaps & Perceptual Hashing (`pkg/ops`, `pkg/cli`):**
+  - Added `heme diff A B [--out HEATMAP.png] [--delta-e N] [--threshold RATIO] [--ignore-alpha] [--json]` computing parallel pixel diffs, MAE/RMSE, RGB & luma PSNR, windowed SSIM, CIE76 ΔE, color-coded heatmaps, and CI-friendly exit code `1` on regression.
+  - Added `heme phash INPUT [--compare OTHER] [--json]` computing 64-bit `dHash` (gradient hash) and `pHash` (32×32 DCT hash) with Hamming distance and similarity reporting.
+- **Adobe/Resolve `.cube` 1D & 3D LUT Color Grading (`pkg/ops`, `pkg/cli`):**
+  - Added pure-Blood `.cube` parser, serializer, and parallel Sakamoto tetrahedral 3D LUT evaluator with intensity blending and 5 built-in film presets (`warm_film`, `teal_orange`, `bleach_bypass`, `noir`, `vintage_fade`).
+  - Wired `--lut3d FILE [--lut3d-intensity 0..1]` into CLI commands and `lut3d:PRESET[:INTENSITY]` into both `--ops` and `heme serve` URLs.
+- **Packaging, Homebrew & Full CI Coverage (`Formula/heme.rb`, `.github/workflows/`):**
+  - Added in-repo Homebrew formula `Formula/heme.rb` (`brew install DuoSRX/heme/heme`) and automated `heme.rb` generation in releases.
+  - Added prebuilt `libheme-{tag}-{target}` (`cdylib` + `staticlib` + `include/heme.h`) release archives across all 4 platforms (`macos-arm64`, `linux-x86_64`, `linux-arm64`, `windows-x86_64`).
+  - Expanded CI to test all 5 native bindings + `@heme/sharp`, build & execute real `heme.wasm` in Node.js (`pkg/wasm/web/heme-wasm.e2e.mjs`), and run Windows x86-64 builds & tests (`719/719` `--release` tests, `0` lint findings).
+
 ## [0.2.4] - 2026-12-26
 
 ### Added & Fixed (12-Corpus Conformance Upgrade — 0 Crashes Across 3,500+ Real-World Files)

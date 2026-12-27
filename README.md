@@ -4,7 +4,7 @@
 
 **A streaming image engine and 15 built-in codecs in pure, safe Blood — zero C, zero `std.Unsafe`, no GC.**
 
-Ships as **1 standalone ~4.8 MB binary (~2 MB compressed) with 0 shared libraries** (vs 60 transitive `.dylib`s / 34.3 MB for Homebrew `libvips`), an `imgproxy`-style HTTP CDN (`heme serve`), C/Node/Python/Rust/Go bindings, `heme.wasm`, and a Split-Wipe visual workbench.
+Ships as **1 standalone ~4.8 MB binary (~2 MB compressed) with 0 shared libraries** (vs 60 transitive `.dylib`s / 34.3 MB for Homebrew `libvips`), an `imgproxy`-style signed HTTP CDN (`heme serve`), drop-in `vips` CLI shims, `@heme/sharp` (Node & Bun) + C/Node/Python/Rust/Go bindings, `heme.wasm`, and a Split-Wipe visual workbench.
 
 [**Website**](https://xavier-perez.com/heme/) · [**Live Wasm Playground**](https://xavier-perez.com/heme/playground/) · [**Releases**](https://github.com/DuoSRX/heme/releases) · [**Benchmarks**](#benchmarks) · [**12-Corpus Conformance**](#conformance)
 
@@ -27,16 +27,15 @@ brew install DuoSRX/heme/heme
 irm https://xavier-perez.com/heme/install.ps1 | iex
 ```
 
-Resize, transcode, chain streaming pipelines, watermark, compute image stats & perceptual hashes, or run an HTTP image CDN:
+Resize, transcode, pipe via `stdin`/`stdout`, grade with `.cube` 3D LUTs, diff visuals, drop in for `vips`, or run a signed HTTP image CDN:
 
 ```sh
 heme resize photo.jpg card.avif --width 800 --height 800 --smartcrop attention --quality 65
-heme convert photo.jpg web.jpg --quality 85 --trellis --deringing --progressive
-heme pipeline in.jpg out.png --ops "orient,crop:100,100,2000,2000,resize:1024x1024,sharpen:1.0:0.8"
-heme watermark photo.jpg stamped.webp --text "© 2026 Studio" --size 32 --shadow-blur 2 --gravity se
-heme stats photo.jpg --json
-heme serve --root ./public --port 8080 --cache-mb 64
-# GET http://127.0.0.1:8080/rs:fit:800:600/blur:1.5/q:85/f:auto/plain/photo.jpg
+cat photo.png | heme pipeline - - --ops "orient,lut3d:warm_film:0.8,sharpen:1.0:0.8" --format webp > out.webp
+heme watermark page.png overlay.pdf --text "© 2026 Studio" --size 32 --shadow-blur 2 --density 216
+heme diff expected.png actual.png --out heatmap.png --threshold 0.005 --json
+heme phash photo.jpg --compare copy.jpg --json
+heme serve --root ./public --allow-origin cdn.example.com --key "$KEY" --salt "$SALT" --port 8080
 ```
 
 <details>
@@ -67,7 +66,7 @@ Full 17-workload tables, PSNR/SSIM breakdowns, methodology caveats, and reproduc
 
 ## <a id="conformance"></a>Conformance & Testing
 
-**`669/669` `--release` tests · `0` `std.Unsafe` · `0` C sources · `0` lint findings · `22` `pkg/verify` differential seam proofs (`1.88M+` trials, TSan clean) · `540M+` fuzz inputs (`0` traps) · `0` crashes across ~3,500+ real-world & hostile conformance files.**
+**`719/719` `--release` tests · `0` `std.Unsafe` · `0` C sources · `0` lint findings · `22` `pkg/verify` differential seam proofs (`1.88M+` trials, TSan clean) · `540M+` fuzz inputs (`0` traps) · `0` crashes across ~3,500+ real-world & hostile conformance files.**
 
 | Corpus | Scorecard | Verification & Edge Cases Covered |
 |---|---|---|
@@ -99,13 +98,13 @@ Pipelines compile ~45 linear-light and perceptual operators into an arena-indexe
 | **SVG 1.1 / SVG 2** | Parallel antialiased rasterizer: CSS `<style>` & units, gradients, `<clipPath>`, `<mask>`, `<pattern>`, 16 `feBlend` filters, `<text>` |
 | **TIFF & PSD / PSB** | Streaming 8/16-bit strip/tile TIFF R/W (LZW/Deflate/PackBits, palette, planar); 8/16-bit RGB/Gray/Indexed/CMYK PSD/PSB |
 | **Camera RAW** | `CR2`, `NEF`, `ARW`, `DNG`, `ORF`, `RW2` IFD/SubIFD/MakerNote preview decode + packed/tiled Bayer DNG demosaicing |
-| **ICO, TGA, QOI, BMP** | Multi-frame PNG/BMP ICO R/W, raw/RLE TGA R/W, QOI R/W, OS/2 & Windows 1–32-bit / bitfields / RLE4/8 BMP R/W |
+| **ICO, TGA, QOI, BMP, PDF** | Multi-frame ICO R/W, raw/RLE TGA R/W, QOI R/W, 1–32-bit/RLE BMP R/W, single-page PDF 1.4 overlay writer (`/SMask`, `--density`) |
 | **Geometry & Filters (`pkg/ops`)** | Linear-light resize (`Lanczos3`, `Mitchell`, `Bicubic`, `BoxShrink`), attention/entropy **SmartCrop**, affine rotate/trim/orient, reduced-grid Gaussian blur & Lab/RGB unsharp, 20 blend modes |
-| **Color & HDR (`pkg/ops`)** | Full **ICC v2/v3/v4 3D CLUT** engine, perceptual spaces (`Oklab`/`Oklch`, `CIELAB`/`LCh`, `XYZ`, `scRGB`), CMYK→sRGB, ISO 21496-1 HDR reconstruction & ACES/Reinhard tone mapping |
-| **Text, Vector & Stats (`pkg/ops`)** | Pure-Blood **TrueType text & watermarking** (`FontChain`, BiDi UAX #9, Arabic shaping, drop shadows), antialiased vector shapes, single-pass **stats, dominant palette, ThumbHash & BlurHash** |
+| **Color, LUTs & HDR (`pkg/ops`)** | Full **ICC v2/v3/v4 3D CLUT** engine, **`.cube` 1D/3D tetrahedral LUTs** + 5 film presets, perceptual spaces (`Oklab`/`CIELAB`/`XYZ`/`scRGB`), CMYK→sRGB, ISO 21496-1 HDR & ACES/Reinhard tone mapping |
+| **Text, Diff & Stats (`pkg/ops`)** | Pure-Blood **TrueType text & watermarking** (`FontChain`, BiDi UAX #9, Arabic shaping, drop shadows), visual diff & ΔE/SSIM heatmaps, **`dHash`/`pHash`**, dominant palette, **ThumbHash & BlurHash** |
 
-- **CLI & HTTP CDN (`pkg/cli`):** `heme` (`info`, `stats`, `convert`, `resize`, `pipeline --batch`, `composite`, `watermark`, `bench`, `serve`) with bounded-concurrency `imgproxy`-style routes, 64 MiB O(1) LRU cache, `Accept` `avif`/`jxl`/`webp` negotiation, ETag `304` hits, EXIF/XMP/IPTC metadata, and `--lenient` recovery.
-- **5 Language Bindings (`pkg/ffi`, `bindings/`):** Zero-`std.Unsafe` `libheme` C ABI (`cdylib` & `staticlib`) with in-tree **[C](bindings/c)**, **[Node.js](bindings/node)** (N-API), **[Python](bindings/python)** (`ctypes`), **[Rust](bindings/rust)**, and **[Go](bindings/go)** (`cgo`) bindings.
+- **CLI, `vips` Shims & Signed HTTP CDN (`pkg/cli`):** `heme` (`info`, `stats`, `diff`, `phash`, `convert`, `resize`, `pipeline --batch`, `composite`, `watermark`, `sign-url`, `vips`/`vipsthumbnail`/`vipsheader` multi-call shims, `bench`, `serve`) with `-` stdin/stdout piping, HMAC-SHA256 signed URLs, SSRF-safe `--allow-origin` remote proxying, bounded-concurrency workers, 64 MiB LRU cache, `Accept` `avif`/`jxl`/`webp` negotiation, and `--lenient` recovery.
+- **Drop-In `@heme/sharp` & 5 Native Bindings (`pkg/ffi`, `bindings/`):** Zero-`std.Unsafe` `libheme` C ABI (`cdylib` & `staticlib`) with **[`@heme/sharp`](bindings/sharp-compat)** (zero-dep Node.js & Bun `bun:ffi` `sharp`-compatible API) plus **[C](bindings/c)**, **[Node.js](bindings/node)**, **[Python](bindings/python)**, **[Rust](bindings/rust)**, and **[Go](bindings/go)** bindings.
 - **WebAssembly & Split-Wipe Workbench (`pkg/wasm`, `pkg/workbench`):** ~1.6 MiB zero-import `heme.wasm` + ES module bridge (`heme-wasm.js`), native GPU desktop workbench (`--headless-render`), and [live browser playground](https://xavier-perez.com/heme/playground/).
 
 ## Development

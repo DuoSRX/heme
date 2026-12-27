@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Archive version label (e.g. v0.2.4)'
+        description: 'Archive version label (e.g. v0.3.0)'
         required: false
-        default: 'v0.2.4'
+        default: 'v0.3.0'
 
 permissions:
   contents: write
