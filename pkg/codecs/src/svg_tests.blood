@@ -479,7 +479,6 @@ test "SVG reference cycles, expansion bombs, invalid image sources and scalar bo
         "<mask id='a'><rect width='4' height='4' mask='url(#a)'/></mask><g mask='url(#a)'/>",
         "<pattern id='a' width='1' height='1'><rect width='4' height='4' fill='url(#a)'/></pattern><rect width='4' height='4' fill='url(#a)'/>",
         "<filter id='a' href='#a'/><g filter='url(#a)'/>",
-        "<filter id='a'><feOffset in='q' result='q'/></filter><g filter='url(#a)'/>",
         "<image href='file:///etc/passwd'/>", "<image href='https://example.org/image'/>", "<image href='http://localhost/'/>",
         "<image href='data:image/png;base64,AAAA!!!!'/>", "<image href='data:image/svg+xml,%zz'/>",
         "<text>&#xD800;</text>", "<text>&#1114112;</text>", "<text>&#0;</text>", "<text>&a;</text>"] {
@@ -548,4 +547,183 @@ test "SVG fractional filter offsets interpolate premultiplied samples at the edg
     let r = svg_filter_fixture("<feOffset dx='-.5' dy='.5'/>")?
     assert svg_pixel(r, 5, 6) == 0xff000040 && svg_pixel(r, 5, 7) == 0xff000080
     assert svg_pixel(r, 6, 7) == 0xff0000ff && svg_pixel(r, 14, 7) == 0
+}
+
+test "SVG CSS lengths resolve physical units and inherited and root font sizes" {
+    for unit in ["96px","72pt","6pc","1in","2.54cm","25.4mm","101.6Q","101.6q","6em","12ex","6rem"] {
+        let r = decode_svg("<svg width='100' height='2'><rect width='$unit' height='2'/></svg>", DecodeOptions {})?
+        assert svg_pixel(r,95,0) == 255 && svg_pixel(r,96,0) == 0
+    }
+    let xml = "<svg width='4em' height='1rem' font-size='10px'><g font-size='200%'><rect x='1ex' width='1em' height='1rem' fill='lime'/></g></svg>"
+    let r = decode_svg(xml, DecodeOptions {})?
+    assert r.image.meta.width == 40 && r.image.meta.height == 10
+    assert svg_pixel(r,9,5) == 0 && svg_pixel(r,10,9) == 0x00ff00ff
+    assert svg_pixel(r,29,9) == 0x00ff00ff && svg_pixel(r,30,9) == 0
+}
+
+test "SVG stylesheet specificity, important, inline style, visibility and currentColor" {
+    let xml = "<svg width='16' height='4'><g visibility='hidden' color='hsl(120,100%,50%)'><rect width='16' height='4'/><rect class='a show' width='4' height='4'/><rect id='blue' class='show' x='4' width='4' height='4' style='fill:red'/><rect class='show' x='8' width='4' height='4' style='/*a*/fill: yellow'/><g display='none'><rect class='show' x='12' width='4' height='4'/></g></g><style><![CDATA[#blue { fill: blue !important } .show { visibility:visible; fill:currentColor } rect { fill:red }]]></style></svg>"
+    let r = decode_svg(xml,DecodeOptions {})?
+    assert svg_pixel(r,0,0) == 0x00ff00ff && svg_pixel(r,4,0) == 0x0000ffff
+    assert svg_pixel(r,8,0) == 0xffff00ff && svg_pixel(r,12,0) == 0
+    let fallback = "<svg width='4' height='4'><rect width='4' height='4' fill='url(#missing) green'/></svg>"
+    assert svg_pixel(decode_svg(fallback,DecodeOptions {})?,1,1) == 0x008000ff
+}
+
+test "SVG dashed strokes split in user space, restart at movetos and cap dots" {
+    let xml = "<svg width='32' height='10'><path d='M0 2H16M0 6H16' transform='scale(2 1)' stroke='red' stroke-width='2' stroke-dasharray='3' stroke-dashoffset='-1'/></svg>"
+    let r = decode_svg(xml, DecodeOptions {})?
+    for x in 0..32u64 {
+        let expected = if x%12 >= 2 && x%12 < 8 { 0xff0000ffu32 } else { 0u32 }
+        assert svg_pixel(r,x,2) == expected && svg_pixel(r,x,6) == expected
+    }
+    let dots = xml.replace("stroke-dasharray='3'", "stroke-dasharray='0 3' stroke-linecap='square'")
+    let d = decode_svg(dots, DecodeOptions {})?
+    assert svg_pixel(d,1,2) == 0xff0000ff && svg_pixel(d,4,2) == 0 && svg_pixel(d,7,2) == 0xff0000ff
+    let tiny = xml.replace("stroke-dasharray='3'", "stroke-dasharray='0 1e-20'")
+    assert (try decode_svg(tiny, DecodeOptions {})).is_err()
+}
+
+test "SVG text coordinate lists continue across nested spans" {
+    let src = "<svg width='40' height='32'><text x='0 20' y='14 24' dx='1 2'>H<tspan fill='blue'>H</tspan></text></svg>"
+    let reference = "<svg width='40' height='32'><text x='1' y='14'>H</text><text x='22' y='24' fill='blue'>H</text></svg>"
+    assert decode_svg(src,DecodeOptions {})?.image == decode_svg(reference,DecodeOptions {})?.image
+}
+
+test "SVG filter input fallback, transparent backgrounds, identity matrices and invalid deviations" {
+    let r = svg_filter_fixture("<feOffset in='q' result='q'/><feOffset in='missing' dx='4'/><feColorMatrix/><feColorMatrix values=' '/><feGaussianBlur stdDeviation='-1'/>")?
+    assert svg_pixel(r,8,8) == 0 && svg_pixel(r,15,8) == 0xff0000ff
+    for key in ["BackgroundImage","BackgroundAlpha"] {
+        assert svg_ink(svg_filter_fixture("<feOffset in='$key'/>")?) == 0
+    }
+    let green = svg_filter_fixture("<feFlood flood-color='lime'/><feMerge><feMergeNode in='bad'/></feMerge>")?
+    assert svg_pixel(green,2,3) == 0x00ff00ff
+}
+
+test "SVG filter paints sample the full window using target gradients and stroke" {
+    let xml = "<svg width='20' height='8'><linearGradient id='g'><stop stop-color='red'/><stop offset='1' stop-color='blue'/></linearGradient><filter id='f' filterUnits='userSpaceOnUse' x='0' y='0' width='20' height='8'><feOffset in='FillPaint'/></filter><rect x='4' y='2' width='12' height='4' fill='url(#g)' stroke='lime' stroke-opacity='.5' filter='url(#f)'/></svg>"
+    let r = decode_svg(xml,DecodeOptions {})?
+    assert svg_pixel(r,0,0) == 0xff0000ff && svg_pixel(r,19,7) == 0x0000ffff
+    let stroke = decode_svg(xml.replace("FillPaint","StrokePaint"),DecodeOptions {})?
+    assert svg_pixel(stroke,0,0) == 0x00ff0080 && svg_pixel(stroke,10,3) == 0x00ff0080
+}
+
+test "SVG component transfer tables, gamma, linear, discrete and straight alpha" {
+    let r = svg_filter_fixture("<feFlood flood-color='#80402080'/><feComponentTransfer><feFuncR type='table' tableValues='1 0'/><feFuncG type='discrete' tableValues='0 .25 .5 1'/><feFuncB type='gamma' amplitude='2' exponent='2'/><feFuncA type='linear' slope='.5' intercept='.25'/></feComponentTransfer>")?
+    assert svg_pixel(r,5,5) == 0x7f400880
+    let last = svg_filter_fixture("<feComponentTransfer><feFuncB type='identity'/><feFuncB type='table' tableValues='1'/><feFuncR type='table' tableValues='bad'/></feComponentTransfer>")?
+    assert svg_pixel(last,8,9) == 0xff00ffff
+    let linear = svg_filter_fixture("<feFlood flood-color='#808080'/><feComponentTransfer color-interpolation-filters='linearRGB'><feFuncG type='discrete' tableValues='0 1'/></feComponentTransfer>")?
+    assert svg_pixel(linear,8,9) == 0x800080ff
+}
+
+test "SVG tile repeats the input subregion and clips the destination" {
+    let r = svg_filter_fixture("<feFlood x='2' y='2' width='4' height='4' flood-color='lime'/><feOffset dx='2'/><feTile x='6' width='18'/>")?
+    assert svg_pixel(r,4,1) == 0 && svg_pixel(r,6,1) == 0
+    assert svg_pixel(r,8,1) == 0x00ff00ff && svg_pixel(r,13,18) == 0x00ff00ff
+    assert svg_pixel(r,24,1) == 0
+    assert svg_ink(svg_filter_fixture("<feFlood width='0'/><feTile/>")?) == 0
+}
+
+test "SVG morphology is separable, premultiplied and bounded for large radii" {
+    let d = svg_filter_fixture("<feMorphology operator='dilate' radius='2 1'/>")?
+    let e = svg_filter_fixture("<feMorphology radius='1 2'/>")?
+    assert svg_ink(d) == 12*10*255 && svg_pixel(d,4,5) == 0xff0000ff
+    assert svg_ink(e) == 6*4*255 && svg_pixel(e,7,8) == 0xff0000ff
+    let huge = svg_filter_fixture("<feMorphology operator='dilate' radius='1e10'/>")?
+    assert svg_ink(huge) == 32*20*255
+}
+
+test "SVG convolution reverses the kernel, respects the target and handles all edge modes" {
+    let shifted = svg_filter_fixture("<feConvolveMatrix order='3 1' kernelMatrix='1 0 0' targetX='0'/>")?
+    assert svg_pixel(shifted,4,9) == 0xff0000ff && svg_pixel(shifted,12,9) == 0
+    let k = "<feFlood flood-color='blue'/><feConvolveMatrix order='3 1' kernelMatrix='1 0 0' edgeMode='none'/>"
+    assert svg_pixel(svg_filter_fixture(k)?,31,0) == 0
+    for edge in ["duplicate","wrap"] {
+        assert svg_pixel(svg_filter_fixture(k.replace("none",edge))?,31,0) == 0x0000ffff
+    }
+    let bias = svg_filter_fixture("<feConvolveMatrix order='1' kernelMatrix='1' divisor='2' bias='.25' preserveAlpha='true'/>")?
+    assert svg_pixel(bias,8,8) == 0xbf4040ff && svg_pixel(bias,0,0) == 0
+    let big = svg_filter_fixture("<feConvolveMatrix order='10 1' kernelMatrix='0 0 0 0 0 0 0 0 0 1'/>")?
+    assert svg_pixel(big,6,9) == 0xff0000ff
+}
+
+test "SVG filter images resolve internal and data references without external access or recursion" {
+    let src = "<svg width='12' height='8'><defs><rect id='r' width='4' height='3' fill='blue'/></defs><filter id='f'><feImage x='3' y='2' width='4' height='3' href='#r'/></filter><rect width='12' height='8' filter='url(#f)' id='self'/></svg>"
+    let r = decode_svg(src,DecodeOptions {})?
+    assert svg_pixel(r,3,2) == 0x0000ffff && svg_pixel(r,7,3) == 0
+    assert svg_ink(decode_svg(src.replace("href='#r'","href='#self'"),DecodeOptions {})?) == 0
+    assert (try decode_svg(src.replace("href='#r'","href='https://example.org/x'"),DecodeOptions {})).is_err()
+    let uri = std.enc.base64_str("<svg width='4' height='3'><rect width='4' height='3' fill='blue'/></svg>",.Standard)
+    assert decode_svg(src.replace("href='#r'","href='data:image/svg+xml;base64,$uri'"),DecodeOptions {})?.image == r.image
+}
+
+test "SVG all sixteen sRGB blend modes agree with librsvg opaque samples" {
+    let modes = ["normal","multiply","screen","overlay","darken","lighten","color-dodge","color-burn",
+        "hard-light","soft-light","difference","exclusion","hue","saturation","color","luminosity"]
+    let colors: [u32; 16] = [0xdc3060ff,0x1c1d5aff,0xe0abf6ff,0x3758ecff,0x203060ff,0xdc98f0ff,0xeabbffff,0x0000d8ff,
+        0xc239b5ff,0x4872edff,0xbc6890ff,0xc58f9bff,0xff3e74ff,0x3094ddff,0xf14575ff,0x0b83dcff]
+    for i in 0..16u64 {
+        let mode = modes[i]
+        let r = svg_filter_fixture("<feFlood flood-color='#dc3060' result='top'/><feFlood flood-color='#2098f0' result='bottom'/><feBlend mode='$mode' in='top' in2='bottom'/>")?
+        let pixel = svg_pixel(r,3,3)
+        for shift in [24u32,16u32,8u32,0u32] {
+            assert std.f64.abs(((pixel>>shift)&255).to_f64()-((colors[i]>>shift)&255).to_f64()) <= 1.0
+        }
+    }
+}
+
+test "SVG turbulence is deterministic and lighting uses alpha gradients" {
+    let body = "<feTurbulence type='fractalNoise' baseFrequency='.13 .07' seed='9' numOctaves='3' stitchTiles='stitch'/>"
+    let a = svg_filter_fixture(body)?
+    assert a.image == svg_filter_fixture(body)?.image
+    assert a.image != svg_filter_fixture(body.replace("seed='9'","seed='7'"))?.image
+    let light = svg_filter_fixture("<feDiffuseLighting lighting-color='red' surfaceScale='4'><feDistantLight elevation='90'/></feDiffuseLighting>")?
+    assert svg_pixel(light,8,8) == 0xff0000ff && svg_pixel(light,6,8) < 0xff0000ff
+    let spot = svg_filter_fixture("<feSpecularLighting lighting-color='#408000'><fePointLight x='10' y='10' z='8'/></feSpecularLighting>")?
+    assert svg_pixel(spot,10,10) == 0x80ff0080
+}
+
+test "SVG use resolves instance font units and nested context paints" {
+    let xml = "<svg width='40' height='10'><defs><g id='g'><rect width='2em' height='1em' fill='context-stroke'/></g></defs><use href='#g' font-size='10' stroke='lime' stroke-width='0'/></svg>"
+    let r = decode_svg(xml,DecodeOptions {})?
+    assert svg_pixel(r,19,4) == 0x00ff00ff && svg_pixel(r,20,4) == 0
+}
+
+test "SVG CSS blend mode isolates group opacity and shares filter blend formulas" {
+    let xml = "<svg width='8' height='4'><rect width='8' height='4' fill='red'/><g style='mix-blend-mode:screen;opacity:0.5'><rect width='8' height='4' fill='lime'/><rect width='4' height='4' fill='blue'/></g></svg>"
+    let r = decode_svg(xml,DecodeOptions {})?
+    assert svg_pixel(r,1,1) == 0xff0080ff && svg_pixel(r,6,1) == 0xff8000ff
+}
+
+test "SVG CSS filters compose with url references in declaration order and reject invalid lists" {
+    let xml = "<svg width='16' height='8'><filter id='f'><feFlood flood-color='red'/></filter><rect width='6' height='6' fill='lime' filter='url(#f) invert(100%) opacity(.5)'/></svg>"
+    let r = decode_svg(xml,DecodeOptions {})?
+    assert svg_pixel(r,3,3) == 0x00ffff80
+    let invalid = xml.replace("invert(100%)","hue-rotate(bad)")
+    assert svg_pixel(decode_svg(invalid,DecodeOptions {})?,3,3) == 0x00ff00ff
+    let shadow = xml.replace("url(#f) invert(100%) opacity(.5)","grayscale() drop-shadow(blue 8px 0)")
+    let a = decode_svg(shadow,DecodeOptions {})?
+    assert svg_pixel(a,3,3) == 0xb6b6b6ff && svg_pixel(a,11,3) == 0x0000ffff
+}
+
+test "SVG convolution wraps inside an input subregion and visibility preserves geometry" {
+    let r = svg_filter_fixture("<feFlood x='4' width='8' flood-color='blue'/><feConvolveMatrix order='3 1' kernelMatrix='1 0 0' edgeMode='wrap'/>")?
+    assert svg_pixel(r,11,9) == 0x0000ffff && svg_pixel(r,12,9) == 0
+    let xml = "<svg width='16' height='4'><clipPath id='c' clipPathUnits='objectBoundingBox'><rect width='.5' height='1'/></clipPath><g clip-path='url(#c)'><rect width='16' height='4' visibility='hidden'/><rect x='4' width='12' height='4' fill='blue'/></g></svg>"
+    let hidden = decode_svg(xml,DecodeOptions {})?
+    assert svg_pixel(hidden,7,1) == 0x0000ffff && svg_pixel(hidden,8,1) == 0
+    let removed = decode_svg(xml.replace("visibility='hidden'","display='none'"),DecodeOptions {})?
+    assert svg_pixel(removed,9,1) == 0x0000ffff && svg_pixel(removed,10,1) == 0
+}
+
+test "SVG filter and stylesheet expansion caps apply even to tiny images" {
+    let many = "<feOffset/>".repeat(65)
+    assert (try svg_filter_fixture(many)).is_err()
+    let css = ".a{fill:red}".repeat(1025)
+    let doc = "<svg width='1' height='1'><style>$css</style><rect class='a' width='1' height='1'/></svg>"
+    assert (try decode_svg(doc,DecodeOptions {})).is_err()
+    let chain = "opacity(1) ".repeat(65)
+    let xml = "<svg width='1' height='1'><g filter='$chain'/></svg>"
+    assert (try decode_svg(xml,DecodeOptions {})).is_err()
 }

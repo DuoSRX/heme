@@ -54,7 +54,7 @@ priv fn svg_values(raw: str, limit: u64) -> Vec<f64> fails { heme.core.HemeError
 priv fn svg_matrix_values(t: SvgTag) -> Vec<f64> fails { heme.core.HemeError } {
     let values = svg_values(svg_attr(t, "values", ""), 20)?
     let kind = svg_attr(t, "type", "matrix")
-    if kind == "matrix" {
+    if kind != "luminanceToAlpha" && kind != "saturate" && kind != "hueRotate" {
         if values.len() == 20 { return values }
         if values.len() == 0 { return [1.0,0.0,0.0,0.0,0.0, 0.0,1.0,0.0,0.0,0.0,
             0.0,0.0,1.0,0.0,0.0, 0.0,0.0,0.0,1.0,0.0] }
@@ -64,12 +64,16 @@ priv fn svg_matrix_values(t: SvgTag) -> Vec<f64> fails { heme.core.HemeError } {
         return [0.0,0.0,0.0,0.0,0.0, 0.0,0.0,0.0,0.0,0.0,
             0.0,0.0,0.0,0.0,0.0, 0.2125,0.7154,0.0721,0.0,0.0]
     }
-    if kind != "saturate" && kind != "hueRotate" || values.len() > 1 {
+    if values.len() > 1 {
         fail .MalformedInput { detail: "invalid feColorMatrix type or values" }
     }
     let a = if values.len() == 1 { values[0] } else if kind == "saturate" { 1.0f64 } else { 0.0f64 }
-    let c = if kind == "saturate" { a } else { std.f64.cos(a * std.f64.PI / 180.0) }
-    let s = if kind == "saturate" { 0.0f64 } else { std.f64.sin(a * std.f64.PI / 180.0) }
+    svg_adjust_matrix(kind == "saturate",a)
+}
+
+priv fn svg_adjust_matrix(saturate: bool, a: f64) -> Vec<f64> {
+    let c = if saturate { a } else { std.f64.cos(a * std.f64.PI / 180.0) }
+    let s = if saturate { 0.0f64 } else { std.f64.sin(a * std.f64.PI / 180.0) }
     [0.213+0.787*c-0.213*s, 0.715-0.715*c-0.715*s, 0.072-0.072*c+0.928*s, 0.0,0.0,
      0.213-0.213*c+0.143*s, 0.715+0.285*c+0.140*s, 0.072-0.072*c-0.283*s, 0.0,0.0,
      0.213-0.213*c-0.787*s, 0.715-0.715*c+0.715*s, 0.072+0.928*c+0.072*s, 0.0,0.0,
@@ -77,7 +81,13 @@ priv fn svg_matrix_values(t: SvgTag) -> Vec<f64> fails { heme.core.HemeError } {
 }
 
 priv fn svg_color_matrix(t: SvgTag, tr: SvgTransfer, src: [u8], mut dst: [u8]) fails { heme.core.HemeError } {
-    let m = svg_matrix_values(t)?
+    let m = try { svg_matrix_values(t)? } catch {
+        heme.core.HemeError.MalformedInput { .. } => {
+            for i in 0..src.len() { dst[i] = src[i] }
+            return
+        },
+        _ => ?,
+    }
     let p = 0u64
     while p < dst.len() {
         let r = tr.decode[src[p].to_u64()]
@@ -208,13 +218,18 @@ priv fn svg_gaussian(spec: SvgFilter, mut budget: SvgBudget, tr: SvgTransfer, si
 
 priv fn svg_blur(spec: SvgFilter, mut budget: SvgBudget, t: SvgTag, tr: SvgTransfer,
     src: [u8], mut dst: [u8]) fails { heme.core.HemeError } {
-    let sigmas = svg_values(svg_attr(t, "stdDeviation", if t.name == "feDropShadow" { "2" } else { "0" }), 2)?
+    let sigmas = try { svg_values(svg_attr(t, "stdDeviation", if t.name == "feDropShadow" { "2" } else { "0" }), 2)? }
+        catch { heme.core.HemeError.MalformedInput { .. } => [], _ => ?, }
     if sigmas.len() == 0 || sigmas[0] < 0.0 || sigmas[sigmas.len()-1] < 0.0 {
-        fail .MalformedInput { detail: "invalid SVG blur deviation" }
+        for i in 0..src.len() { dst[i] = src[i] }
+        return
     }
+    svg_blur_axes(spec,mut budget,tr,sigmas[0],sigmas[sigmas.len()-1],src,mut dst)?
+}
+
+priv fn svg_blur_axes(spec: SvgFilter, mut budget: SvgBudget, tr: SvgTransfer, a: f64, b: f64,
+    src: [u8], mut dst: [u8]) fails { heme.core.HemeError } {
     let m = spec.space
-    let a = sigmas[0]
-    let b = sigmas[sigmas.len()-1]
     let sx = std.f64.sqrt(m.a*m.a*a*a + m.c*m.c*b*b)
     let sy = std.f64.sqrt(m.b*m.b*a*a + m.d*m.d*b*b)
     svg_reserve(mut budget, spec.w * spec.h)?
@@ -227,9 +242,15 @@ priv fn svg_blur(spec: SvgFilter, mut budget: SvgBudget, t: SvgTag, tr: SvgTrans
 // the source. Keep integer translations as exact byte copies.
 priv fn svg_offset(spec: SvgFilter, t: SvgTag, tr: SvgTransfer, src: [u8], mut dst: [u8], shadow: bool)
     fails { heme.core.HemeError } {
-    let fallback = if shadow { "2" } else { "0" }
-    let dx = svg_length(svg_attr(t, "dx", fallback), spec.basis.x)?
-    let dy = svg_length(svg_attr(t, "dy", fallback), spec.basis.y)?
+    let fallback = if shadow { 2.0f64 } else { 0.0f64 }
+    let dx = svg_length(svg_attr(t,"dx",""),spec.basis.x,t.units) ?? fallback
+    let dy = svg_length(svg_attr(t,"dy",""),spec.basis.y,t.units) ?? fallback
+    let color = if shadow { svg_flood(t, spec.current)? } else { 0u32 }
+    svg_translate(spec,tr,src,mut dst,dx,dy,shadow,color)
+}
+
+priv fn svg_translate(spec: SvgFilter, tr: SvgTransfer, src: [u8], mut dst: [u8],
+    dx: f64, dy: f64, shadow: bool, color: u32) {
     let m = spec.space
     let tx = m.a*dx + m.c*dy
     let ty = m.b*dx + m.d*dy
@@ -238,7 +259,6 @@ priv fn svg_offset(spec: SvgFilter, t: SvgTag, tr: SvgTransfer, src: [u8], mut d
     let iy = std.f64.floor(ty).to_i64()
     let fx = tx - ix.to_f64()
     let fy = ty - iy.to_f64()
-    let color = if shadow { svg_flood(t, spec.current)? } else { 0u32 }
     for y in 0..spec.h {
         let sy = y.to_i64() - iy
         if sy < 0 || sy > spec.h.to_i64() { continue }
@@ -283,15 +303,15 @@ priv fn svg_offset(spec: SvgFilter, t: SvgTag, tr: SvgTransfer, src: [u8], mut d
     }
 }
 
-priv fn svg_combine(t: SvgTag, tr: SvgTransfer, a: [u8], b: [u8], mut out: [u8])
-    fails { heme.core.HemeError } {
+priv fn svg_combine(t: SvgTag, tr: SvgTransfer, a: [u8], b: [u8], mut out: [u8]) {
     let blend = t.name == "feBlend"
     let op = svg_attr(t, "operator", "over")
     let mode = svg_attr(t, "mode", "normal")
+    let rgb = blend && (mode == "hue" || mode == "saturation" || mode == "color" || mode == "luminosity")
     let arithmetic = !blend && op == "arithmetic"
     let k: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
     if arithmetic {
-        for j in 0..4u64 { k[j] = svg_length(svg_attr(t, "k${j+1}", "0"), 1.0)? }
+        for j in 0..4u64 { k[j] = svg_coefficient(t, "k${j+1}", 0.0) }
     }
     let p = 0u64
     while p < out.len() {
@@ -304,17 +324,23 @@ priv fn svg_combine(t: SvgTag, tr: SvgTransfer, a: [u8], b: [u8], mut out: [u8])
         let alpha = if arithmetic { std.f64.clamp(k[0]*sa*da + k[1]*sa + k[2]*da + k[3], 0.0, 1.0) }
             else if blend { sa + da - sa*da } else { fa*sa + fb*da }
         if alpha > 0.0 {
+            let mixed: [f64; 3] = [0.0; 3]
+            if rgb {
+                let source: [f64; 3] = [0.0; 3]
+                let backdrop: [f64; 3] = [0.0; 3]
+                for c in 0..3u64 {
+                    source[c] = tr.decode[a[p+c].to_u64()]
+                    backdrop[c] = tr.decode[b[p+c].to_u64()]
+                }
+                mixed = svg_blend_rgb(mode, source, backdrop)
+            }
             for c in 0..3u64 {
                 let u = tr.decode[a[p+c].to_u64()]
                 let v = tr.decode[b[p+c].to_u64()]
                 let value = fa*u*sa + fb*v*da
                 if arithmetic { value = k[0]*u*sa*v*da + k[1]*u*sa + k[2]*v*da + k[3] }
                 else if blend {
-                    let mixed = match mode {
-                        "multiply" => u*v, "screen" => u + v - u*v, "darken" => std.f64.min(u, v),
-                        "lighten" => std.f64.max(u, v), _ => u,
-                    }
-                    value += mixed*sa*da
+                    value += (if rgb { mixed[c] } else { svg_blend_channel(mode, u, v) })*sa*da
                 }
                 out[p+c] = svg_encoded(tr, value/alpha)
             }
@@ -342,12 +368,32 @@ priv fn svg_merge(tr: SvgTransfer, src: [u8], mut dst: [u8]) {
     }
 }
 
-// Inputs can only address completed results. Forward and self-referential
-// edges fail without recursion, even when the filter graph is adversarial.
-priv fn svg_input(names: Map<str, u64>, t: SvgTag, key: str, previous: u64) -> u64 fails { heme.core.HemeError } {
-    let name = svg_attr(t, key, "")
-    if name == "" { return previous }
-    names.lookup(name) ?? fail .MalformedInput { detail: "unresolved SVG filter input" }
+// Only completed results are addressable. An unknown name (including a
+// forward reference) has the same fallback as an omitted input.
+priv struct SvgInputs {
+    pixels: Vec<Vec<u8>>,
+    regions: Vec<SvgMatrix>,
+    names: Map<str, u64>,
+    previous: u64 = 0,
+}
+
+priv fn svg_input(mut graph: SvgInputs, mut scene: SvgScene, doc: SvgDocument, mut budget: SvgBudget,
+    spec: SvgFilter, frame: SvgFrame, bounds: SvgMatrix, t: SvgTag, key: str) -> u64 fails { heme.core.HemeError } {
+    let name = svg_attr(t, key, "").trim()
+    let id = graph.names.lookup(name) ?? return graph.previous
+    if graph.pixels[id].len() != 0 { return id }
+    // Lazily materialize built-ins. SVG 2 has no accumulated background,
+    // so both deprecated backdrop inputs share one transparent surface.
+    if id == 3 || id == 4 {
+        graph.pixels[id] = svg_filter_paint(mut scene, doc, mut budget, spec, frame, bounds, id == 4)?
+    } else {
+        let n = spec.w*spec.h
+        svg_reserve(mut budget, n)?
+        let pixels = Vec.zeroed_u8(4*n)
+        if id == 1 { for i in 0..n { pixels[i*4+3] = graph.pixels[0][i*4+3] } }
+        graph.pixels[id] = move pixels
+    }
+    id
 }
 
 priv fn svg_union(a: SvgMatrix, b: SvgMatrix) -> SvgMatrix {
@@ -360,29 +406,28 @@ priv fn svg_union(a: SvgMatrix, b: SvgMatrix) -> SvgMatrix {
 
 priv fn svg_subregion(spec: SvgFilter, t: SvgTag, base: SvgMatrix) -> SvgMatrix fails { heme.core.HemeError } {
     let r = svg_rect(t, spec.basis, base)?
+    if r.a < 0.0 { r.a = base.a }
+    if r.d < 0.0 { r.d = base.d }
     let w = spec.window
     let x = std.f64.max(r.e, w.e)
     let y = std.f64.max(r.f, w.f)
     SvgMatrix { e: x, f: y, a: std.f64.min(r.e+r.a, w.e+w.a)-x, d: std.f64.min(r.f+r.d, w.f+w.d)-y }
 }
 
-priv fn svg_primitives(doc: SvgDocument, mut budget: SvgBudget, id: u64, spec: SvgFilter,
-    move source: Vec<u8>) -> Vec<u8> fails { heme.core.HemeError } {
+priv fn svg_primitives(mut scene: SvgScene, doc: SvgDocument, mut budget: SvgBudget, id: u64, spec: SvgFilter,
+    frame: SvgFrame, bounds: SvgMatrix, move source: Vec<u8>) -> Vec<u8> fails { heme.core.HemeError } {
     let n = spec.w * spec.h
-    svg_reserve(mut budget, n)?
-    let alpha = Vec.zeroed_u8(4*n)
-    for i in 0..n { alpha[i*4+3] = source[i*4+3] }
-    let inputs: Vec<Vec<u8>> = []
-    inputs.push(move source)
-    inputs.push(move alpha)
-    // Each primitive defaults to the union of its inputs' subregions. Source
-    // inputs and generators such as feFlood default to the whole filter.
-    let regions: Vec<SvgMatrix> = [spec.window, spec.window]
-    let names = Map.new<str, u64>()
-    names.insert("SourceGraphic", 0)
-    names.insert("SourceAlpha", 1)
-    let previous = 0u64
-    let tr = svg_transfer(spec.linear)
+    let graph = SvgInputs { pixels: [], regions: Vec.filled<SvgMatrix>(5, spec.window), names: Map.new() }
+    graph.pixels.push(move source)
+    for j in 1..5u64 { graph.pixels.push([]) }
+    graph.names.insert("SourceGraphic", 0)
+    graph.names.insert("SourceAlpha", 1)
+    graph.names.insert("BackgroundImage", 2)
+    graph.names.insert("BackgroundAlpha", 2)
+    graph.names.insert("FillPaint", 3)
+    graph.names.insert("StrokePaint", 4)
+    let primary = svg_transfer(spec.linear)
+    let other = Option<SvgTransfer>.None
     let i = id + 1
     while i < doc.nodes[id].end {
         svg_visit(mut budget, doc.nodes[i])?
@@ -392,31 +437,54 @@ priv fn svg_primitives(doc: SvgDocument, mut budget: SvgBudget, id: u64, spec: S
             i = end
             continue
         }
-        if inputs.len() >= 66 { fail .LimitExceeded { detail: "excessive SVG filter primitives" } }
-        let a = svg_input(names, t, "in", previous)?
-        let base = regions[a]
-        svg_reserve(mut budget, n)?
-        let out = Vec.zeroed_u8(4*n)
+        if graph.pixels.len() >= 69 { fail .LimitExceeded { detail: "excessive SVG filter primitives" } }
+        let linear = match svg_attr(t, "color-interpolation-filters", "") {
+            "sRGB" => false, "linearRGB" => true, _ => spec.linear,
+        }
+        if linear != spec.linear && other.is_none() { other = .Some(svg_transfer(linear)) }
+        let tr = if linear != spec.linear && other is .Some(alt) { alt } else { primary }
+        let a = svg_input(mut graph, mut scene, doc, mut budget, spec, frame, bounds, t, "in")?
+        let base = graph.regions[a]
+        let out = if t.name == "feImage" {
+            svg_filter_image(mut scene, doc, mut budget, spec, t)?
+        } else {
+            svg_reserve(mut budget, n)?
+            Vec.zeroed_u8(4*n)
+        }
         match t.name {
-            "feGaussianBlur" => svg_blur(spec, mut budget, t, tr, inputs[a], mut out.view_of_mut())?,
+            "feGaussianBlur" => svg_blur(spec, mut budget, t, tr, graph.pixels[a], mut out.view_of_mut())?,
             "feDropShadow" => {
                 svg_reserve(mut budget, n)?
                 let tmp = Vec.zeroed_u8(4*n)
-                svg_blur(spec, mut budget, t, tr, inputs[a], mut tmp.view_of_mut())?
+                svg_blur(spec, mut budget, t, tr, graph.pixels[a], mut tmp.view_of_mut())?
                 svg_offset(spec, t, tr, tmp, mut out.view_of_mut(), true)?
-                svg_merge(tr, inputs[a], mut out.view_of_mut())
+                svg_merge(tr, graph.pixels[a], mut out.view_of_mut())
             },
+            "feImage" => base = spec.window,
+            "feDiffuseLighting" | "feSpecularLighting" =>
+                svg_lighting(spec, doc, mut budget, i, tr, graph.pixels[a], mut out.view_of_mut())?,
+            "feTurbulence" => {
+                base = spec.window
+                svg_turbulence(spec, mut budget, t, tr, mut out.view_of_mut())?
+            },
+            "feComponentTransfer" => svg_components(doc, mut budget, i, tr, graph.pixels[a], mut out.view_of_mut())?,
+            "feTile" => {
+                svg_tile(spec, base, graph.pixels[a], mut out.view_of_mut())
+                base = spec.window
+            },
+            "feMorphology" => svg_morphology(spec, mut budget, t, tr, graph.pixels[a], mut out.view_of_mut())?,
+            "feConvolveMatrix" => svg_convolve(spec, mut budget, t, tr, base, graph.pixels[a], mut out.view_of_mut())?,
             "feFlood" => {
                 base = spec.window
                 let c = svg_flood(t, spec.current)?
                 for p in 0..n { std.bytes.store_u32_be_slice(mut out.view_of_mut(), p*4, c) }
             },
-            "feOffset" => svg_offset(spec, t, tr, inputs[a], mut out.view_of_mut(), false)?,
-            "feColorMatrix" => svg_color_matrix(t, tr, inputs[a], mut out.view_of_mut())?,
+            "feOffset" => svg_offset(spec, t, tr, graph.pixels[a], mut out.view_of_mut(), false)?,
+            "feColorMatrix" => svg_color_matrix(t, tr, graph.pixels[a], mut out.view_of_mut())?,
             "feComposite" | "feBlend" => {
-                let b = svg_input(names, t, "in2", 0)?
-                base = svg_union(base, regions[b])
-                svg_combine(t, tr, inputs[a], inputs[b], mut out.view_of_mut())?
+                let b = svg_input(mut graph, mut scene, doc, mut budget, spec, frame, bounds, t, "in2")?
+                base = svg_union(base, graph.regions[b])
+                svg_combine(t, tr, graph.pixels[a], graph.pixels[b], mut out.view_of_mut())
             },
             "feMerge" => {
                 base = SvgMatrix { a: 0.0, d: 0.0 }
@@ -427,9 +495,9 @@ priv fn svg_primitives(doc: SvgDocument, mut budget: SvgBudget, id: u64, spec: S
                     if node.name == "feMergeNode" {
                         budget.samples += n
                         if budget.samples > 268435456 { fail .LimitExceeded { detail: "excessive SVG merge work" } }
-                        let index = svg_input(names, node, "in", previous)?
-                        base = svg_union(base, regions[index])
-                        svg_merge(tr, inputs[index], mut out.view_of_mut())
+                        let index = svg_input(mut graph, mut scene, doc, mut budget, spec, frame, bounds, node, "in")?
+                        base = svg_union(base, graph.regions[index])
+                        svg_merge(tr, graph.pixels[index], mut out.view_of_mut())
                     }
                     j = doc.nodes[j].end
                 }
@@ -446,12 +514,614 @@ priv fn svg_primitives(doc: SvgDocument, mut budget: SvgBudget, id: u64, spec: S
                 }
             }
         }
-        previous = inputs.len()
-        inputs.push(move out)
-        regions.push(rect)
-        let result = svg_attr(t, "result", "")
-        if result != "" && result != "SourceGraphic" && result != "SourceAlpha" { names.insert(move result, previous) }
+        graph.previous = graph.pixels.len()
+        graph.pixels.push(move out)
+        graph.regions.push(rect)
+        let result = svg_attr(t, "result", "").trim()
+        if result != "" && (graph.names.lookup(result) ?? 5) >= 5 { graph.names.insert(move result, graph.previous) }
         i = end
     }
-    std.Vec.replace(mut inputs, previous, []) ?? fail .MalformedInput { detail: "missing filter result" }
+    if graph.previous == 0 { for v in mut graph.pixels[0] { v = 0 } }
+    std.Vec.replace(mut graph.pixels, graph.previous, []) ?? fail .MalformedInput { detail: "missing filter result" }
+}
+
+// Filter coefficients are numbers, not CSS lengths. Malformed optional
+// attributes revert individually, without discarding the whole filter.
+priv fn svg_coefficient(t: SvgTag, key: str, fallback: f64) -> f64 {
+    let .Some(raw) = t.attrs.get_view(key) else { return fallback }
+    let i = 0u64
+    let x = svg_number(raw, mut i) ?? return fallback
+    svg_skip(raw, mut i)
+    if i == raw.len() { x } else { fallback }
+}
+
+priv fn svg_filter_samples(mut budget: SvgBudget, count: u64) fails { heme.core.HemeError } {
+    budget.samples += count
+    if budget.samples > 268435456 { fail .LimitExceeded { detail: "excessive SVG filter sampling" } }
+}
+
+// Build at most four byte lookups, even for a long list of duplicate
+// functions. Transfer is on unassociated values, including at alpha zero.
+priv fn svg_components(doc: SvgDocument, mut budget: SvgBudget, i: u64, tr: SvgTransfer,
+    src: [u8], mut dst: [u8]) fails { heme.core.HemeError } {
+    let funcs: [u64; 4] = [0; 4]
+    let j = i + 1
+    while j < doc.nodes[i].end {
+        svg_visit(mut budget, doc.nodes[j])?
+        match doc.nodes[j].tag.name {
+            "feFuncR" => funcs[0] = j, "feFuncG" => funcs[1] = j,
+            "feFuncB" => funcs[2] = j, "feFuncA" => funcs[3] = j, _ => {},
+        }
+        j = doc.nodes[j].end
+    }
+    let table = Vec.zeroed_u8(1024)
+    for c in 0..4u64 {
+        for k in 0..256u64 { table[c*256+k] = k.to_u8() }
+        if funcs[c] == 0 { continue }
+        let t = doc.nodes[funcs[c]].tag
+        let kind = svg_attr(t, "type", "")
+        let values: Vec<f64> = []
+        if kind == "table" || kind == "discrete" {
+            values = svg_values(svg_attr(t, "tableValues", ""), 4096) ?? continue
+            if values.len() == 0 { continue }
+        } else if kind != "linear" && kind != "gamma" { continue }
+        let scale = svg_coefficient(t, if kind == "linear" { "slope" } else { "amplitude" }, 1.0)
+        let offset = svg_coefficient(t, if kind == "linear" { "intercept" } else { "offset" }, 0.0)
+        let exponent = svg_coefficient(t, "exponent", 1.0)
+        for k in 0..256u64 {
+            let v = if c == 3 { k.to_f64()/255.0 } else { tr.decode[k] }
+            let y = if kind == "table" {
+                let last = values.len()-1
+                let p = v*last.to_f64()
+                let lo = std.num.min(p.to_u64(), last)
+                values[lo] + (p-lo.to_f64())*(values[std.num.min(lo+1,last)]-values[lo])
+            } else if kind == "discrete" {
+                values[std.num.min((v*values.len().to_f64()).to_u64(), values.len()-1)]
+            } else if kind == "gamma" { scale*std.f64.pow(v, exponent) + offset }
+            else { scale*v + offset }
+            table[c*256+k] = if c == 3 { svg_byte(y*255.0).to_u8() } else { svg_encoded(tr, y) }
+        }
+    }
+    for p in 0..src.len() { dst[p] = table[(p%4)*256 + src[p].to_u64()] }
+}
+
+// A monotone queue visits each sample at most twice, independent of radius.
+// The four extrema are taken separately on premultiplied components.
+priv fn svg_extrema(spec: SvgFilter, tr: SvgTransfer, vertical: bool, radius: u64, dilate: bool,
+    src: [u8], mut dst: [u8], mut queue: [u64], mut values: [f64]) {
+    let length = if vertical { spec.h } else { spec.w }
+    let lines = if vertical { spec.w } else { spec.h }
+    let stride = if vertical { spec.w*4 } else { 4u64 }
+    for line in 0..lines {
+        let start = if vertical { 4*line } else { 4*line*spec.w }
+        for channel in 0..4u64 {
+            let c = 3-channel
+            let head = 0u64
+            let tail = 0u64
+            let j = 0u64
+            for i in 0..length {
+                while j < length && j <= i+radius {
+                    let p = start+j*stride
+                    let a = src[p+3].to_f64()
+                    let v = if c == 3 { a } else { a*tr.decode[src[p+c].to_u64()] }
+                    values[j] = v
+                    while tail > head {
+                        let last = values[queue[tail-1]]
+                        if (dilate && last > v) || (!dilate && last < v) { break }
+                        tail -= 1
+                    }
+                    queue[tail] = j
+                    tail += 1
+                    j += 1
+                }
+                while queue[head]+radius < i { head += 1 }
+                let p = start+i*stride
+                let v = values[queue[head]]
+                if c == 3 { dst[p+3] = v.to_u8() }
+                else if dst[p+3] > 0 { dst[p+c] = svg_encoded(tr, v/dst[p+3].to_f64()) }
+            }
+        }
+    }
+}
+
+priv fn svg_morphology(spec: SvgFilter, mut budget: SvgBudget, t: SvgTag, tr: SvgTransfer,
+    src: [u8], mut dst: [u8]) fails { heme.core.HemeError } {
+    let r = svg_values(svg_attr(t, "radius", ""), 2) ?? []
+    if r.len() == 0 || r[0] < 0.0 || r[r.len()-1] < 0.0 {
+        for i in 0..src.len() { dst[i] = src[i] }
+        return
+    }
+    let m = spec.space
+    let x = std.num.min(spec.w, (std.f64.sqrt(m.a*m.a+m.b*m.b)*r[0]+0.5).to_u64())
+    let y = std.num.min(spec.h, (std.f64.sqrt(m.c*m.c+m.d*m.d)*r[r.len()-1]+0.5).to_u64())
+    let dilate = svg_attr(t, "operator", "") == "dilate"
+    let n = std.num.max(spec.w,spec.h)
+    svg_filter_samples(mut budget, 8*spec.w*spec.h)?
+    svg_reserve(mut budget, 4*n)?
+    svg_reserve(mut budget, spec.w*spec.h)?
+    let queue = Vec.filled<u64>(n, 0)
+    let values = Vec.filled<f64>(n, 0.0)
+    let tmp = Vec.zeroed_u8(src.len())
+    svg_extrema(spec, tr, false, x, dilate, src, mut tmp.view_of_mut(), mut queue.view_of_mut(), mut values.view_of_mut())
+    svg_extrema(spec, tr, true, y, dilate, tmp, mut dst, mut queue.view_of_mut(), mut values.view_of_mut())
+}
+
+priv fn svg_edge_index(x: i64, size: i64, edge: u8) -> u64 {
+    if x >= 0 && x < size { return x.to_u64() }
+    if edge == 1 { return ((x%size + size)%size).to_u64() }
+    if edge == 2 { return size.to_u64() }
+    std.num.clamp(x, 0i64, size-1).to_u64()
+}
+
+priv fn svg_convolve(spec: SvgFilter, mut budget: SvgBudget, t: SvgTag, tr: SvgTransfer, rect: SvgMatrix,
+    src: [u8], mut dst: [u8]) fails { heme.core.HemeError } {
+    let order = svg_values(svg_attr(t, "order", "3"), 2) ?? []
+    let kernel = svg_values(svg_attr(t, "kernelMatrix", ""), 81) ?? []
+    let w = if order.len() > 0 { order[0] } else { 0.0f64 }
+    let h = if order.len() == 2 { order[1] } else { w }
+    let nx = w.to_u64()
+    let ny = h.to_u64()
+    // Invalid, oversized and incomplete kernels act as identity. Check
+    // both axes before multiplying, even for an untrusted numeric order.
+    if nx == 0 || ny == 0 || nx > 9 || ny > 9 || nx.to_f64() != w || ny.to_f64() != h || kernel.len() != nx*ny {
+        for i in 0..src.len() { dst[i] = src[i] }
+        return
+    }
+    let tx = std.num.parse_u64(svg_attr(t,"targetX","")) ?? nx/2
+    let ty = std.num.parse_u64(svg_attr(t,"targetY","")) ?? ny/2
+    if tx >= nx || ty >= ny { return }
+    let edge = match svg_attr(t,"edgeMode","") { "wrap" => 1u8, "none" => 2u8, _ => 0u8 }
+    let keep = svg_attr(t, "preserveAlpha", "") == "true"
+    let bias = svg_coefficient(t, "bias", 0.0)
+    let divisor = svg_coefficient(t, "divisor", 0.0)
+    if divisor == 0.0 {
+        for k in kernel { divisor += k }
+        if std.f64.abs(divisor) < 1.0e-12 { divisor = 1.0 }
+    }
+    let bounds = svg_pixel_bounds(spec,rect)
+    if bounds[2] <= bounds[0] || bounds[3] <= bounds[1] { return }
+    let width = bounds[2]-bounds[0]
+    let height = bounds[3]-bounds[1]
+    svg_filter_samples(mut budget, spec.w*spec.h*kernel.len())?
+    for y in 0..spec.h {
+        for x in 0..spec.w {
+            let p = (y*spec.w+x)*4
+            let sum: [f64; 4] = [0.0; 4]
+            for j in 0..ny {
+                let v = svg_edge_index((y+j).to_i64()-(ty+bounds[1]).to_i64(),height.to_i64(),edge)
+                if v == height { continue }
+                for i in 0..nx {
+                    let u = svg_edge_index((x+i).to_i64()-(tx+bounds[0]).to_i64(),width.to_i64(),edge)
+                    if u == width { continue }
+                    let q = ((v+bounds[1])*spec.w+u+bounds[0])*4
+                    let k = kernel[kernel.len()-1-(j*nx+i)]
+                    let weight = if keep { k } else { k*src[q+3].to_f64()/255.0 }
+                    for c in 0..3u64 { sum[c] += weight*tr.decode[src[q+c].to_u64()] }
+                    sum[3] += weight
+                }
+            }
+            let a = if keep { src[p+3].to_f64()/255.0 } else { std.f64.clamp(sum[3]/divisor+bias, 0.0, 1.0) }
+            if a > 0.0 {
+                for c in 0..3u64 {
+                    let v = sum[c]/divisor
+                    dst[p+c] = svg_encoded(tr, (if keep { v } else { v/a })+bias)
+                }
+                dst[p+3] = svg_byte(a*255.0).to_u8()
+            }
+        }
+    }
+}
+
+priv fn svg_hard_light(s: f64, d: f64) -> f64 {
+    if s <= 0.5 { 2.0*s*d } else { 1.0-2.0*(1.0-s)*(1.0-d) }
+}
+
+priv fn svg_blend_channel(mode: str, s: f64, d: f64) -> f64 {
+    match mode {
+        "multiply" => s*d, "screen" => s+d-s*d, "darken" => std.f64.min(s,d), "lighten" => std.f64.max(s,d),
+        "overlay" => svg_hard_light(d,s), "hard-light" => svg_hard_light(s,d),
+        "difference" => std.f64.abs(d-s), "exclusion" => s+d-2.0*s*d,
+        "color-dodge" => if d <= 0.0 { 0.0 } else if s >= 1.0 { 1.0 } else { std.f64.min(1.0,d/(1.0-s)) },
+        "color-burn" => if d >= 1.0 { 1.0 } else if s <= 0.0 { 0.0 } else { 1.0-std.f64.min(1.0,(1.0-d)/s) },
+        "soft-light" => {
+            let curve = if d <= 0.25 { ((16.0*d-12.0)*d+4.0)*d } else { std.f64.sqrt(d) }
+            if s <= 0.5 { d-(1.0-2.0*s)*d*(1.0-d) } else { d+(2.0*s-1.0)*(curve-d) }
+        },
+        _ => s,
+    }
+}
+
+priv fn svg_lum(c: [f64; 3]) -> f64 { 0.3*c[0]+0.59*c[1]+0.11*c[2] }
+priv fn svg_min_rgb(c: [f64; 3]) -> f64 { std.f64.min(c[0],std.f64.min(c[1],c[2])) }
+priv fn svg_max_rgb(c: [f64; 3]) -> f64 { std.f64.max(c[0],std.f64.max(c[1],c[2])) }
+
+// SetSat is an affine remapping of the minimum and maximum. SetLum
+// then clips along a line through the desired gray to preserve hue.
+priv fn svg_blend_rgb(mode: str, s: [f64; 3], d: [f64; 3]) -> [f64; 3] {
+    let c = if mode == "hue" || mode == "color" { s } else { d }
+    if mode == "hue" || mode == "saturation" {
+        let other = if mode == "hue" { d } else { s }
+        let low = svg_min_rgb(c)
+        let span = svg_max_rgb(c) - low
+        let k = if span > 0.0 { (svg_max_rgb(other)-svg_min_rgb(other))/span } else { 0.0f64 }
+        for i in 0..3u64 { c[i] = (c[i]-low)*k }
+    }
+    let lum = if mode == "luminosity" { svg_lum(s) } else { svg_lum(d) }
+    let delta = lum - svg_lum(c)
+    for i in 0..3u64 { c[i] += delta }
+    let low = svg_min_rgb(c)
+    let high = svg_max_rgb(c)
+    let k = if low < 0.0 { lum/(lum-low) } else if high > 1.0 { (1.0-lum)/(high-lum) } else { 1.0f64 }
+    for i in 0..3u64 { c[i] = lum+(c[i]-lum)*k }
+    c
+}
+
+@derive(Copy)
+priv struct SvgVector { x: f64, y: f64, z: f64 }
+
+priv fn svg_unit(x: f64, y: f64, z: f64) -> SvgVector {
+    let length = std.f64.max(1.0e-30, std.f64.sqrt(x*x+y*y+z*z))
+    SvgVector { x: x/length, y: y/length, z: z/length }
+}
+
+// The Sobel derivative uses one-sided differences at an edge. Normalize
+// the remaining weights there, including on one-pixel-wide surfaces.
+priv fn svg_normal(spec: SvgFilter, src: [u8], x: u64, y: u64, scale: f64) -> SvgVector {
+    let l = x-std.num.min(x,1u64)
+    let r = std.num.min(spec.w-1,x+1)
+    let t = y-std.num.min(y,1u64)
+    let b = std.num.min(spec.h-1,y+1)
+    let dx = 0.0f64
+    let dy = 0.0f64
+    for j in t..=b {
+        let k = if j == y { 2.0f64 } else { 1.0f64 }
+        dx += k*(src[4*(j*spec.w+r)+3].to_f64()-src[4*(j*spec.w+l)+3].to_f64())
+    }
+    for i in l..=r {
+        let k = if i == x { 2.0f64 } else { 1.0f64 }
+        dy += k*(src[4*(b*spec.w+i)+3].to_f64()-src[4*(t*spec.w+i)+3].to_f64())
+    }
+    dx *= -scale*(if r-l < 2 { 2.0 } else { 1.0 })/(b-t+2).to_f64()
+    dy *= -scale*(if b-t < 2 { 2.0 } else { 1.0 })/(r-l+2).to_f64()
+    svg_unit(dx,dy,1.0)
+}
+
+priv fn svg_lighting(spec: SvgFilter, doc: SvgDocument, mut budget: SvgBudget, i: u64,
+    tr: SvgTransfer, src: [u8], mut dst: [u8]) fails { heme.core.HemeError } {
+    let t = doc.nodes[i].tag
+    let j = i+1
+    let lamp_index = 0u64
+    while j < doc.nodes[i].end {
+        svg_visit(mut budget, doc.nodes[j])?
+        let name = doc.nodes[j].tag.name
+        if name == "feDistantLight" || name == "fePointLight" || name == "feSpotLight" {
+            if lamp_index != 0 {
+                lamp_index = 0
+                break
+            }
+            lamp_index = j
+        }
+        j = doc.nodes[j].end
+    }
+    if lamp_index == 0 {
+        for k in 0..src.len() { dst[k] = src[k] }
+        return
+    }
+    let lamp = doc.nodes[lamp_index].tag
+    let distant = lamp.name == "feDistantLight"
+    let spot = lamp.name == "feSpotLight"
+    let specular = t.name == "feSpecularLighting"
+    let constant = svg_coefficient(t, if specular { "specularConstant" } else { "diffuseConstant" }, 1.0)
+    let power = std.f64.clamp(svg_coefficient(t,"specularExponent",1.0),1.0,128.0)
+    let focus = std.f64.clamp(svg_coefficient(lamp,"specularExponent",1.0),0.0,128.0)
+    let cone = std.f64.cos(svg_coefficient(lamp,"limitingConeAngle",90.0)*std.f64.PI/180.0)
+    let az = svg_coefficient(lamp,"azimuth",0.0)*std.f64.PI/180.0
+    let el = svg_coefficient(lamp,"elevation",0.0)*std.f64.PI/180.0
+    let sun = SvgVector { x: std.f64.cos(az)*std.f64.cos(el), y: std.f64.sin(az)*std.f64.cos(el), z: std.f64.sin(el) }
+    let m = spec.space
+    let zscale = std.f64.sqrt((m.a*m.a+m.b*m.b+m.c*m.c+m.d*m.d)*0.5)
+    let scale = zscale*svg_coefficient(t,"surfaceScale",1.0)/255.0
+    let xy = svg_map_point(m, svg_coefficient(lamp,"x",0.0), svg_coefficient(lamp,"y",0.0))
+    let z = svg_coefficient(lamp,"z",0.0)*zscale
+    let at = svg_map_point(m, svg_coefficient(lamp,"pointsAtX",0.0), svg_coefficient(lamp,"pointsAtY",0.0))
+    let axis = svg_unit(xy.x-at.x,xy.y-at.y,z-zscale*svg_coefficient(lamp,"pointsAtZ",0.0))
+    let current = svg_color(svg_attr(t,"color","currentColor"), spec.current)?
+    let color = svg_color(svg_attr(t,"lighting-color","white"), current)?
+    let channels = [tr.decode[(color>>24).to_u64()],tr.decode[((color>>16)&255).to_u64()],tr.decode[((color>>8)&255).to_u64()]]
+    svg_filter_samples(mut budget, spec.w*spec.h*9)?
+    for y in 0..spec.h {
+        for x in 0..spec.w {
+            let p = (y*spec.w+x)*4
+            let normal = svg_normal(spec, src, x, y, scale)
+            let light = if distant { sun } else { svg_unit(xy.x-x.to_f64(),xy.y-y.to_f64(),z-scale*src[p+3].to_f64()) }
+            let intensity = if constant >= 0.0 { constant } else { 1.0f64 }
+            if spot {
+                let dot = light.x*axis.x + light.y*axis.y + light.z*axis.z
+                if dot <= 0.0 || dot < cone { intensity = 0.0 }
+                else { intensity *= std.f64.pow(dot, focus) }
+            }
+            if specular { light = svg_unit(light.x,light.y,light.z+1.0) }
+            let dot = std.f64.clamp(normal.x*light.x + normal.y*light.y + normal.z*light.z,0.0,1.0)
+            intensity *= if specular { std.f64.pow(dot,power) } else { dot }
+            // Specular RGB is premultiplied by the largest component.
+            let alpha = if specular { std.f64.clamp(svg_max_rgb(channels)*intensity,0.0,1.0) } else { 1.0f64 }
+            if alpha > 0.0 {
+                for c in 0..3u64 { dst[p+c] = svg_encoded(tr,channels[c]*intensity/alpha) }
+                dst[p+3] = svg_byte(alpha*255.0).to_u8()
+            }
+        }
+    }
+}
+
+// SVG's Park-Miller sequence builds four independent gradient tables
+// and a shared permutation. Bound the frequency at the sampling boundary
+// before integer conversion, even under nearly singular transforms.
+priv struct SvgNoise {
+    permutation: Vec<u64>,
+    gradients: Vec<SvgPoint>,
+}
+
+priv fn svg_noise(seed: i64) -> SvgNoise {
+    let state = if seed <= 0 { 1 - seed%2147483646 } else { std.num.min(2147483646i64,seed) }
+    let permutation = Vec.with_capacity<u64>(256)
+    let gradients = Vec.with_capacity<SvgPoint>(1024)
+    for i in 0..1024u64 {
+        if i < 256 { permutation.push(i) }
+        state = state*16807%2147483647
+        let x = (state%512-256).to_f64()
+        state = state*16807%2147483647
+        let y = (state%512-256).to_f64()
+        let n = std.f64.max(1.0,std.f64.sqrt(x*x+y*y))
+        gradients.push(pt(x/n,y/n))
+    }
+    let i = 255u64
+    while i > 0 {
+        state = state*16807%2147483647
+        let j = state.to_u64()%256
+        let old = permutation[i]
+        permutation[i] = permutation[j]
+        permutation[j] = old
+        i -= 1
+    }
+    SvgNoise { permutation, gradients }
+}
+
+priv fn svg_lattice(pos: i64, start: i64, period: i64) -> u64 {
+    let x = if period > 0 { start+((pos-start)%period+period)%period } else { pos }
+    x.to_u64() & 255
+}
+
+priv fn svg_noise_at(noise: SvgNoise, x: f64, y: f64, start: SvgPoint, period: SvgPoint, c: u64) -> f64 {
+    let ix = std.f64.floor(std.f64.clamp(x,-1.0e15,1.0e15)).to_i64()
+    let iy = std.f64.floor(std.f64.clamp(y,-1.0e15,1.0e15)).to_i64()
+    let dx = x-std.f64.floor(x)
+    let dy = y-std.f64.floor(y)
+    let sx = dx*dx*(3.0-2.0*dx)
+    let sy = dy*dy*(3.0-2.0*dy)
+    let v = 0.0f64
+    for j in 0..2u64 {
+        let b = svg_lattice(iy+j.to_i64(),start.y.to_i64(),period.y.to_i64())
+        for i in 0..2u64 {
+            let a = svg_lattice(ix+i.to_i64(),start.x.to_i64(),period.x.to_i64())
+            let g = noise.gradients[c*256+noise.permutation[(noise.permutation[a]+b)%256]]
+            let dot = (dx-i.to_f64())*g.x + (dy-j.to_f64())*g.y
+            v += dot*(if i == 0 { 1.0-sx } else { sx })*(if j == 0 { 1.0-sy } else { sy })
+        }
+    }
+    v
+}
+
+priv fn svg_stitch(f: f64, length: f64) -> f64 {
+    if length <= 0.0 || f <= 0.0 { return 0.0 }
+    let lo = std.f64.floor(f*length)/length
+    let hi = std.f64.ceil(f*length)/length
+    if lo > 0.0 && f/lo < hi/f { lo } else { hi }
+}
+
+priv fn svg_turbulence(spec: SvgFilter, mut budget: SvgBudget, t: SvgTag, tr: SvgTransfer,
+    mut dst: [u8]) fails { heme.core.HemeError } {
+    let freq = svg_values(svg_attr(t,"baseFrequency","0"),2) ?? []
+    if freq.len() == 0 { return }
+    let fx = std.f64.max(0.0,freq[0])
+    let fy = std.f64.max(0.0,freq[freq.len()-1])
+    let octaves = std.num.min(12u64,svg_coefficient(t,"numOctaves",1.0).to_u64())
+    svg_filter_samples(mut budget, spec.w*spec.h*octaves*16)?
+    let fractal = svg_attr(t,"type","") == "fractalNoise"
+    let noise = svg_noise(svg_coefficient(t,"seed",0.0).to_i64())
+    let inv = svg_inverse(spec.space)
+    let start = pt(0.0,0.0)
+    let period = pt(0.0,0.0)
+    if svg_attr(t,"stitchTiles","") == "stitch" {
+        let r = svg_subregion(spec,t,spec.window)?
+        fx = svg_stitch(fx,r.a)
+        fy = svg_stitch(fy,r.d)
+        start = pt(std.f64.clamp(std.f64.floor(r.e*fx),-1.0e11,1.0e11),
+            std.f64.clamp(std.f64.floor(r.f*fy),-1.0e11,1.0e11))
+        period = pt(std.f64.clamp(std.f64.floor(r.a*fx+0.5),0.0,1.0e11),
+            std.f64.clamp(std.f64.floor(r.d*fy+0.5),0.0,1.0e11))
+    }
+    for y in 0..spec.h {
+        for x in 0..spec.w {
+            let p = (y*spec.w+x)*4
+            let pos = svg_map_point(inv,x.to_f64(),y.to_f64())
+            for c in 0..4u64 {
+                let v = 0.0f64
+                let k = 1.0f64
+                for octave in 0..octaves {
+                    let n = svg_noise_at(noise, pos.x*fx*k, pos.y*fy*k, pt(start.x*k,start.y*k), pt(period.x*k,period.y*k), c)
+                    v += (if fractal { n } else { std.f64.abs(n) })/k
+                    k *= 2.0
+                }
+                if fractal { v = 0.5+0.5*v }
+                dst[p+c] = if c == 3 { svg_byte(v*255.0).to_u8() } else { svg_encoded(tr,v) }
+            }
+        }
+    }
+}
+
+// CSS mix-blend-mode shares the feBlend functions. The band compositor
+// applies the resulting source color with the group's isolated opacity.
+priv fn svg_blend_layer(mode: str, source: u32, backdrop: u32) -> u32 {
+    if (backdrop & 255) == 0 { return source }
+    let s: [f64; 3] = [0.0; 3]
+    let d: [f64; 3] = [0.0; 3]
+    for i in 0..3u64 {
+        let shift = 24u32-i.to_u32()*8
+        s[i] = ((source>>shift)&255).to_f64()/255.0
+        d[i] = ((backdrop>>shift)&255).to_f64()/255.0
+    }
+    let mixed: [f64; 3] = [0.0; 3]
+    if mode == "hue" || mode == "saturation" || mode == "color" || mode == "luminosity" {
+        mixed = svg_blend_rgb(mode,s,d)
+    } else {
+        for i in 0..3u64 { mixed[i] = svg_blend_channel(mode,s[i],d[i]) }
+    }
+    let alpha = (backdrop&255).to_f64()
+    let result = 0u32
+    for i in 0..3u64 { result = (result<<8) | svg_byte((255.0-alpha)*s[i]+alpha*mixed[i]) }
+    (result<<8) | (source&255)
+}
+
+// CSS filter functions share the SVG blur, shadow and color matrix math,
+// but run in sRGB and compose in declaration order with local url() steps.
+priv struct SvgFunction {
+    kind: str,
+    id: u64 = std.u64.MAX,
+    amount: f64 = 1.0,
+    dx: f64 = 0.0,
+    dy: f64 = 0.0,
+    color: str = "currentColor",
+}
+
+priv fn svg_shadow_args(mut step: SvgFunction, raw: str, units: SvgUnits) -> bool {
+    let d: [u8] = raw
+    let i = 0u64
+    let count = 0u64
+    let painted = false
+    step.amount = 0.0
+    if raw.contains(",") || raw.contains("%") { return false }
+    while i < d.len() {
+        let start = i
+        while i < d.len() && !svg_space(d[i]) { i += 1 }
+        let token = raw[start..i]
+        svg_skip(d,mut i)
+        if svg_letter(d[start]) || d[start] == 35 {
+            if painted || (count > 0 && i < d.len()) { return false }
+            step.color = token.clone()
+            painted = true
+        } else {
+            let v = svg_length(token,1.0,units) ?? return false
+            if count == 0 { step.dx = v }
+            else if count == 1 { step.dy = v }
+            else if count == 2 && v >= 0.0 { step.amount = v }
+            else { return false }
+            count += 1
+        }
+    }
+    count >= 2
+}
+
+priv fn svg_functions(doc: SvgDocument, t: SvgTag) -> Vec<SvgFunction> fails { heme.core.HemeError } {
+    let .Some(raw) = t.attrs.get_view("filter") else { return [] }
+    if raw.len() > 16384 { fail .LimitExceeded { detail: "excessive SVG filter list" } }
+    let steps: Vec<SvgFunction> = []
+    let i = 0u64
+    svg_skip(raw,mut i)
+    while i < raw.len() {
+        if steps.len() >= 64 { fail .LimitExceeded { detail: "excessive SVG filter functions" } }
+        let open = std.bytes.find(raw,i,raw.len(),b"(")
+        if open == raw.len() { return [] }
+        let end = std.bytes.find(raw,open+1,raw.len(),b")")
+        if end == raw.len() { return [] }
+        let kind = raw[i..open].trim()
+        let arg = raw[open+1..end].trim()
+        let step = SvgFunction { kind: kind.clone() }
+        if kind == "url" {
+            let url = arg.trim_bytes({ c => c == 34 || c == 39 })
+            if !url.starts_with("#") || url.len() > 257 { return [] }
+            step.id = doc.ids.lookup(url[1..]) ?? return []
+            if doc.nodes[step.id].tag.name != "filter" { return [] }
+        } else if kind == "blur" {
+            if arg.ends_with("%") { return [] }
+            step.amount = if arg == "" { 0.0f64 } else { svg_length(arg,1.0,t.units) ?? return [] }
+            if step.amount < 0.0 { return [] }
+        } else if kind == "drop-shadow" {
+            if !svg_shadow_args(mut step,arg,t.units) { return [] }
+        } else if kind == "hue-rotate" {
+            let j = 0u64
+            let a = if arg == "" { 0.0f64 } else { svg_number(arg,mut j) ?? return [] }
+            step.amount = match arg[j..].clone() {
+                "" | "deg" => a, "turn" => 360.0*a, "grad" => 0.9*a, "rad" => 180.0*a/std.f64.PI,
+                _ => return [],
+            }
+        } else {
+            if kind != "opacity" && kind != "invert" && kind != "grayscale" && kind != "saturate" &&
+                kind != "sepia" && kind != "brightness" && kind != "contrast" { return [] }
+            if arg != "" {
+                let j = 0u64
+                let amount = svg_number(arg,mut j) ?? return []
+                if arg[j..] == "%" { amount /= 100.0 }
+                else if j != arg.len() { return [] }
+                if amount < 0.0 { return [] }
+                step.amount = if kind == "brightness" || kind == "contrast" || kind == "saturate" { amount }
+                    else { std.f64.min(1.0,amount) }
+            }
+        }
+        steps.push(move step)
+        i = end+1
+        svg_skip(raw,mut i)
+    }
+    steps
+}
+
+priv fn svg_css_filter(step: SvgFunction, frame: SvgFrame, mut budget: SvgBudget, w: u64, h: u64,
+    mut src: [u8]) fails { heme.core.HemeError } {
+    let kind = step.kind
+    let a = step.amount
+    svg_filter_samples(mut budget,w*h)?
+    if kind == "blur" || kind == "drop-shadow" {
+        let tr = svg_transfer(false)
+        let spec = SvgFilter { w,h,window: SvgMatrix {},space: frame.matrix,basis: frame.size,
+            current: frame.style.color,linear: false }
+        svg_reserve(mut budget,w*h)?
+        let blurred = Vec.zeroed_u8(src.len())
+        svg_blur_axes(spec,mut budget,tr,a,a,src,mut blurred.view_of_mut())?
+        if kind == "drop-shadow" {
+            svg_reserve(mut budget,w*h)?
+            let shadow = Vec.zeroed_u8(src.len())
+            let color = svg_color(step.color,frame.style.color)?
+            svg_translate(spec,tr,blurred,mut shadow.view_of_mut(),step.dx,step.dy,true,color)
+            svg_merge(tr,src,mut shadow.view_of_mut())
+            for p in 0..src.len() { src[p] = shadow[p] }
+        } else { for p in 0..src.len() { src[p] = blurred[p] } }
+        return
+    }
+    let matrix: Vec<f64> = []
+    if kind == "hue-rotate" || kind == "saturate" { matrix = svg_adjust_matrix(kind == "saturate",a) }
+    let p = 0u64
+    while p < src.len() {
+        if kind == "opacity" { src[p+3] = svg_byte(src[p+3].to_f64()*a).to_u8() }
+        else if src[p+3] != 0 {
+            let r = src[p].to_f64()
+            let g = src[p+1].to_f64()
+            let b = src[p+2].to_f64()
+            let gray = 0.2126*r+0.7152*g+0.0722*b
+            for c in 0..3u64 {
+                let v = src[p+c].to_f64()
+                let y = if matrix.len() > 0 { r*matrix[5*c]+g*matrix[5*c+1]+b*matrix[5*c+2] }
+                else if kind == "brightness" { v*a }
+                else if kind == "contrast" { (v-127.5)*a+127.5 }
+                else if kind == "invert" { v+a*(255.0-2.0*v) }
+                else if kind == "grayscale" { v+a*(gray-v) }
+                else {
+                    let sepia = if c == 0 { 0.393*r+0.769*g+0.189*b }
+                        else if c == 1 { 0.349*r+0.686*g+0.168*b } else { 0.272*r+0.534*g+0.131*b }
+                    v+a*(sepia-v)
+                }
+                src[p+c] = svg_byte(y).to_u8()
+            }
+        }
+        if src[p+3] == 0 { std.bytes.store_u32_be_slice(mut src,p,0) }
+        p += 4
+    }
 }
