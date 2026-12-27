@@ -1,0 +1,300 @@
+namespace heme.codecs
+
+@derive(Eq, Show)
+pub struct OptimizeOptions {
+    /// Empty selects WebP, AVIF and either JPEG (opaque) or PNG (transparent).
+    pub formats: Vec<CodecFormat> = [],
+    /// Minimum windowed luma SSIM in (0.5, 1].
+    pub min_ssim: f64 = 0.985,
+    /// Maximum mean OKLab delta E, or zero to disable.
+    pub max_delta_e: f64 = 0.0,
+    /// When nonzero, seek the highest quality per codec within this many bytes.
+    pub max_bytes: u64 = 0,
+    pub min_quality: u8 = 30,
+    pub max_quality: u8 = 95,
+    /// Consider additional lossless encodings and quantized PNG.
+    pub try_lossless: bool = true,
+    /// Convert tagged colors to sRGB before dropping metadata.
+    pub strip_metadata: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+pub struct OptimizeCandidate {
+    pub format: CodecFormat,
+    pub quality: u8,
+    pub lossless: bool,
+    pub palette: bool,
+    pub bytes: u64,
+    pub ssim: f64,
+    pub psnr: f64,
+    pub mean_delta_e: f64,
+    /// Both perceptual thresholds and the optional byte limit were met.
+    pub meets_target: bool,
+}
+
+@derive(Eq, Show)
+pub struct OptimizeResult {
+    pub best: OptimizeCandidate,
+    pub data: Vec<u8>,
+    /// One result per evaluated format, in request order.
+    pub candidates: Vec<OptimizeCandidate>,
+}
+
+priv fn optimize_formats(image: heme.core.RasterImage, options: OptimizeOptions)
+    -> Vec<CodecFormat> fails { heme.core.HemeError } {
+    if !(options.min_ssim > 0.5 && options.min_ssim <= 1.0) {
+        fail .InvalidParameter { detail: "min_ssim must be in (0.5, 1]" }
+    }
+    if !std.f64.is_finite(options.max_delta_e) || options.max_delta_e < 0.0 {
+        fail .InvalidParameter { detail: "max_delta_e must be finite and nonnegative" }
+    }
+    if options.min_quality < 1 || options.min_quality > options.max_quality || options.max_quality > 100 {
+        fail .InvalidParameter { detail: "expected 1 <= min_quality <= max_quality <= 100" }
+    }
+    let formats: Vec<CodecFormat> = []
+    for f in options.formats {
+        if !(f is .Jpeg | .Webp | .Avif | .Jxl | .Png | .Gif | .Qoi) {
+            fail .InvalidParameter { detail: "unsupported optimization format" }
+        }
+        if !formats.contains(f) { formats.push(f) }
+    }
+    check_raster(image, true)?
+    if formats.is_empty() {
+        return [.Webp, .Avif, if optimize_transparent(image) { .Png } else { .Jpeg }]
+    }
+    if formats.len() > 1 && formats.contains(.Jpeg) && optimize_transparent(image) {
+        return formats.filter { f => f != .Jpeg }
+    }
+    formats
+}
+
+// Inspect the original sample depth, including near-opaque U16 and F32.
+priv fn optimize_transparent(image: heme.core.RasterImage) -> bool {
+    if !image.meta.layout.has_alpha() { return false }
+    let last = image.meta.channels() - 1
+    for y in 0..image.meta.height.to_i64() {
+        for x in 0..image.meta.width.to_i64() {
+            if image.tile.sample_f32(x, y, last) < 1.0f32 { return true }
+        }
+    }
+    false
+}
+
+priv service OptimizeExecution {
+    fn encode(image: heme.core.RasterImage, format: CodecFormat, md: ImageMetadata, enc: EncodeOptions)
+        -> Vec<u8> fails { heme.core.HemeError }
+    fn decode(data: [u8]) -> DecodedImage fails { heme.core.HemeError }
+    fn convert(image: heme.core.RasterImage, x: heme.ops.IccTransform) -> heme.core.RasterImage fails { heme.core.HemeError }
+    fn compare(a: heme.core.RasterImage, b: heme.core.RasterImage) -> heme.ops.DiffMetrics fails { heme.core.HemeError }
+}
+
+priv layer OptimizeSerial: OptimizeExecution {
+    fn encode(image: heme.core.RasterImage, format: CodecFormat, md: ImageMetadata, enc: EncodeOptions)
+        -> Vec<u8> fails { heme.core.HemeError } {
+        encode_image(image, format, md, enc)?
+    }
+    fn decode(data: [u8]) -> DecodedImage fails { heme.core.HemeError } {
+        decode_image(data, DecodeOptions { preserve_metadata: false })?
+    }
+    fn convert(image: heme.core.RasterImage, x: heme.ops.IccTransform) -> heme.core.RasterImage fails { heme.core.HemeError } {
+        heme.ops.apply_icc_transform(image, x)?
+    }
+    fn compare(a: heme.core.RasterImage, b: heme.core.RasterImage) -> heme.ops.DiffMetrics fails { heme.core.HemeError } {
+        heme.ops.compare_images(a, b, heme.ops.DiffOptions { generate_heatmap: false })?
+    }
+}
+
+priv layer OptimizeParallel: OptimizeExecution needs { std.tasks.Tasks } {
+    fn encode(image: heme.core.RasterImage, format: CodecFormat, md: ImageMetadata, enc: EncodeOptions)
+        -> Vec<u8> fails { heme.core.HemeError } {
+        encode_image_parallel(image, format, md, enc)?
+    }
+    fn decode(data: [u8]) -> DecodedImage fails { heme.core.HemeError } {
+        decode_image_parallel(data, DecodeOptions { preserve_metadata: false })?
+    }
+    fn convert(image: heme.core.RasterImage, x: heme.ops.IccTransform) -> heme.core.RasterImage fails { heme.core.HemeError } {
+        heme.ops.apply_icc_transform_parallel(image, x)?
+    }
+    fn compare(a: heme.core.RasterImage, b: heme.core.RasterImage) -> heme.ops.DiffMetrics fails { heme.core.HemeError } {
+        heme.ops.compare_images_parallel(a, b, heme.ops.DiffOptions { generate_heatmap: false })?
+    }
+}
+
+priv struct Optimization {
+    source: view heme.core.RasterImage,
+    reference: view heme.core.RasterImage,
+    metadata: view ImageMetadata,
+    options: view OptimizeOptions,
+    profile: Option<heme.ops.IccTransform> = .None,
+}
+
+priv struct OptimizeTrial {
+    score: OptimizeCandidate,
+    data: Vec<u8>,
+}
+
+// Prefer passing results, then size. On failure prioritize staying inside
+// the budget, then similarity. If nothing fits, minimize the overrun.
+priv fn optimize_prefer(a: OptimizeCandidate, b: OptimizeCandidate, limit: u64) -> bool {
+    if a.meets_target != b.meets_target { return a.meets_target }
+    let fits = limit == 0 || a.bytes <= limit
+    if fits != (limit == 0 || b.bytes <= limit) { return fits }
+    if a.meets_target || !fits {
+        return a.bytes < b.bytes || (a.bytes == b.bytes && a.ssim > b.ssim)
+    }
+    a.ssim > b.ssim || (a.ssim == b.ssim && a.bytes < b.bytes)
+}
+
+// Carry the original samples only when the output can describe their profile.
+priv fn optimize_tagged(job: Optimization, format: CodecFormat, enc: EncodeOptions) -> bool {
+    if job.profile is .None || format is .Gif | .Qoi { return false }
+    job.source.meta.channels() >= 3 || !(format == .Webp || enc.palette)
+}
+
+priv fn optimize_encode(job: Optimization, format: CodecFormat, enc: EncodeOptions)
+    -> Vec<u8> needs { OptimizeExecution } fails { heme.core.HemeError } {
+    if optimize_tagged(job, format, enc) {
+        return OptimizeExecution.encode(job.source, format, job.metadata, enc)?
+    }
+    if !enc.strip_metadata && !job.metadata.icc.is_empty() {
+        let md = ImageMetadata { exif: job.metadata.exif.clone(), icc: [], orientation: job.metadata.orientation }
+        return OptimizeExecution.encode(job.reference, format, md, enc)?
+    }
+    OptimizeExecution.encode(job.reference, format, job.metadata, enc)?
+}
+
+priv fn optimize_measure(job: Optimization, format: CodecFormat, enc: EncodeOptions, move data: Vec<u8>)
+    -> OptimizeTrial needs { OptimizeExecution } fails { heme.core.HemeError } {
+    let decoded = OptimizeExecution.decode(data)?
+    if optimize_tagged(job, format, enc) && job.profile is .Some(x) {
+        decoded.image = OptimizeExecution.convert(decoded.image, x)?
+    }
+    let diff = OptimizeExecution.compare(job.reference, decoded.image)?
+    let opts = job.options
+    // Even the exact PNG encoder can select indexed color (IHDR color type 3).
+    let palette = enc.palette || (format == .Png && data[25] == 3)
+    let score = OptimizeCandidate {
+        format, quality: enc.quality, lossless: enc.lossless, palette,
+        bytes: data.len(), ssim: diff.ssim, psnr: diff.psnr_rgb, mean_delta_e: diff.mean_delta_e,
+        meets_target: diff.ssim >= opts.min_ssim && (opts.max_delta_e == 0.0 || diff.mean_delta_e <= opts.max_delta_e)
+            && (opts.max_bytes == 0 || data.len() <= opts.max_bytes),
+    }
+    OptimizeTrial { score, data: move data }
+}
+
+priv fn optimize_quality(job: Optimization, format: CodecFormat)
+    -> OptimizeTrial needs { OptimizeExecution } fails { heme.core.HemeError } {
+    let opts = job.options
+    let jpeg = format == .Jpeg
+    let enc = EncodeOptions { progressive: jpeg, trellis: jpeg, overshoot_deringing: jpeg, strip_metadata: opts.strip_metadata }
+    let lo = opts.min_quality
+    let hi = opts.max_quality
+    let best: Option<OptimizeTrial> = .None
+    let fitting: Vec<u8> = []
+    let chosen = enc
+    while lo <= hi {
+        let q = lo + (hi - lo) / 2
+        enc.quality = q
+        enc.lossless = q == 100 && format is .Webp | .Jxl
+        let data = optimize_encode(job, format, enc)?
+        if opts.max_bytes != 0 {
+            // Only the highest fitting quality needs a decode in budget mode.
+            let fits = data.len() <= opts.max_bytes
+            if fits || q == opts.min_quality {
+                fitting = move data
+                chosen = enc
+            }
+            if fits { lo = q + 1 } else { hi = q - 1 }
+            continue
+        }
+        let trial = optimize_measure(job, format, enc, move data)?
+        if trial.score.meets_target {
+            hi = q - 1
+            if best is .Some(previous) && !optimize_prefer(trial.score, previous.score, 0) { continue }
+            best = .Some(move trial)
+        } else {
+            if q == opts.max_quality { return move trial }
+            lo = q + 1
+        }
+    }
+    if best is .Some(winner) { return move winner }
+    optimize_measure(job, format, chosen, move fitting)?
+}
+
+priv fn optimize_format(job: Optimization, format: CodecFormat)
+    -> OptimizeTrial needs { OptimizeExecution } fails { heme.core.HemeError } {
+    let opts = job.options
+    let small = job.reference.meta.bounds().area() <= 2000000
+    let enc = EncodeOptions { quality: 100, lossless: true, strip_metadata: opts.strip_metadata }
+    let best = if format is .Png | .Gif | .Qoi {
+        enc.palette = format == .Gif
+        enc.lossless = !enc.palette
+        if format == .Png && small { enc.compression_level = 8 }
+        optimize_measure(job, format, enc, optimize_encode(job, format, enc)?)?
+    } else {
+        optimize_quality(job, format)?
+    }
+    if !opts.try_lossless || format is .Jpeg | .Gif | .Qoi { return move best }
+    if format == .Png {
+        enc = EncodeOptions { quality: 100, palette: true, palette_colors: 256, compression_level: 6,
+            strip_metadata: opts.strip_metadata }
+    } else if best.score.lossless || (best.score.meets_target && (!small || format == .Avif)) {
+        return move best
+    }
+    let data = optimize_encode(job, format, enc)?
+    if best.score.meets_target && data.len() > best.score.bytes { return move best }
+    let extra = optimize_measure(job, format, enc, move data)?
+    if optimize_prefer(extra.score, best.score, opts.max_bytes) { move extra } else { move best }
+}
+
+priv fn optimize_run(job: Optimization, formats: [CodecFormat])
+    -> OptimizeResult needs { OptimizeExecution } fails { heme.core.HemeError } {
+    let best = optimize_format(job, formats[0])?
+    let candidates: Vec<OptimizeCandidate> = [best.score]
+    for f in formats[1..] {
+        let trial = optimize_format(job, f)?
+        candidates.push(trial.score)
+        if optimize_prefer(trial.score, best.score, job.options.max_bytes) { best = move trial }
+    }
+    OptimizeResult { best: best.score, data: move best.data, candidates: move candidates }
+}
+
+priv fn optimize_profile(icc: [u8]) -> heme.ops.IccTransform fails { heme.core.HemeError } {
+    heme.ops.build_icc_transform(heme.ops.parse_icc_profile(icc)?, heme.ops.IccProfile.srgb(),
+        heme.ops.IccTransformOptions {})?
+}
+
+/// Find the smallest passing encoding, retaining the best fallback if the targets are impossible.
+pub fn optimize_image(image: heme.core.RasterImage, metadata: ImageMetadata, options: OptimizeOptions)
+    -> OptimizeResult fails { heme.core.HemeError } {
+    provide { OptimizeSerial } { optimize_prepare(image, metadata, options)? }
+}
+
+/// Distribute codec, color conversion and metric work over the caller's task pool.
+pub fn optimize_image_parallel(image: heme.core.RasterImage, metadata: ImageMetadata, options: OptimizeOptions)
+    -> OptimizeResult needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    provide { OptimizeParallel } { optimize_prepare(image, metadata, options)? }
+}
+
+priv fn optimize_prepare(image: heme.core.RasterImage, metadata: ImageMetadata, options: OptimizeOptions)
+    -> OptimizeResult needs { OptimizeExecution } fails { heme.core.HemeError } {
+    let formats = optimize_formats(image, options)?
+    // Parse once. Malformed or mismatched profiles fall back to the raster's color space.
+    if !metadata.icc.is_empty() && (try optimize_profile(metadata.icc)) is .Ok(x) {
+        if (try OptimizeExecution.convert(image, x)) is .Ok(reference) {
+            let keep = !options.strip_metadata && image.meta.layout != .Cmyk
+            return optimize_run(Optimization { source: image, reference, metadata, options,
+                profile: if keep { .Some(move x) } else { .None } }, formats)?
+        }
+    }
+    if !(image.meta.color_space is .Srgb | .GraySrgb) {
+        let pipe = heme.core.Pipeline.new()
+        let input = pipe.add_raster(image.clone())?
+        let root = pipe.add_convert_color(input, .Srgb)?
+        let meta = pipe.meta_of(root)?
+        let (tile, _) = heme.core.render_sequential(heme.ops.FullBackend.new(), pipe, root, meta.bounds(), heme.core.RenderConfig {})?
+        let reference = heme.core.RasterImage { meta, tile: move tile }
+        return optimize_run(Optimization { source: image, reference, metadata, options }, formats)?
+    }
+    optimize_run(Optimization { source: image, reference: image, metadata, options }, formats)?
+}
