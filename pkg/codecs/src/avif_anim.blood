@@ -329,7 +329,7 @@ priv fn avis_metadata(d: [u8], track: AvisTrack) -> ImageMetadata fails { heme.c
             end = a.icc_end
         }
         if metadata.exif.is_empty() && av_find(d, meta, b"iinf")?.end != 0 {
-            let (_, exif) = av_directory(d, meta, main, false)?
+            let exif = av_track_exif_id(d, meta, main)?
             if exif != 0 { av_exif(d, meta, exif, mut metadata)? }
         }
     }

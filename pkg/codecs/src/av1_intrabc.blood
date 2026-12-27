@@ -1,0 +1,230 @@
+namespace heme.codecs
+
+// Only IntraBC frames keep this per-4x4 history. Width and height are in
+// 4x4 units, while the vector is in integer luma samples.
+@derive(Copy)
+priv struct AvMotion {
+    dx: i32 = 0,
+    dy: i32 = 0,
+    w: u8 = 0,
+    h: u8 = 0,
+    typ: u8 = 0,
+}
+
+priv struct AvCandidates {
+    vectors: Vec<AvMotion> = [],
+    weights: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0],
+}
+
+priv fn av_candidate(mut stack: AvCandidates, m: AvMotion, weight: u64) {
+    if m.dx == 0 && m.dy == 0 { return }
+    let i = 0u64
+    while i < stack.vectors.len() {
+        if m.dx == stack.vectors[i].dx && m.dy == stack.vectors[i].dy { break }
+        i += 1
+    }
+    if i == 8 { return }
+    if i == stack.vectors.len() { stack.vectors.push(m) }
+    stack.weights[i] += weight
+}
+
+priv fn av_scan_vectors(t: AvTile, mut stack: AvCandidates, x: u64, y: u64, n: u64, dist: u64, vertical: bool) {
+    let across = if vertical { y } else { x }
+    let base = if vertical { x } else { y }
+    let offset = if dist == 1 { 0u64 } else { 1 - across % 2 }
+    let delta = if dist == 1 { dist } else { dist - base % 2 }
+    if base < delta { return }
+    let i = 0u64
+    while i < std.num.min(16u64, n) {
+        let a = across + offset + i
+        let b = base - delta
+        let col = if vertical { b } else { a }
+        let row = if vertical { a } else { b }
+        if col >= t.w / 4 || row >= t.h / 4 { break }
+        let m = t.motion[row * t.above.len() + col]
+        let step = std.num.min(n, if vertical { m.h.to_u64() } else { m.w.to_u64() })
+        step = std.num.max(step, if n >= 16 { 4u64 } else if dist > 1 { 2u64 } else { 1u64 })
+        av_candidate(mut stack, m, 2 * step)
+        i += step
+    }
+}
+
+priv fn av_dv_component(mut ec: AvEc, comp: u64) -> i64 {
+    let off = AV_MV_COMPONENT + 48 * comp
+    let neg = av_sym(mut ec, off, 2, 0) != 0
+    let cls = av_sym(mut ec, off + 3, 11, 0)
+    let mag = 1u64
+    if cls == 0 { mag += av_sym(mut ec, off + 15, 2, 0) }
+    else {
+        mag += 1u64 << cls
+        for i in 0..cls { mag += av_sym(mut ec, off + 18 + 3 * i, 2, 0) << i }
+    }
+    if neg { -mag.to_i64() } else { mag.to_i64() }
+}
+
+// AV1 sections 5.11.17 and 7.10. Only the highest-weight candidate in
+// the nearest non-empty group is needed for a displacement predictor.
+priv fn av_displacement(mut t: AvTile, f: AvFrame, x: u64, y: u64, w: u64, h: u64,
+    chroma: bool, mut info: AvMotion) fails { heme.core.HemeError } {
+    let stack = AvCandidates {}
+    let col = x / 4
+    let row = y / 4
+    let stride = t.above.len()
+    av_scan_vectors(t, mut stack, col, row, w / 4, 1, false)
+    av_scan_vectors(t, mut stack, col, row, h / 4, 1, true)
+    if row > 0 && x + w < t.w && std.num.max(w, h) <= 64 {
+        av_candidate(mut stack, t.motion[(row - 1) * stride + col + w / 4], 4)
+    }
+    let nearest = stack.vectors.len()
+    if col > 0 && row > 0 { av_candidate(mut stack, t.motion[(row - 1) * stride + col - 1], 4) }
+    for d in [3u64, 5] {
+        if d == 3 || h > 4 { av_scan_vectors(t, mut stack, col, row, w / 4, d, false) }
+        if d == 3 || w > 4 { av_scan_vectors(t, mut stack, col, row, h / 4, d, true) }
+    }
+    let dx = if y < f.sb { -f.sb.to_i64() - 256 } else { 0i64 }
+    let dy = if y < f.sb { 0i64 } else { -f.sb.to_i64() }
+    if stack.vectors.len() != 0 {
+        let best = 0u64
+        for i in 1..if nearest == 0 { stack.vectors.len() } else { nearest } {
+            if stack.weights[i] > stack.weights[best] { best = i }
+        }
+        dx = stack.vectors[best].dx.to_i64()
+        dy = stack.vectors[best].dy.to_i64()
+    }
+    let joint = av_sym(mut t.ec, AV_MV_JOINT, 4, 0)
+    if joint >= 2 { dy += av_dv_component(mut t.ec, 0) }
+    if joint % 2 != 0 { dx += av_dv_component(mut t.ec, 1) }
+    let sx = x.to_i64() + dx
+    let sy = y.to_i64() + dy
+    if sx < 4 * av_flag(chroma && w == 4 && f.sub != 0).to_i64() ||
+        sy < 4 * av_flag(chroma && h == 4 && av_sub_y(f) != 0).to_i64() ||
+        sx + w.to_i64() > t.w.to_i64() || sy + h.to_i64() > t.h.to_i64() {
+        fail .MalformedInput { detail: "AV1 IntraBC tile bounds $x $y $dx $dy" }
+    }
+    // The source must precede the reconstruction wavefront by four
+    // 64-pixel columns, including on the preceding superblock row.
+    let sr = (sy.to_u64() + h - 1) / f.sb
+    let sc = (sx.to_u64() + w - 1) / 64
+    let cols = (t.w + 63) / 64
+    if sr > y / f.sb || sr * cols + sc + 4 >= (y / f.sb) * cols + x / 64 ||
+        sc + 4 >= x / 64 + (5 + av_flag(f.sb == 128)) * (y / f.sb - sr) {
+        fail .MalformedInput { detail: "AV1 IntraBC forward reference $x $y $dx $dy" }
+    }
+    info.dx = dx.to_i32()
+    info.dy = dy.to_i32()
+}
+
+priv fn av_copy_predict(mut plane: AvPlane, tx: AvTx, m: AvMotion, sx: u64, sy: u64, w: u64, h: u64) {
+    let x = (tx.x.to_i64() + (m.dx.to_i64() >> sx.to_i64())).to_u64()
+    let y = (tx.y.to_i64() + (m.dy.to_i64() >> sy.to_i64())).to_u64()
+    let fx = sx & m.dx.to_u64()
+    let fy = sy & m.dy.to_u64()
+    for i in 0..tx.h {
+        for j in 0..tx.w {
+            let a = (y + i) * plane.stride + x + j
+            let b = std.num.min(y + i + fy, h - 1) * plane.stride + x + j
+            let step = if x + j + fx < w { fx } else { 0u64 }
+            let value = plane.pixels[a] + plane.pixels[a + step] + plane.pixels[b] + plane.pixels[b + step]
+            plane.pixels[(tx.y + i) * plane.stride + tx.x + j] = (value + 2) >> 2
+        }
+    }
+}
+
+priv fn av_copy_type(mut t: AvTile, f: AvFrame, tx: AvTx, small: u64, large: u64, origin: u64) -> u64 {
+    let restricted = f.reduced_tx || large == 3
+    if tx.plane != 0 {
+        let col = std.num.max(origin % t.above.len(), (tx.x / 4) << f.sub)
+        let row = std.num.max(origin / t.above.len(), (tx.y / 4) << av_sub_y(f))
+        let typ = t.motion[row * t.above.len() + col].typ.to_u64()
+        if (restricted && typ != 9) || (small == 2 && typ >= 12) { return 0 }
+        return typ
+    }
+    let typ = 0u64
+    if restricted { typ = 9 * av_flag(av_sym(mut t.ec, AV_INTER_TX + 47 + small * 3, 2, 0) == 0) }
+    else if small == 2 {
+        let types: [u64; 12] = [9, 10, 11, 0, 1, 2, 4, 5, 3, 6, 7, 8]
+        typ = types[av_sym(mut t.ec, AV_INTER_TX + 34, 12, 0)]
+    } else {
+        let types: [u64; 16] = [9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 4, 5, 3, 6, 7, 8]
+        typ = types[av_sym(mut t.ec, AV_INTER_TX + small * 17, 16, 0)]
+    }
+    for row in tx.y / 4..(tx.y + tx.h) / 4 {
+        for col in tx.x / 4..(tx.x + tx.w) / 4 { t.motion[row * t.above.len() + col].typ = typ.to_u8() }
+    }
+    typ
+}
+
+priv fn av_copy_tree(mut t: AvTile, mut leaves: Vec<AvTx>, tx: AvTx, size: u64, depth: u64) {
+    if tx.x >= t.w || tx.y >= t.h { return }
+    let max_side = std.num.max(tx.w, tx.h)
+    if max_side > 4 && depth < 2 {
+        let above = tx.y != 0 && t.above[tx.x / 4].txw < tx.w
+        let left = tx.x != 0 && t.left[tx.y / 4].txh < tx.h
+        let ctx = (6 - av_log(size)) * 6 + 3 * av_flag(max_side != size) + av_flag(above) + av_flag(left)
+        if av_sym(mut t.ec, AV_TX_SPLIT + ctx * 3, 2, 0) != 0 {
+            let w = if tx.w == max_side { tx.w / 2 } else { tx.w }
+            let h = if tx.h == max_side { tx.h / 2 } else { tx.h }
+            for i in 0..tx.h / h {
+                for j in 0..tx.w / w {
+                    let sub = AvTx { x: tx.x + j * w, y: tx.y + i * h, w, h, plane: 0, mode: 0, split: true, skip: false }
+                    av_copy_tree(mut t, mut leaves, sub, size, depth + 1)
+                }
+            }
+            return
+        }
+    }
+    for i in tx.x / 4..(tx.x + tx.w) / 4 { t.above[i].txw = tx.w }
+    for i in tx.y / 4..(tx.y + tx.h) / 4 { t.left[i].txh = tx.h }
+    leaves.push(tx)
+}
+
+priv fn av_copy_block(mut t: AvTile, f: AvFrame, x: u64, y: u64, w: u64, h: u64,
+    chroma: bool, skip: u64, m: AvMotion) fails { heme.core.HemeError } {
+    let tw = if f.q == 0 { 4u64 } else { std.num.min(64u64, w) }
+    let th = if f.q == 0 { 4u64 } else { std.num.min(64u64, h) }
+    let depth = if f.select_tx && skip == 0 { 0u64 } else { 2u64 }
+    let leaves: Vec<AvTx> = []
+    for i in 0..h / th {
+        for j in 0..w / tw {
+            let tx = AvTx { x: x + j * tw, y: y + i * th, w: tw, h: th, plane: 0, mode: 0, split: tw * th < w * h, skip: skip != 0 }
+            av_copy_tree(mut t, mut leaves, tx, std.num.max(tw, th), depth)
+        }
+    }
+    for cy in 0..(h + 63) / 64 {
+        for cx in 0..(w + 63) / 64 {
+            for tx in leaves.view_of() {
+                if (tx.x - x) / 64 != cx || (tx.y - y) / 64 != cy { continue }
+                av_copy_predict(mut t.planes[0], tx, m, 0, 0, t.w, t.h)
+                av_transform(mut t, f, tx, 0, [0, 0, 0], (y / 4) * t.above.len() + x / 4)?
+            }
+            if !chroma { continue }
+            let sx = f.sub
+            let sy = av_sub_y(f)
+            let bw = std.num.max(4u64, w >> sx)
+            let bh = std.num.max(4u64, h >> sy)
+            let pw = if f.q == 0 { 4u64 } else { std.num.min(32u64, bw) }
+            let ph = if f.q == 0 { 4u64 } else { std.num.min(32u64, bh) }
+            for p in 1..3u64 {
+                for i in 0..std.num.min(bh, 64u64 >> sy) / ph {
+                    for j in 0..std.num.min(bw, 64u64 >> sx) / pw {
+                        let xx = ((x / 4) >> sx) * 4 + ((cx * 64) >> sx) + j * pw
+                        let yy = ((y / 4) >> sy) * 4 + ((cy * 64) >> sy) + i * ph
+                        let tx = AvTx { x: xx, y: yy, w: pw, h: ph, plane: p, mode: 0, split: pw * ph < bw * bh, skip: skip != 0 }
+                        av_copy_predict(mut t.planes[p], tx, m, sx, sy, t.w >> sx, t.h >> sy)
+                        av_transform(mut t, f, tx, 0, [0, 0, 0], (y / 4) * t.above.len() + x / 4)?
+                    }
+                }
+            }
+        }
+    }
+    for k in x / 4..(x + w) / 4 {
+        t.colors[k] = AvPalette {}
+        t.above[k] = AvNeighbor { w, h, skip, inter: true, txw: t.above[k].txw }
+        if chroma { t.uv_modes[k >> f.sub] = 0 }
+    }
+    for k in y / 4..(y + h) / 4 {
+        t.colors[t.above.len() + k] = AvPalette {}
+        t.left[k] = AvNeighbor { w, h, skip, inter: true, txh: t.left[k].txh }
+        if chroma { t.uv_modes[t.above.len() + (k >> av_sub_y(f))] = 0 }
+    }
+}

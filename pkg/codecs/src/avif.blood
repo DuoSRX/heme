@@ -25,80 +25,252 @@ priv fn av_transfer(space: heme.core.ColorSpace) -> u64 {
     if space.is_linear() { 8 } else { 13 }
 }
 
-priv fn av_image_meta(a: AvItems) -> heme.core.ImageMeta fails { heme.core.HemeError } {
-    if a.depth != 8 && a.depth != 10 { fail .UnsupportedFormat { detail: "AVIF bit depth" } }
+priv fn av_image_meta(a: AvItems, alpha: bool = false) -> heme.core.ImageMeta fails { heme.core.HemeError } {
+    if a.depth != 8 && a.depth != 10 && a.depth != 12 { fail .UnsupportedFormat { detail: "AVIF bit depth" } }
     let swap = a.rotation % 2 != 0
     let w = if swap { a.height } else { a.width }
     let h = if swap { a.width } else { a.height }
-    let ch = 1 + 2 * av_flag(!a.mono) + av_flag(a.alpha.len() != 0)
+    let ch = 1 + 2 * av_flag(!a.mono) + av_flag(alpha || a.alpha.len() != 0)
     heme.core.ImageMeta.new(w, h, if a.depth == 8 { .U8 } else { .U16 }, cicp_color(a.primaries, a.transfer, a.mono),
         heme.core.ChannelLayout.from_channels(ch.to_u8())?)?
 }
 
 /// Inspect the associated image properties without decoding the AV1 tiles.
 pub fn probe_avif(data: [u8], options: DecodeOptions) -> heme.core.ImageMeta fails { heme.core.HemeError } {
-    av_image_meta(av_parse(data, options)?)?
+    let plan = av_plan(data, options)?
+    av_image_meta(plan.config, plan.alpha)?
 }
 
-priv fn av_render(t: AvTile, f: AvFrame, a: AvItems, mut image: heme.core.RasterImage, alpha: bool) fails { heme.core.HemeError } {
-    let ch = image.meta.channels().to_u64()
+// Animation tracks and gain maps already supply a single frame description.
+priv fn av_decode_obus(data: [u8], a: AvItems, mut image: heme.core.RasterImage, alpha: bool) needs { AvExecution } fails { heme.core.HemeError } {
+    let w = a.width.to_u64()
+    let h = a.height.to_u64()
+    let job = AvJob { w, h, depth: a.depth, mono: alpha || a.mono, alpha, full: a.full, primaries: a.primaries,
+        matrix: if a.nclx { av_matrix(a.matrix, a.primaries, a.transfer, a.full) } else { 256u64 },
+        source: HcView { w, h }, view: HcView { w, h, rotation: a.rotation, mirror: a.mirror } }
+    let pic = av_decode_frame(data, job)?
+    av_render(pic.tile.planes.view_of(), pic.frame, job, mut image)?
+}
+
+// Map a source sample to the destination interval that would select it
+// under nearest-neighbor scaling. This also works across alpha grid seams.
+priv fn av_alpha(mut image: heme.core.RasterImage, x: u64, y: u64, sw: u64, sh: u64, value: i64) {
     let w = image.meta.width.to_u64()
     let h = image.meta.height.to_u64()
-    let scale = if f.depth == 8 { 1i64 } else { 4i64 }
-    let maxval = 256 * scale - 1
-    // Match the left-aligned 10-bit samples produced by libheif.
-    let output = if a.depth == 8 { 255i64 } else { 65472i64 }
-    if !f.mono && f.matrix != 0 && f.matrix != 1 && f.matrix != 2 && f.matrix != 5 && f.matrix != 6 && f.matrix != 9 {
-        fail .UnsupportedFormat { detail: "AVIF matrix coefficients" }
+    let ch = image.meta.channels().to_u64()
+    for yy in (y * h + sh - 1) / sh..((y + 1) * h + sh - 1) / sh {
+        for xx in (x * w + sw - 1) / sw..((x + 1) * w + sw - 1) / sw {
+            let pos = (yy * w + xx + 1) * ch - 1
+            if image.meta.format == .U8 { image.tile.u8_data[pos] = value.to_u8() }
+            else { image.tile.u16_data[pos] = value.to_u16() }
+        }
     }
-    for i in 0..std.num.min(t.h, f.h - t.y) {
-        for j in 0..std.num.min(t.w, f.w - t.x) {
-            let x = t.x + j
-            let y = t.y + i
-            let xx = match a.rotation { 1 => y, 2 => w - 1 - x, 3 => w - 1 - y, _ => x }
-            let yy = match a.rotation { 1 => h - 1 - x, 2 => h - 1 - y, 3 => x, _ => y }
-            if a.mirror == 2 { xx = w - 1 - xx }
-            if a.mirror == 1 { yy = h - 1 - yy }
+}
+
+// A crop or orientation that changes the phase of a chroma group
+// requires reconstruction at luma resolution before moving the origin.
+priv fn av_rephase(v: HcView, yuv422: bool) -> bool {
+    if v.x % 2 != 0 || (!yuv422 && v.y % 2 != 0) { return true }
+    if yuv422 {
+        return v.rotation % 2 != 0 || (v.rotation == 2 && v.h % 2 != 0) || (v.mirror == 2 && v.w % 2 != 0)
+    }
+    return (v.w % 2 != 0 && (v.mirror != 0 || v.rotation == 1 || v.rotation == 2)) ||
+        (v.h % 2 != 0 && (v.mirror != 0 || v.rotation == 2 || v.rotation == 3))
+}
+
+priv fn av_chroma(plane: AvPlane, f: AvFrame, x: u64, y: u64, interpolate: bool, bounds: HcView) -> i64 {
+    let cx = x >> f.sub
+    let cy = y >> av_sub_y(f)
+    let stride = plane.stride
+    let a = plane.pixels[cy * stride + cx].to_i64()
+    if !interpolate { return a }
+    let nx = if x % 2 == 0 { std.num.max(bounds.x / 2 + 1, cx) - 1 } else { std.num.min(cx + 1, (bounds.x + bounds.w - 1) / 2) }
+    let b = plane.pixels[cy * stride + nx].to_i64()
+    if f.yuv422 { return (3 * a + b + 2) >> 2 }
+    let ny = if y % 2 == 0 { std.num.max(bounds.y / 2 + 1, cy) - 1 } else { std.num.min(cy + 1, (bounds.y + bounds.h - 1) / 2) }
+    let c = plane.pixels[ny * stride + cx].to_i64()
+    let d = plane.pixels[ny * stride + nx].to_i64()
+    (9 * a + 3 * (b + c) + d + 8) >> 4
+}
+
+priv fn av_rgb(l: i64, u: i64, v: i64, scale: i64, full: bool, kr: f32, kb: f32) -> [i64; 3] {
+    let y = if full { l.to_f32() } else { (l - 16 * scale).to_f32() * 1.1689f32 }
+    let chroma = if full { 1.0f32 } else { 1.1429f32 }
+    let cb = (u - 128 * scale).to_f32() * chroma
+    let cr = (v - 128 * scale).to_f32() * chroma
+    let r = 2.0f32 * (1.0f32 - kr)
+    let b = 2.0f32 * (1.0f32 - kb)
+    let kg = 1.0f32 - kr - kb
+    let hi = scale * 256 - 1
+    [std.num.clamp((y + r * cr + 0.5f32).to_i64(), 0i64, hi),
+        std.num.clamp((y - b * kb / kg * cb - r * kr / kg * cr + 0.5f32).to_i64(), 0i64, hi),
+        std.num.clamp((y + b * cb + 0.5f32).to_i64(), 0i64, hi)]
+}
+
+priv fn av_render(planes: [AvPlane], f: AvFrame, job: AvJob, mut image: heme.core.RasterImage) fails { heme.core.HemeError } {
+    let ch = image.meta.channels().to_u64()
+    let v = job.view
+    let w = if v.rotation % 2 == 0 { v.w } else { v.h }
+    let h = if v.rotation % 2 == 0 { v.h } else { v.w }
+    let scale = 1i64 << (f.depth.to_i64() - 8)
+    let maxval = 256 * scale - 1
+    let shift = if f.depth == 8 { 0i64 } else { 16 - f.depth.to_i64() }
+    let crop = (v.x + job.source.x) % 2 != 0 || (!f.yuv422 && (v.y + job.source.y) % 2 != 0)
+    let interpolate = f.sub != 0 && (crop || av_rephase(v, f.yuv422))
+    // For a phase change at rotation time the crop has already happened.
+    let bounds = if crop { HcView { w: f.w, h: f.h } } else {
+        HcView { x: v.x + job.source.x, y: v.y + job.source.y, w: v.w, h: v.h }
+    }
+    let weights = if f.mono || job.alpha || f.matrix == 0 || f.matrix == 2 || f.matrix == 5 || f.matrix == 6 {
+        (0.299f32, 0.114f32)
+    } else if f.matrix == 1 { (0.2126f32, 0.0722f32) }
+    else if f.matrix == 9 || f.matrix == 10 { (0.2627f32, 0.0593f32) }
+    else if f.matrix == 12 && job.primaries == 12 { (0.22897456f32, 0.07928691f32) }
+    else { fail .UnsupportedFormat { detail: "AVIF matrix coefficients" } }
+    for row in 0..job.source.h {
+        if job.y + row < v.y || job.y + row >= v.y + v.h { continue }
+        let i = row + job.source.y
+        let y = job.y + row - v.y
+        for col in 0..job.source.w {
+            if job.x + col < v.x || job.x + col >= v.x + v.w { continue }
+            let j = col + job.source.x
+            let x = job.x + col - v.x
+            let xx = match v.rotation { 1 => y, 2 => w - 1 - x, 3 => w - 1 - y, _ => x }
+            let yy = match v.rotation { 1 => h - 1 - x, 2 => h - 1 - y, 3 => x, _ => y }
+            if v.mirror == 2 { xx = w - 1 - xx }
+            if v.mirror == 1 { yy = h - 1 - yy }
             let pos = (yy * w + xx) * ch
-            let l = t.planes[0].pixels[i * t.planes[0].stride + j].to_i64()
-            let yq = if f.full { l * 65536 } else { (l - 16 * scale) * maxval * 65536 / (219 * scale) }
-            let samples: [i64; 3] = [yq, 0, 0]
+            let l = planes[0].pixels[i * planes[0].stride + j].to_i64()
+            // Standalone grayscale and alpha use the coded samples. Limited
+            // range expansion belongs to the YCbCr to RGB conversion.
+            if job.alpha {
+                if w != image.meta.width.to_u64() || h != image.meta.height.to_u64() {
+                    av_alpha(mut image, xx, yy, w, h, l << shift)
+                } else if f.depth == 8 { image.tile.u8_data[pos + ch - 1] = l.to_u8() }
+                else { image.tile.u16_data[pos + ch - 1] = (l << shift).to_u16() }
+                continue
+            }
+            let samples: [i64; 3] = [l, 0, 0]
             if !f.mono {
-                let k = (i >> f.sub) * t.planes[1].stride + (j >> f.sub)
-                let u = t.planes[1].pixels[k].to_i64()
-                let v = t.planes[2].pixels[k].to_i64()
-                if f.matrix == 0 { samples = [v * 65536, l * 65536, u * 65536] }
+                let u = av_chroma(planes[1], f, j, i, interpolate, bounds)
+                let cr = av_chroma(planes[2], f, j, i, interpolate, bounds)
+                if f.matrix == 0 { samples = [cr, l, u] }
                 else {
-                    let range = if f.full { maxval } else { 224 * scale }
-                    let cb = (u - 128 * scale) * maxval
-                    let cr = (v - 128 * scale) * maxval
-                    let factors: [i64; 4] = if f.matrix == 1 { [103206, 12276, 30679, 121609] }
-                        else if f.matrix == 9 { [96639, 10784, 37444, 123299] } else { [91881, 22554, 46802, 116130] }
-                    samples[0] = yq + factors[0] * cr / range
-                    samples[1] = yq - (factors[1] * cb + factors[2] * cr) / range
-                    samples[2] = yq + factors[3] * cb / range
+                    let (kr, kb) = weights
+                    samples = av_rgb(l, u, cr, scale, f.full, kr, kb)
+                    if interpolate && !f.full && job.matrix != 256 {
+                        // libheif normalizes the 4:4:4 intermediate to full
+                        // range before applying the item's explicit nclx.
+                        let r = samples[0].to_f32()
+                        let g = samples[1].to_f32()
+                        let b = samples[2].to_f32()
+                        let kg = 1.0f32 - kr - kb
+                        let yy = kr * r + kg * g + kb * b
+                        let mid = (128 * scale).to_f32() + 0.5f32
+                        let uu = (mid + (std.f32.fma(-kr / (1.0f32 - kb), r, -kg / (1.0f32 - kb) * g) + b) * 0.5f32).to_i64()
+                        let vv = (mid + (r - kg / (1.0f32 - kr) * g - kb / (1.0f32 - kr) * b) * 0.5f32).to_i64()
+                        samples = av_rgb((yy + 0.5f32).to_i64(), std.num.clamp(uu, 0i64, maxval),
+                            std.num.clamp(vv, 0i64, maxval), scale, false, kr, kb)
+                    }
                 }
             }
             for c in 0..1 + av_flag(!f.mono) * 2 {
-                let idx = pos + if alpha { ch - 1 } else { c }
-                let value = (std.num.clamp((samples[c] + 32768) >> 16, 0i64, maxval) * output + maxval / 2) / maxval
-                if a.depth == 8 { image.tile.u8_data[idx] = value.to_u8() }
+                let idx = pos + c
+                let value = samples[c] << shift
+                if f.depth == 8 { image.tile.u8_data[idx] = value.to_u8() }
                 else { image.tile.u16_data[idx] = value.to_u16() }
             }
         }
     }
 }
 
-priv fn av_decode(data: [u8], options: DecodeOptions) -> AvifDecoded needs { AvExecution } fails { heme.core.HemeError } {
-    let a = av_parse(data, options)?
-    let meta = av_image_meta(a)?
-    if meta.total_samples() > heme.core.MAX_BUFFER_SAMPLES {
-        fail .LimitExceeded { detail: "AVIF raster size" }
+priv fn av_decode_job(d: [u8], plan: AvPlan, index: u64) -> AvPicture needs { AvExecution } fails { heme.core.HemeError } {
+    let job = plan.jobs[index]
+    let item = plan.items[job.index]
+    if item.spans.len() == 1 {
+        let span = item.spans[0]
+        return av_decode_frame(d[span.p..span.end], job)?
     }
-    let image = heme.core.RasterImage.zeros(meta)?
-    av_decode_obus(a.main.view_of(), a, mut image, false)?
-    if a.alpha.len() != 0 { av_decode_obus(a.alpha.view_of(), a, mut image, true)? }
-    AvifDecoded { image: move image, metadata: move a.metadata }
+    let bytes = hc_payload(d, item, d.len())?
+    av_decode_frame(bytes.view_of(), job)?
+}
+
+priv fn av_serial_job(d: [u8], plan: AvPlan, index: u64) -> AvPicture fails { heme.core.HemeError } {
+    provide { AvSerial } { av_decode_job(d, plan, index)? }
+}
+
+// Keep only the sample planes for an unaligned grid crop. Normal grids
+// can render each tile directly into the destination and release the batch.
+priv fn av_collect(mut planes: Vec<AvPlane>, mut frame: AvFrame, size: HcView, pic: AvPicture, job: AvJob)
+    fails { heme.core.HemeError } {
+    let f = pic.frame
+    if planes.len() == 0 {
+        frame = AvFrame { w: size.w, h: size.h, mono: f.mono, sub: f.sub, yuv422: f.yuv422,
+            depth: f.depth, matrix: f.matrix, full: f.full }
+    } else if f.sub != frame.sub || f.yuv422 != frame.yuv422 || f.matrix != frame.matrix || f.full != frame.full {
+        fail .MalformedInput { detail: "AVIF inconsistent grid color" }
+    }
+    for p in 0..pic.tile.planes.len() {
+        let sx = if p == 0 { 0u64 } else { f.sub }
+        let sy = if p == 0 { 0u64 } else { av_sub_y(f) }
+        if (job.x | job.source.x) & sx != 0 || (job.y | job.source.y) & sy != 0 {
+            fail .MalformedInput { detail: "AVIF unaligned grid tile" }
+        }
+        let w = (size.w + sx) >> sx
+        let h = (size.h + sy) >> sy
+        if p == planes.len() {
+            planes.push(AvPlane { stride: w, height: h, pixels: Vec.filled<i32>(w * h, 0),
+                source: [], levels: [], signs: [], edges: [], lf: [] })
+        }
+        let src = pic.tile.planes[p]
+        let x = job.x >> sx
+        let y = job.y >> sy
+        let cols = std.num.min(w - x, (job.source.w + sx) >> sx)
+        let rows = std.num.min(h - y, (job.source.h + sy) >> sy)
+        for row in 0..rows {
+            let from = ((job.source.y >> sy) + row) * src.stride + (job.source.x >> sx)
+            let to = (y + row) * w + x
+            for col in 0..cols { planes[p].pixels[to + col] = src.pixels[from + col] }
+        }
+    }
+}
+
+priv fn av_decode(data: [u8], options: DecodeOptions) -> AvifDecoded needs { AvExecution } fails { heme.core.HemeError } {
+    let plan = av_plan(data, options)?
+    let image = heme.core.RasterImage.zeros(av_image_meta(plan.config, plan.alpha)?)?
+    let planes: Vec<AvPlane> = []
+    let frame = AvFrame {}
+    let first = 0u64
+    let batch = AvExecution.batch_size()
+    while first < plan.jobs.len() {
+        let count = 0u64
+        let pixels = 0u64
+        while first + count < plan.jobs.len() && count < batch {
+            let job = plan.jobs[first + count]
+            let size = job.w * job.h
+            if count > 0 && pixels + size > 4194304 { break }
+            pixels += size
+            count += 1
+        }
+        let pics: Vec<AvPicture> = []
+        if count == 1 { pics.push(av_decode_job(data, plan, first)?) }
+        else { pics = AvExecution.decode_jobs(data, plan, first, count)? }
+        for i in 0..count {
+            let job = plan.jobs[first + i]
+            if !job.alpha && plan.canvas.w != 0 {
+                av_collect(mut planes, mut frame, plan.canvas, pics[i], job)?
+            } else {
+                av_render(pics[i].tile.planes.view_of(), pics[i].frame, job, mut image)?
+            }
+        }
+        first += count
+    }
+    if planes.len() != 0 {
+        let job = plan.jobs[0].clone()
+        job.source = plan.canvas
+        av_render(planes.view_of(), frame, job, mut image)?
+    }
+    AvifDecoded { image: move image, metadata: move plan.config.metadata }
 }
 
 pub fn decode_avif(data: [u8], options: DecodeOptions) -> DecodedImage fails { heme.core.HemeError } {
@@ -148,11 +320,20 @@ priv fn av_encode(image: heme.core.RasterImage, metadata: ImageMetadata, options
 }
 
 priv service AvExecution {
+    fn batch_size() -> u64
+    fn decode_jobs(d: [u8], plan: AvPlan, first: u64, count: u64) -> Vec<AvPicture> fails { heme.core.HemeError }
     fn encode_tiles(f: AvFrame, image: heme.core.RasterImage, alpha: bool) -> Vec<Vec<u8>> fails { heme.core.HemeError }
     fn decode_tiles(f: AvFrame, d: [u8], offsets: [AvBox], mut joined: AvTile) fails { heme.core.HemeError }
 }
 
 priv layer AvSerial: AvExecution {
+    fn batch_size() -> u64 { 1 }
+    fn decode_jobs(d: [u8], plan: AvPlan, first: u64, count: u64) -> Vec<AvPicture> fails { heme.core.HemeError } {
+        let result: Vec<AvPicture> = []
+        for i in 0..count { result.push(av_serial_job(d, plan, first + i)?) }
+        result
+    }
+
     fn encode_tiles(f: AvFrame, image: heme.core.RasterImage, alpha: bool) -> Vec<Vec<u8>> fails { heme.core.HemeError } {
         let result: Vec<Vec<u8>> = []
         for i in 0..f.cols * f.rows { result.push(av_encode_tile(f, i, image, alpha)?) }
@@ -168,6 +349,14 @@ priv layer AvSerial: AvExecution {
 }
 
 priv layer AvParallel: AvExecution needs { std.tasks.Tasks } {
+    fn batch_size() -> u64 { std.num.min(8u64, std.tasks.Tasks.width()) }
+    fn decode_jobs(d: [u8], plan: AvPlan, first: u64, count: u64) -> Vec<AvPicture> fails { heme.core.HemeError } {
+        // Parallelize independent items without nesting AV1 worker pools.
+        std.tasks.all_n(count, std.tasks.Tasks.width(), { i =>
+            try av_serial_job(d, plan, first + i)
+        })?
+    }
+
     fn encode_tiles(f: AvFrame, image: heme.core.RasterImage, alpha: bool) -> Vec<Vec<u8>> fails { heme.core.HemeError } {
         std.tasks.all_n(f.cols * f.rows, std.tasks.Tasks.width(), { i => try av_encode_tile(f, i, image, alpha) })?
     }

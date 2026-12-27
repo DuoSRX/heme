@@ -134,7 +134,8 @@ priv fn hc_prop(d: [u8], box: AvBox, mut item: HcItem, essential: bool) fails { 
         hc_take(mut b, d, 4)?
         item.w = hc_take(mut b, d, 4)?
         item.h = hc_take(mut b, d, 4)?
-    } else if hc_is(b, b"hvcC") { item.config = b }
+    } else if (hc_is(b, b"hvcC") && hc_is(item.kind, b"hvc1")) ||
+        (hc_is(b, b"av1C") && hc_is(item.kind, b"av01")) { item.config = b }
     else if hc_is(b, b"pixi") {
         hc_take(mut b, d, 4)?
         let count = hc_take(mut b, d, 1)?
@@ -169,7 +170,10 @@ priv fn hc_prop(d: [u8], box: AvBox, mut item: HcItem, essential: bool) fails { 
     } else if essential && !hc_is(b, b"pasp") { item.unknown = true }
 }
 
-priv fn hc_properties(d: [u8], iprp: AvBox, mut items: [HcItem]) fails { heme.core.HemeError } {
+// Track metadata can request just the poster's color properties. A full
+// item directory, by contrast, must resolve every ipma entry.
+priv fn hc_properties(d: [u8], iprp: AvBox, mut items: [HcItem], limit: u64 = 32768,
+    subset: bool = false, color_only: bool = false) fails { heme.core.HemeError } {
     let co = av_find(d, iprp, b"ipco")?
     let props: Vec<AvBox> = []
     while co.p < co.end {
@@ -178,6 +182,7 @@ priv fn hc_properties(d: [u8], iprp: AvBox, mut items: [HcItem]) fails { heme.co
     }
     let boxes = iprp
     let total = 0u64
+    let associations = 0u64
     while boxes.p < boxes.end {
         let b = hc_box(mut boxes, d)?
         if !hc_is(b, b"ipma") { continue }
@@ -188,13 +193,17 @@ priv fn hc_properties(d: [u8], iprp: AvBox, mut items: [HcItem]) fails { heme.co
         if v > 1 || total > 8192 { fail .LimitExceeded { detail: "HEIF item associations" } }
         for _ in 0..count {
             let id = hc_take(mut b, d, 2 + 2 * v)?
-            let idx = hc_index(items, id)?
+            let idx = if subset { hc_index(items, id) ?? items.len() } else { hc_index(items, id)? }
             let n = hc_take(mut b, d, 1)?
+            associations += n
+            if associations > limit { fail .LimitExceeded { detail: "HEIF property associations" } }
             for _ in 0..n {
                 let entry = hc_take(mut b, d, size)?
                 let k = entry & ((1u64 << (8 * size - 1)) - 1)
                 if k > props.len() { fail .MalformedInput { detail: "HEIF property index" } }
-                if k > 0 { hc_prop(d, props[k - 1], mut items[idx], k != entry)? }
+                if k == 0 || idx == items.len() { continue }
+                if color_only && !hc_is(props[k - 1], b"colr") { continue }
+                hc_prop(d, props[k - 1], mut items[idx], k != entry)?
             }
         }
     }
@@ -220,8 +229,14 @@ priv fn hc_refs(d: [u8], refs: AvBox, main: u64, mut items: [HcItem]) -> u64 fai
             let to = hc_take(mut b, d, size)?
             let dst = hc_index(items, to)?
             if hc_is(b, b"dimg") { items[src].tiles.push(dst) }
-            if hc_is(b, b"auxl") && items[src].aux && from != to { items[dst].alpha = src + 1 }
-            if hc_is(b, b"cdsc") && to == main && hc_is(items[src].kind, b"Exif") { exif = src + 1 }
+            if hc_is(b, b"auxl") && items[src].aux && from != to && (hc_is(items[src].kind, b"hvc1") ||
+                hc_is(items[src].kind, b"av01") || hc_is(items[src].kind, b"grid")) {
+                if items[dst].alpha != 0 && items[dst].alpha != src + 1 {
+                    fail .MalformedInput { detail: "HEIF multiple alpha images" }
+                }
+                items[dst].alpha = src + 1
+            }
+            if hc_is(b, b"cdsc") && to == main && hc_is(items[src].kind, b"Exif") && !items[src].unknown { exif = src + 1 }
         }
     }
     exif
@@ -247,14 +262,15 @@ priv fn hc_axis(size: u64, extent: u64, divisor: u64, offset: u64, den: u64) -> 
     ((num / scale).to_u64(), n)
 }
 
-priv fn hc_view(d: [u8], item: HcItem) -> HcView fails { heme.core.HemeError } {
+priv fn hc_view(d: [u8], item: HcItem, max_pixels: u64 = 67108864) -> HcView fails { heme.core.HemeError } {
     if item.unknown { fail .UnsupportedFormat { detail: "HEIF essential image property" } }
-    if item.w == 0 || item.h == 0 || item.w > 65536 || item.h > 65536 || item.w * item.h > 67108864 {
+    if item.w == 0 || item.h == 0 || item.w > 65536 || item.h > 65536 || item.w * item.h > max_pixels {
         fail .LimitExceeded { detail: "HEIF image size" }
     }
     let v = HcView { w: item.w, h: item.h, rotation: item.rotation, mirror: item.mirror }
     let b = item.crop
     if b.end != 0 {
+        if b.end - b.p != 32 { fail .MalformedInput { detail: "HEIF aperture length" } }
         let a = [0u64; 8]
         for i in 0..8u64 { a[i] = hc_take(mut b, d, 4)? }
         let (x, w) = hc_axis(v.w, a[0], a[1], a[4], a[5])?
@@ -340,6 +356,28 @@ priv fn hc_job(d: [u8], mut plan: HcPlan, root: u64, idx: u64, col: u64, row: u6
         crop_x: if tile { v.x } else { 0u64 }, crop_y: if tile { v.y } else { 0u64 }, alpha, config, matrix, full })
 }
 
+// A grid descriptor and its dimg references are shared HEIF syntax.
+priv fn hc_grid(d: [u8], item: HcItem) -> (u64, u64) fails { heme.core.HemeError } {
+    let grid = hc_payload(d, item, 12)?
+    if grid.len() < 8 || grid[0] != 0 || grid[1] > 1 { fail .MalformedInput { detail: "HEIF grid header" } }
+    let rows = grid[2].to_u64() + 1
+    let cols = grid[3].to_u64() + 1
+    let size = 2 + 2 * grid[1].to_u64()
+    let cursor = AvBox { p: 4, end: grid.len() }
+    let w = hc_take(mut cursor, grid.view_of(), size)?
+    let h = hc_take(mut cursor, grid.view_of(), size)?
+    if cursor.p != cursor.end || w != item.w || h != item.h || rows * cols > 4096 || rows * cols != item.tiles.len() {
+        fail .MalformedInput { detail: "HEIF grid dimensions or references" }
+    }
+    (cols, rows)
+}
+
+priv fn hc_coverage(w: u64, h: u64, tw: u64, th: u64, cols: u64, rows: u64) fails { heme.core.HemeError } {
+    if tw * cols < w || th * rows < h || tw * (cols - 1) >= w || th * (rows - 1) >= h {
+        fail .MalformedInput { detail: "HEIF grid coverage" }
+    }
+}
+
 priv fn hc_layer(d: [u8], mut plan: HcPlan, root: u64, alpha: bool) fails { heme.core.HemeError } {
     let v = hc_view(d, plan.items[root])?
     if !alpha { plan.transform = v }
@@ -348,17 +386,9 @@ priv fn hc_layer(d: [u8], mut plan: HcPlan, root: u64, alpha: bool) fails { heme
         return
     }
     if !hc_is(plan.items[root].kind, b"grid") { fail .UnsupportedFormat { detail: "HEIF primary item type" } }
-    let grid = hc_payload(d, plan.items[root], 12)?
-    if grid.len() < 8 || grid[0] != 0 || grid[1] > 1 { fail .MalformedInput { detail: "HEIF grid header" } }
-    let rows = grid[2].to_u64() + 1
-    let cols = grid[3].to_u64() + 1
-    let size = 2 + 2 * grid[1].to_u64()
-    let cursor = AvBox { p: 4, end: grid.len() }
-    let w = hc_take(mut cursor, grid.view_of(), size)?
-    let h = hc_take(mut cursor, grid.view_of(), size)?
-    if w != plan.items[root].w || h != plan.items[root].h || rows * cols > 4096 || rows * cols != plan.items[root].tiles.len() {
-        fail .MalformedInput { detail: "HEIF grid dimensions or references" }
-    }
+    let (cols, rows) = hc_grid(d, plan.items[root])?
+    let w = plan.items[root].w
+    let h = plan.items[root].h
     let tw = 0u64
     let th = 0u64
     let count = 0u64
@@ -369,9 +399,7 @@ priv fn hc_layer(d: [u8], mut plan: HcPlan, root: u64, alpha: bool) fails { heme
         if i == 0 {
             tw = plan.jobs[k].width
             th = plan.jobs[k].height
-            if tw * cols < w || th * rows < h || tw * (cols - 1) >= w || th * (rows - 1) >= h {
-                fail .MalformedInput { detail: "HEIF grid coverage" }
-            }
+            hc_coverage(w, h, tw, th, cols, rows)?
         }
         if tw != plan.jobs[k].width || th != plan.jobs[k].height { fail .MalformedInput { detail: "HEIF uneven tile sizes" } }
         let aux = plan.items[idx].alpha
@@ -396,8 +424,7 @@ priv fn hc_meta(plan: HcPlan) -> heme.core.ImageMeta fails { heme.core.HemeError
         plan.color_space, heme.core.ChannelLayout.from_channels(ch.to_u8())?)?
 }
 
-priv fn hc_plan(d: [u8], options: DecodeOptions) -> HcPlan fails { heme.core.HemeError } {
-    if !sniff_heic(d) { fail .MalformedInput { detail: "HEIF file type" } }
+priv fn hc_directory(d: [u8], mut items: Vec<HcItem>, limit: u64 = 32768) -> (u64, u64) fails { heme.core.HemeError } {
     let meta = av_find(d, AvBox { end: d.len() }, b"meta")?
     hc_take(mut meta, d, 4)?
     let handler = av_find(d, meta, b"hdlr")?
@@ -407,11 +434,11 @@ priv fn hc_plan(d: [u8], options: DecodeOptions) -> HcPlan fails { heme.core.Hem
     let pv = hc_take(mut pitm, d, 4)? >> 24
     if pv > 1 { fail .UnsupportedFormat { detail: "HEIF primary item version" } }
     let main = hc_take(mut pitm, d, 2 + 2 * pv)?
+    if main == 0 { fail .MalformedInput { detail: "HEIF primary item" } }
     let info = av_find(d, meta, b"iinf")?
     let iv = hc_take(mut info, d, 4)? >> 24
     let n = hc_take(mut info, d, 2 + 2 * av_flag(iv != 0))?
     if n == 0 || n > 4096 { fail .LimitExceeded { detail: "HEIF item count" } }
-    let plan = HcPlan { metadata: ImageMetadata.empty() }
     for _ in 0..n {
         let b = hc_box(mut info, d)?
         if !hc_is(b, b"infe") { fail .MalformedInput { detail: "HEIF item info" } }
@@ -420,13 +447,20 @@ priv fn hc_plan(d: [u8], options: DecodeOptions) -> HcPlan fails { heme.core.Hem
         let id = hc_take(mut b, d, if v == 3 { 4u64 } else { 2u64 })?
         let protection = hc_take(mut b, d, 2)?
         let kind = if v >= 2 { hc_take(mut b, d, 4)? } else { 0u64 }
-        for existing in plan.items.view_of() { if existing.id == id { fail .MalformedInput { detail: "HEIF duplicate item" } } }
-        plan.items.push(HcItem { id, kind: AvBox { tag: kind }, unknown: protection != 0 })
+        for existing in items.view_of() { if existing.id == id { fail .MalformedInput { detail: "HEIF duplicate item" } } }
+        items.push(HcItem { id, kind: AvBox { tag: kind }, unknown: protection != 0 })
     }
-    let root = hc_index(plan.items.view_of(), main)?
-    hc_locations(d, av_find(d, meta, b"iloc")?, av_find(d, meta, b"idat")?, mut plan.items.view_of_mut())?
-    hc_properties(d, av_find(d, meta, b"iprp")?, mut plan.items.view_of_mut())?
-    let exif = hc_refs(d, av_find(d, meta, b"iref")?, main, mut plan.items.view_of_mut())?
+    let root = hc_index(items.view_of(), main)?
+    hc_locations(d, av_find(d, meta, b"iloc")?, av_find(d, meta, b"idat")?, mut items.view_of_mut())?
+    hc_properties(d, av_find(d, meta, b"iprp")?, mut items.view_of_mut(), limit)?
+    let exif = hc_refs(d, av_find(d, meta, b"iref")?, main, mut items.view_of_mut())?
+    (root, exif)
+}
+
+priv fn hc_plan(d: [u8], options: DecodeOptions) -> HcPlan fails { heme.core.HemeError } {
+    if !sniff_heic(d) { fail .MalformedInput { detail: "HEIF file type" } }
+    let plan = HcPlan { metadata: ImageMetadata.empty() }
+    let (root, exif) = hc_directory(d, mut plan.items)?
     hc_layer(d, mut plan, root, false)?
     let alpha = plan.items[root].alpha
     if alpha != 0 {

@@ -1,5 +1,16 @@
 namespace heme.codecs
 
+// Materialize the two encoded payloads for tests that remux a still.
+priv fn av_parse(d: [u8], options: DecodeOptions) -> AvItems fails { heme.core.HemeError } {
+    let plan = av_plan(d, options)?
+    let a = move plan.config
+    for job in plan.jobs.view_of() {
+        let bytes = hc_payload(d, plan.items[job.index], d.len())?
+        if job.alpha { a.alpha = move bytes } else { a.main = move bytes }
+    }
+    a
+}
+
 test "AVIF adaptive symbols carry and terminate across quantizer contexts" {
     for q in [0u64, 20, 21, 60, 61, 120, 121, 255] {
         let e = av_ec(q, true, true, b"")
@@ -65,6 +76,125 @@ test "AVIF brand list, metadata associations and orientation" {
             }
         }
     }
+}
+
+test "AVIF limited range expands YCbCr but preserves monochrome and alpha samples" {
+    for scale in [1i64, 4, 16] {
+        let mid = 128 * scale
+        assert av_rgb(16 * scale, mid, mid, scale, false, 0.299f32, 0.114f32)[0] == 0
+        assert av_rgb(235 * scale, mid, mid, scale, false, 0.299f32, 0.114f32)[2] == 256 * scale - 1
+        assert av_rgb(16 * scale, mid, mid, scale, true, 0.299f32, 0.114f32)[1] == 16 * scale
+    }
+    assert av_matrix(2, 2, 2, true) == 256 && av_matrix(2, 2, 2, false) == 2
+    assert av_matrix(1, 1, 13, true) == 1
+    let image = webp_pattern(2, 1, 2)?
+    image.tile.u8_data = [16, 235, 235, 16]
+    let d = encode_avif(image, ImageMetadata.empty(), EncodeOptions { lossless: true })?
+    let at = d.view_of().find(0, d.len(), b"nclx")
+    d[at + 10] = 0
+    assert decode_avif(d, DecodeOptions {})?.image.tile == image.tile
+}
+
+test "AVIF color irot does not rotate an unassociated alpha plane" {
+    let image = webp_pattern(7, 13, 4)?
+    let file = encode_avif(image, ImageMetadata.empty(), EncodeOptions { lossless: true })?
+    let items = av_parse(file, DecodeOptions {})?
+    items.rotation = 1
+    let d = av_file(items)
+    // Remove the alpha item's last property association, leaving color rotated.
+    let pos = d.view_of().find(0, d.len(), b"mdat") - 5
+    assert d[pos] == 133
+    d[pos] = 0
+    let out = decode_avif(d, DecodeOptions {})?.image
+    assert out.meta.width == 13 && out.meta.height == 7
+    for y in 0..7u64 {
+        for x in 0..13u64 {
+            let i = 4 * (y * 13 + x)
+            let color = 4 * (x * 7 + 6 - y)
+            let alpha = 4 * ((y * 13 / 7) * 7 + x * 7 / 13)
+            for c in 0..3u64 { assert out.tile.u8_data[i + c] == image.tile.u8_data[color + c] }
+            assert out.tile.u8_data[i + 3] == image.tile.u8_data[alpha + 3]
+        }
+    }
+}
+
+// heif-enc 1.23.7 -A --cut-tiles 64 -q 90, red and blue 64x64 tiles.
+// The 125x63 grid has a 5x3 aperture at (62,28), followed by irot and
+// imir. heif-dec interpolates across the join before rotating the odd width.
+test "AVIF grid joins dimg tiles before clap, rotation and mirror" {
+    let d = std.enc.base64_decode_vec(
+        "AAAAHGZ0eXBhdmlmAAAAAG1pZjFhdmlmbWlhZgAAAchtZXRhAAAAAAAAACFoZGxyAAAAAAAAAABwaWN0AAAAAAAAAAAAAAAAAAAAABBpZGF0AAAAAQB9AD8AAABMaWxvYwEAAABEQAADAAEAAQAAAAAAAAABAAAAAAAAAAgAAgAAAAAAAAHsAAEAAAAAAAAALQADAAAAAAAAAhkAAQAAAAAAAAAtAAAATWlpbmYAAAAAAAMAAAAVaW5mZQIAAAAAAQAAZ3JpZAAAAAAVaW5mZQIAAAEAAgAAYXYwMQAAAAAVaW5mZQIAAAEAAwAAYXYwMQAAAAAOcGl0bQAAAAAAAQAAAMhpcHJwAAAAmWlwY28AAAAUaXNwZQAAAAAAAAB9AAAAPwAAAAxhdjFDgQAMAAAAABNjb2xybmNseAABAA0ABoAAAAAUaXNwZQAAAAAAAABAAAAAQAAAABBwaXhpAAAAAAMICAgAAAAoY2xhcAAAAAUAAAABAAAAAwAAAAEAAAAEAAAAAv////wAAAACAAAACWlyb3QBAAAACWltaXIAAAAAJ2lwbWEAAAAAAAAAAwABBgGFA4aHiAACBIIDBAUAAwSCAwQFAAAAHGlyZWYAAAAAAAAAEGRpbWcAAQACAAIAAwAAAGJtZGF0EgAKCRgVf/2iAhoNCDIeEgf39qkAggg+QAAAz8wL2GvUuElQnnCHl5+CgZYwEgAKCRgVf/2iAhoNCDIeEgf39qkAggg+QAAAz8wL2Gu+kHsNTngjHKnIcRFA", .Standard)?
+    let meta = probe_avif(d, DecodeOptions {})?
+    assert meta.width == 3 && meta.height == 5
+    let image = decode_avif(d, DecodeOptions {})?.image
+    let rows: [u8; 15] = [254, 0, 0, 202, 12, 76, 51, 0, 180, 0, 0, 254, 0, 0, 254]
+    for i in 0..45u64 {
+        let expected = rows[i / 9 * 3 + i % 3]
+        assert av_abs(image.tile.u8_data[i].to_i64() - expected.to_i64()) <= 1
+    }
+    provide { std.tasks.PoolTasks } {
+        assert decode_avif_parallel(d, DecodeOptions {})?.image == image
+    }
+    assert (try probe_avif(d, DecodeOptions { max_pixels: 7874 })) is .Err(.LimitExceeded { .. })
+    let grid = d.view_of().find(0, d.len(), b"idat") + 4
+    d[grid + 3] = 2
+    assert (try probe_avif(d, DecodeOptions {})).is_err()
+    d[grid + 3] = 1
+    let crop = d.view_of().find(0, d.len(), b"clap") + 4
+    d.put_u32_be(crop + 4, 0)
+    assert (try decode_avif(d, DecodeOptions {})) is .Err(.MalformedInput { .. })
+    d.put_u32_be(crop + 4, 1)
+    d.put_u32_be(crop + 16, 128)
+    assert (try probe_avif(d, DecodeOptions {})) is .Err(.MalformedInput { .. })
+}
+
+// heif-enc -A -b 12 -q 74 on a 16-bit RGB ramp. Reference samples from
+// heif-dec include low bits lost by first rounding through 10 or 8 bits.
+test "AVIF Professional profile 12-bit reconstruction preserves U16 precision" {
+    let d = std.enc.base64_decode_vec(
+        "AAAAHGZ0eXBhdmlmAAAAAG1pZjFhdmlmbWlhZgAAAOptZXRhAAAAAAAAACFoZGxyAAAAAAAAAABwaWN0AAAAAAAAAAAAAAAAAAAAACJpbG9jAAAAAERAAAEAAQAAAAABDgABAAAAAAAAAFEAAAAjaWluZgAAAAAAAQAAABVpbmZlAgAAAAABAABhdjAxAAAAAA5waXRtAAAAAAABAAAAamlwcnAAAABLaXBjbwAAAAxhdjFDgUBsAAAAABNjb2xybmNseAABAA0ABoAAAAAUaXNwZQAAAAAAAAAMAAAACQAAABBwaXhpAAAAAAMMDAwAAAAXaXBtYQAAAAAAAAABAAEEgQIDBAAAAFltZGF0EgAKCVgM7hrQENBuEDJCFQeHhmVDDDDeUAAAAMSdT+4QbEQXIYX/zTdvFWL4Gf6F/ecyXrCiC1ZBi+aqG+P8fk8Kt0vEEAkMoHy50M4u9EZg", .Standard)?
+    let image = decode_avif(d, DecodeOptions {})?.image
+    assert image.meta.format == .U16 && image.meta.width == 12 && image.meta.height == 9
+    for sample in [(0u64, 0i64, 320i64, 288i64), (42, 35728, 18608, 26336), (107, 60224, 51904, 58448)] {
+        let expected = [sample.1, sample.2, sample.3]
+        for c in 0..3u64 {
+            let value = image.tile.u16_data[3 * sample.0 + c].to_i64()
+            assert value % 16 == 0 && av_abs(value - expected[c]) <= 16
+        }
+    }
+    let config = d.view_of().find(0, d.len(), b"av1C")
+    d[config + 6] &= 223
+    assert (try decode_avif(d, DecodeOptions {})).is_err()
+}
+
+test "AVIF luma deblocking includes the intra delta when one base level is zero" {
+    let f = AvFrame { w: 8, h: 8, levels: [0, 2, 0, 0], lf_delta: 1 }
+    let p = av_plane(8, 8)
+    p.edges[0] = 4
+    p.edges[1] = 68
+    for y in 0..8u64 {
+        for x in 4..8u64 { p.pixels[y * 8 + x] = 2 }
+    }
+    av_deblock(mut p, f, 0)
+    assert p.pixels[3] == 1 && p.pixels[4] == 1
+}
+
+test "AVIF IntraBC displacement must point behind the tile reconstruction wavefront" {
+    let enc = av_ec(0, true, true, b"")
+    av_copy_models(mut enc.cdf)
+    assert av_sym(mut enc, AV_MV_JOINT, 4, 0) == 0
+    let data = av_finish(move enc)
+    let f = AvFrame { w: 512, h: 128, tile_w: 512, tile_h: 128, sb: 128, intrabc: true, mono: true }
+    let tile = av_tile(f, 0, false, data)
+    let m = AvMotion {}
+    av_displacement(mut tile, f, 384, 0, 16, 16, false, mut m)?
+    assert m.dx == -384 && m.dy == 0
+    tile.planes[0].pixels[0] = 76
+    let tx = AvTx { x: 384, y: 0, w: 16, h: 16, plane: 0, mode: 0, split: false, skip: true }
+    av_copy_predict(mut tile.planes[0], tx, m, 0, 0, 512, 128)
+    assert tile.planes[0].pixels[384] == 76
+    let first = av_tile(f, 0, false, data)
+    assert (try av_displacement(mut first, f, 0, 0, 16, 16, false, mut m)) is .Err(.MalformedInput { .. })
 }
 
 test "AVIF iloc versions, file and idat extents, indirect and overflowing offsets" {
@@ -230,6 +360,15 @@ priv fn avif_edge_sample(w: u32, h: u32, payload: str) -> heme.core.RasterImage 
     decode_avif_raw(data.view_of(), DecodeOptions {})?.image
 }
 
+// aomenc --film-grain-test=1 on flat 64x64 I420. The colr property
+// overrides the limited sequence range. Pin heif-dec output including
+// the grain overlap at both central 32x32 block boundaries.
+test "AVIF key frame film grain and explicit full range nclx" {
+    let image = avif_edge_sample(64, 64,
+        "EgAKBhgVf/+wGDJ4FQAAAEgAAFsK/hAAGYghkCmgMKg4iEOAUpBhmHGQgLCPqJ6wsrhAgACiAOLB40LUQ00ENUVGhIgADjAcKCEwKDQ2MD04RLhU2HQEAjQEBAGnIqwCbpQEAnwEBALksxQC1D08BAKMBAQDDPs8AwRo5HvgBLlwBsgP")?
+    assert std.hash.crc32(image.tile.u8_data.view_of()) == 2549279130
+}
+
 test "AVIF heif-enc Q95 129x97 clips coefficient contexts at the bottom of the grid" {
     // RGB channels all equal (5 * max(x - 96, 0) + 3 * max(y - 56, 0)) mod 256.
     // At (112, 96) only two of the four left neighbors of the 16x16
@@ -315,9 +454,11 @@ test "AVIF adversarial entropy across partition and transform sizes" (seed: u64)
         let w = 1 + tape.pick(128)
         let h = 1 + tape.pick(128)
         let f = AvFrame { w, h, tile_w: w, tile_h: h, sb: 64u64 << tape.pick(2), filter: true, edge: true,
-            depth: 8 + tape.pick(2) * 2, screen: tape.pick(2), sub: tape.pick(2), mono: tape.pick(4) == 0,
+            depth: 8 + tape.pick(3) * 2, screen: tape.pick(2), sub: tape.pick(2), mono: tape.pick(4) == 0,
             q: if tape.pick(4) == 0 { 0u64 } else { tape.pick(256) }, select_tx: true, reduced_tx: false,
             cdef: true, cdef_bits: tape.pick(4) }
+        f.yuv422 = !f.mono && f.sub == 1 && tape.pick(2) == 0
+        f.intrabc = f.screen != 0 && tape.pick(2) == 0
         let data: Vec<u8> = []
         let size = tape.pick(600)
         for _ in 0..size { data.push(tape.pick(256).to_u8()) }

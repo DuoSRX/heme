@@ -29,6 +29,7 @@ priv struct AvFrame {
     sb: u64 = 64,
     mono: bool = false,
     sub: u64 = 1,
+    yuv422: bool = false,
     depth: u64 = 8,
     primaries: u64 = 1,
     transfer: u64 = 13,
@@ -43,8 +44,10 @@ priv struct AvFrame {
     unit: [u64; 3] = [0, 0, 0],
     superres: bool = false,
     grain: bool = false,
+    noise: Option<AvGrain> = .None,
     separate: bool = false,
     screen: u64 = 2,
+    intrabc: bool = false,
     integer: u64 = 2,
     order: u64 = 0,
     id_bits: u64 = 0,
@@ -76,9 +79,12 @@ priv struct AvFrame {
     size_bytes: u64 = 0,
 }
 
+// 4:2:2 only subsamples horizontally. The encoder still emits 4:2:0 or 4:4:4.
+priv fn av_sub_y(f: AvFrame) -> u64 { if f.yuv422 { 0u64 } else { f.sub } }
+
 priv fn av_seq(mut b: AvBits, mut f: AvFrame) fails { heme.core.HemeError } {
     let profile = b.bits(3, av_flag(f.sub == 0))?
-    if profile > 1 { fail .UnsupportedFormat { detail: "AV1 Professional profile" } }
+    if profile > 2 { fail .MalformedInput { detail: "AV1 profile" } }
     b.bits(1, 1)?
     f.reduced = b.bits(1, 1)? != 0
     if f.reduced {
@@ -127,7 +133,8 @@ priv fn av_seq(mut b: AvBits, mut f: AvFrame) fails { heme.core.HemeError } {
     f.cdef = b.bits(1, 0)? != 0
     f.restoration = b.bits(1, 0)? != 0
     f.depth = 8 + 2 * b.bits(1, 0)?
-    f.mono = profile == 0 && b.bits(1, av_flag(f.mono))? != 0
+    if profile == 2 && f.depth == 10 { f.depth += 2 * b.bits(1, 0)? }
+    f.mono = profile != 1 && b.bits(1, av_flag(f.mono))? != 0
     let cp = 2u64
     let tr = 2u64
     if b.bits(1, 1)? != 0 {
@@ -135,13 +142,19 @@ priv fn av_seq(mut b: AvBits, mut f: AvFrame) fails { heme.core.HemeError } {
         tr = b.bits(8, f.transfer)?
         f.matrix = b.bits(8, f.matrix)?
     }
-    f.sub = av_flag(profile == 0)
+    f.primaries = cp
+    f.transfer = tr
+    f.sub = av_flag(profile == 0 || f.mono)
     if !f.mono && cp == 1 && tr == 13 && f.matrix == 0 {
-        if profile != 1 { fail .MalformedInput { detail: "AV1 RGB subsampling" } }
+        if profile != 1 && f.depth != 12 { fail .MalformedInput { detail: "AV1 RGB subsampling" } }
         f.full = true
     } else {
         f.full = b.bits(1, 1)? != 0
-        if !f.mono && f.sub == 1 { let _ = b.bits(2, 0)? }
+        if profile == 2 && !f.mono {
+            f.sub = if f.depth == 12 { b.bits(1, 0)? } else { 1u64 }
+            f.yuv422 = f.sub != 0 && (f.depth != 12 || b.bits(1, 0)? == 0)
+        }
+        if !f.mono && av_sub_y(f) != 0 { let _ = b.bits(2, 0)? }
     }
     f.separate = !f.mono && b.bits(1, 0)? != 0
     f.grain = b.bits(1, 0)? != 0
@@ -219,6 +232,57 @@ priv fn av_s7(mut b: AvBits) -> i64 fails { heme.core.HemeError } {
     if v < 64 { v } else { v - 128 }
 }
 
+priv fn av_grain_points(mut b: AvBits, mut g: AvGrain, p: u64) fails { heme.core.HemeError } {
+    let count = b.bits(4, 0)?
+    if count == 0 { return }
+    if count > (if p == 0 { 14u64 } else { 10u64 }) { fail .MalformedInput { detail: "AV1 film grain points" } }
+    g.active[p] = true
+    let x = b.bits(8, 0)?
+    let y = b.bits(8, 0)?.to_i64()
+    for i in 0..x { g.lut[256 * p + i] = y }
+    for _ in 1..count {
+        let nx = b.bits(8, 0)?
+        let ny = b.bits(8, 0)?.to_i64()
+        if nx <= x { fail .MalformedInput { detail: "AV1 film grain point order" } }
+        let dx = (nx - x).to_i64()
+        let slope = (ny - y) * ((65536 + dx / 2) / dx)
+        for i in x..nx { g.lut[256 * p + i] = y + (((i - x).to_i64() * slope + 32768) >> 16) }
+        x = nx
+        y = ny
+    }
+    for i in x..256u64 { g.lut[256 * p + i] = y }
+}
+
+priv fn av_grain_header(mut b: AvBits, f: AvFrame) -> AvGrain fails { heme.core.HemeError } {
+    let g = AvGrain { seed: b.bits(16, 0)?, lut: Vec.filled<i64>(768, 0), coeff: Vec.filled<i64>(75, 0) }
+    av_grain_points(mut b, mut g, 0)?
+    g.from_y = !f.mono && b.bits(1, 0)? != 0
+    if g.from_y {
+        g.active[1] = true
+        g.active[2] = true
+    } else if !f.mono && (av_sub_y(f) == 0 || g.active[0]) {
+        for p in 1..3u64 { av_grain_points(mut b, mut g, p)? }
+    }
+    g.shift = 8 + b.bits(2, 0)?.to_i64()
+    g.lag = b.bits(2, 0)?
+    let n = 2 * g.lag * (g.lag + 1)
+    for p in 0..3u64 {
+        if !g.active[p] { continue }
+        for k in 0..n + av_flag(p > 0 && g.active[0]) { g.coeff[p * 25 + k] = b.bits(8, 0)?.to_i64() - 128 }
+    }
+    g.ar_shift = 6 + b.bits(2, 0)?.to_i64()
+    g.noise_shift = (12 - f.depth + b.bits(2, 0)?).to_i64()
+    for p in 1..3u64 {
+        if !g.active[p] || g.from_y { continue }
+        g.mult[p] = b.bits(8, 0)?.to_i64() - 128
+        g.luma[p] = b.bits(8, 0)?.to_i64() - 128
+        g.offset[p] = (b.bits(9, 0)?.to_i64() - 256) * (1i64 << (f.depth.to_i64() - 8))
+    }
+    g.overlap = b.bits(1, 0)? != 0
+    g.restricted = b.bits(1, 0)? != 0
+    g
+}
+
 priv fn av_header(mut b: AvBits, mut f: AvFrame) fails { heme.core.HemeError } {
     if !f.reduced && b.bits(4, 1)? != 1 { fail .UnsupportedFormat { detail: "AV1 requires a shown key frame" } }
     f.adapt = b.bits(1, 0)? == 0
@@ -236,7 +300,11 @@ priv fn av_header(mut b: AvBits, mut f: AvFrame) fails { heme.core.HemeError } {
     }
     if f.superres && b.bits(1, 0)? != 0 { fail .UnsupportedFormat { detail: "AV1 superresolution" } }
     if b.bits(1, 0)? != 0 { let _ = b.bits(32, 0)? }
-    if f.screen != 0 && b.bits(1, 0)? != 0 { fail .UnsupportedFormat { detail: "AV1 intra block copy" } }
+    f.intrabc = f.screen != 0 && b.bits(1, 0)? != 0
+    if f.intrabc {
+        f.cdef = false
+        f.restoration = false
+    }
     if !f.reduced && f.adapt { let _ = b.bits(1, 0)? }
     av_tiles(mut b, mut f)?
     f.q = b.bits(8, f.q)?
@@ -259,14 +327,14 @@ priv fn av_header(mut b: AvBits, mut f: AvFrame) fails { heme.core.HemeError } {
     if b.bits(1, 0)? != 0 { fail .UnsupportedFormat { detail: "AV1 segmentation" } }
     if f.q != 0 && b.bits(1, 0)? != 0 {
         f.dq = 1i64 << b.bits(2, 0)?.to_i64()
-        if b.bits(1, 0)? != 0 {
+        if !f.intrabc && b.bits(1, 0)? != 0 {
             f.dlf = 1i64 << b.bits(2, 0)?.to_i64()
             f.multi = b.bits(1, 0)? != 0
         }
     }
     if f.q == 0 {
         for v in f.delta { if v != 0 { fail .UnsupportedFormat { detail: "AV1 mixed lossless quantizers" } } }
-    } else {
+    } else if !f.intrabc {
         f.levels[0] = b.bits(6, f.levels[0])?
         f.levels[1] = b.bits(6, f.levels[1])?
         if !f.mono && f.levels[0] + f.levels[1] != 0 {
@@ -299,15 +367,15 @@ priv fn av_header(mut b: AvBits, mut f: AvFrame) fails { heme.core.HemeError } {
                 let shift = av_flag(f.sb == 128) + b.bits(1, 0)?
                 if f.sb == 64 && shift != 0 { shift += b.bits(1, 0)? }
                 f.unit[0] = 64u64 << shift
-                let small = f.sub != 0 && f.lr[1] + f.lr[2] != 0 && b.bits(1, 0)? != 0
+                let small = av_sub_y(f) != 0 && f.lr[1] + f.lr[2] != 0 && b.bits(1, 0)? != 0
                 f.unit[1] = f.unit[0] >> av_flag(small)
                 f.unit[2] = f.unit[1]
             }
         }
-        f.select_tx = b.bits(1, 0)? != 0
     }
+    f.select_tx = f.q != 0 && b.bits(1, 0)? != 0
     f.reduced_tx = b.bits(1, 1)? != 0
-    if f.grain && b.bits(1, 0)? != 0 { fail .UnsupportedFormat { detail: "AV1 film grain" } }
+    if f.grain && b.bits(1, 0)? != 0 { f.noise = .Some(av_grain_header(mut b, f)?) }
 }
 
 @derive(Copy)
@@ -318,6 +386,7 @@ priv struct AvNeighbor {
     txh: u64 = 0,
     mode: u64 = 0,
     skip: u64 = 0,
+    inter: bool = false,
 }
 
 priv struct AvPlane {
@@ -347,6 +416,7 @@ priv struct AvTile {
     refs: Vec<AvUnit>,
     units: Vec<AvUnit>,
     planes: Vec<AvPlane>,
+    motion: Vec<AvMotion> = [],
     colors: Vec<AvPalette>,
     uv_modes: Vec<u64>,
     above: Vec<AvNeighbor>,
@@ -381,12 +451,17 @@ priv fn av_tile(f: AvFrame, index: u64, enc: bool, data: [u8]) -> AvTile {
     let ph = (h + f.sb - 1) / f.sb * f.sb
     planes.push(av_plane(pw, ph))
     if !f.mono {
-        for _ in 0..2u64 { planes.push(av_plane(pw >> f.sub, ph >> f.sub)) }
+        for _ in 0..2u64 { planes.push(av_plane(pw >> f.sub, ph >> av_sub_y(f))) }
     }
-    AvTile { w, h, x, y, q: f.q, refs: Vec.filled<AvUnit>(3, AvUnit {}), units: [], planes: move planes, uv_modes: Vec.filled<u64>((pw + ph) / 4, 0), colors: Vec.filled<AvPalette>((pw + ph) / 4, AvPalette {}), above: Vec.filled<AvNeighbor>(pw / 4, AvNeighbor {}),
+    let tile = AvTile { w, h, x, y, q: f.q, refs: Vec.filled<AvUnit>(3, AvUnit {}), units: [], planes: move planes, uv_modes: Vec.filled<u64>((pw + ph) / 4, 0), colors: Vec.filled<AvPalette>((pw + ph) / 4, AvPalette {}), above: Vec.filled<AvNeighbor>(pw / 4, AvNeighbor {}),
         left: Vec.filled<AvNeighbor>(ph / 4, AvNeighbor {}), cdef: Vec.filled<u64>(((w + 63) / 64) * ((h + 63) / 64), 8),
         scan: Vec.filled<u64>(1024, 0), coeff: Vec.filled<i64>(1024, 0), scratch: Vec.filled<i64>(4096, 0),
         line: Vec.filled<i64>(128, 0), top: Vec.filled<i64>(400, 0), side: Vec.filled<i64>(400, 0), ec: av_ec(f.q, enc, f.adapt, data) }
+    if f.intrabc {
+        tile.motion = Vec.filled<AvMotion>(pw * ph / 16, AvMotion {})
+        av_copy_models(mut tile.ec.cdf)
+    }
+    tile
 }
 
 @derive(Copy)
@@ -642,7 +717,7 @@ priv fn av_inverse_line(mut t: [i64], n: u64, op: u64, limit: i64) {
 
 priv fn av_quant(f: AvFrame, plane: u64, dc: bool, index: u64) -> i64 {
     let delta = if plane == 0 && !dc { 0i64 } else if plane == 0 { f.delta[0] } else { f.delta[plane * 2 - av_flag(dc)] }
-    let q = std.num.clamp(index.to_i64() + delta, 0i64, 255i64).to_u64() + 256 * av_flag(f.depth == 10)
+    let q = std.num.clamp(index.to_i64() + delta, 0i64, 255i64).to_u64() + 128 * (f.depth - 8)
     if dc { AV_DC[q].to_i64() } else { AV_AC[q].to_i64() }
 }
 
@@ -653,8 +728,12 @@ priv fn av_inverse(mut tile: AvTile, f: AvFrame, tx: AvTx, typ: u64) {
     let dc = av_quant(f, tx.plane, true, tile.q)
     let ac = av_quant(f, tx.plane, false, tile.q)
     let lossless = f.q == 0
-    let row = if lossless { 3u64 } else if typ == 9 || typ == 10 { 2u64 } else { av_flag(typ == 2 || typ == 3) }
-    let col = if lossless { 3u64 } else if typ == 9 || typ == 11 { 2u64 } else { av_flag(typ == 1 || typ == 3) }
+    let rows: [u64; 16] = [0, 0, 1, 1, 0, 1, 1, 1, 1, 2, 2, 0, 2, 1, 2, 1]
+    let cols: [u64; 16] = [0, 1, 0, 1, 1, 0, 1, 1, 1, 2, 0, 2, 1, 2, 1, 2]
+    let row = if lossless { 3u64 } else { rows[typ] }
+    let col = if lossless { 3u64 } else { cols[typ] }
+    let flip_x = typ == 5 || typ == 6 || typ == 7 || typ == 15
+    let flip_y = typ == 4 || typ == 6 || typ == 8 || typ == 14
     let rect = w == 2 * h || h == 2 * w
     let shift = if rect { av_flag(w * h > 32) } else { std.num.min(2u64, av_log(std.num.max(w, h)) - 2 - av_flag(w == 4 * h || h == 4 * w)) }
     let div = if w * h > 1024 { 4i64 } else if w * h > 256 { 2i64 } else { 1i64 }
@@ -662,6 +741,7 @@ priv fn av_inverse(mut tile: AvTile, f: AvFrame, tx: AvTx, typ: u64) {
     let qm = f.qm[tx.plane]
     let base = (2 * qm + av_flag(tx.plane > 0)) * 3344 + offsets[(av_log(cw) - 2) * 4 + std.num.min(5u64, av_log(h)) - 2]
     let limit = 1i64 << (f.depth + 7).to_i64()
+    let col_limit = 1i64 << std.num.max(15i64, f.depth.to_i64() + 5)
     for y in 0..h {
         for x in 0..w {
             let v = 0i64
@@ -679,16 +759,18 @@ priv fn av_inverse(mut tile: AvTile, f: AvFrame, tx: AvTx, typ: u64) {
         av_inverse_line(mut tile.line.view_of_mut(), w, row, limit)
         for x in 0..w {
             let v = (tile.line[x] + ((1i64 << shift.to_i64()) / 2)) >> shift.to_i64()
-            tile.scratch[y * w + x] = std.num.clamp(v, -32768i64, 32767i64)
+            tile.scratch[y * w + x] = std.num.clamp(v, -col_limit, col_limit - 1)
         }
     }
     let stride = tile.planes[tx.plane].stride
     let maxval = (1i64 << f.depth.to_i64()) - 1
     for x in 0..w {
         for y in 0..h { tile.line[y] = tile.scratch[y * w + x] }
-        av_inverse_line(mut tile.line.view_of_mut(), h, col, 32768)
+        av_inverse_line(mut tile.line.view_of_mut(), h, col, col_limit)
         for y in 0..h {
-            let i = (tx.y + y) * stride + tx.x + x
+            let xx = if flip_x { w - 1 - x } else { x }
+            let yy = if flip_y { h - 1 - y } else { y }
+            let i = (tx.y + yy) * stride + tx.x + xx
             let diff = if lossless { tile.line[y] } else { (tile.line[y] + 8) >> 4 }
             tile.planes[tx.plane].pixels[i] = std.num.clamp(tile.planes[tx.plane].pixels[i].to_i64() + diff, 0i64, maxval).to_i32()
         }
@@ -817,8 +899,9 @@ priv fn av_predict(mut t: AvTile, f: AvFrame, tx: AvTx, delta: i64, filter: u64,
     let angle = if mode > 0 && mode <= 8 { angles[mode] + delta * 3 } else { 0i64 }
     let n = w + h
     let sub = if p == 0 { 0u64 } else { f.sub }
+    let sub_y = if p == 0 { 0u64 } else { av_sub_y(f) }
     let maxw = t.w >> sub
-    let maxh = t.h >> sub
+    let maxh = t.h >> sub_y
     let ar = up && x + w < maxw && t.planes[p].edges[(y / 4 - 1) * (stride / 4) + (x + w) / 4] != 0
     let bl = left && y + h < maxh && t.planes[p].edges[((y + h) / 4) * (stride / 4) + x / 4 - 1] != 0
     for i in 0..n {
@@ -860,18 +943,19 @@ priv fn av_predict(mut t: AvTile, f: AvFrame, tx: AvTx, delta: i64, filter: u64,
     let average = 0i64
     if cfl != 0 {
         let step = 1u64 << f.sub
+        let step_y = 1u64 << av_sub_y(f)
         // CfL repeats the last complete downsampled group from the
         // reconstructed luma transforms, including any overhang.
         for i in 0..h {
-            let ly = std.num.min(luma_end.1 - step, (y + i) * step)
+            let ly = std.num.min(luma_end.1 - step_y, (y + i) * step_y)
             for j in 0..w {
                 let lx = std.num.min(luma_end.0 - step, (x + j) * step)
                 let v = 0i64
-                for di in 0..step {
+                for di in 0..step_y {
                     let pos = (ly + di) * t.planes[0].stride + lx
                     for dj in 0..step { v += t.planes[0].pixels[pos + dj].to_i64() }
                 }
-                t.scratch[i * w + j] = v * 8 / (step * step).to_i64()
+                t.scratch[i * w + j] = v * 8 / (step * step_y).to_i64()
                 average += t.scratch[i * w + j]
             }
         }
@@ -926,7 +1010,7 @@ priv fn av_predict(mut t: AvTile, f: AvFrame, tx: AvTx, delta: i64, filter: u64,
     }
 }
 
-priv fn av_transform(mut t: AvTile, f: AvFrame, tx: AvTx, dir: u64, cfl: [i64; 3]) fails { heme.core.HemeError } {
+priv fn av_transform(mut t: AvTile, f: AvFrame, tx: AvTx, dir: u64, cfl: [i64; 3], copy_origin: u64 = std.u64.MAX) fails { heme.core.HemeError } {
     let p = tx.plane
     let uv = av_flag(p > 0)
     let stride = t.planes[p].stride
@@ -943,8 +1027,9 @@ priv fn av_transform(mut t: AvTile, f: AvFrame, tx: AvTx, dir: u64, cfl: [i64; 3
     // Only 4x4 neighbors inside the mode info grid contribute to all_zero
     // and dc_sign. A transform can extend past that grid into SB padding.
     let sub = if p == 0 { 0u64 } else { f.sub }
+    let sub_y = if p == 0 { 0u64 } else { av_sub_y(f) }
     let end_x = std.num.min(tx.x + tx.w, t.w >> sub) / 4
-    let end_y = (stride + std.num.min(tx.y + tx.h, t.h >> sub)) / 4
+    let end_y = (stride + std.num.min(tx.y + tx.h, t.h >> sub_y)) / 4
     for k in x4..end_x {
         top = std.num.max(top, t.planes[p].levels[k])
         sign += t.planes[p].signs[k]
@@ -968,7 +1053,9 @@ priv fn av_transform(mut t: AvTile, f: AvFrame, tx: AvTx, dir: u64, cfl: [i64; 3
     }
     if !tx.skip && av_sym(mut t.ec, AV_TXB_SKIP + (ctx * 13 + skip_ctx) * 3, 2, av_flag(last == 0)) == 0 {
         let typ = 0u64
-        if f.q > 0 && large < 3 {
+        if copy_origin != std.u64.MAX && f.q > 0 && large <= 3 {
+            typ = av_copy_type(mut t, f, tx, small, large, copy_origin)
+        } else if f.q > 0 && large < 3 {
             if p > 0 {
                 let types: [u64; 14] = [0, 1, 2, 0, 3, 1, 2, 2, 1, 3, 1, 2, 3, 0]
                 typ = types[tx.mode]
@@ -980,7 +1067,7 @@ priv fn av_transform(mut t: AvTile, f: AvFrame, tx: AvTx, dir: u64, cfl: [i64; 3
                 typ = types[av_sym(mut t.ec, AV_INTRA_TX_TYPE_SET1 + (small * 13 + dir) * 8, 7, 1)]
             }
         }
-        let kind = if typ == 10 { 2u64 } else if typ == 11 { 1u64 } else { 0u64 }
+        let kind = if typ < 10 { 0u64 } else if typ % 2 == 0 { 2u64 } else { 1u64 }
         if !t.ec.enc {
             for i in 0..width * height { t.coeff[i] = 0 }
             av_scan(mut t.scan.view_of_mut(), width, height, kind)
@@ -1059,19 +1146,31 @@ priv fn av_block(mut t: AvTile, f: AvFrame, x: u64, y: u64, w: u64, h: u64) fail
             }
         }
     }
+    let chroma = !f.mono && (f.sub == 0 || w > 4 || x % 8 != 0) && (av_sub_y(f) == 0 || h > 4 || y % 8 != 0)
+    if f.intrabc {
+        let copy = av_sym(mut t.ec, AV_INTRABC, 2, 0) != 0
+        let info = AvMotion { w: (w / 4).to_u8(), h: (h / 4).to_u8() }
+        if copy { av_displacement(mut t, f, x, y, w, h, chroma, mut info)? }
+        for yy in y / 4..(y + h) / 4 {
+            for xx in x / 4..(x + w) / 4 { t.motion[yy * t.above.len() + xx] = info }
+        }
+        if copy {
+            av_copy_block(mut t, f, x, y, w, h, chroma, skip, info)?
+            return
+        }
+    }
     let modes: [u64; 13] = [0, 1, 2, 3, 4, 4, 4, 4, 3, 0, 1, 2, 0]
     let mode_off = AV_INTRA_FRAME_Y_MODE + (5 * modes[a.mode] + modes[l.mode]) * 14
     let want = if t.ec.enc { av_mode(t.planes[0], t.ec, mode_off, f.q, x, y, w, h) } else { 0u64 }
     let mode = av_sym(mut t.ec, mode_off, 13, want)
     let id = av_block_id(w, h)
     let angle = av_angle(mut t.ec, mode, id)
-    let chroma = !f.mono && (f.sub == 0 || ((w > 4 || x % 8 != 0) && (h > 4 || y % 8 != 0)))
     let uv = 0u64
     let uv_angle = 0i64
     let cfl: [i64; 3] = [0, 0, 0]
     let maxsize = std.num.max(w, h)
     if chroma {
-        let allow = if f.q == 0 { maxsize <= (4u64 << f.sub) } else { maxsize <= 32 }
+        let allow = if f.q == 0 { w <= (4u64 << f.sub) && h <= (4u64 << av_sub_y(f)) } else { maxsize <= 32 }
         if t.ec.enc && allow && f.q != 0 { cfl = av_cfl(t, f, x, y, w, h, mode) }
         let want_uv = if t.ec.enc && (cfl[1] != 0 || cfl[2] != 0) { 13u64 } else { 0u64 }
         uv = if allow { av_sym(mut t.ec, AV_UV_MODE_CFL_ALLOWED + mode * 15, 14, want_uv) }
@@ -1119,7 +1218,7 @@ priv fn av_block(mut t: AvTile, f: AvFrame, x: u64, y: u64, w: u64, h: u64) fail
     if f.q == 0 { tw = 4
         th = 4
     } else if f.select_tx && maxsize > 4 {
-        let ctx = av_flag(a.txw >= tw) + av_flag(l.txh >= th)
+        let ctx = av_flag((if a.inter { a.w } else { a.txw }) >= tw) + av_flag((if l.inter { l.h } else { l.txh }) >= th)
         let depth = std.num.min(av_log(maxsize) - 2, 4u64)
         let table: [u64; 4] = [AV_TX_8X8, AV_TX_16X16, AV_TX_32X32, AV_TX_64X64]
         let n = if depth == 1 { 2u64 } else { 3u64 }
@@ -1137,19 +1236,20 @@ priv fn av_block(mut t: AvTile, f: AvFrame, x: u64, y: u64, w: u64, h: u64) fail
         for cx in 0..(w + 63) / 64 {
             for p in 0..1 + av_flag(chroma) * 2 {
                 let sub = if p == 0 { 0u64 } else { f.sub }
+                let sub_y = if p == 0 { 0u64 } else { av_sub_y(f) }
                 let bw = std.num.max(4u64, w >> sub)
-                let bh = std.num.max(4u64, h >> sub)
+                let bh = std.num.max(4u64, h >> sub_y)
                 let pw = if p == 0 { tw } else if f.q == 0 { 4u64 } else { std.num.min(bw, 32u64) }
                 let ph = if p == 0 { th } else if f.q == 0 { 4u64 } else { std.num.min(bh, 32u64) }
                 let m = if p == 0 { mode } else { uv }
                 let smooth = if p == 0 { av_smooth(a.mode)||av_smooth(l.mode) } else {
-                    av_smooth(t.uv_modes[(x / 4) >> sub]) || av_smooth(t.uv_modes[t.above.len() + ((y / 4) >> sub)])
+                    av_smooth(t.uv_modes[(x / 4) >> sub]) || av_smooth(t.uv_modes[t.above.len() + ((y / 4) >> sub_y)])
                 }
-                for ry in 0..std.num.min(bh, 64u64 >> sub) / ph {
+                for ry in 0..std.num.min(bh, 64u64 >> sub_y) / ph {
                     for rx in 0..std.num.min(bw, 64u64 >> sub) / pw {
                         let xx = ((x / 4) >> sub) * 4 + ((cx * 64) >> sub) + rx * pw
-                        let yy = ((y / 4) >> sub) * 4 + ((cy * 64) >> sub) + ry * ph
-                        if xx >= (t.w >> sub) || yy >= (t.h >> sub) { continue }
+                        let yy = ((y / 4) >> sub_y) * 4 + ((cy * 64) >> sub_y) + ry * ph
+                        if xx >= (t.w >> sub) || yy >= (t.h >> sub_y) { continue }
                         if p == 0 { luma_end = (xx + pw, yy + ph) }
                         let tx = AvTx { x: xx, y: yy, w: pw, h: ph, plane: p, mode: m, split: pw * ph < bw * bh, skip: skip != 0 }
                         if palette.size[av_flag(p != 0)] == 0 {
@@ -1163,9 +1263,9 @@ priv fn av_block(mut t: AvTile, f: AvFrame, x: u64, y: u64, w: u64, h: u64) fail
     }
     if chroma {
         let xx = (x / 4) >> f.sub
-        let yy = t.above.len() + ((y / 4) >> f.sub)
+        let yy = t.above.len() + ((y / 4) >> av_sub_y(f))
         for k in xx..xx + std.num.max(1u64, (w / 4) >> f.sub) { t.uv_modes[k] = uv }
-        for k in yy..yy + std.num.max(1u64, (h / 4) >> f.sub) { t.uv_modes[k] = uv }
+        for k in yy..yy + std.num.max(1u64, (h / 4) >> av_sub_y(f)) { t.uv_modes[k] = uv }
     }
     let info = AvNeighbor { w, h, txw: tw, txh: th, mode, skip }
     for i in x / 4..(x + w) / 4 { t.above[i] = info }
@@ -1237,7 +1337,12 @@ priv fn av_decode_tile(f: AvFrame, i: u64, data: [u8]) -> AvTile fails { heme.co
     t
 }
 
-priv fn av_decode_obus(data: [u8], a: AvItems, mut image: heme.core.RasterImage, alpha: bool) needs { AvExecution } fails { heme.core.HemeError } {
+priv struct AvPicture {
+    frame: AvFrame,
+    tile: AvTile,
+}
+
+priv fn av_decode_frame(data: [u8], job: AvJob) -> AvPicture needs { AvExecution } fails { heme.core.HemeError } {
     let f = AvFrame {}
     let p = 0u64
     let header = false
@@ -1273,10 +1378,12 @@ priv fn av_decode_obus(data: [u8], a: AvItems, mut image: heme.core.RasterImage,
             if header { fail .MalformedInput { detail: "missing AV1 tile group" } }
             f = AvFrame {}
             av_seq(mut b, mut f)?
-            if (alpha && !f.mono) ||
-                (!alpha && (f.depth != a.depth || f.mono != a.mono)) { fail .MalformedInput { detail: "AV1 and AVIF configuration mismatch" } }
-            if !alpha && a.nclx { f.full = a.full
-                if a.matrix != 2 { f.matrix = a.matrix }
+            if f.depth != job.depth || f.mono != job.mono {
+                fail .MalformedInput { detail: "AV1 and AVIF configuration mismatch" }
+            }
+            if !job.alpha && job.matrix != 256 {
+                f.full = job.full
+                if job.matrix != 2 { f.matrix = job.matrix }
             }
             header = false
             continue
@@ -1285,7 +1392,7 @@ priv fn av_decode_obus(data: [u8], a: AvItems, mut image: heme.core.RasterImage,
         if kind == 3 || kind == 6 {
             if header { fail .MalformedInput { detail: "duplicate AV1 frame header" } }
             av_header(mut b, mut f)?
-            if f.w != a.width.to_u64() || f.h != a.height.to_u64() { fail .MalformedInput { detail: "AVIF frame dimensions" } }
+            if f.w != job.w || f.h != job.h { fail .MalformedInput { detail: "AVIF frame dimensions" } }
             header = true
             if kind == 3 { continue }
         } else if kind != 4 { fail .UnsupportedFormat { detail: "unsupported AV1 OBU" } }
@@ -1317,7 +1424,8 @@ priv fn av_decode_obus(data: [u8], a: AvItems, mut image: heme.core.RasterImage,
         if count == 1 {
             let t = av_decode_tile(f, 0, data[offsets[0].p..offsets[0].end])?
             av_post(mut t, f)
-            av_render(t, f, a, mut image, alpha)?
+            if f.noise is .Some(g) { av_apply_grain(mut t, f, g) }
+            return AvPicture { frame: move f, tile: move t }
         } else {
             let single = f.clone()
             single.starts_x.clear()
@@ -1327,9 +1435,9 @@ priv fn av_decode_obus(data: [u8], a: AvItems, mut image: heme.core.RasterImage,
             let joined = av_tile(single, 0, false, b"")
             AvExecution.decode_tiles(f, data, offsets.view_of(), mut joined)?
             av_post(mut joined, f)
-            av_render(joined, f, a, mut image, alpha)?
+            if f.noise is .Some(g) { av_apply_grain(mut joined, f, g) }
+            return AvPicture { frame: move f, tile: move joined }
         }
-        return
     }
     fail .MalformedInput { detail: "missing AV1 frame" }
 }
@@ -1394,11 +1502,14 @@ priv fn av_deblock(mut plane: AvPlane, f: AvFrame, p: u64) {
     // Filter full four-sample edges only if their origin is on screen.
     let step4 = 4u64 << if p == 0 { 0u64 } else { f.sub }
     let cols = (f.w + step4 - 1) / step4
-    let rows = (f.h + step4 - 1) / step4
+    let step_y = 4u64 << if p == 0 { 0u64 } else { av_sub_y(f) }
+    let rows = (f.h + step_y - 1) / step_y
     let stride = plane.stride
     for pass in 0..2u64 {
         let base = f.levels[if p == 0 { pass } else { p + 1 }]
-        if base == 0 { continue }
+        // Luma enables the two passes together. A zero base in just
+        // one direction may still have a nonzero intra reference delta.
+        if base == 0 && (p != 0 || f.levels[0] + f.levels[1] == 0) { continue }
         let step = if pass == 0 { 1u64 } else { stride }
         let along = if pass == 0 { stride } else { 1u64 }
         let prev = if pass == 0 { 1u64 } else { stride / 4 }
@@ -1452,11 +1563,11 @@ priv fn av_constrain(diff: i64, limit: u64, damping: u64) -> i64 {
 }
 
 priv fn av_cdef_block(plane: AvPlane, mut dst: [i32], w: u64, h: u64, x: u64, y: u64,
-    n: u64, dir: u64, pri: u64, sec: u64, damping: u64, shift: u64) {
+    nw: u64, nh: u64, dir: u64, pri: u64, sec: u64, damping: u64, shift: u64) {
     let dy: [i64; 16] = [-1, -2, 0, -1, 0, 0, 0, 1, 1, 2, 1, 2, 1, 2, 1, 2]
     let dx: [i64; 16] = [1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 0, 1, 0, 0, 0, -1]
-    for i in y..y + n {
-        for j in x..x + n {
+    for i in y..y + nh {
+        for j in x..x + nw {
             let pos = i * plane.stride + j
             let v = plane.pixels[pos].to_i64()
             let lo = v
@@ -1483,7 +1594,7 @@ priv fn av_cdef_block(plane: AvPlane, mut dst: [i32], w: u64, h: u64, x: u64, y:
 }
 
 priv fn av_post(mut t: AvTile, f: AvFrame) {
-    if f.q == 0 { return }
+    if f.q == 0 || f.intrabc { return }
     let dst: Vec<Vec<i32>> = []
     for p in 0..t.planes.len() {
         av_deblock(mut t.planes[p], f, p)
@@ -1507,6 +1618,7 @@ priv fn av_post(mut t: AvTile, f: AvFrame) {
             let stats = av_direction(t, bx * 8, by * 8, shift.to_i64(), mut sums.view_of_mut())
             for p in 0..t.planes.len() {
                 let sub = if p == 0 { 0u64 } else { f.sub }
+                let sub_y = if p == 0 { 0u64 } else { av_sub_y(f) }
                 let strength = f.strengths[2 * idx + av_flag(p > 0)]
                 if strength == 0 { continue }
                 let pri = (strength / 4) << shift
@@ -1516,8 +1628,13 @@ priv fn av_post(mut t: AvTile, f: AvFrame) {
                     let var = std.num.min(12u64, av_log(std.num.max(1u64, stats.1 >> 6)))
                     pri = if stats.1 == 0 { 0u64 } else { (pri * (4 + var) + 8) >> 4 }
                 }
+                if p != 0 && f.yuv422 && pri != 0 {
+                    let dirs: [u64; 8] = [7, 0, 2, 4, 5, 6, 6, 6]
+                    dir = dirs[dir]
+                }
                 let n = 8u64 >> sub
-                av_cdef_block(t.planes[p], mut dst[p].view_of_mut(), t.w >> sub, t.h >> sub, bx * n, by * n, n, dir, pri, sec, f.damping + shift - av_flag(p > 0), shift)
+                let nh = 8u64 >> sub_y
+                av_cdef_block(t.planes[p], mut dst[p].view_of_mut(), t.w >> sub, t.h >> sub_y, bx * n, by * nh, n, nh, dir, pri, sec, f.damping + shift - av_flag(p > 0), shift)
             }
         }
     }
@@ -1529,16 +1646,17 @@ priv fn av_join(mut dst: AvTile, src: AvTile, f: AvFrame) {
     for u in src.units.view_of() { dst.units.push(u) }
     for p in 0..src.planes.len() {
         let sub = if p == 0 { 0u64 } else { f.sub }
+        let sub_y = if p == 0 { 0u64 } else { av_sub_y(f) }
         let x = src.x >> sub
-        let y = src.y >> sub
+        let y = src.y >> sub_y
         let from = src.planes[p].stride
         let to = dst.planes[p].stride
-        for i in 0..(src.h >> sub) {
+        for i in 0..(src.h >> sub_y) {
             for j in 0..(src.w >> sub) {
                 dst.planes[p].pixels[(y + i) * to + x + j] = src.planes[p].pixels[i * from + j]
             }
         }
-        for i in 0..(src.h >> sub) / 4 {
+        for i in 0..(src.h >> sub_y) / 4 {
             for j in 0..(src.w >> sub) / 4 {
                 let a = (y / 4 + i) * (to / 4) + x / 4 + j
                 let b = i * (from / 4) + j
@@ -1632,12 +1750,13 @@ priv fn av_ns(mut e: AvEc, n: u64) -> u64 {
 
 priv fn av_color_map(mut t: AvTile, f: AvFrame, pal: AvPalette, p: u64, x: u64, y: u64, w: u64, h: u64) {
     let sub = if p == 0 { 0u64 } else { f.sub }
+    let sub_y = if p == 0 { 0u64 } else { av_sub_y(f) }
     let left = ((x / 4) >> sub) * 4
-    let top = ((y / 4) >> sub) * 4
+    let top = ((y / 4) >> sub_y) * 4
     let width = std.num.max(4u64, w >> sub)
-    let height = std.num.max(4u64, h >> sub)
+    let height = std.num.max(4u64, h >> sub_y)
     let sw = std.num.min(width, (t.w >> sub) - left)
-    let sh = std.num.min(height, (t.h >> sub) - top)
+    let sh = std.num.min(height, (t.h >> sub_y) - top)
     let n = pal.size[p].to_u64()
     let offsets: [u64; 14] = [AV_PALETTE_SIZE_2_Y_COLOR, AV_PALETTE_SIZE_3_Y_COLOR, AV_PALETTE_SIZE_4_Y_COLOR,
         AV_PALETTE_SIZE_5_Y_COLOR, AV_PALETTE_SIZE_6_Y_COLOR, AV_PALETTE_SIZE_7_Y_COLOR, AV_PALETTE_SIZE_8_Y_COLOR,
@@ -1716,13 +1835,15 @@ priv fn av_read_units(mut t: AvTile, f: AvFrame, x: u64, y: u64) {
     for p in 0..t.planes.len() {
         if f.lr[p] == 0 { continue }
         let sub = if p == 0 { 0u64 } else { f.sub }
+        let sub_y = if p == 0 { 0u64 } else { av_sub_y(f) }
         let size = f.unit[p]
         let width = (f.w + sub) >> sub
-        let height = (f.h + sub) >> sub
+        let height = (f.h + sub_y) >> sub_y
         let cols = std.num.max(1u64, (width + size / 2) / size)
         let rows = std.num.max(1u64, (height + size / 2) / size)
         let unit = size << sub
-        for row in (y + unit - 1) / unit..std.num.min(rows, (y + f.sb + unit - 1) / unit) {
+        let unit_y = size << sub_y
+        for row in (y + unit_y - 1) / unit_y..std.num.min(rows, (y + f.sb + unit_y - 1) / unit_y) {
             for col in (x + unit - 1) / unit..std.num.min(cols, (x + f.sb + unit - 1) / unit) {
                 let u = t.refs[p]
                 u.plane = p
@@ -1756,7 +1877,9 @@ priv fn av_read_units(mut t: AvTile, f: AvFrame, x: u64, y: u64) {
 // Scratch holds the current stripe and its three-sample border. Rows
 // outside the stripe come from deblocked samples before CDEF.
 priv fn av_wiener(src: [i64], mut tmp: [i64], mut out: [i32], stride: u64, pos: u64, w: u64, h: u64, u: AvUnit, depth: u64) {
-    let offset = 1i64 << (depth + 3).to_i64()
+    let horiz = if depth == 12 { 5i64 } else { 3i64 }
+    let vert = 14 - horiz
+    let offset = 1i64 << (depth.to_i64() + 6 - horiz)
     let taps: [i64; 14] = [0, 0, 0, 128, 0, 0, 0, 0, 0, 0, 128, 0, 0, 0]
     for i in 0..6u64 {
         let base = 7 * (i / 3)
@@ -1769,14 +1892,14 @@ priv fn av_wiener(src: [i64], mut tmp: [i64], mut out: [i32], stride: u64, pos: 
         for j in 0..w {
             let sum = 0i64
             for k in 0..7u64 { sum += taps[7 + k] * src[i * (w + 6) + j + k] }
-            tmp[i * w + j] = std.num.clamp((sum + 4) >> 3, -offset, 3 * offset - 1)
+            tmp[i * w + j] = std.num.clamp((sum + (1i64 << (horiz - 1))) >> horiz, -offset, 3 * offset - 1)
         }
     }
     for i in 0..h {
         for j in 0..w {
             let sum = 0i64
             for k in 0..7u64 { sum += taps[k] * tmp[(i + k) * w + j] }
-            out[pos + i * stride + j] = std.num.clamp((sum + 1024) >> 11, 0i64, (1i64 << depth.to_i64()) - 1).to_i32()
+            out[pos + i * stride + j] = std.num.clamp((sum + (1i64 << (vert - 1))) >> vert, 0i64, (1i64 << depth.to_i64()) - 1).to_i32()
         }
     }
 }
@@ -1842,12 +1965,13 @@ priv fn av_restore(mut t: AvTile, f: AvFrame, filtered: Vec<Vec<i32>>) {
     let tmp = Vec.filled<i64>(13200, 0)
     for p in 0..t.planes.len() {
         let sub = if p == 0 { 0u64 } else { f.sub }
+        let sub_y = if p == 0 { 0u64 } else { av_sub_y(f) }
         let width = (f.w + sub) >> sub
-        let height = (f.h + sub) >> sub
+        let height = (f.h + sub_y) >> sub_y
         let stride = t.planes[p].stride
         let size = f.unit[p]
-        let offset = 8u64 >> sub
-        let step = 64u64 >> sub
+        let offset = 8u64 >> sub_y
+        let step = 64u64 >> sub_y
         let cols = std.num.max(1u64, (width + size / 2) / size)
         let rows = std.num.max(1u64, (height + size / 2) / size)
         let pixels = if f.cdef { filtered[p].clone() } else { t.planes[p].pixels.clone() }
