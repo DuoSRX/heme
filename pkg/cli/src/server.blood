@@ -291,11 +291,13 @@ priv fn url_decode(raw: [u8]) -> str fails { heme.core.HemeError } {
     std.text.from_utf8(bytes) ?? fail .InvalidParameter { detail: "invalid UTF-8" }
 }
 
-// The configured root is canonical. Reject links at every component, open
+// Resolve the configured root, reject links at every component, open
 // without following the leaf, and read only from the verified descriptor.
-priv fn source_path(root: str, rel: str) -> str needs { std.sys.Fs }
+priv fn source_path(root: str, rel: str) -> (str, str) needs { std.sys.Fs }
     fails { std.sys.IoError, heme.core.HemeError } {
-    let path = root.clone()
+    let flavor = std.path.host_flavor()
+    let resolved_root = std.sys.Fs.resolve(root)?
+    let path = resolved_root.clone()
     let parts = rel.split("/")
     for part in parts {
         if part == "" || part == "." || part == ".." || part.contains("\\") || part.contains(":") {
@@ -306,11 +308,10 @@ priv fn source_path(root: str, rel: str) -> str needs { std.sys.Fs }
         }
     }
     for part in parts {
-        if !path.ends_with("/") { path.push("/") }
-        path.push(part)
+        path = std.path.join_in(flavor, path, part)
         if std.sys.Fs.lstat(path)?.kind == .Symlink { fail std.sys.io(.Denied, path) }
     }
-    path
+    (resolved_root, path)
 }
 
 // Include both identity and nanosecond timestamps so replacement and edits
@@ -445,13 +446,19 @@ priv fn respond(config: Server, cache: ResponseCache, req: http.Request, allow_t
         return response_headers(product_response(move product), config, tag, status, start)
     }
     if config.root == "" { return http.Response.status_json(404) }
-    let path = source_path(config.root, rel)?
+    let (resolved_root, path) = source_path(config.root, rel)?
     let expected = std.sys.Fs.stat(path)?
     if expected.kind != .File { fail std.sys.io(.NotFound, path) }
     let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
     defer std.sys.Fs.close_quiet(move fd)
     let actual = std.sys.Fs.stat_fd(fd)?
-    if actual.file_id() is .None || actual.file_id() != expected.file_id() || std.sys.Fs.resolve(path)? != path {
+    let resolved = std.sys.Fs.resolve(path)?
+    let flavor = std.path.host_flavor()
+    let confined = match flavor {
+        .Posix => resolved == path,
+        .Windows => std.path.is_under_in(.Windows, resolved, resolved_root),
+    }
+    if actual.file_id() is .None || actual.file_id() != expected.file_id() || !confined {
         fail std.sys.io(.Denied, path)
     }
     let cap = 536870912u64

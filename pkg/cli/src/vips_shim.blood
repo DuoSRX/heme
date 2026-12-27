@@ -8,7 +8,9 @@ pub fn vips_multicall_args() -> Vec<str> needs { std.sys.Env } {
 }
 
 priv fn vips_argv(program: str, move args: Vec<str>) -> Vec<str> {
-    let name = std.path.file_name(program) ?? return move args
+    let raw = std.path.file_name_in(std.path.host_flavor(), program) ?? return move args
+    let lower = raw.ascii_lower_str()
+    let name = if lower.ends_with(".exe") { lower[0..lower.len() - 4].clone() } else { raw }
     if name != "vips" && name != "vipsthumbnail" && name != "vipsheader" { return move args }
     let result: Vec<str> = [name]
     result.append_move(move args)
@@ -371,12 +373,13 @@ priv fn vips_thumbnail(input: VipsTarget, move out: VipsOutput, size: ThumbnailS
 
 pub fn vipsthumbnail_command(args: Vec<str>) -> str needs { std.sys.Fs, std.tasks.Tasks }
     fails { heme.core.HemeError, std.sys.IoError } {
+    let flavor = std.path.host_flavor()
     let a = vips_args(args, 1, 1, ["size", "output", "path", "smartcrop"], ["no-rotate", "linear", "delete"])?
     let input = parse_vips_target(a.pos[0])?
-    let name = std.path.file_name(input.path) ?? fail .InvalidParameter { detail: "missing input filename" }
+    let name = std.path.file_name_in(flavor, input.path) ?? fail .InvalidParameter { detail: "missing input filename" }
     let stem = name.clone()
     if (try name.rsplit_once(".")) is .Ok(p) && p.before != "" { stem = p.before }
-    let dir = std.path.parent(input.path) ?? ""
+    let dir = std.path.parent_in(flavor, input.path) ?? ""
     let spec = parse_vips_target(a.value("path", a.value("output", "tn_%s.jpg")))?
     // --output paths are relative to the source directory. --path uses
     // the current directory and supports an explicit %d placeholder.
@@ -384,7 +387,7 @@ pub fn vipsthumbnail_command(args: Vec<str>) -> str needs { std.sys.Fs, std.task
         spec.path = spec.path.replace("%d", if dir == "" { "." } else { dir.clone() })
     }
     spec.path = spec.path.replace("%s", stem)
-    if !a.flags.contains("path") { spec.path = std.path.join(dir, spec.path) }
+    if !a.flags.contains("path") { spec.path = std.path.join_in(flavor, dir, spec.path) }
     let size = thumbnail_size(a.value("size", "128"))?
     vips_thumbnail(input, vips_output(spec, .None)?, size, a.value("smartcrop", "none"),
         a.value("no-rotate", "false") == "false", a.value("delete", "false") == "true")?

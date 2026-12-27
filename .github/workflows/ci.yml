@@ -24,16 +24,17 @@ jobs:
 
       - name: Install Blood 0.0.23
         run: |
-          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.23
+          set -o pipefail
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors https://blood-lang.org/install.sh | sh -s -- --version 0.0.23
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
 
       - name: Fetch Blood workspace packages
         run: |
-          for attempt in 1 2 3; do
+          for attempt in 1 2 3 4 5; do
             blood pkg fetch && break
-            [ "$attempt" -eq 3 ] && exit 1
-            sleep 5
+            [ "$attempt" -eq 5 ] && exit 1
+            sleep $((attempt * 5))
           done
 
       - name: Typecheck & ownership verification
@@ -68,9 +69,10 @@ jobs:
           HEME_LIB_PATH="$PWD/libheme.so" PYTHONPATH=bindings/python python3 -m unittest discover -s bindings/python/tests -v
 
           # 3. Node.js N-API binding + @heme/sharp drop-in compatibility layer
+          NODE_INC="$(dirname "$(dirname "$(command -v node)")")/include/node"
           mkdir -p bindings/node/build/Release
           cc -std=c11 -O2 -Wall -Wextra -Werror -fPIC -shared \
-            -I"$(node -p 'process.config.variables.node_prefix')/include/node" -Ibindings/c \
+            -I"$NODE_INC" -Ibindings/c \
             bindings/node/src/heme_napi.c -L"$PWD" -lheme -Wl,-rpath,"$PWD" \
             -o bindings/node/build/Release/heme.node
           node --test bindings/node/test.mjs
@@ -94,20 +96,22 @@ jobs:
 
       - name: Install Blood 0.0.23 & lld-23 (wasm-ld-23)
         run: |
+          set -o pipefail
           CODENAME="$(lsb_release -cs)"
-          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          curl -fsSL --retry 5 --retry-delay 5 https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
           echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-23 main" \
             | sudo tee /etc/apt/sources.list.d/llvm-23.list
           sudo apt-get update && sudo apt-get install -y lld-23
-          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.23
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors https://blood-lang.org/install.sh | sh -s -- --version 0.0.23
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
 
       - name: Fetch Blood workspace packages
         run: |
-          for attempt in 1 2 3; do
+          for attempt in 1 2 3 4 5; do
             blood pkg fetch && break
-            [ "$attempt" -eq 3 ] && exit 1
-            sleep 5
+            [ "$attempt" -eq 5 ] && exit 1
+            sleep $((attempt * 5))
           done
 
       - name: Build heme.wasm and run live Node.js E2E tests

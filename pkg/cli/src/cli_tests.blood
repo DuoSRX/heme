@@ -78,7 +78,7 @@ test "CLI HTTP health, image representations, caching and path confinement" {
         std.sys.Fs.create_dir(root)?
         std.sys.Fs.write("$root/sample.jpg", sample_jpeg()?)?
         std.sys.Fs.write("$root/bad.jpg", b"invalid")?
-        std.sys.Fs.symlink(temp.path(), "$root/outside")?
+        let has_symlink = (try std.sys.Fs.symlink(temp.path(), "$root/outside")) is .Ok
         let config = Server { root, pixels: 10000, age: 600 }
         provide { Images(move config), http.WorkerLane.None, ImageRoutes(2) } {
             let health = http.call(.Get, "/health")
@@ -120,8 +120,12 @@ test "CLI HTTP health, image representations, caching and path confinement" {
             assert jpeg.header("ETag") != webp.header("ETag")
             assert http.call(.Get, auto, "Accept: image/webp").header("X-Heme-Cache") == .Some("HIT")
             for url in ["/plain/../etc/passwd", "/img/%2e%2e/etc/passwd", "/img//etc/passwd",
-                "/img/%5Cetc", "/img/a%00.jpg", "/img/outside/secret.jpg"] {
+                "/img/%5Cetc", "/img/a%00.jpg"] {
                 let status = http.call(.Get, url).status
+                assert status == 400 || status == 403
+            }
+            if has_symlink {
+                let status = http.call(.Get, "/img/outside/secret.jpg").status
                 assert status == 400 || status == 403
             }
             assert http.call(.Get, "/img/missing.jpg").status == 404

@@ -43,7 +43,7 @@ jobs:
             os: windows-latest
             ext: ".exe"
             cdylib: "heme.dll"
-            staticlib: "heme.lib"
+            staticlib: ""
             archive: zip
     runs-on: ${{ matrix.os }}
     steps:
@@ -53,7 +53,8 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.23
+          set -o pipefail
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors https://blood-lang.org/install.sh | sh -s -- --version 0.0.23
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
 
@@ -89,7 +90,9 @@ jobs:
           blood build heme.cli.main --opt 3 --lto thin -o "heme${{ matrix.ext }}"
           "./heme${{ matrix.ext }}" --version
           blood build heme.ffi --emit cdylib --opt 3 -o "${{ matrix.cdylib }}"
-          blood build heme.ffi --emit staticlib --opt 3 -o "${{ matrix.staticlib }}"
+          if [ -n "${{ matrix.staticlib }}" ]; then
+            blood build heme.ffi --emit staticlib --opt 3 -o "${{ matrix.staticlib }}"
+          fi
 
       - name: Package CLI & libheme release archives
         shell: bash
@@ -107,7 +110,14 @@ jobs:
           LIB_STAGE="libheme-${TAG}-${{ matrix.target }}"
           mkdir -p "$LIB_STAGE/include" "$LIB_STAGE/lib"
           cp bindings/c/heme.h "$LIB_STAGE/include/"
-          cp "${{ matrix.cdylib }}" "${{ matrix.staticlib }}" "$LIB_STAGE/lib/"
+          cp "${{ matrix.cdylib }}" "$LIB_STAGE/lib/"
+          if [ -n "${{ matrix.staticlib }}" ]; then
+            cp "${{ matrix.staticlib }}" "$LIB_STAGE/lib/"
+          elif [ -f "heme.lib" ]; then
+            cp "heme.lib" "$LIB_STAGE/lib/"
+          elif [ -f "heme.dll.lib" ]; then
+            cp "heme.dll.lib" "$LIB_STAGE/lib/"
+          fi
           cp README.md LICENSE CHANGELOG.md "$LIB_STAGE/"
 
           if [ "${{ matrix.archive }}" = "zip" ]; then
@@ -136,12 +146,13 @@ jobs:
 
       - name: Install Blood & lld-23 (wasm-ld-23)
         run: |
+          set -o pipefail
           CODENAME="$(lsb_release -cs)"
-          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          curl -fsSL --retry 5 --retry-delay 5 https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
           echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-23 main" \
             | sudo tee /etc/apt/sources.list.d/llvm-23.list
           sudo apt-get update && sudo apt-get install -y lld-23 zip
-          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.23
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors https://blood-lang.org/install.sh | sh -s -- --version 0.0.23
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
 

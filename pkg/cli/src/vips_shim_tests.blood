@@ -312,5 +312,10 @@ test "CLI vipsheader resolution and vipsthumbnail delete preserves EXIF and sour
         assert std.sys.Fs.read(src)? == bytes
         let thumb = heme.codecs.decode_jpeg(std.sys.Fs.read(out)?, heme.codecs.DecodeOptions {})?
         assert thumb.image.meta.width == 128 && thumb.metadata.icc.is_empty() && !thumb.metadata.exif.is_empty()
+        // Verify Windows path flavor splits and joins drive-letter paths cleanly.
+        assert std.path.file_name_in(.Windows, "C:\\tmp\\with.dots.png")? == "with.dots.png"
+        assert std.path.parent_in(.Windows, "C:\\tmp\\with.dots.png")? == "C:\\tmp"
+        assert std.path.join_in(.Windows, "C:\\tmp", "tn_with.dots.jpg") == "C:\\tmp\\tn_with.dots.jpg"
+        assert std.path.join_in(.Windows, "C:\\tmp", "C:\\out\\out.png") == "C:\\out\\out.png"
     }
 }
