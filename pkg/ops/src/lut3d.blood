@@ -309,15 +309,6 @@ priv fn cube_strip<T: heme.core.FilterSample + std.Copy>(
     }
 }
 
-priv fn cube_rows<T: heme.core.FilterSample + std.Copy + std.Portable + std.Shareable>(
-    src: [T], mut dst: [T], stride: u64, m: heme.core.ImageMeta, lut: CubeLut, intensity: f32, identity: bool,
-) needs { std.tasks.Tasks } {
-    let rows = std.num.max(1u64, 16384u64 / m.width.to_u64())
-    std.tasks.par_for_chunks_mut(mut dst, rows * m.row_elems(), { index, mut chunk =>
-        cube_strip(src[index * rows * stride..], mut chunk, stride, m, lut, intensity, identity)
-    })
-}
-
 /// Apply a Cube in the raster's own encoding. Grade straight RGB, reduce
 /// gray via Rec. 709 luma and preserve alpha. F32 retains extended outputs.
 pub fn apply_cube_lut(
@@ -345,10 +336,27 @@ pub fn apply_cube_lut_parallel(
     let m = image.meta
     let stride = image.tile.stride_elems
     let out = heme.core.RasterImage.zeros(m)?
+    let rows = std.num.max(1u64, 16384u64 / m.width.to_u64())
+    let step = rows * m.row_elems()
     match m.format {
-        .U8 => cube_rows(image.tile.u8_data.view_of(), mut out.tile.u8_data[..], stride, m, lut, intensity, identity),
-        .U16 => cube_rows(image.tile.u16_data.view_of(), mut out.tile.u16_data[..], stride, m, lut, intensity, identity),
-        .F32 => cube_rows(image.tile.f32_data.view_of(), mut out.tile.f32_data[..], stride, m, lut, intensity, identity),
+        .U8 => {
+            let src = image.tile.u8_data.view_of()
+            std.tasks.par_for_chunks_mut(mut out.tile.u8_data[..], step, { index, mut chunk =>
+                cube_strip(src[index * rows * stride..], mut chunk, stride, m, lut, intensity, identity)
+            })
+        },
+        .U16 => {
+            let src = image.tile.u16_data.view_of()
+            std.tasks.par_for_chunks_mut(mut out.tile.u16_data[..], step, { index, mut chunk =>
+                cube_strip(src[index * rows * stride..], mut chunk, stride, m, lut, intensity, identity)
+            })
+        },
+        .F32 => {
+            let src = image.tile.f32_data.view_of()
+            std.tasks.par_for_chunks_mut(mut out.tile.f32_data[..], step, { index, mut chunk =>
+                cube_strip(src[index * rows * stride..], mut chunk, stride, m, lut, intensity, identity)
+            })
+        },
     }
     move out
 }

@@ -102,7 +102,12 @@ pub fn eval_default_node(
     inputs: [TileBuffer],
     mut dst: TileBuffer,
 ) fails { HemeError } {
-    let writer = dst.writer()
+    let writer = TileWriter {
+        rect: dst.rect, format: dst.format, channels: dst.channels, stride_elems: dst.stride_elems,
+        u8_data: dst.u8_data.view_of_mut(),
+        u16_data: dst.u16_data.view_of_mut(),
+        f32_data: dst.f32_data.view_of_mut(),
+    }
     eval_default_into(pipe, node_id, out_rect, inputs, mut writer)?
 }
 
@@ -554,9 +559,16 @@ priv fn prepare_pull<B: OpBackend>(backend: B, pipe: Pipeline, root: NodeId, rec
         // caller's output partition. Keep only the filtered level afterwards.
         let tiles = StripPlan.tiles(r, std.num.max(512u32 / factor_x, 1u32), std.num.max(128u32 / factor_y, 1u32))?
         let reduced = TileBuffer.zeros(r, node.meta.format, node.meta.channels())?
+        let writer = TileWriter {
+            rect: reduced.rect, format: reduced.format, channels: reduced.channels,
+            stride_elems: reduced.stride_elems,
+            u8_data: reduced.u8_data.view_of_mut(),
+            u16_data: reduced.u16_data.view_of_mut(),
+            f32_data: reduced.f32_data.view_of_mut(),
+        }
         for i in 0u32..tiles.total_chunks {
             let tile = tiles.rect_at(i)
-            pull_chunk(backend, pipe, level, work, tile, mut reduced.writer())?
+            pull_chunk(backend, pipe, level, work, tile, mut writer)?
         }
         let index = work.levels.len()
         work.levels.push((level, move reduced))
@@ -667,7 +679,17 @@ pub fn render_sequential<B: OpBackend>(
     for i in 0..plan.total_chunks.to_u64() {
         let r = plan.rect_at(i.to_u32())
         let ct0 = std.perf.now_ns()
-        let writer = strip_writer(mut dst, TileRect { x: target_rect.x, w: target_rect.w, ..r })
+        let band = TileRect { x: target_rect.x, w: target_rect.w, ..r }
+        let lo = (band.y - dst.rect.y).to_u64() * dst.stride_elems
+        let hi = lo + band.h.to_u64() * dst.stride_elems
+        let channels = dst.channels
+        let stride_elems = dst.stride_elems
+        let writer = TileWriter {
+            rect: band, format: dst.format, channels, stride_elems,
+            u8_data: if dst.format is .U8 { dst.u8_data.slice_mut(lo, hi) } else { dst.u8_data.view_of_mut() },
+            u16_data: if dst.format is .U16 { dst.u16_data.slice_mut(lo, hi) } else { dst.u16_data.view_of_mut() },
+            f32_data: if dst.format is .F32 { dst.f32_data.slice_mut(lo, hi) } else { dst.f32_data.view_of_mut() },
+        }
         pull_chunk(backend, pipe, root, uses, r, mut writer)?
         let ct1 = std.perf.now_ns()
         let cb = r.area() * root_meta.bytes_per_pixel()

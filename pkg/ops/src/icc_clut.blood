@@ -723,32 +723,20 @@ priv fn icc_run<T: heme.core.FilterSample>(
     }
 }
 
-priv fn icc_rows<T: heme.core.FilterSample + std.Portable + std.Shareable>(
-    src: [T], mut dst: [T], stride: u64, meta: heme.core.ImageMeta, out: heme.core.ImageMeta, x: IccTransform,
-) needs { std.tasks.Tasks } {
-    let row = out.row_elems()
-    let rows = std.num.max(1u64, 16384u64 / meta.width.to_u64())
-    std.tasks.par_for_chunks_mut(mut dst, row * rows, { index, mut chunk =>
-        for i in 0..chunk.len() / row {
-            let start = (index * rows + i) * stride
-            icc_run(src[start..], mut chunk[i * row..(i + 1) * row], meta, out, x)
-        }
-    })
-}
-
 priv fn icc_byte_rows(
     src: [u8], mut dst: [u8], stride: u64, meta: heme.core.ImageMeta, out: heme.core.ImageMeta, x: IccTransform,
 ) needs { std.tasks.Tasks } {
-    if x.encode.len() == 0 || meta.alpha is .Premultiplied {
-        icc_rows(src, mut dst, stride, meta, out, x)
-        return
-    }
     let row = out.row_elems()
     let rows = std.num.max(1u64, 16384u64 / meta.width.to_u64())
+    let use_generic = x.encode.len() == 0 || meta.alpha is .Premultiplied
     std.tasks.par_for_chunks_mut(mut dst, row * rows, { index, mut chunk =>
         for i in 0..chunk.len() / row {
             let start = (index * rows + i) * stride
-            icc_byte_run(src[start..], mut chunk[i * row..(i + 1) * row], meta, out, x)
+            if use_generic {
+                icc_run(src[start..], mut chunk[i * row..(i + 1) * row], meta, out, x)
+            } else {
+                icc_byte_run(src[start..], mut chunk[i * row..(i + 1) * row], meta, out, x)
+            }
         }
     })
 }
@@ -800,10 +788,28 @@ pub fn apply_icc_transform_parallel(
     let out = check_icc_raster(image, xform)?
     let stride = image.tile.stride_elems
     let result = heme.core.RasterImage.zeros(out)?
+    let row = out.row_elems()
+    let rows = std.num.max(1u64, 16384u64 / m.width.to_u64())
     match m.format {
         .U8 => icc_byte_rows(image.tile.u8_data.view_of(), mut result.tile.u8_data[..], stride, m, out, xform),
-        .U16 => icc_rows(image.tile.u16_data.view_of(), mut result.tile.u16_data[..], stride, m, out, xform),
-        .F32 => icc_rows(image.tile.f32_data.view_of(), mut result.tile.f32_data[..], stride, m, out, xform),
+        .U16 => {
+            let src = image.tile.u16_data.view_of()
+            std.tasks.par_for_chunks_mut(mut result.tile.u16_data[..], row * rows, { index, mut chunk =>
+                for i in 0..chunk.len() / row {
+                    let start = (index * rows + i) * stride
+                    icc_run(src[start..], mut chunk[i * row..(i + 1) * row], m, out, xform)
+                }
+            })
+        },
+        .F32 => {
+            let src = image.tile.f32_data.view_of()
+            std.tasks.par_for_chunks_mut(mut result.tile.f32_data[..], row * rows, { index, mut chunk =>
+                for i in 0..chunk.len() / row {
+                    let start = (index * rows + i) * stride
+                    icc_run(src[start..], mut chunk[i * row..(i + 1) * row], m, out, xform)
+                }
+            })
+        },
     }
     move result
 }

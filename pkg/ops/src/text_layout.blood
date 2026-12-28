@@ -781,7 +781,14 @@ pub fn draw_text_with_shadow(mut image: heme.core.RasterImage, chain: FontChain,
             let dst = read_pixel(image.tile, image.meta, u, v)
             let out = composite(.Over, convert(s, src.meta.color_space, space),
                 convert(dst, image.meta.color_space, space), 1.0f32)
-            write_pixel(mut image.tile.writer(), image.meta, u, v, convert(out, space, image.meta.color_space))
+            let writer = heme.core.TileWriter {
+                rect: image.tile.rect, format: image.tile.format, channels: image.tile.channels,
+                stride_elems: image.tile.stride_elems,
+                u8_data: image.tile.u8_data.view_of_mut(),
+                u16_data: image.tile.u16_data.view_of_mut(),
+                f32_data: image.tile.f32_data.view_of_mut(),
+            }
+            write_pixel(mut writer, image.meta, u, v, convert(out, space, image.meta.color_space))
         }
     }
 }
