@@ -1,0 +1,265 @@
+namespace heme.raw
+
+// The SR2 key is stored alongside the offset and length. Matching
+// sony_decrypt requires exactly 127 initial words. Word 127 is the first
+// generated word and the byte stream is big-endian even in II files.
+@overflow(wrap)
+priv fn sony_decrypt(mut bytes: [u8], key: u32) {
+    let pad = [0u32; 128]
+    let seed = key
+    for i in 0..4u64 {
+        seed = seed * 48828125 + 1
+        pad[i] = seed
+    }
+    pad[3] = (pad[3] << 1) | ((pad[0] ^ pad[2]) >> 31)
+    for i in 4..127u64 {
+        pad[i] = ((pad[i - 4] ^ pad[i - 2]) << 1) | ((pad[i - 3] ^ pad[i - 1]) >> 31)
+    }
+    for i in 0..bytes.len() / 4 {
+        let p = i + 127
+        let word = pad[(p + 1) & 127] ^ pad[(p + 65) & 127]
+        pad[p & 127] = word
+        let v = bytes.load_u32_be(i * 4) ^ word
+        std.bytes.store_u32_be_slice(mut bytes, i * 4, v)
+    }
+}
+
+priv struct Calibration {
+    black: [f32; 4],
+    white: [f32; 4],
+    wb: [f32; 3] = [1.0f32; 3],
+    correction: [f32; 9] = [0.0f32; 9],
+    knots: [u16; 4] = [0u16; 4],
+}
+
+priv fn read_calibration(d: [u8], dir: Directory, pattern: BayerPattern, mut cal: Calibration)
+    fails { heme.core.HemeError } {
+    let black = tag_field(dir, d, 0x7310)
+    if black.count == 0 { black = tag_field(dir, d, 0x7300) }
+    if black.count == 0 {
+        // 7312 is normally signed Auto WB, with greens near 1024.
+        // Only accept a dark unsigned pedestal as a legacy fallback.
+        let f = tag_field(dir, d, 0x7312)
+        if f.kind == 3 && (f.count == 1 || f.count == 4) {
+            let dark = true
+            for i in 0..f.count { if tag_uint(f, d, i) >= 1024 { dark = false } }
+            if dark { black = f }
+        }
+    }
+    let levels = tag_field(dir, d, 0xc61a)
+    if levels.count != 0 { black = levels }
+    let white = tag_field(dir, d, 0xc61d)
+    if white.count == 0 { white = tag_field(dir, d, 0x787f) }
+    for i in 0..4u64 {
+        let color = pattern.color_at(i & 1, i >> 1).to_u64()
+        if black.count != 0 {
+            if black.count != 1 && black.count != 4 { fail .MalformedInput { detail: "Sony black level count" } }
+            cal.black[i] = tag_number(black, d, i % black.count)?.to_f32()
+        }
+        if white.count != 0 {
+            if white.count != 1 && white.count != 3 && white.count != 4 {
+                fail .MalformedInput { detail: "Sony white level count" }
+            }
+            cal.white[i] = tag_number(white, d, if white.count == 3 { color } else { i % white.count })?.to_f32()
+        }
+    }
+    let wb = tag_field(dir, d, 0x7313)
+    let grbg = wb.count == 0
+    if grbg { wb = tag_field(dir, d, 0x7303) }
+    if wb.count == 4 && wb.size == 2 {
+        let start = if grbg { 1u64 } else { 0u64 }
+        let r = tag_uint(wb, d, start)
+        let b = tag_uint(wb, d, 3 - start)
+        let green = tag_uint(wb, d, 1 - start) + tag_uint(wb, d, 2 + start)
+        if r > 0 && b > 0 && green > 0 && r < 32768 && b < 32768 && green < 65536 {
+            cal.wb = [2.0f32 * r.to_f32() / green.to_f32(), 1.0f32, 2.0f32 * b.to_f32() / green.to_f32()]
+        }
+    }
+    let matrix = tag_field(dir, d, 0x7800)
+    if matrix.count == 9 && matrix.size == 2 {
+        for i in 0..9u64 { cal.correction[i] = tag_uint(matrix, d, i).to_i16().to_f32() / 1024.0f32 }
+    }
+    let tone = tag_field(dir, d, 0x7010)
+    if tone.count == 4 && tone.size == 2 {
+        for i in 0..4u64 { cal.knots[i] = tag_uint(tone, d, i).to_u16() }
+    }
+}
+
+priv fn sony_calibration(d: [u8], root: Directory, exif: Directory, sensor: Directory,
+    pattern: BayerPattern, bits: u8, model: str) -> Calibration fails { heme.core.HemeError } {
+    let defaults = sony_defaults(bits, model)
+    let cal = Calibration { black: [defaults.0; 4], white: [defaults.1; 4] }
+    let maker = Directory {}
+    let note = tag_field(exif, d, 0x927c)
+    if note.size == 1 && note.count >= 6 {
+        let pos = note.at
+        if d[pos..pos + note.count].starts_with(b"SONY DSC \x00\x00\x00") { pos += 12 }
+        if (try directory(d, pos, root.le)) is .Ok(dir) {
+            if dir.at + dir.count * 12 <= note.at + note.count { maker = dir }
+        }
+    }
+    let private_ifd = Directory {}
+    let private_data = tag_field(root, d, 0xc634)
+    if private_data.count * private_data.size == 4 {
+        let off = long(d, private_data.at, root.le)
+        if off != 0 { private_ifd = directory(d, off, root.le)? }
+    }
+    // A single SR2 blob can be referenced by more than one directory.
+    for dir in [private_ifd, maker, sensor, root, exif] {
+        let off = tag_value(dir, d, 0x7200)
+        let len = tag_value(dir, d, 0x7201)
+        let key = tag_field(dir, d, 0x7221)
+        if off == 0 && len == 0 { continue }
+        if off < 8 || len < 2 || len > 10485760 || off + len > d.len() || key.count * key.size != 4 {
+            fail .MalformedInput { detail: "invalid Sony SR2 span or key" }
+        }
+        let buf = std.slice.to_vec(d[off..off + len])
+        sony_decrypt(mut buf.view_of_mut(), long(d, key.at, dir.le).to_u32())
+        let sr2 = directory(buf, 0, dir.le, off)?
+        read_calibration(buf, sr2, pattern, mut cal)?
+        break
+    }
+    // Modern Alpha cameras duplicate SR2 data in the raw SubIFD. Use
+    // its explicit DNG WhiteLevel in preference to the private RGB limit.
+    for dir in [maker, private_ifd, root, sensor] {
+        read_calibration(d, dir, pattern, mut cal)?
+    }
+    for i in 0..4u64 {
+        if cal.black[i] >= cal.white[i] || cal.white[i] > 65535.0f32 {
+            fail .MalformedInput { detail: "invalid Sony sensor levels" }
+        }
+    }
+    cal
+}
+
+priv fn sony_pattern(d: [u8], dir: Directory) -> BayerPattern fails { heme.core.HemeError } {
+    let repeat = tag_field(dir, d, 0x828d)
+    if repeat.count != 0 && (repeat.count != 2 || tag_uint(repeat, d, 0) != 2 || tag_uint(repeat, d, 1) != 2) {
+        fail .UnsupportedFormat { detail: "expected Bayer repeat" }
+    }
+    let f = tag_field(dir, d, 0x828e)
+    if f.count == 0 { return .Rggb }
+    let colors = [0u64; 4]
+    for i in 0..4u64 { colors[i] = tag_uint(f, d, i) }
+    if f.count == 4 {
+        if colors == [0u64,1,1,2] { return .Rggb }
+        if colors == [2u64,1,1,0] { return .Bggr }
+        if colors == [1u64,0,2,1] { return .Grbg }
+        if colors == [1u64,2,0,1] { return .Gbrg }
+    }
+    fail .UnsupportedFormat { detail: "invalid Bayer colors" }
+}
+
+priv fn sony_rects(d: [u8], dir: Directory, w: u64, h: u64, model: str)
+    -> (heme.core.TileRect, heme.core.TileRect) fails { heme.core.HemeError } {
+    let area = tag_field(dir, d, 0xc68d)
+    let top = tag_uint(area, d, 0)
+    let left = tag_uint(area, d, 1)
+    let bottom = tag_uint(area, d, 2, h)
+    let right = tag_uint(area, d, 3, w)
+    // Known active bounds exclude right-hand optical black and padding
+    // in full-frame lossy, uncompressed and 512-square lossless modes.
+    if area.count == 0 {
+        if w == 9600 && h == 6376 { right = 9568 }
+        if model == "ILCE-7RM5" || model == "ILCE-7CR" {
+            let extent = match w {
+                9728 => (9566u64, 6374u64),
+                9600 => (9564u64, h),
+                6656 => (6272u64, 4180u64),
+                5120 => (4776u64, 3180u64),
+                _ => (w, h),
+            }
+            right = extent.0
+            bottom = extent.1
+        }
+        if model == "ILCE-7M4" || model == "ILCE-7CM2" || model == "ILME-FX2" {
+            let extent = match w {
+                7168 => (7028u64, 4688u64),
+                7040 => (7028u64, h),
+                4736 => (4692u64, h),
+                5120 => (4624u64, 3080u64),
+                3584 => (3516u64, 2344u64),
+                _ => (w, h),
+            }
+            right = extent.0
+            bottom = extent.1
+        }
+        if model == "ILCE-1" || model == "ILCE-1M2" {
+            let extent = match w {
+                8704 => (8660u64, 5784u64),
+                8672 => (8660u64, h),
+                6144 => (5636u64, 3768u64),
+                5664 => (5636u64, h),
+                5632 => (5628u64, 3756u64),
+                4608 => (4332u64, 2892u64),
+                _ => (w, h),
+            }
+            right = extent.0
+            bottom = extent.1
+        }
+        if model == "ILCE-6700" || model == "ILME-FX30" || model == "ZV-E10M2" {
+            if w == 6656 && h == 4608 {
+                right = 6240
+                bottom = 4168
+            }
+            if w == 6272 { right = 6240 }
+        }
+        if w == 4288 { right = 4256 }
+        if w == 4928 && h < 3280 { right = 4920 }
+        if w == 5504 { right = if h > 3664 { 5496 } else { 5472 } }
+        if w == 6048 {
+            right = match model {
+                "ILCE-9M3" => 6012,
+                "DSC-RX1" | "DSC-RX1R" | "SLT-A99" | "SLT-A99V" => 6018,
+                _ => 6024,
+            }
+        }
+        if w == 7392 { right = 7362 }
+        if w == 8000 { right = 7968 }
+        if model == "ILCE-9M3" {
+            let extent = match w {
+                6144 => (6012u64, 4020u64),
+                4096 => (3944u64, 2644u64),
+                3072 => (3016u64, 2008u64),
+                3968 => (3948u64, h),
+                _ => (right, bottom),
+            }
+            right = extent.0
+            bottom = extent.1
+        }
+        if model == "ZV-E1" && w == 4608 && h == 3072 {
+            right = 4256
+            bottom = 2846
+        }
+    }
+    if (area.count != 0 && (area.count != 4 || area.size > 4)) || right > w || bottom > h
+        || left + 2 > right || top + 2 > bottom { fail .MalformedInput { detail: "invalid Sony active area" } }
+    let active = heme.core.TileRect { x: left.to_i64(), y: top.to_i64(), w: (right - left).to_u32(), h: (bottom - top).to_u32() }
+    let origin = tag_field(dir, d, 0xc61f)
+    let size = tag_field(dir, d, 0xc620)
+    // 7031/7032 are also used for lens corrections (scalar + array).
+    if origin.count == 0 && size.count == 0 && tag_field(dir, d, 0x7031).count == 2 && tag_field(dir, d, 0x7032).count == 2 {
+        origin = tag_field(dir, d, 0x7031)
+        size = tag_field(dir, d, 0x7032)
+    }
+    if (origin.count != 0 && origin.count != 2) || (size.count != 0 && size.count != 2) {
+        fail .MalformedInput { detail: "invalid Sony crop tag" }
+    }
+    let x = left
+    let y = top
+    if origin.count == 2 {
+        x += std.f64.round(tag_number(origin, d, 0)?).to_u64()
+        y += std.f64.round(tag_number(origin, d, 1)?).to_u64()
+    }
+    if x >= right || y >= bottom { fail .MalformedInput { detail: "invalid Sony crop origin" } }
+    let cw = right - x
+    let ch = bottom - y
+    if size.count == 2 {
+        cw = std.f64.round(tag_number(size, d, 0)?).to_u64()
+        ch = std.f64.round(tag_number(size, d, 1)?).to_u64()
+    }
+    if cw == 0 || ch == 0 || x + cw > right || y + ch > bottom {
+        fail .MalformedInput { detail: "invalid Sony crop bounds" }
+    }
+    (active, heme.core.TileRect { x: x.to_i64(), y: y.to_i64(), w: cw.to_u32(), h: ch.to_u32() })
+}

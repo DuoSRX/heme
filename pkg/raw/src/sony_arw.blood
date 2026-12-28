@@ -1,0 +1,300 @@
+namespace heme.raw
+
+priv struct ArwLayout {
+    probe: Probe,
+    offsets: Field,
+    lengths: Field,
+    block_w: u64,
+    block_h: u64,
+    tiled: bool,
+    knots: [u16; 4],
+}
+
+// One layout is shared by probing and both decoders. Validate spans,
+// expansion and row packing before allocating even the first sensor row.
+priv fn sony_layout(d: [u8], root: Directory, options: DecodeOptions) -> ArwLayout
+    fails { heme.core.HemeError } {
+    let dirs = directories(d, root)?
+    let sensor = Directory {}
+    let pixels = 0u64
+    for dir in dirs.view_of() {
+        if !is_sensor(dir, d) { continue }
+        let n = tag_value(dir, d, 256) * tag_value(dir, d, 257)
+        if n > pixels {
+            sensor = dir
+            pixels = n
+        }
+    }
+    let w = tag_value(sensor, d, 256)
+    let h = tag_value(sensor, d, 257)
+    if w < 2 || h < 2 || w > heme.core.MAX_DIMENSION.to_u64() || h > heme.core.MAX_DIMENSION.to_u64() {
+        fail .InvalidDimensions { width: w.to_u32(), height: h.to_u32() }
+    }
+    if pixels > options.max_pixels || pixels > heme.core.MAX_BUFFER_SAMPLES {
+        fail .LimitExceeded { detail: "RAW sensor pixel limit" }
+    }
+    let bits = tag_value(sensor, d, 258)
+    if (bits != 8 && bits != 12 && bits != 14 && bits != 16) || tag_value(sensor, d, 277, 1) != 1
+        || tag_value(sensor, d, 266, 1) != 1 || tag_value(sensor, d, 317, 1) != 1 {
+        fail .UnsupportedFormat { detail: "Sony sensor packing" }
+    }
+    let tiled = tag_field(sensor, d, 324).count != 0 || tag_field(sensor, d, 325).count != 0
+    let offsets = tag_field(sensor, d, if tiled { 324 } else { 273 })
+    let lengths = tag_field(sensor, d, if tiled { 325 } else { 279 })
+    let bw = if tiled { tag_value(sensor, d, 322) } else { w }
+    let bh = if tiled { tag_value(sensor, d, 323) } else { std.num.min(h, tag_value(sensor, d, 278, h)) }
+    if bw == 0 || bh == 0 || bw > heme.core.MAX_DIMENSION.to_u64() || bh > heme.core.MAX_DIMENSION.to_u64()
+        || offsets.count > 1048576 || lengths.count != offsets.count || offsets.size > 4 || lengths.size > 4
+        || offsets.count != ((w + bw - 1) / bw) * ((h + bh - 1) / bh)
+        || bw * bh > heme.core.MAX_BUFFER_SAMPLES || bw * bh * offsets.count > 4 * pixels + 1048576 {
+        fail .MalformedInput { detail: "invalid Sony strip or tile layout" }
+    }
+    let raw_type = tag_value(sensor, d, 0x7000)
+    let first_n = tag_uint(lengths, d, 0)
+    let encoding = tag_value(sensor, d, 259)
+    let compression: Compression = match encoding {
+        6 | 7 => .LosslessJpeg,
+        32767 if first_n == bw * bh && (bits == 8 || bits == 14 || bits == 12 || raw_type == 2) => .SonyArw2Lossy,
+        1 | 32767 if bits != 8 => .Uncompressed,
+        _ => fail .UnsupportedFormat { detail: "unsupported Sony compression" },
+    }
+    let budget = d.len()
+    for i in 0..offsets.count {
+        let at = tag_uint(offsets, d, i)
+        let n = tag_uint(lengths, d, i)
+        let rows = if tiled { bh } else { std.num.min(bh, h - i * bh) }
+        if at < 8 || n == 0 || at + n > d.len() || n > budget {
+            fail .MalformedInput { detail: "invalid Sony strip or tile span" }
+        }
+        budget -= n
+        match compression {
+            .SonyArw2Lossy => {
+                if bw % 32 != 0 || n != bw * rows { fail .MalformedInput { detail: "invalid ARW2 row size" } }
+            },
+            .Uncompressed => {
+                // Legacy Sony packed rows have different bit order and level scaling.
+                if encoding == 32767 && (n != bw * rows * 2 || !root.le) {
+                    fail .UnsupportedFormat { detail: "legacy packed Sony ARW compression" }
+                }
+                if n != bw * rows * 2 && n != ((bw * bits + 7) / 8) * rows {
+                    fail .MalformedInput { detail: "invalid Sony uncompressed row size" }
+                }
+            },
+            .LosslessJpeg => {
+                if !d[at..at + n].starts_with(b"\xff\xd8") || n * 8 < bw * rows {
+                    fail .MalformedInput { detail: "short Sony lossless JPEG" }
+                }
+            },
+        }
+    }
+    let exif_at = tag_value(root, d, 0x8769)
+    let exif = if exif_at != 0 { directory(d, exif_at, root.le) ?? Directory {} } else { root }
+    let info = metadata(d, root, exif, options.preserve_exif)
+    let pattern = sony_pattern(d, sensor)?
+    let precision = if compression == .SonyArw2Lossy { 14u8 } else { bits.to_u8() }
+    let rects = sony_rects(d, sensor, w, h, info.model)?
+    let cal = sony_calibration(d, root, exif, sensor, pattern, precision, info.model)?
+    let probe = Probe {
+        width: w.to_u32(), height: h.to_u32(), active_rect: rects.0, crop_rect: rects.1,
+        pattern, bits_per_sample: precision, black_level: cal.black, white_level: cal.white,
+        wb_as_shot: cal.wb, xyz_to_cam_d65: calibrated_xyz(info.model, cal.correction),
+        compression, brand: .SonyArw, info: move info,
+    }
+    ArwLayout { probe: move probe, offsets, lengths, block_w: bw, block_h: bh, tiled, knots: cal.knots }
+}
+
+// Knots are stored in quarter-index units. LibRaw uses curve[code << 1]
+// with slopes 1, 2, 4, 8, 16 and no midpoint correction. Absent tone
+// information leaves the initial identity curve intact.
+priv fn sony_curve(knots: [u16; 4]) -> Vec<u16> fails { heme.core.HemeError } {
+    let lut = Vec.filled<u16>(4096, 0)
+    let start = 0u64
+    for i in 0..5u64 {
+        let stop = if i == 4 || knots == [0u16; 4] { 4095u64 } else { ((knots[i] >> 2) & 4095).to_u64() }
+        if stop < start { fail .MalformedInput { detail: "non-monotonic Sony tone curve" } }
+        for j in start + 1..=stop { lut[j] = lut[j - 1] + (1u16 << i.to_u16()) }
+        start = stop
+    }
+    lut
+}
+
+@inline
+@overflow(wrap)
+priv fn arw2_block(src: [u8], lut: [u16], mut dst: [u16]) {
+    let header = src.load_u32_le(0)
+    let high = header & 2047
+    let low = (header >> 11) & 2047
+    let hi = ((header >> 22) & 15).to_u64()
+    let lo = ((header >> 26) & 15).to_u64()
+    let shift = 0u32
+    while shift < 4 && (128u32 << shift) <= high - low { shift += 1 }
+    let bit = 30u64
+    for i in 0..16u64 {
+        if i * 2 >= dst.len() { break }
+        let code = if i == hi { high } else if i == lo { low } else {
+            let pos = bit / 8
+            // The final seven bits fit in byte 15, even for the last
+            // block on the last row. Never read a word across the end.
+            let pair = if pos < 15 { src.load_u16_le(pos).to_u32() } else { src[15].to_u32() }
+            let delta = (pair >> (bit & 7).to_u32()) & 127
+            bit += 7
+            std.num.min(2047u32, low + (delta << shift))
+        }
+        dst[2 * i] = lut[2 * code.to_u64()]
+    }
+}
+
+@overflow(wrap)
+priv fn unpack_row(src: [u8], bits: u8, le: bool, mut dst: [u16]) {
+    if bits == 16 {
+        for x in 0..dst.len() {
+            dst[x] = if le { src.load_u16_le(2 * x) } else { src.load_u16_be(2 * x) }
+        }
+        return
+    }
+    // Packed TIFF samples are MSB-first, independently padded per row.
+    let count = 0u32
+    let acc = 0u32
+    let pos = 0u64
+    let mask = (1u32 << bits.to_u32()) - 1
+    for value in mut dst {
+        while count < bits.to_u32() {
+            acc = (acc << 8) | src[pos].to_u32()
+            count += 8
+            pos += 1
+        }
+        count -= bits.to_u32()
+        value = ((acc >> count) & mask).to_u16()
+    }
+}
+
+priv fn sony_rows(d: [u8], layout: ArwLayout, lut: [u16], first: u64, mut out: [u16]) {
+    let w = layout.probe.width.to_u64()
+    let h = layout.probe.height.to_u64()
+    let bw = layout.block_w
+    let bh = layout.block_h
+    let across = (w + bw - 1) / bw
+    for row in 0..out.len() / w {
+        let y = first + row
+        for col in 0..across {
+            let index = (y / bh) * across + col
+            let rows = if layout.tiled { bh } else { std.num.min(bh, h - (y / bh) * bh) }
+            let stride = tag_uint(layout.lengths, d, index) / rows
+            let at = tag_uint(layout.offsets, d, index) + (y % bh) * stride
+            let line = d[at..at + stride]
+            let start = row * w + col * bw
+            let count = std.num.min(bw, w - col * bw)
+            if layout.probe.compression == .Uncompressed {
+                unpack_row(line, if stride == 2 * bw { 16u8 } else { layout.probe.bits_per_sample }, layout.offsets.le, mut out[start..start + count])
+            } else {
+                for i in 0..(count + 31) / 32 {
+                    let k = 32 * i
+                    arw2_block(line[k..k + 16], lut, mut out[start + k..start + count])
+                    if k + 1 < count { arw2_block(line[k + 16..k + 32], lut, mut out[start + k + 1..start + count]) }
+                }
+            }
+        }
+    }
+}
+
+priv fn sony_samples(d: [u8], layout: ArwLayout) -> Vec<u16> needs { SensorRows } fails { heme.core.HemeError } {
+    let w = layout.probe.width.to_u64()
+    let h = layout.probe.height.to_u64()
+    let lut: Vec<u16> = []
+    if layout.probe.compression == .SonyArw2Lossy {
+        lut = sony_curve(layout.knots)?
+        // Validate extrema once before handing disjoint rows to workers.
+        for i in 0..layout.offsets.count {
+            let off = tag_uint(layout.offsets, d, i)
+            let len = tag_uint(layout.lengths, d, i)
+            for j in 0..len / 16 {
+                let v = d.load_u32_le(off + 16 * j)
+                if (v & 2047) < ((v >> 11) & 2047) || ((v >> 22) & 15) == ((v >> 26) & 15) {
+                    fail .MalformedInput { detail: "invalid ARW2 extrema" }
+                }
+            }
+        }
+    }
+    let samples = Vec.filled<u16>(w * h, 0)
+    if layout.probe.compression == .LosslessJpeg {
+        // Keep at most 16 MiB of independent tile results per batch
+        // (or a single larger strip). Placement follows TIFF table order.
+        let limit = std.num.clamp(8388608u64 / (layout.block_w * layout.block_h), 1u64, 64u64)
+        let first = 0u64
+        while first < layout.offsets.count {
+            let n = std.num.min(limit, layout.offsets.count - first)
+            let blocks = SensorRows.lossless(d, layout, first, n)?
+            for i in 0..n { place_block(blocks[i], layout, first + i, mut samples.view_of_mut()) }
+            first += n
+        }
+    } else {
+        SensorRows.unpack(d, layout, lut, mut samples.view_of_mut())
+    }
+    samples
+}
+
+priv fn decode_block(d: [u8], layout: ArwLayout, index: u64) -> LosslessFrame fails { heme.core.HemeError } {
+    let at = tag_uint(layout.offsets, d, index)
+    let len = tag_uint(layout.lengths, d, index)
+    let w = layout.block_w
+    let bh = layout.block_h
+    let h = if layout.tiled { bh } else { std.num.min(bh, layout.probe.height.to_u64() - index * bh) }
+    let f = lossless_jpeg(d[at..at + len], w * h)?
+    if f.precision != layout.probe.bits_per_sample { fail .MalformedInput { detail: "Sony JPEG precision mismatch" } }
+    if (f.h == h && f.w * f.components == w) || (f.components == 4 && f.w * 2 == w && f.h * 2 == h) {
+        return f
+    }
+    fail .MalformedInput { detail: "Sony JPEG shape mismatch" }
+}
+
+// Four-component Sony MCUs represent a 2x2 quad. Two-component
+// alternating Bayer columns are already in raster order.
+priv fn place_block(f: LosslessFrame, layout: ArwLayout, index: u64, mut samples: [u16]) {
+    let w = layout.probe.width.to_u64()
+    let h = layout.probe.height.to_u64()
+    let bw = layout.block_w
+    let bh = layout.block_h
+    let across = (w + bw - 1) / bw
+    let x = (index % across) * bw
+    let y = (index / across) * bh
+    let count = std.num.min(w - x, bw)
+    for row in 0..std.num.min(h - y, bh) {
+        let p = (y + row) * w + x
+        if f.w * f.components == bw {
+            let _ = std.slice.copy_from(mut samples[p..p + count], f.samples.view_of()[row * bw..row * bw + count])
+        } else {
+            let base = (row / 2) * f.w * 4 + (row % 2) * 2
+            for col in 0..count { samples[p + col] = f.samples[base + (col / 2) * 4 + col % 2] }
+        }
+    }
+}
+
+priv service SensorRows {
+    fn lossless(d: [u8], layout: ArwLayout, first: u64, count: u64) -> Vec<LosslessFrame> fails { heme.core.HemeError }
+    fn unpack(d: [u8], layout: ArwLayout, lut: [u16], mut samples: [u16])
+}
+
+priv layer SerialRows: SensorRows {
+    fn lossless(d: [u8], layout: ArwLayout, first: u64, count: u64) -> Vec<LosslessFrame> fails { heme.core.HemeError } {
+        let blocks: Vec<LosslessFrame> = []
+        for i in 0..count { blocks.push(decode_block(d, layout, first + i)?) }
+        blocks
+    }
+
+    fn unpack(d: [u8], layout: ArwLayout, lut: [u16], mut samples: [u16]) {
+        sony_rows(d, layout, lut, 0, mut samples)
+    }
+}
+
+priv layer ParallelRows: SensorRows needs { std.tasks.Tasks } {
+    fn lossless(d: [u8], layout: ArwLayout, first: u64, count: u64) -> Vec<LosslessFrame> fails { heme.core.HemeError } {
+        std.tasks.all_n(count, std.tasks.Tasks.width(), { i => try decode_block(d, layout, first + i) })?
+    }
+
+    fn unpack(d: [u8], layout: ArwLayout, lut: [u16], mut samples: [u16]) {
+        let w = layout.probe.width.to_u64()
+        std.tasks.par_for_chunks_mut(mut samples, w * 16, { idx, mut rows =>
+            sony_rows(d, layout, lut, idx * 16, mut rows)
+        })
+    }
+}

@@ -1,0 +1,244 @@
+namespace heme.raw
+
+// ITU-T T.81 Annex H. A frame holds one to four equally sampled planes.
+// Interleaved and separate scans both write in frame component order.
+priv struct LosslessFrame {
+    w: u64,
+    h: u64,
+    components: u64,
+    precision: u8,
+    ids: [u8; 4] = [0u8; 4],
+    samples: Vec<u16> = [],
+}
+
+priv struct DcTable {
+    first: [u32; 16] = [0u32; 16],
+    count: [u32; 16] = [0u32; 16],
+    index: [u64; 16] = [0u64; 16],
+    symbols: Vec<u8> = [],
+}
+
+@derive(Copy)
+priv struct Entropy {
+    at: u64,
+    cache: u32 = 0,
+    available: u32 = 0,
+}
+
+priv fn jpeg_marker(d: [u8], mut p: u64) -> u8 fails { heme.core.HemeError } {
+    if p >= d.len() || d[p] != 255 { fail .MalformedInput { detail: "missing lossless JPEG marker" } }
+    while p < d.len() && d[p] == 255 { p += 1 }
+    if p >= d.len() { fail .MalformedInput { detail: "short JPEG marker" } }
+    p += 1
+    d[p - 1]
+}
+
+priv fn read_sof3(s: [u8], expected: u64) -> LosslessFrame fails { heme.core.HemeError } {
+    if s.len() < 6 { fail .MalformedInput { detail: "short SOF3" } }
+    let n = s[5].to_u64()
+    let w = s.load_u16_be(3).to_u64()
+    let h = s.load_u16_be(1).to_u64()
+    if w == 0 || h == 0 || n == 0 || n > 4 || s.len() != 6 + 3 * n || s[0] < 8 || s[0] > 16
+        || w * h * n != expected || expected > heme.core.MAX_BUFFER_SAMPLES {
+        fail .MalformedInput { detail: "SOF3 geometry or precision" }
+    }
+    let f = LosslessFrame { w, h, components: n, precision: s[0] }
+    for i in 0..n {
+        let p = 6 + 3 * i
+        if s[p + 1] != 0x11 || s[p + 2] != 0 { fail .UnsupportedFormat { detail: "SOF3 subsampling or quantization" } }
+        for j in 0..i {
+            if s[p] == f.ids[j] { fail .MalformedInput { detail: "duplicate SOF3 component" } }
+        }
+        f.ids[i] = s[p]
+    }
+    f
+}
+
+priv fn read_dc_tables(s: [u8], mut tables: Vec<DcTable>) fails { heme.core.HemeError } {
+    let p = 0u64
+    while p < s.len() {
+        if p + 17 > s.len() || s[p] > 3 { fail .MalformedInput { detail: "invalid SOF3 DC table" } }
+        let id = s[p].to_u64()
+        p += 1
+        let table = DcTable {}
+        let code = 0u32
+        let used = 0u64
+        for k in 0..16u64 {
+            let n = s[p + k].to_u32()
+            table.index[k] = used
+            table.count[k] = n
+            table.first[k] = code
+            used += n.to_u64()
+            code += n
+            // The all-ones code at every length is reserved for padding.
+            if code >= (2u32 << k.to_u32()) { fail .MalformedInput { detail: "oversubscribed SOF3 Huffman tree" } }
+            code *= 2
+        }
+        p += 16
+        if used == 0 || used > 17 || p + used > s.len() { fail .MalformedInput { detail: "short SOF3 symbols" } }
+        for v in s[p..p + used] {
+            if v > 16 || table.symbols.contains(v) { fail .MalformedInput { detail: "invalid SOF3 difference category" } }
+            table.symbols.push(v)
+        }
+        tables[id] = move table
+        p += used
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn entropy_bits(d: [u8], mut stream: Entropy, n: u32) -> u32 fails { heme.core.HemeError } {
+    while stream.available < n {
+        if stream.at >= d.len() { fail .MalformedInput { detail: "short SOF3 scan" } }
+        let b = d[stream.at]
+        stream.at += 1
+        if b == 255 {
+            if stream.at >= d.len() || d[stream.at] != 0 { fail .MalformedInput { detail: "early SOF3 marker" } }
+            stream.at += 1
+        }
+        stream.cache = (stream.cache << 8) | b.to_u32()
+        stream.available += 8
+    }
+    stream.available -= n
+    (stream.cache >> stream.available) & ((1u32 << n) - 1)
+}
+
+@inline
+priv fn difference(d: [u8], mut stream: Entropy, t: DcTable) -> i32 fails { heme.core.HemeError } {
+    let code = 0u32
+    for k in 0..16u64 {
+        code = 2 * code + entropy_bits(d, mut stream, 1)?
+        if code >= t.first[k] && code - t.first[k] < t.count[k] {
+            let n = t.symbols[t.index[k] + (code - t.first[k]).to_u64()].to_u32()
+            if n == 0 { return 0 }
+            if n == 16 { return -32768 }
+            let v = entropy_bits(d, mut stream, n)?.to_i32()
+            if v < (1i32 << (n - 1).to_i32()) { return v + 1 - (1i32 << n.to_i32()) }
+            return v
+        }
+    }
+    fail .MalformedInput { detail: "invalid SOF3 Huffman code" }
+}
+
+@inline
+priv fn prediction(v: [u16], i: u64, step: u64, stride: u64, mode: u8) -> i32 {
+    let a = v[i - step].to_i32()
+    let b = v[i - stride].to_i32()
+    let c = v[i - stride - step].to_i32()
+    match mode {
+        1 => a,
+        2 => b,
+        3 => c,
+        4 => a + b - c,
+        5 => a + ((b - c) >> 1),
+        6 => b + ((a - c) >> 1),
+        _ => (a + b) >> 1,
+    }
+}
+
+priv fn lossless_scan(d: [u8], s: [u8], mut p: u64, mut f: LosslessFrame, tables: [DcTable],
+    restart: u64, mut done: [bool; 4]) fails { heme.core.HemeError } {
+    if s.len() < 6 { fail .MalformedInput { detail: "short SOF3 SOS" } }
+    let n = s[0].to_u64()
+    if n == 0 || n > f.components || s.len() != 4 + 2 * n { fail .MalformedInput { detail: "bad SOF3 SOS count" } }
+    let mode = s[1 + 2 * n]
+    let al = s[3 + 2 * n]
+    if mode < 1 || mode > 7 || s[2 + 2 * n] != 0 || al >= f.precision {
+        fail .MalformedInput { detail: "SOF3 predictor or point transform" }
+    }
+    let channels = [0u64; 4]
+    let selectors = [0u64; 4]
+    for i in 0..n {
+        let id = s[1 + 2 * i]
+        let sel = s[2 + 2 * i]
+        let c = 0u64
+        while c < f.components && f.ids[c] != id { c += 1 }
+        let t = (sel >> 4).to_u64()
+        if c == f.components || done[c] || (sel & 15) != 0 || t >= 4 || tables[t].symbols.is_empty() {
+            fail .MalformedInput { detail: "unknown SOF3 component or table" }
+        }
+        done[c] = true
+        channels[i] = c
+        selectors[i] = t
+    }
+    let limit = 1u32 << (f.precision - al).to_u32()
+    let init = (limit / 2).to_i32()
+    let step = f.components
+    let stride = f.w * step
+    let stream = Entropy { at: p }
+    let rst = 0u8
+    let start = 0u64
+    for mcu in 0..f.w * f.h {
+        if restart != 0 && mcu != 0 && mcu % restart == 0 {
+            stream.available = 0
+            if jpeg_marker(d, mut stream.at)? != 0xd0 + rst { fail .MalformedInput { detail: "SOF3 restart sequence" } }
+            rst = (rst + 1) & 7
+            start = mcu
+        }
+        for k in 0..n {
+            let i = mcu * step + channels[k]
+            let pred = if mcu == start { init }
+                else if mcu % f.w == 0 { f.samples[i - stride].to_i32() }
+                else if mcu / f.w == start / f.w { f.samples[i - step].to_i32() }
+                else { prediction(f.samples, i, step, stride, mode) }
+            let diff = difference(d, mut stream, tables[selectors[k]])?
+            let value = (pred + diff).to_u16()
+            if value.to_u32() >= limit { fail .MalformedInput { detail: "SOF3 sample exceeds precision" } }
+            f.samples[i] = value
+        }
+    }
+    if al != 0 {
+        for mcu in 0..f.w * f.h {
+            for k in 0..n { f.samples[mcu * step + channels[k]] <<= al.to_u16() }
+        }
+    }
+    p = stream.at
+}
+
+priv fn lossless_jpeg(d: [u8], expected: u64) -> LosslessFrame fails { heme.core.HemeError } {
+    if !d.starts_with(b"\xff\xd8") || expected > d.len() * 8 {
+        fail .MalformedInput { detail: "short lossless JPEG" }
+    }
+    let p = 2u64
+    let frame = LosslessFrame { w: 0, h: 0, components: 0, precision: 0 }
+    let restart = 0u64
+    let tables = Vec.filled<DcTable>(4, DcTable {})
+    let done = [false; 4]
+    while p < d.len() {
+        let marker = jpeg_marker(d, mut p)?
+        if marker == 0xd9 {
+            for c in 0..frame.components {
+                if !done[c] { fail .MalformedInput { detail: "missing SOF3 component scan" } }
+            }
+            if frame.components == 0 { fail .MalformedInput { detail: "missing SOF3" } }
+            return frame
+        }
+        if p + 2 > d.len() { fail .MalformedInput { detail: "short JPEG length" } }
+        let size = d.load_u16_be(p).to_u64()
+        if size < 2 || p + size > d.len() { fail .MalformedInput { detail: "invalid JPEG segment length" } }
+        let segment = d[p + 2..p + size]
+        p += size
+        match marker {
+            0xc3 => {
+                if frame.components != 0 { fail .MalformedInput { detail: "repeated SOF3" } }
+                frame = read_sof3(segment, expected)?
+            },
+            0xc4 => read_dc_tables(segment, mut tables)?,
+            0xdd => {
+                if segment.len() != 2 { fail .MalformedInput { detail: "bad DRI" } }
+                restart = segment.load_u16_be(0).to_u64()
+            },
+            0xda => {
+                if frame.components == 0 { fail .MalformedInput { detail: "SOS before SOF3" } }
+                if frame.samples.is_empty() { frame.samples = Vec.filled<u16>(expected, 0) }
+                lossless_scan(d, segment, mut p, mut frame, tables, restart, mut done)?
+            },
+            _ => {
+                if marker != 0xfe && (marker < 0xe0 || marker > 0xef) {
+                    fail .UnsupportedFormat { detail: "unsupported lossless JPEG marker" }
+                }
+            },
+        }
+    }
+    fail .MalformedInput { detail: "missing lossless JPEG EOI" }
+}

@@ -1,0 +1,50 @@
+namespace heme.raw
+
+// Only TIFF-backed formats carry an IFD. Other containers can be identified
+// by their own signatures here before any TIFF parsing is attempted.
+@derive(Copy)
+priv enum Source { SonyArw(Directory), Dng }
+
+priv fn identify(data: [u8]) -> Source fails { heme.core.HemeError } {
+    if data.starts_with(b"II\x2a\x00") || data.starts_with(b"MM\x00\x2a") {
+        if tiff_source(root_ifd(data)?, data) is .Some(source) { return source }
+    }
+    fail .UnsupportedFormat { detail: "unrecognized RAW brand" }
+}
+
+pub fn sniff_brand(data: [u8]) -> Option<Brand> {
+    let source = identify(data) ?? return .None
+    match source {
+        .SonyArw(_) => .Some(.SonyArw),
+        .Dng => .Some(.Dng),
+    }
+}
+
+/// Read geometry and calibration without allocating or unpacking a CFA.
+pub fn probe(data: [u8], options: DecodeOptions) -> Probe fails { heme.core.HemeError } {
+    match identify(data)? {
+        .SonyArw(root) => sony_layout(data, root, options)?.probe,
+        .Dng => fail .UnsupportedFormat { detail: "DNG sensor decoder unavailable" },
+    }
+}
+
+pub fn decode_frame(data: [u8], options: DecodeOptions) -> Frame fails { heme.core.HemeError } {
+    provide { SerialRows } { decode(data, options)? }
+}
+
+pub fn decode_frame_parallel(data: [u8], options: DecodeOptions) -> Frame
+    needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    provide { ParallelRows } { decode(data, options)? }
+}
+
+priv fn decode(data: [u8], options: DecodeOptions) -> Frame
+    needs { SensorRows } fails { heme.core.HemeError } {
+    match identify(data)? {
+        .SonyArw(root) => {
+            let layout = sony_layout(data, root, options)?
+            let cfa = sony_samples(data, layout)?
+            Frame { probe: move layout.probe, cfa: move cfa }
+        },
+        .Dng => fail .UnsupportedFormat { detail: "DNG sensor decoder unavailable" },
+    }
+}
