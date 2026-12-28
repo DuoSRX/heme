@@ -1,10 +1,10 @@
 Package {
     name: "heme.codecs"
-    caps: [.Scheduler]
-    test_caps: [.Scheduler]
+    caps: [.Fs, .Scheduler]
+    test_caps: [.Fs, .Scheduler]
     deps: [
-        Dep { name: "heme.core", caps: [.Scheduler] }
-        Dep { name: "heme.ops", caps: [.Scheduler] }
+        Dep { name: "heme.core", caps: [.Fs, .Scheduler] }
+        Dep { name: "heme.ops", caps: [.Fs, .Scheduler] }
     ]
     test_deps: [
         Dep { name: "verify", source: .Blood }

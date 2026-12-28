@@ -2,10 +2,10 @@ Package {
     name: "heme.server"
     entry: "heme.server.main"
     deps: [
-        Dep { name: "heme.core", caps: [.Scheduler] }
-        Dep { name: "heme.ops", caps: [.Scheduler] }
-        Dep { name: "heme.codecs", caps: [.Scheduler] }
-        Dep { name: "heme.cli", caps: [.Scheduler] }
+        Dep { name: "heme.core", caps: [.Fs, .Scheduler] }
+        Dep { name: "heme.ops", caps: [.Fs, .Scheduler] }
+        Dep { name: "heme.codecs", caps: [.Fs, .Scheduler] }
+        Dep { name: "heme.cli", caps: [.Fs, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }
