@@ -29,7 +29,7 @@ jobs:
           sudo apt-get update && sudo apt-get install -y lld-23
           wasm-ld-23 --version
           set -o pipefail
-          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors https://blood-lang.org/install.sh | sh -s -- --version 0.0.23
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors https://blood-lang.org/install.sh | sh -s -- --version 0.0.25
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
 
