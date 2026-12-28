@@ -1,0 +1,331 @@
+namespace heme.raw
+
+priv const STRIP_HEIGHT: u64 = 96
+priv const BLOCK_WIDTH: u64 = 192
+
+priv struct Development {
+    rect: heme.core.TileRect,
+    orientation: heme.core.ExifOrientation,
+    method: DemosaicMethod,
+    highlights: HighlightMode,
+    output_space: heme.core.ColorSpace,
+    viewport: heme.core.TileRect,
+    scale: [f32; 4],
+    matrix: [f32; 9],
+    exposure: f32,
+    width: u64,
+    height: u64,
+}
+
+// Gray-world estimate on complete, unsaturated quads. Use a fixed even
+// stride so worker counts and odd crop offsets cannot bias the result.
+priv fn auto_gains(f: Frame, rect: heme.core.TileRect) -> [f32; 3] {
+    let sums = [0.0f64; 3]
+    let stride = std.num.max(1u64, std.num.max(rect.w, rect.h).to_u64() / 512) * 2
+    let y = rect.y.to_u64()
+    while y + 1 < rect.bottom().to_u64() {
+        let x = rect.x.to_u64()
+        while x + 1 < rect.right().to_u64() {
+            let quad = [0.0f64; 3]
+            let valid = true
+            for i in 0..4u64 {
+                let xx = x + i % 2
+                let yy = y + i / 2
+                let k = site(xx, yy)
+                let value = f.cfa[yy * f.probe.width.to_u64() + xx].to_f32()
+                let v = (value - f.probe.black_level[k]) / (f.probe.white_level[k] - f.probe.black_level[k])
+                if v <= 0.001f32 || v >= 0.98f32 { valid = false }
+                quad[f.probe.pattern.color_at(xx, yy).to_u64()] += v.to_f64()
+            }
+            if valid {
+                for i in 0..3u64 { sums[i] += quad[i] }
+            }
+            x += stride
+        }
+        y += stride
+    }
+    if sums[1] == 0.0 { return f.probe.wb_as_shot }
+    [(0.5 * sums[1] / sums[0]).to_f32(), 1.0f32, (0.5 * sums[1] / sums[2]).to_f32()]
+}
+
+priv fn prepare(f: Frame, o: RenderOptions, requested: Option<heme.core.TileRect>)
+    -> Development fails { heme.core.HemeError } {
+    if o.output_format == .U8 && o.output_space.is_linear() {
+        fail .InvalidParameter { detail: "U8 output requires a gamma-encoded color space" }
+    }
+    let bounds = heme.core.TileRect.from_size(f.probe.width, f.probe.height)
+    if f.probe.width > heme.core.MAX_DIMENSION || f.probe.height > heme.core.MAX_DIMENSION
+        || f.probe.active_rect.w < 2 || f.probe.active_rect.h < 2 || !bounds.contains_rect(f.probe.active_rect)
+        || f.probe.crop_rect.is_empty() || !f.probe.active_rect.contains_rect(f.probe.crop_rect) || f.cfa.len() != bounds.area() {
+        fail .InvalidParameter { detail: "inconsistent RAW frame geometry" }
+    }
+    let rect = if o.apply_crop { f.probe.crop_rect } else { f.probe.active_rect }
+    let step = if o.demosaic == .HalfSize { 2u64 } else { 1u64 }
+    let width = rect.w.to_u64() / step
+    let height = rect.h.to_u64() / step
+    let orientation = if o.auto_orient { f.probe.info.orientation } else { heme.core.ExifOrientation.Normal }
+    let full = if orientation.swaps_axes() { heme.core.TileRect.from_size(height.to_u32(), width.to_u32()) }
+        else { heme.core.TileRect.from_size(width.to_u32(), height.to_u32()) }
+    let viewport = requested ?? full
+    if viewport.is_empty() || !full.contains_rect(viewport) {
+        fail .InvalidRect { x: viewport.x, y: viewport.y, w: viewport.w, h: viewport.h }
+    }
+    if viewport.area() > heme.core.MAX_BUFFER_SAMPLES / 3 {
+        fail .LimitExceeded { detail: "invalid RAW output dimensions or sample count" }
+    }
+    let scale = [0.0f32; 4]
+    for k in 0..4u64 {
+        let b = f.probe.black_level[k]
+        let w = f.probe.white_level[k]
+        if !std.f32.is_finite(b) || !std.f32.is_finite(w) || b < 0.0f32 || w - b < 0.00001f32 || w > 65535.0f32 {
+            fail .InvalidParameter { detail: "invalid RAW black or white level" }
+        }
+        scale[k] = 1.0f32 / (w - b)
+    }
+    let gains = match o.wb {
+        .AsShot => f.probe.wb_as_shot,
+        .Multipliers { r, g, b } => [r, g, b],
+        .Auto => auto_gains(f, rect),
+    }
+    for gain in gains {
+        if !std.f32.is_finite(gain) || gain <= 0.0f32 || gain > 65535.0f32 {
+            fail .InvalidParameter { detail: "invalid RAW white balance" }
+        }
+    }
+    // White balance describes ratios. Anchor the weakest channel at
+    // sensor white so all three can reach the common clipping threshold.
+    let min_gain = std.f32.min(gains[0], std.f32.min(gains[1], gains[2]))
+    for gain in mut gains {
+        gain /= min_gain
+        if gain > 65535.0f32 { fail .InvalidParameter { detail: "invalid RAW white balance ratio" } }
+    }
+    for k in 0..4u64 { scale[k] *= gains[f.probe.pattern.color_at(k % 2, k / 2).to_u64()] }
+    let exposure = std.f32.exp2(o.exposure_ev)
+    if !std.f32.is_finite(exposure) || exposure <= 0.0f32 || exposure > 1.0e15f32 {
+        fail .InvalidParameter { detail: "invalid RAW exposure" }
+    }
+    Development { rect, viewport, orientation, method: o.demosaic, highlights: o.highlights, output_space: o.output_space, scale,
+        matrix: cam_to_working_rgb(f.probe.xyz_to_cam_d65, o.output_space)?, exposure, width, height }
+}
+
+@inline
+priv fn source_coord(dev: Development, local_x: u64, local_y: u64) -> (u64, u64) {
+    let x = dev.viewport.x.to_u64() + local_x
+    let y = dev.viewport.y.to_u64() + local_y
+    let w = dev.width - 1
+    let h = dev.height - 1
+    match dev.orientation {
+        .Normal => (x, y),
+        .FlipH => (w - x, y),
+        .Rotate180 => (w - x, h - y),
+        .FlipV => (x, h - y),
+        .Transpose => (y, x),
+        .Rotate90 => (y, h - x),
+        .Transverse => (w - y, h - x),
+        .Rotate270 => (w - y, x),
+    }
+}
+
+@inline
+priv fn linear(f: Frame, dev: Development, i: u64, k: u64) -> f32 {
+    let v = std.f32.max(0.0f32, f.cfa[i].to_f32() - f.probe.black_level[k]) * dev.scale[k]
+    if dev.highlights == .Clip { std.f32.min(1.0f32, v) } else { v }
+}
+
+@inline
+priv fn half_pixel(f: Frame, dev: Development, x: u64, y: u64) -> [f32; 3] {
+    let w = f.probe.width.to_u64()
+    let p = y * w + x
+    let k = site(x, y)
+    let quad = [linear(f, dev, p, k), linear(f, dev, p + 1, k ^ 1),
+        linear(f, dev, p + w, k ^ 2), linear(f, dev, p + w + 1, k ^ 3)]
+    let r = red_site(f.probe.pattern) ^ k
+    [quad[r], 0.5f32 * (quad[r ^ 1] + quad[r ^ 2]), quad[r ^ 3]]
+}
+
+@inline
+priv fn chroma_squared(rgb: [f32; 3], mean: f32) -> f32 {
+    let r = rgb[0] - mean
+    let g = rgb[1] - mean
+    let b = rgb[2] - mean
+    r * r + g * g + b * b
+}
+
+// Match the chroma magnitude of the clipped color while preserving the
+// original mean and hue. Exposure can still recover highlights above one.
+@inline
+priv fn blend_highlights(mut v: [f32; 3]) {
+    let clip = 1.0f32
+    if std.f32.max(v[0], std.f32.max(v[1], v[2])) <= clip { return }
+    let c = [std.f32.min(v[0], clip), std.f32.min(v[1], clip), std.f32.min(v[2], clip)]
+    let mv = (v[0] + v[1] + v[2]) / 3.0f32
+    let mc = (c[0] + c[1] + c[2]) / 3.0f32
+    let ch_v = chroma_squared(v, mv)
+    let ch_c = chroma_squared(c, mc)
+    let k = if ch_v > 1.0e-12f32 { std.f32.sqrt(std.f32.min(ch_c / ch_v, 1.0f32)) } else { 0.0f32 }
+    for channel in mut v { channel = mix(mv, channel, k) }
+}
+
+// Extend both transfer curves symmetrically for signed F32 output.
+@inline
+priv fn encode_channel(value: f32, space: heme.core.ColorSpace) -> f32 {
+    let x = std.f32.abs(value)
+    let y = if space == .AdobeRgb { std.f32.pow(x, 256.0f32 / 563.0f32) }
+        else if x <= 0.0031308f32 { x * 12.92f32 }
+        else { 1.055f32 * std.f32.pow(x, 1.0f32 / 2.4f32) - 0.055f32 }
+    if value < 0.0f32 { -y } else { y }
+}
+
+@inline
+priv fn finish(rgb: [f32; 3], dev: Development) -> [f32; 3] {
+    let v = rgb
+    if dev.highlights == .Blend { blend_highlights(mut v) }
+    // Evaluate in differences around blue to preserve a neutral exactly.
+    let result = [0.0f32; 3]
+    for c in 0..3u64 {
+        let value = (v[2] + dev.matrix[3 * c] * (v[0] - v[2]) + dev.matrix[3 * c + 1] * (v[1] - v[2])) * dev.exposure
+        if dev.highlights == .Clip { value = std.f32.clamp(value, 0.0f32, 1.0f32) }
+        result[c] = if dev.output_space.is_linear() { value } else { encode_channel(value, dev.output_space) }
+    }
+    result
+}
+
+priv fn reflected(coord: i64, origin: i64, length: u32) -> u64 {
+    let mapped = heme.core.BorderMode.Mirror.map_coord(coord - origin, length) ?? 0u32
+    origin.to_u64() + mapped.to_u64()
+}
+
+// Build a local, parity-preserving halo in sensor order. Reflection occurs
+// only at ActiveArea, so cropping a render never changes the filter input.
+priv fn normalized_tile(f: Frame, dev: Development, x: u64, y: u64, w: u64, h: u64, border: u64, mut s: RcdScratch) {
+    let area = f.probe.active_rect
+    for i in 0..w { s.cols[i] = reflected((x + i).to_i64() - border.to_i64(), area.x, area.w) }
+    for j in 0..h {
+        let yy = reflected((y + j).to_i64() - border.to_i64(), area.y, area.h)
+        let at = yy * f.probe.width.to_u64()
+        for i in 0..w { s.tile[j * w + i] = linear(f, dev, at + s.cols[i], site(s.cols[i], yy)) }
+    }
+}
+
+priv fn render_block<T: heme.core.FilterSample>(f: Frame, dev: Development,
+    x0: u64, y0: u64, width: u64, height: u64, stride: u64, mut dst: [T], mut s: RcdScratch) {
+    let a = source_coord(dev, x0, y0)
+    let b = source_coord(dev, x0 + width - 1, y0 + height - 1)
+    let left = std.num.min(a.0, b.0)
+    let top = std.num.min(a.1, b.1)
+    let border = if dev.method == .Rcd { RCD_BORDER } else { 1u64 }
+    let w = std.num.max(a.0, b.0) - left + 1 + border * 2
+    let h = std.num.max(a.1, b.1) - top + 1 + border * 2
+    let x = dev.rect.x.to_u64() + left
+    let y = dev.rect.y.to_u64() + top
+    let pattern = f.probe.pattern.shifted(x + border, y + border)
+    if dev.method != .HalfSize { normalized_tile(f, dev, x, y, w, h, border, mut s) }
+    if dev.method == .Rcd { rcd(mut s, w, h, pattern) }
+    for j in 0..height {
+        for i in 0..width {
+            let pos = source_coord(dev, x0 + i, y0 + j)
+            let tx = pos.0 - left + border
+            let ty = pos.1 - top + border
+            let k = ty * w + tx
+            let rgb = match dev.method {
+                .Rcd => [s.red[k], s.green[k], s.blue[k]],
+                .Bilinear => bilinear(s.tile, k, w, pattern.color_at(tx, ty), pattern.color_at(tx ^ 1, ty)),
+                .HalfSize => half_pixel(f, dev, dev.rect.x.to_u64() + 2 * pos.0, dev.rect.y.to_u64() + 2 * pos.1),
+            }
+            let pixel = finish(rgb, dev)
+            let at = j * stride + 3 * (x0 + i)
+            for c in 0..3u64 { dst[at + c] = heme.core.FilterSample.quantized(pixel[c]) }
+        }
+    }
+}
+
+priv fn develop<T: heme.core.FilterSample + std.Portable + std.Shareable>(f: Frame, dev: Development,
+    width: u64, mut dst: [T]) needs { std.tasks.Tasks } {
+    let stride = width * 3
+    std.tasks.par_for_chunks_mut(mut dst, STRIP_HEIGHT * stride, { index, mut chunk =>
+        develop_strip(f, dev, width, index * STRIP_HEIGHT, mut chunk)
+    })
+}
+
+priv fn develop_strip<T: heme.core.FilterSample>(f: Frame, dev: Development, width: u64, y: u64, mut chunk: [T]) {
+    let stride = width * 3
+    let height = chunk.len() / stride
+    let block = std.num.min(BLOCK_WIDTH, width)
+    let scratch = if dev.orientation.swaps_axes() { scratch_for(dev.method, height, block) }
+        else { scratch_for(dev.method, block, height) }
+    let x = 0u64
+    while x < width {
+        render_block(f, dev, x, y, std.num.min(BLOCK_WIDTH, width - x), height, stride, mut chunk, mut scratch)
+        x += BLOCK_WIDTH
+    }
+}
+
+priv fn develop_serial<T: heme.core.FilterSample>(f: Frame, dev: Development, width: u64, mut dst: [T]) {
+    let step = STRIP_HEIGHT * width * 3
+    let pos = 0u64
+    while pos < dst.len() {
+        let end = std.num.min(dst.len(), pos + step)
+        develop_strip(f, dev, width, pos / (width * 3), mut dst[pos..end])
+        pos = end
+    }
+}
+
+priv fn output(frame: Frame, dev: Development, options: RenderOptions) -> heme.core.RasterImage fails { heme.core.HemeError } {
+    let meta = heme.core.ImageMeta.new(dev.viewport.w, dev.viewport.h, options.output_format, options.output_space, .Rgb)?
+    if !options.auto_orient { meta.orientation = frame.probe.info.orientation }
+    heme.core.RasterImage.zeros(meta)?
+}
+
+pub fn render_parallel(frame: Frame, options: RenderOptions) -> heme.core.RasterImage
+    needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    render_parallel_impl(frame, options, .None)?
+}
+
+/// Render a nonempty rectangle in cropped, oriented output coordinates.
+pub fn render_rect_parallel(frame: Frame, rect: heme.core.TileRect, options: RenderOptions)
+    -> heme.core.RasterImage needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    render_parallel_impl(frame, options, .Some(rect))?
+}
+
+priv fn render_parallel_impl(frame: Frame, options: RenderOptions, requested: Option<heme.core.TileRect>)
+    -> heme.core.RasterImage needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let dev = prepare(frame, options, requested)?
+    let result = output(frame, dev, options)?
+    let w = result.meta.width.to_u64()
+    match options.output_format {
+        .F32 => develop(frame, dev, w, mut result.tile.f32_data.view_of_mut()),
+        .U16 => develop(frame, dev, w, mut result.tile.u16_data.view_of_mut()),
+        .U8 => develop(frame, dev, w, mut result.tile.u8_data.view_of_mut()),
+    }
+    result
+}
+
+pub fn render(frame: Frame, options: RenderOptions) -> heme.core.RasterImage fails { heme.core.HemeError } {
+    render_serial_impl(frame, options, .None)?
+}
+
+/// Serial equivalent of render_rect_parallel. The returned raster starts at (0, 0).
+pub fn render_rect(frame: Frame, rect: heme.core.TileRect, options: RenderOptions)
+    -> heme.core.RasterImage fails { heme.core.HemeError } {
+    render_serial_impl(frame, options, .Some(rect))?
+}
+
+priv fn render_serial_impl(frame: Frame, options: RenderOptions, requested: Option<heme.core.TileRect>)
+    -> heme.core.RasterImage fails { heme.core.HemeError } {
+    let dev = prepare(frame, options, requested)?
+    let result = output(frame, dev, options)?
+    let w = result.meta.width.to_u64()
+    match options.output_format {
+        .F32 => develop_serial(frame, dev, w, mut result.tile.f32_data.view_of_mut()),
+        .U16 => develop_serial(frame, dev, w, mut result.tile.u16_data.view_of_mut()),
+        .U8 => develop_serial(frame, dev, w, mut result.tile.u8_data.view_of_mut()),
+    }
+    result
+}
+
+pub fn decode_and_render_parallel(data: [u8], decode_opts: DecodeOptions, render_opts: RenderOptions)
+    -> (heme.core.RasterImage, Metadata) needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let frame = decode_frame_parallel(data, decode_opts)?
+    let image = render_parallel(frame, render_opts)?
+    (move image, move frame.probe.info)
+}

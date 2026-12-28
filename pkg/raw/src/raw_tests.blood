@@ -1,0 +1,872 @@
+namespace heme.raw
+
+priv fn put16(mut d: Vec<u8>, pos: u64, value: u16) {
+    d[pos] = value.to_u8()
+    d[pos + 1] = (value >> 8).to_u8()
+}
+
+priv fn put32(mut d: Vec<u8>, pos: u64, value: u32) {
+    put16(mut d, pos, value.to_u16())
+    put16(mut d, pos + 2, (value >> 16).to_u16())
+}
+
+// Compact classic TIFF. Fixed offsets keep each failure injection local.
+priv fn entry(mut d: Vec<u8>, tag: u16, kind: u16, n: u32, value: u32) {
+    d.push_u16_le(tag)
+    d.push_u16_le(kind)
+    d.push_u32_le(n)
+    d.push_u32_le(value)
+}
+
+priv fn synthetic_arw(w: u32, h: u32, bits: u32, compression: u32, payload: [u8]) -> Vec<u8> {
+    let d: Vec<u8> = b"II\x2a\x00\x08\x00\x00\x00"
+    d.push_u16_le(8)
+    entry(mut d, 271, 2, 5, 112)
+    entry(mut d, 272, 2, 10, 117)
+    entry(mut d, 274, 3, 1, 6)
+    entry(mut d, 330, 4, 1, 128)
+    entry(mut d, 513, 4, 1, 768)
+    entry(mut d, 514, 4, 1, 6)
+    entry(mut d, 0x8769, 4, 1, 384)
+    entry(mut d, 0xc634, 1, 4, 512)
+    d.push_u32_le(0)
+    d.resize_u8(112, 0)
+    d.push_bytes(b"SONY\x00ILCE-7RM4\x00")
+    d.resize_u8(128, 0)
+    d.push_u16_le(11)
+    entry(mut d, 256, 4, 1, w)
+    entry(mut d, 257, 4, 1, h)
+    entry(mut d, 258, 3, 1, bits)
+    entry(mut d, 259, 3, 1, compression)
+    entry(mut d, 262, 3, 1, 32803)
+    entry(mut d, 273, 4, 1, 800)
+    entry(mut d, 279, 4, 1, payload.len().to_u32())
+    entry(mut d, 0x828d, 3, 2, 0x00020002)
+    entry(mut d, 0x828e, 1, 4, 0x02010100)
+    entry(mut d, 0x7010, 3, 4, 320)
+    entry(mut d, 0xc61d, 3, 1, if bits == 12 { 4095 } else { 16383 })
+    d.push_u32_le(0)
+    d.resize_u8(320, 0)
+    for v in [8000u16, 10400, 12900, 14100] { d.push_u16_le(v) }
+    d.resize_u8(384, 0)
+    d.push_u16_le(6)
+    entry(mut d, 0x829a, 5, 1, 464)
+    entry(mut d, 0x829d, 5, 1, 472)
+    entry(mut d, 0x8832, 4, 1, 640)
+    entry(mut d, 0x920a, 5, 1, 480)
+    entry(mut d, 0xa434, 2, 4, 0x00303546)
+    entry(mut d, 0x9003, 2, 20, 488)
+    d.push_u32_le(0)
+    d.resize_u8(464, 0)
+    for v in [1u32, 500, 28, 10, 50, 1] { d.push_u32_le(v) }
+    d.push_bytes(b"2021:07:01 00:00:00\x00")
+    d.resize_u8(512, 0)
+    d.push_u16_le(3)
+    entry(mut d, 0x7200, 4, 1, 576)
+    entry(mut d, 0x7201, 4, 1, 64)
+    entry(mut d, 0x7221, 7, 4, 0x44332211)
+    d.push_u32_le(0)
+    d.resize_u8(576, 0)
+    d.push_u16_le(2)
+    entry(mut d, 0x7310, 3, 4, 608)
+    entry(mut d, 0x7313, 8, 4, 616)
+    d.resize_u8(608, 0)
+    for v in [512u16, 514, 516, 518, 2048, 1000, 1048, 1536] { d.push_u16_le(v) }
+    d.resize_u8(640, 0)
+    sony_decrypt(mut d.slice_mut(576, 640), 0x44332211)
+    d.resize_u8(768, 0)
+    d.push_bytes(b"\xff\xd8\xff\xe0\xff\xd9")
+    d.resize_u8(800, 0)
+    d.push_bytes(payload)
+    d
+}
+
+test "Sony SR2 independent keystream and absolute file addresses" {
+    // From the first 16 bytes of the encrypted ILCE-7RM4 SR2 directory
+    // (raw.pixls.us 3480) XOR its known directory header.
+    let pad = Vec.filled<u8>(16, 0)
+    sony_decrypt(mut pad.view_of_mut(), 0x44332211)
+    assert pad == [84u8,194,196,214,73,196,120,188,52,174,47,142,37,216,5,4]
+    let d = synthetic_arw(4, 2, 14, 1, Vec.filled<u8>(16, 0))
+    assert sniff_brand(d) == .Some(.SonyArw)
+    let p = probe(d, DecodeOptions {})?
+    assert p.width == 4 && p.height == 2 && p.info.model == "ILCE-7RM4"
+    assert p.info.make == "SONY" && p.info.iso == .Some(640) && p.info.lens == "F50"
+    assert p.info.exposure_time == .Some((1,500)) && p.info.f_number == .Some((28,10))
+    assert p.info.focal_length == .Some((50,1)) && p.info.orientation == .Rotate90
+    assert p.info.date_time_original == .Some("2021:07:01 00:00:00")
+    assert p.black_level == [512.0f32,514.0f32,516.0f32,518.0f32]
+    assert p.white_level == [16383.0f32; 4]
+    assert p.wb_as_shot == [2.0f32,1.0f32,1.5f32]
+    assert p.xyz_to_cam_d65[0] == 0.7662f32 && p.xyz_to_cam_d65[1] == -0.2686f32
+    assert heme.codecs.parse_exif(p.info.raw_exif)?.model() == .Some("ILCE-7RM4")
+    assert probe(d, DecodeOptions { preserve_exif: false })?.info.raw_exif.is_empty()
+    assert extract_preview_jpeg(d) is .None
+    // Legacy GRBG levels.
+    sony_decrypt(mut d.slice_mut(576, 640), 0x44332211)
+    d[590] = 3
+    put16(mut d, 616, 1024)
+    put16(mut d, 618, 2048)
+    put16(mut d, 620, 1536)
+    put16(mut d, 622, 1024)
+    sony_decrypt(mut d.slice_mut(576, 640), 0x44332211)
+    assert probe(d, DecodeOptions {})?.wb_as_shot == p.wb_as_shot
+}
+
+@overflow(wrap)
+priv fn packed_samples(values: [u16], w: u64, bits: u32) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    let cache = 0u32
+    let count = 0u32
+    for i in 0..values.len() {
+        cache = (cache << bits) | values[i].to_u32()
+        count += bits
+        while count >= 8 {
+            count -= 8
+            bytes.push((cache >> count).to_u8())
+        }
+        if i % w == w - 1 && count != 0 {
+            bytes.push((cache << (8 - count)).to_u8())
+            count = 0
+        }
+    }
+    bytes
+}
+
+test "Sony unpacked 14-bit little endian, packed 12/14-bit odd rows and multiple strips" {
+    let values: Vec<u16> = [0, 1, 127, 1023, 4095, 3, 4094, 255, 1024, 4000]
+    for bits in [12u32, 14] {
+        let payload = packed_samples(values, 5, bits)
+        let d = synthetic_arw(5, 2, bits, 1, payload)
+        let f = decode_frame(d, DecodeOptions {})?
+        assert f.cfa == values && f.probe.compression == .Uncompressed
+    }
+    values[1] = 16383
+    let payload: Vec<u8> = []
+    for value in values.view_of() { payload.push_u16_le(value) }
+    for compression in [1u32, 32767] {
+        let d = synthetic_arw(5, 2, 14, compression, payload)
+        assert decode_frame(d, DecodeOptions {})?.cfa == values
+        put16(mut d, 128, 12)
+        put16(mut d, 262, 278)
+        put16(mut d, 264, 4)
+        for pair in [(266u64,1u32),(270,1),(194,2),(198,340),(206,2),(210,348),(340,800),(344,810),(348,10),(352,10)] {
+            put32(mut d, pair.0, pair.1)
+        }
+        assert decode_frame(d, DecodeOptions {})?.cfa == values
+    }
+}
+
+test "Legacy packed Sony rows are never decoded as standard TIFF" {
+    let values: Vec<u16> = [0,42,150,4095,4,3,2,1]
+    for bits in [12u32,14] {
+        let payload = packed_samples(values, 4, bits)
+        let d = synthetic_arw(4, 2, bits, 32767, payload)
+        assert (try probe(d, DecodeOptions {})) is .Err(.UnsupportedFormat { .. })
+        assert (try decode_frame(d, DecodeOptions {})) is .Err(.UnsupportedFormat { .. })
+    }
+}
+
+test "ARW2 bitstream and tone curve match independent LibRaw samples including last seven bits" {
+    // First group from the CC0 ILCE-7RM4 14-bit compressed capture
+    // raw.pixls.us 3480, and the corresponding unprocessed_raw pixels.
+    let block: Vec<u8> = [34,221,103,154,5,163,80,8,30,140,129,134,115,72,8,48,
+        41,223,184,138,97,112,40,24,8,6,195,1,129,56,44,14]
+    let expected: Vec<u16> = [3188,10100,3196,10004,3140,9908,3140,10132,3108,10068,3160,10100,
+        3100,10036,3148,10100,3112,10100,3312,10132,3208,10356,3224,10164,3128,10164,3136,10132,3108,10260,3196,10132]
+    let payload: Vec<u8> = []
+    for _ in 0..39u64 { payload.push_bytes(block) }
+    for bits in [8u32,14] {
+        let data = synthetic_arw(32, 39, bits, 32767, payload)
+        let serial = decode_frame(data, DecodeOptions {})?
+        assert serial.probe.bits_per_sample == 14 && serial.probe.compression == .SonyArw2Lossy
+        for i in 0..serial.cfa.len() { assert serial.cfa[i] == expected[i % 32] }
+        provide { std.tasks.PoolTasks } {
+            let parallel = decode_frame_parallel(data, DecodeOptions {})?
+            assert serial.cfa == parallel.cfa && serial.probe.info == parallel.probe.info
+            let result = decode_and_render_parallel(data, DecodeOptions {}, RenderOptions { auto_orient: true })?
+            assert result.0.meta.width == 39 && result.0.meta.height == 32 && result.1 == serial.probe.info
+        }
+    }
+}
+
+priv fn emit_byte(mut d: Vec<u8>, b: u8) {
+    d.push(b)
+    if b == 255 { d.push(0) }
+}
+
+@overflow(wrap)
+priv fn emit_bits(mut d: Vec<u8>, mut bits: u32, mut count: u32, value: u32, n: u32) {
+    bits = (bits << n) | (value & ((1u32 << n) - 1))
+    count += n
+    while count >= 8 {
+        count -= 8
+        emit_byte(mut d, (bits >> count).to_u8())
+    }
+}
+
+// Independent test encoder. A complete row starts each restart interval.
+// A five-bit canonical code names each category directly.
+priv fn sof3(w: u16, h: u16, nc: u8, precision: u8, mode: u8, al: u8, restart: u16,
+    values: [u16]) -> Vec<u8> {
+    let d: Vec<u8> = b"\xff\xd8\xff\xc3"
+    d.push_u16_be(8 + 3 * nc.to_u16())
+    d.push(precision)
+    d.push_u16_be(h)
+    d.push_u16_be(w)
+    d.push(nc)
+    for c in 0..nc {
+        d.push(c + 1)
+        d.push(17)
+        d.push(0)
+    }
+    d.push_bytes(b"\xff\xc4\x00\x24\x00")
+    for i in 0..16u8 { d.push(if i == 4 { 17 } else { 0 }) }
+    for i in 0..17u8 { d.push(i) }
+    if restart != 0 {
+        d.push_bytes(b"\xff\xdd\x00\x04")
+        d.push_u16_be(restart)
+    }
+    d.push_bytes(b"\xff\xda")
+    d.push_u16_be(6 + nc.to_u16() * 2)
+    d.push(nc)
+    for c in 0..nc {
+        d.push(c + 1)
+        d.push(0)
+    }
+    d.push(mode)
+    d.push(0)
+    d.push(al)
+    let bits = 0u32
+    let count = 0u32
+    let seq = 0u8
+    let n = nc.to_u64()
+    let stride = w.to_u64() * n
+    let start = 0u64
+    for m in 0..w.to_u64() * h.to_u64() {
+        if m > 0 && restart > 0 && m % restart.to_u64() == 0 {
+            let pad = (8 - count) % 8
+            emit_bits(mut d, mut bits, mut count, 255, pad)
+            d.push(255)
+            d.push(208 + seq)
+            seq = (seq + 1) % 8
+            start = m
+        }
+        for c in 0..n {
+            let p = m * n + c
+            let left = if m % w.to_u64() == 0 { 0i32 } else { (values[p - n] >> al.to_u16()).to_i32() }
+            let above = if p < stride { 0i32 } else { (values[p - stride] >> al.to_u16()).to_i32() }
+            let corner = if p < stride + n { 0i32 } else { (values[p - stride - n] >> al.to_u16()).to_i32() }
+            let pred = if m == start { 1i32 << (precision - al - 1).to_i32() }
+                else if m % w.to_u64() == 0 { above }
+                else if m - start < w.to_u64() { left }
+                else { match mode {
+                    1 => left,
+                    2 => above,
+                    3 => corner,
+                    4 => above + left - corner,
+                    5 => left + std.i64.div_floor((above - corner).to_i64(), 2).to_i32(),
+                    6 => above + std.i64.div_floor((left - corner).to_i64(), 2).to_i32(),
+                    _ => (left + above) / 2,
+                } }
+            let diff = ((values[p] >> al.to_u16()).to_i32() - pred).to_i16().to_i32()
+            let mag = if diff < 0 { -diff } else { diff }
+            let category = 0u32
+            while mag > 0 {
+                category += 1
+                mag /= 2
+            }
+            emit_bits(mut d, mut bits, mut count, category, 5)
+            if category < 16 {
+                let encoded = if diff < 0 { diff - 1 } else { diff }
+                emit_bits(mut d, mut bits, mut count, encoded.to_u32(), category)
+            }
+        }
+    }
+    let pad = (8 - count) % 8
+    emit_bits(mut d, mut bits, mut count, 255, pad)
+    d.push_bytes(b"\xff\xd9")
+    d
+}
+
+test "SOF3 predictors 1 through 7, point transform, restart markers and two-channel Bayer" {
+    let values: Vec<u16> = []
+    for i in 0..120u64 { values.push((4 * ((i * i * 173 + i * 311 + 551) % 4096)).to_u16()) }
+    let stuffed = false
+    for mode in 1..=7u8 {
+        for shift in [0u8, 2] {
+            let jpeg = sof3(5, 12, 2, 14, mode, shift, 15, values)
+            if jpeg.view_of().find(0, jpeg.len(), b"\xff\x00") < jpeg.len() { stuffed = true }
+            let data = synthetic_arw(10, 12, 14, 7, jpeg)
+            let f = decode_frame(data, DecodeOptions {})?
+            assert f.probe.compression == .LosslessJpeg && f.cfa == values
+        }
+    }
+    assert stuffed
+    let mono: Vec<u16> = [0, 65535, 32767, 32768]
+    assert lossless_jpeg(sof3(2, 2, 1, 16, 1, 0, 0, mono), 4)?.samples == mono
+    let rgb: Vec<u16> = [0, 255, 120, 7, 248, 14]
+    assert lossless_jpeg(sof3(2, 1, 3, 8, 2, 0, 0, rgb), 6)?.samples == rgb
+}
+
+test "Sony four-plane lossless tiles supersede strip tags and crop the edge tile" {
+    let a: Vec<u16> = [10,11,20,21,12,13,22,23,30,31,40,41,32,33,42,43]
+    let b: Vec<u16> = [14,15,24,25,16,17,26,27,34,35,44,45,36,37,46,47]
+    let jpeg = sof3(2, 2, 4, 14, 1, 0, 0, a)
+    let second = sof3(2, 2, 4, 14, 1, 0, 0, b)
+    let n = jpeg.len().to_u32()
+    jpeg.push_bytes(second)
+    let data = synthetic_arw(6, 4, 14, 7, jpeg)
+    put16(mut data, 128, 15)
+    let tags: Vec<u8> = []
+    entry(mut tags, 322, 3, 1, 4)
+    entry(mut tags, 323, 3, 1, 4)
+    entry(mut tags, 324, 4, 2, 340)
+    entry(mut tags, 325, 4, 2, 348)
+    for i in 0..tags.len() { data[262 + i] = tags[i] }
+    put32(mut data, 340, 800)
+    put32(mut data, 344, 800 + n)
+    put32(mut data, 348, n)
+    put32(mut data, 352, second.len().to_u32())
+    let f = decode_frame(data, DecodeOptions {})?
+    for y in 0..4u64 {
+        for x in 0..6u64 { assert f.cfa[6 * y + x] == (10 + 10 * y + x).to_u16() }
+    }
+    provide { std.tasks.PoolTasks } {
+        assert decode_frame_parallel(data, DecodeOptions {})?.cfa == f.cfa
+    }
+    put32(mut data, 344, 0xffffffff)
+    assert (try probe(data, DecodeOptions {})).is_err()
+}
+
+test "SOF3 rejects corrupt trees, missing symbols, restart mismatch, invalid precision and every short prefix" {
+    let v: Vec<u16> = [1,2,3,4,5,6,7,8]
+    let good = sof3(2, 4, 1, 14, 3, 0, 2, v)
+    for n in 0..good.len() { assert (try lossless_jpeg(good.view_of()[..n], 8)).is_err() }
+    let rst = good.view_of().find(0, good.len(), b"\xff\xd0")
+    assert rst < good.len()
+    for k in [6u64,20,36,rst + 1] {
+        let damaged = good.clone()
+        damaged[k] = 255
+        assert (try lossless_jpeg(damaged, 8)).is_err()
+    }
+}
+
+priv fn patch(w: u32, h: u32, pattern: BayerPattern, rgb: [u16; 3]) -> Frame fails { heme.core.HemeError } {
+    let rect = heme.core.TileRect.from_size(w, h)
+    let cfa = Vec.with_capacity<u16>(rect.area())
+    let levels = [64.0f32, 128.0f32, 256.0f32, 512.0f32]
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            cfa.push(levels[site(x, y)].to_u16() + rgb[pattern.color_at(x, y).to_u64()])
+        }
+    }
+    let sensor = Probe {
+        width: w, height: h, active_rect: rect, crop_rect: rect, bits_per_sample: 14,
+        pattern, black_level: levels, white_level: [4160.0f32,4224.0f32,4352.0f32,4608.0f32],
+        wb_as_shot: [1.0f32; 3], xyz_to_cam_d65: inverse(primary_xyz(.LinearSrgb)?)?,
+        brand: .SonyArw, compression: .Uncompressed, info: Metadata {},
+    }
+    Frame { probe: move sensor, cfa: move cfa }
+}
+
+priv fn close_to(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.000005f32 }
+
+test "All Bayer patterns preserve sensor parity, active borders and odd crops for every interpolation method" {
+    for pattern in [BayerPattern.Rggb, .Bggr, .Grbg, .Gbrg] {
+        for dx in 0..2u64 {
+            for dy in 0..2u64 {
+                let shifted = pattern.shifted(dx, dy)
+                for j in 0..4u64 {
+                    assert shifted.color_at(j % 2, j / 2) == pattern.color_at(dx + j % 2, dy + j / 2)
+                }
+                let f = patch(13, 11, pattern, [4096,2048,0])?
+                f.probe.active_rect = heme.core.TileRect { x: dx.to_i64(), y: dy.to_i64(), w: 10, h: 8 }
+                f.probe.crop_rect = heme.core.TileRect { x: dx.to_i64() + 1, y: dy.to_i64() + 1, w: 9, h: 7 }
+                for y in 0..11u64 {
+                    for x in 0..13u64 {
+                        if !f.probe.active_rect.contains_point(x.to_i64(), y.to_i64()) { f.cfa[y * 13 + x] = 65535 }
+                    }
+                }
+                for method in [DemosaicMethod.Rcd, .Bilinear, .HalfSize] {
+                    let image = render(f, RenderOptions { demosaic: method, output_space: .LinearSrgb, highlights: .Unclip })?
+                    assert image.meta.width == (if method == .HalfSize { 4u32 } else { 9u32 })
+                    assert image.meta.height == (if method == .HalfSize { 3u32 } else { 7u32 })
+                    for i in 0..image.tile.f32_data.len() / 3 {
+                        assert close_to(image.tile.f32_data[i * 3], 1.0f32)
+                        assert close_to(image.tile.f32_data[i * 3 + 1], 0.5f32)
+                        assert close_to(image.tile.f32_data[i * 3 + 2], 0.0f32)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "D65 neutrality, Auto gray world, manual gains, integer conversion and linear exposure" {
+    let f = patch(6, 6, .Grbg, [1024,2048,512])?
+    f.probe.wb_as_shot = [2.0f32,1.0f32,4.0f32]
+    f.probe.xyz_to_cam_d65 = calibrated_xyz("ILCE-7RM4A", [0.0f32; 9])
+    for space in [heme.core.ColorSpace.LinearSrgb, .LinearDisplayP3, .LinearAdobeRgb] {
+        let m = cam_to_working_rgb(f.probe.xyz_to_cam_d65, space)?
+        for c in [0u64,3,6] { assert close_to(m[c] + m[c + 1] + m[c + 2], 1.0f32) }
+        for method in [DemosaicMethod.Rcd, .Bilinear, .HalfSize] {
+            for wb in [WhiteBalance.AsShot, .Auto, .Multipliers { r: 2.0f32, g: 1.0f32, b: 4.0f32 }] {
+                let image = render(f, RenderOptions { wb, output_space: space, demosaic: method, exposure_ev: 1.0f32 })?
+                for v in image.tile.f32_data.view_of() { assert v == 1.0f32 }
+            }
+        }
+    }
+    assert render(f, RenderOptions { output_format: .U16 })?.tile.u16_data[0] == 32768
+    assert (try render(f, RenderOptions { output_space: .Cmyk })) is .Err(.UnsupportedFormat { .. })
+    assert (try render(f, RenderOptions { exposure_ev: std.f32.from_bits(0x7fc00000) })).is_err()
+    f.probe.xyz_to_cam_d65 = [1.0f32; 9]
+    assert (try render(f, RenderOptions {})).is_err()
+}
+
+test "Encoded output uses the RGB transfer curve and U8 requires gamma" {
+    let f = patch(4, 4, .Grbg, [737u16; 3])?
+    for space in [heme.core.ColorSpace.Srgb, .DisplayP3, .AdobeRgb] {
+        let opts = RenderOptions { output_space: space, output_format: .U8 }
+        let image = render(f, opts)?
+        assert image.meta.color_space == space
+        let adobe = space == .AdobeRgb
+        for v in image.tile.u8_data.view_of() { assert v == (if adobe { 117u8 } else { 118u8 }) }
+        opts.output_format = .F32
+        let encoded = render(f, opts)?
+        assert close_to(encoded.tile.f32_data[0], if adobe { 0.45845028f32 } else { 0.46127441f32 })
+        opts.output_format = .U16
+        assert render(f, opts)?.tile.u16_data[0] == (if adobe { 30045u16 } else { 30230u16 })
+        opts.output_space = space.to_linear()
+        opts.output_format = .U8
+        assert (try render(f, opts)) is .Err(.InvalidParameter { .. })
+    }
+    let dark = patch(4, 4, .Rggb, [4u16; 3])?
+    let toe = render(dark, RenderOptions { output_space: .Srgb })?
+    assert close_to(toe.tile.f32_data[0], 12.92f32 / 1024.0f32)
+}
+
+test "Blend preserves increasing mean lightness across a bright colored ramp" {
+    for method in [DemosaicMethod.Rcd, .Bilinear, .HalfSize] {
+        let opts = RenderOptions { output_space: .LinearSrgb, demosaic: method }
+        let last = 0.0f32
+        for step in 0..=32u16 {
+            let level = 2048u16 + step * 64
+            let f = patch(6, 4, .Bggr, [level,level,level / 2])?
+            f.probe.wb_as_shot = [2.5f32,1.0f32,1.5f32]
+            let image = render(f, opts)?
+            let v = image.tile.f32_data.view_of()
+            let mean = (v[0] + v[1] + v[2]) / 3.0f32
+            assert mean > last && close_to(mean, level.to_f32() / 4096.0f32 * (4.25f32 / 3.0f32))
+            assert v[0] > v[1] && v[1] > v[2]
+            // Red alone exceeds one. The squared pairwise differences of
+            // the result must match those of the clipped camera triple.
+            let g = level.to_f32() / 4096.0f32
+            let b = 0.75f32 * g
+            let expected = (1.0f32 - g) * (1.0f32 - g) + (1.0f32 - b) * (1.0f32 - b) + (g - b) * (g - b)
+            assert close_to(3.0f32 * chroma_squared([v[0],v[1],v[2]], mean), expected)
+            last = mean
+        }
+    }
+}
+
+test "Blend keeps recoverable highlight headroom under negative exposure" {
+    let f = patch(6, 4, .Bggr, [4096u16; 3])?
+    f.probe.wb_as_shot = [2.5f32,1.0f32,1.5f32]
+    let opts = RenderOptions { output_space: .LinearSrgb }
+    let full = render(f, opts)?
+    for v in full.tile.f32_data.view_of() { assert close_to(v, 5.0f32 / 3.0f32) }
+    opts.exposure_ev = -1.0f32
+    let recovered = render(f, opts)?
+    for v in recovered.tile.f32_data.view_of() { assert close_to(v, 5.0f32 / 6.0f32) }
+    opts.highlights = .Unclip
+    let hdr = render(f, opts)?
+    assert close_to(hdr.tile.f32_data[0], 1.25f32) && close_to(hdr.tile.f32_data[2], 0.75f32)
+}
+
+test "White balance uses gain ratios and Clip renders sensor white neutral" {
+    let f = patch(6, 4, .Rggb, [4096u16; 3])?
+    f.probe.wb_as_shot = [0.5f32,1.0f32,0.75f32]
+    for method in [DemosaicMethod.Rcd, .Bilinear, .HalfSize] {
+        let white = render(f, RenderOptions { highlights: .Clip, demosaic: method })?
+        for v in white.tile.f32_data.view_of() { assert v == 1.0f32 }
+    }
+    let gray = patch(4, 4, .Rggb, [1024u16; 3])?
+    let opts = RenderOptions { wb: .Multipliers { r: 2784.0f32, g: 1024.0f32, b: 1556.0f32 } }
+    let scaled = render(gray, opts)?
+    opts.wb = .Multipliers { r: 2.71875f32, g: 1.0f32, b: 1.51953125f32 }
+    assert render(gray, opts)? == scaled
+    let warm = patch(4, 4, .Rggb, [2048,1024,512])?
+    let auto = render(warm, RenderOptions { wb: .Auto })?
+    for v in auto.tile.f32_data.view_of() { assert close_to(v, 0.5f32) }
+}
+
+test "RCD preserves sharp monochrome edges without alternating false-color bands" {
+    let f = patch(48, 48, .Rggb, [0u16; 3])?
+    for direction in 0..3u64 {
+        let truth = Vec.filled<f32>(48 * 48, 0.0f32)
+        for y in 0..48u64 {
+            for x in 0..48u64 {
+                let bright = if direction == 0 { x >= 24 } else if direction == 1 { y >= 24 } else { x + y >= 48 }
+                let sample = if bright { 3840u16 } else { 256u16 }
+                f.cfa[48 * y + x] = f.probe.black_level[site(x, y)].to_u16() + sample
+                truth[48 * y + x] = sample.to_f32() / 4096.0f32
+            }
+        }
+        let opts = RenderOptions { output_space: .LinearSrgb, highlights: .Unclip }
+        let r = render(f, opts)?
+        opts.demosaic = .Bilinear
+        let b = render(f, opts)?
+        let error = 0.0f32
+        let baseline = 0.0f32
+        let cast = 0.0f32
+        for y in 8..40u64 {
+            for x in 8..40u64 {
+                let i = y * 48 + x
+                for c in 0..3u64 {
+                    let j = i * 3 + c
+                    error += std.f32.abs(r.tile.f32_data[j] - truth[i])
+                    baseline += std.f32.abs(b.tile.f32_data[j] - truth[i])
+                    cast += std.f32.abs(r.tile.f32_data[j] - r.tile.f32_data[i * 3 + 1])
+                }
+            }
+        }
+        if direction < 2 { assert error < baseline * 0.05f32 && cast < 0.1f32 }
+        else { assert error < baseline * 1.5f32 && cast < baseline }
+    }
+}
+
+test "Serial, parallel and shifted crop agree across RCD tile and strip seams" {
+    let f = patch(215, 117, .Gbrg, [0u16; 3])?
+    for i in 0..f.cfa.len() { f.cfa[i] = (512 + ((i * 733 + i / 3) % 3600)).to_u16() }
+    f.probe.crop_rect = heme.core.TileRect { x: 5, y: 7, w: 207, h: 107 }
+    let full = render(f, RenderOptions { apply_crop: false })?
+    let cropped = render(f, RenderOptions {})?
+    for y in 0..107u64 {
+        for x in 0..207u64 {
+            for c in 0..3u64 {
+                assert full.tile.f32_data[((y + 7) * 215 + x + 5) * 3 + c] == cropped.tile.f32_data[(y * 207 + x) * 3 + c]
+            }
+        }
+    }
+    f.probe.info.orientation = .Rotate90
+    provide { std.tasks.PoolTasks } {
+        for method in [DemosaicMethod.Rcd, .Bilinear, .HalfSize] {
+            let opts = RenderOptions { demosaic: method }
+            let serial = render(f, opts)?
+            let parallel = render_parallel(f, opts)?
+            assert parallel == serial && serial.meta.orientation == .Rotate90
+            opts.auto_orient = true
+            let rotated = render_parallel(f, opts)?
+            assert rotated.meta.orientation == .Normal && rotated.meta.width == serial.meta.height
+            let w = serial.meta.width.to_u64()
+            let h = serial.meta.height.to_u64()
+            for y in 0..h {
+                for x in 0..w {
+                    for c in 0..3u64 {
+                        assert rotated.tile.f32_data[(x * h + h - 1 - y) * 3 + c] == serial.tile.f32_data[(y * w + x) * 3 + c]
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "Rectangle renders match exact full-image slices after crop, orientation and HalfSize" {
+    let f = patch(217, 121, .Gbrg, [0u16; 3])?
+    for i in 0..f.cfa.len() { f.cfa[i] = ((i * 733 + i / 3) % 4900).to_u16() }
+    f.probe.crop_rect = heme.core.TileRect { x: 5, y: 7, w: 207, h: 109 }
+    provide { std.tasks.PoolTasks } {
+        for orientation in [heme.core.ExifOrientation.Normal, .FlipH, .Rotate180, .FlipV,
+            .Transpose, .Rotate90, .Transverse, .Rotate270] {
+            f.probe.info.orientation = orientation
+            for crop in [true,false] {
+                for method in [DemosaicMethod.Rcd, .Bilinear, .HalfSize] {
+                    let opts = RenderOptions { demosaic: method, wb: .Auto, apply_crop: crop, auto_orient: true }
+                    let full = render_parallel(f, opts)?
+                    let rect = heme.core.TileRect { x: 3, y: 5, w: full.meta.width - 3, h: full.meta.height - 5 }
+                    let part = render_rect_parallel(f, rect, opts)?
+                    assert part == render_rect(f, rect, opts)?
+                    assert part.meta == full.meta.with_size(rect.w, rect.h)?
+                    for y in 0..rect.h.to_u64() {
+                        let base = (y + 5) * full.tile.stride_elems + 9
+                        for i in 0..part.tile.stride_elems {
+                            let expected = full.tile.f32_data[base + i]
+                            assert std.f32.to_bits(part.tile.f32_data[y * part.tile.stride_elems + i]) == std.f32.to_bits(expected)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let opts = RenderOptions { output_format: .U8, output_space: .Srgb }
+    let last = heme.core.TileRect { x: 206, y: 108, w: 1, h: 1 }
+    let pixel = render_rect(f, last, opts)?
+    assert pixel.meta.orientation == .Rotate270
+    let whole = render(f, opts)?
+    assert pixel.tile.u8_data == whole.tile.u8_data.slice(whole.tile.u8_data.len() - 3, whole.tile.u8_data.len())
+    for rect in [heme.core.TileRect.empty(), heme.core.TileRect { x: -1, ..last },
+        heme.core.TileRect { x: std.i64.MAX, ..last }, heme.core.TileRect { h: 2, ..last }] {
+        assert (try render_rect(f, rect, opts)) is .Err(.InvalidRect { .. })
+    }
+}
+
+test "RCD scratch allocations stay bounded across many blocks of a strip" {
+    let f = patch(9504, 4, .Rggb, [2000u16; 3])?
+    let before = std.perf.heap_allocs()
+    let image = render(f, RenderOptions {})?
+    assert std.perf.heap_allocs() - before < 32
+    assert image.meta.width == 9504
+}
+
+test "Embedded preview selects highest resolution instead of largest byte count" {
+    let d = synthetic_arw(2, 2, 14, 1, Vec.filled<u8>(8, 0))
+    let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(20, 16)?)?
+    let tiny = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(4, 3)?)?
+    let big = heme.codecs.encode_jpeg(image, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
+    let small = heme.codecs.encode_jpeg(tiny, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
+    put32(mut d, 106, 660)
+    let tags: Vec<u8> = []
+    tags.push_u16_le(2)
+    entry(mut tags, 513, 4, 1, d.len().to_u32())
+    entry(mut tags, 514, 4, 1, big.len().to_u32())
+    tags.push_u32_le(0)
+    for i in 0..tags.len() { d[660 + i] = tags[i] }
+    d.push_bytes(big)
+    put32(mut d, 66, d.len().to_u32())
+    put32(mut d, 78, small.len().to_u32() + 1024)
+    d.push_bytes(small)
+    d.resize_u8(d.len() + 1024, 0)
+    assert extract_preview_jpeg(d) == .Some(big.clone())
+}
+
+test "TIFF big-endian sensor words, DNG dispatch and ordinary TIFF rejection" {
+    let d: Vec<u8> = b"MM\x00\x2a\x00\x00\x00\x08\x00\x08"
+    for tag in [(256u16,2u32),(257,2),(258,14),(259,1),(262,32803),(271,112),(273,120),(279,8)] {
+        d.push_u16_be(tag.0)
+        d.push_u16_be(if tag.0 == 271 { 2 } else { 4 })
+        d.push_u32_be(if tag.0 == 271 { 5 } else { 1 })
+        d.push_u32_be(tag.1)
+    }
+    d.resize_u8(112, 0)
+    d.push_bytes(b"SONY\x00\x00\x00\x00")
+    for v in [1000u16,2000,3000,4000] { d.push_u16_be(v) }
+    assert decode_frame(d, DecodeOptions {})?.cfa == [1000u16,2000,3000,4000]
+    d[69] = 2
+    assert sniff_brand(d) is .None
+    d[10] = 0xc6
+    d[11] = 0x12
+    assert sniff_brand(d) == .Some(.Dng)
+    assert (try decode_frame(d, DecodeOptions {})).is_err()
+}
+
+test "Non-TIFF signatures bypass TIFF parsing" {
+    let other: Vec<u8> = b"FUJIFILMCCD-RAW "
+    assert sniff_brand(other) is .None
+    assert (try probe(other, DecodeOptions {})) is .Err(.UnsupportedFormat { .. })
+}
+
+test "Sony active bounds trim optical black according to sensor height and model" {
+    let d: Vec<u8> = []
+    for sample in [(7392u64,4920u64,"ILCE-7R",7362u32,4920u32),
+        (5504,3664,"DSC-RX100",5472,3664), (5504,3672,"ILCE-5000",5496,3672),
+        (4928,3278,"NEX-5N",4920,3278), (4928,3280,"NEX-6",4928,3280),
+        (6048,4024,"ILCE-6000",6024,4024), (6048,4024,"DSC-RX1",6018,4024),
+        (4288,2848,"ILCE-7S",4256,2848), (6048,4024,"ILCE-9M3",6012,4024),
+        (6144,4096,"ILCE-9M3",6012,4020), (4096,3072,"ILCE-9M3",3944,2644),
+        (3072,2048,"ILCE-9M3",3016,2008), (3968,2644,"ILCE-9M3",3948,2644),
+        (4608,3072,"ZV-E1",4256,2846),
+        (5632,3776,"ILCE-1",5628,3756), (4608,2912,"ILCE-1M2",4332,2892),
+        (6656,4608,"ZV-E10M2",6240,4168), (6272,4168,"ZV-E10M2",6240,4168)] {
+        let rects = sony_rects(d, Directory {}, sample.0, sample.1, sample.2)?
+        assert rects.0 == heme.core.TileRect.from_size(sample.3, sample.4) && rects.1 == rects.0
+    }
+    assert sony_matrix("ZV-E10M2") == sony_matrix("ILCE-6700")
+}
+
+test "TIFF ActiveArea, DefaultCrop and paired Sony crop coordinates" {
+    let d = synthetic_arw(16, 12, 14, 1, Vec.filled<u8>(384, 0))
+    put16(mut d, 128, 14)
+    let tags: Vec<u8> = []
+    entry(mut tags, 0xc68d, 3, 4, 340)
+    entry(mut tags, 0xc61f, 3, 2, 0x00010003)
+    entry(mut tags, 0xc620, 3, 2, 0x00060008)
+    for i in 0..tags.len() { d[262 + i] = tags[i] }
+    put32(mut d, 340, 0x00010001)
+    put32(mut d, 344, 0x000e000b)
+    let p = probe(d, DecodeOptions {})?
+    assert p.active_rect == heme.core.TileRect { x: 1, y: 1, w: 13, h: 10 }
+    assert p.crop_rect == heme.core.TileRect { x: 4, y: 2, w: 8, h: 6 }
+    put16(mut d, 274, 0x7031)
+    put16(mut d, 286, 0x7032)
+    assert probe(d, DecodeOptions {})?.crop_rect == p.crop_rect
+    put32(mut d, 294, 0xffffffff)
+    assert (try probe(d, DecodeOptions {})).is_err()
+}
+
+test "Missing or invalid optional EXIF fractions do not discard a valid sensor" {
+    let d = synthetic_arw(4, 2, 14, 1, Vec.filled<u8>(16, 0))
+    for pos in [472u64,476,480,484] { put32(mut d, pos, 0) }
+    let f = decode_frame(d, DecodeOptions {})?
+    assert f.probe.info.f_number is .None && f.probe.info.focal_length is .None
+    assert f.probe.info.exposure_time == .Some((1,500)) && f.cfa.len() == 8
+    put32(mut d, 468, 0)
+    put16(mut d, 400, 3)
+    put32(mut d, 426, 2)
+    let p = probe(d, DecodeOptions {})?
+    assert p.info.exposure_time is .None && p.info.f_number is .None && p.info.focal_length is .None
+    // Out-of-range ExifIFD pointer (0x8769) is optional and must not reject a valid sensor.
+    put32(mut d, 90, 0x7fffffff)
+    let bad_exif = decode_frame(d, DecodeOptions {})?
+    assert bad_exif.cfa.len() == 8 && bad_exif.probe.info.iso is .None && bad_exif.probe.info.lens == ""
+}
+
+test "Hostile directories, limits, spans and truncated files return errors" {
+    let good = synthetic_arw(4, 2, 14, 1, Vec.filled<u8>(16, 0))
+    for n in 0..good.len() {
+        assert (try decode_frame(good.view_of()[..n], DecodeOptions {})).is_err()
+    }
+    for v in [(4u64,0xffffffffu32),(106,8),(54,8),(138,0xffffffff),(150,0xffffffff),
+        (198,0xfffffff0),(210,1),(522,0xffffffff),(534,0xffffffff)] {
+        let corrupt = good.clone()
+        put32(mut corrupt, v.0, v.1)
+        assert (try decode_frame(corrupt, DecodeOptions {})).is_err()
+    }
+    assert (try probe(good, DecodeOptions { max_pixels: 7 })).is_err()
+    let lossy = synthetic_arw(32, 2, 8, 32767, Vec.filled<u8>(64, 0))
+    assert (try decode_frame(lossy, DecodeOptions {})).is_err()
+    let f = patch(2, 2, .Rggb, [1,2,3])?
+    f.probe.active_rect.x = std.i64.MAX
+    assert (try render(f, RenderOptions {})).is_err()
+    f.probe.active_rect = f.probe.crop_rect
+    f.cfa.clear()
+    assert (try render(f, RenderOptions {})).is_err()
+}
+
+test "Exhaustive single-byte header mutations never trap or bypass pixel limits" {
+    let d = synthetic_arw(5, 7, 14, 1, Vec.filled<u8>(70, 0))
+    let accepted = 0u64
+    for i in 0..800u64 {
+        d[i] ^= 255
+        let opts = DecodeOptions { max_pixels: 35, preserve_exif: false }
+        if (try decode_frame(d, opts)) is .Ok(frame) {
+            accepted += 1
+            assert frame.cfa.len() <= 35 && frame.cfa.len() == frame.probe.width.to_u64() * frame.probe.height.to_u64()
+        }
+        let _ = extract_preview_jpeg(d)
+        d[i] ^= 255
+    }
+    assert accepted > 0 && accepted < 800
+}
+
+// A bit-at-a-time writer makes 128-bit groups independently of the
+// decoder's word loads. The expected values use the integrated ramp
+// formula rather than a lookup table.
+priv fn put_lsb(mut block: Vec<u8>, mut at: u64, value: u64, n: u64) {
+    for i in 0..n {
+        block[at / 8] |= ((value >> i) & 1).to_u8() << (at % 8).to_u8()
+        at += 1
+    }
+}
+
+priv fn integrated_ramp(v: u64) -> u16 {
+    let x = std.num.min(2047u64, v) * 2
+    let y = x
+    let slope = 1u64
+    for knot in [2000u64,2600,3225,3525] {
+        if x > knot { y += (x - knot) * slope }
+        slope *= 2
+    }
+    y.to_u16()
+}
+
+test "ARW2 extrema positions, delta shifts, saturation and all curve segments" (seed: u64) {
+    verify.property(seed: seed, trials: 96u64) { mut t =>
+        let block = Vec.filled<u8>(16, 0)
+        let lo = t.pick(2047)
+        let span = t.pick(2048 - lo)
+        let hi = lo + span
+        let a = t.pick(16)
+        let b = (a + 1 + t.pick(15)) % 16
+        let at = 0u64
+        put_lsb(mut block, mut at, hi, 11)
+        put_lsb(mut block, mut at, lo, 11)
+        put_lsb(mut block, mut at, a, 4)
+        put_lsb(mut block, mut at, b, 4)
+        let step = if span < 128 { 1u64 } else if span < 256 { 2u64 }
+            else if span < 512 { 4u64 } else if span < 1024 { 8u64 } else { 16u64 }
+        let expected = [0u16; 16]
+        for i in 0..16u64 {
+            let value = if i == a { hi } else if i == b { lo } else {
+                let delta = t.pick(128)
+                put_lsb(mut block, mut at, delta, 7)
+                lo + step * delta
+            }
+            expected[i] = integrated_ramp(value)
+        }
+        let payload: Vec<u8> = []
+        for _ in 0..4u64 { payload.push_bytes(block) }
+        let data = synthetic_arw(32, 2, 8, 32767, payload)
+        let .Ok(f) = try decode_frame(data, DecodeOptions { preserve_exif: false }) else { return false }
+        for i in 0..64u64 {
+            if f.cfa[i] != expected[i % 32 / 2] { return false }
+        }
+        at == 128
+    }
+}
+
+test "SOF3 noninterleaved scans honor frame component ids and separate point transforms" {
+    let one: Vec<u16> = [1024,1025,1026,1027]
+    let two: Vec<u16> = [2048,2050,2052,2054]
+    let a = sof3(2, 2, 1, 14, 4, 0, 0, one)
+    let b = sof3(2, 2, 1, 14, 5, 1, 0, two)
+    let both = sof3(2, 2, 2, 14, 1, 0, 0, [0u16; 8])
+    let data = std.slice.to_vec(both.view_of()[..both.view_of().find(0, both.len(), b"\xff\xda")])
+    let pos = b.view_of().find(0, b.len(), b"\xff\xda")
+    b[pos + 5] = 2
+    data.push_bytes(b.view_of()[pos..b.len() - 2])
+    data.push_bytes(a.view_of()[pos..])
+    let result = lossless_jpeg(data, 8)?
+    for i in 0..4u64 {
+        assert result.samples[2 * i] == one[i] && result.samples[2 * i + 1] == two[i]
+    }
+}
+
+test "Sony MakerNote directory and opaque EXIF retain absolute offsets without the CFA payload" {
+    let data = synthetic_arw(8, 8, 14, 1, Vec.filled<u8>(128, 0))
+    // Turn the private-data link into a MakerNote carried by ExifIFD.
+    put16(mut data, 8, 7)
+    put32(mut data, 94, 0)
+    put16(mut data, 446, 0x927c)
+    put16(mut data, 448, 7)
+    put32(mut data, 450, 42)
+    put32(mut data, 454, 512)
+    let p = probe(data, DecodeOptions {})?
+    assert p.wb_as_shot == [2.0f32,1.0f32,1.5f32]
+    let bytes = p.info.raw_exif
+    assert bytes.len() == 554 && bytes.view_of().load_u32_le(454) == 512
+    assert bytes.view_of().load_u32_le(522) == 576
+    let doc = heme.codecs.parse_exif(bytes)?
+    assert doc.get_tag(.Ifd0, 330) is .None && doc.get_tag(.ExifIFD, 0x927c) is .Some(.Undefined(_))
+}
+
+test "Absent tone curve is identity and backward knots are rejected" {
+    let v = sony_curve([0u16; 4])?
+    assert v.len() == 4096 && v[4094] == 4094
+    assert (try sony_curve([8000u16,10400,2000,14100])).is_err()
+}
+
+test "Color calibration table covers the Alpha family and rejects singular user matrices" {
+    for model in ["ILCE-7RM4", "ILCE-7RM4A", "ILCE-7RM3", "ILCE-7RM5", "ILCE-7M3", "ILCE-7M4",
+        "ILCE-7C", "ILCE-7CM2", "ILCE-7CR", "ILCE-7SM3", "ILCE-1", "ILCE-9", "ILCE-9M2",
+        "ILCE-7", "ILCE-7M2", "ILCE-7R", "ILCE-7S", "ILCE-7SM2", "ILCE-6000", "ILCE-5100",
+        "ILCE-5000", "ILCE-3000", "DSC-RX1", "DSC-RX1R", "DSC-RX1RM2", "ILCE-6400", "ILCE-6600", "ILCE-6700", "ILME-FX3", "ZV-E1"] {
+        assert sony_matrix(model) is .Some(_)
+        let m = calibrated_xyz(model, [0.0f32; 9])
+        let v = cam_to_working_rgb(m, .LinearDisplayP3)?
+        for i in [0u64,3,6] { assert close_to(v[i] + v[i + 1] + v[i + 2], 1.0f32) }
+    }
+    let fallback = calibrated_xyz("Unknown", [0.0f32; 9])
+    assert (try cam_to_working_rgb(fallback, .LinearAdobeRgb)).is_ok()
+    assert (try cam_to_working_rgb([0.0f32; 9], .LinearSrgb)).is_err()
+}

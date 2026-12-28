@@ -1,0 +1,161 @@
+namespace heme.raw
+
+// Each stage shrinks the valid window. Direction estimates reach four
+// sites plus one for refinement. Green is therefore valid at radius 5,
+// opposite chroma at 7, and chroma at green sites at 10.
+priv const RCD_BORDER: u64 = 10
+priv const EPS: f32 = 0.00001f32
+
+// One workspace per output strip, sized for its widest block. Every
+// pass writes its entire valid window before the next pass reads it.
+priv struct RcdScratch {
+    cols: Vec<u64>,
+    tile: Vec<f32>,
+    vh: Vec<f32>,
+    pq: Vec<f32>,
+    low: Vec<f32>,
+    red: Vec<f32>,
+    green: Vec<f32>,
+    blue: Vec<f32>,
+}
+
+priv fn scratch_for(method: DemosaicMethod, width: u64, height: u64) -> RcdScratch {
+    let pad = match method { .Rcd => 2 * RCD_BORDER, .Bilinear => 2u64, .HalfSize => 0u64 }
+    let cols = if method == .HalfSize { 0u64 } else { width + pad }
+    let n = cols * (height + pad)
+    let planes = if method == .Rcd { n } else { 0u64 }
+    RcdScratch {
+        cols: Vec.filled<u64>(cols, 0), tile: Vec.filled<f32>(n, 0.0f32),
+        vh: Vec.filled<f32>(planes, 0.0f32), pq: Vec.filled<f32>(planes, 0.0f32),
+        low: Vec.filled<f32>(planes, 0.0f32), red: Vec.filled<f32>(planes, 0.0f32),
+        green: Vec.filled<f32>(planes, 0.0f32), blue: Vec.filled<f32>(planes, 0.0f32),
+    }
+}
+
+@inline
+priv fn mix(a: f32, b: f32, weight: f32) -> f32 { a + weight * (b - a) }
+
+// Energy of the seven-tap color-difference high pass in a direction.
+@inline
+priv fn high_pass(v: [f32], i: u64, d: u64) -> f32 {
+    let outer = (v[i - 3 * d] - v[i - d]) + (v[i + 3 * d] - v[i + d])
+    let inner = (v[i] - v[i - 2 * d]) + (v[i] - v[i + 2 * d])
+    let response = outer + 3.0f32 * inner
+    response * response
+}
+
+@inline
+priv fn energy(v: [f32], i: u64, d: u64) -> f32 {
+    std.f32.max(EPS * EPS, high_pass(v, i - d, d) + high_pass(v, i, d) + high_pass(v, i + d, d))
+}
+
+@inline
+priv fn discriminate(v: [f32], i: u64, a: u64, b: u64) -> f32 {
+    let first = energy(v, i, a)
+    first / (first + energy(v, i, b))
+}
+
+@inline
+priv fn refined(direction: [f32], i: u64, w: u64) -> f32 {
+    let local = direction[i]
+    let near = 0.25f32 * (direction[i - w - 1] + direction[i - w + 1] + direction[i + w - 1] + direction[i + w + 1])
+    if std.f32.abs(near - 0.5f32) > std.f32.abs(local - 0.5f32) { near } else { local }
+}
+
+// Interpolate the two nearest greens after correcting their ratios by
+// the local low-pass response. Symmetric regularization preserves DC.
+@inline
+priv fn green_axis(v: [f32], low: [f32], i: u64, d: u64) -> f32 {
+    let common = EPS + std.f32.abs(v[i - d] - v[i + d])
+    let left = common + std.f32.abs(v[i] - v[i - 2 * d]) + std.f32.abs(v[i - d] - v[i - 3 * d])
+        + std.f32.abs(v[i - 2 * d] - v[i - 4 * d])
+    let right = common + std.f32.abs(v[i] - v[i + 2 * d]) + std.f32.abs(v[i + d] - v[i + 3 * d])
+        + std.f32.abs(v[i + 2 * d] - v[i + 4 * d])
+    let center = 2.0f32 * low[i] + EPS
+    let a = v[i - d] * (center / (low[i] + low[i - 2 * d] + EPS))
+    let b = v[i + d] * (center / (low[i] + low[i + 2 * d] + EPS))
+    mix(a, b, left / (left + right))
+}
+
+// Reconstruct differences along one axis, weighting each estimate by
+// the opposite gradient. This applies to both diagonal and axial passes.
+@inline
+priv fn chroma_axis(c: [f32], g: [f32], i: u64, d: u64) -> f32 {
+    let common = EPS + std.f32.abs(c[i - d] - c[i + d])
+    let a = common + std.f32.abs(c[i - d] - c[i - 3 * d]) + std.f32.abs(g[i] - g[i - 2 * d])
+    let b = common + std.f32.abs(c[i + d] - c[i + 3 * d]) + std.f32.abs(g[i] - g[i + 2 * d])
+    mix(c[i - d] - g[i - d], c[i + d] - g[i + d], a / (a + b))
+}
+
+@inline
+priv fn chroma(c: [f32], g: [f32], i: u64, a: u64, b: u64, weight: f32) -> f32 {
+    g[i] + mix(chroma_axis(c, g, i, a), chroma_axis(c, g, i, b), weight)
+}
+
+// Ratio Corrected Demosaicing (Luis Sanz). The tile is normalized, white
+// balanced and reflected at the active sensor edges before filtering.
+priv fn rcd(mut s: RcdScratch, w: u64, h: u64, pattern: BayerPattern) {
+    for y in 1..h - 1 {
+        for x in 1..w - 1 {
+            let i = y * w + x
+            let c = pattern.color_at(x, y)
+            if c == 1 {
+                s.green[i] = s.tile[i]
+            } else {
+                if c == 0 { s.red[i] = s.tile[i] } else { s.blue[i] = s.tile[i] }
+                let sides = s.tile[i - w] + s.tile[i + w] + s.tile[i - 1] + s.tile[i + 1]
+                let corners = s.tile[i - w - 1] + s.tile[i - w + 1] + s.tile[i + w - 1] + s.tile[i + w + 1]
+                s.low[i] = s.tile[i] + 0.5f32 * sides + 0.25f32 * corners
+            }
+        }
+    }
+    for y in 4..h - 4 {
+        for x in 4..w - 4 {
+            let i = y * w + x
+            s.vh[i] = discriminate(s.tile, i, w, 1)
+            if pattern.color_at(x, y) != 1 { s.pq[i] = discriminate(s.tile, i, w + 1, w - 1) }
+        }
+    }
+    for y in 5..h - 5 {
+        for x in 5..w - 5 {
+            if pattern.color_at(x, y) == 1 { continue }
+            let i = y * w + x
+            s.green[i] = mix(green_axis(s.tile, s.low, i, w), green_axis(s.tile, s.low, i, 1), refined(s.vh, i, w))
+        }
+    }
+    for y in 7..h - 7 {
+        for x in 7..w - 7 {
+            let c = pattern.color_at(x, y)
+            if c == 1 { continue }
+            let i = y * w + x
+            let weight = refined(s.pq, i, w)
+            if c == 0 { s.blue[i] = chroma(s.blue, s.green, i, w + 1, w - 1, weight) }
+            else { s.red[i] = chroma(s.red, s.green, i, w + 1, w - 1, weight) }
+        }
+    }
+    for y in RCD_BORDER..h - RCD_BORDER {
+        for x in RCD_BORDER..w - RCD_BORDER {
+            if pattern.color_at(x, y) != 1 { continue }
+            let i = y * w + x
+            let weight = refined(s.vh, i, w)
+            s.red[i] = chroma(s.red, s.green, i, w, 1, weight)
+            s.blue[i] = chroma(s.blue, s.green, i, w, 1, weight)
+        }
+    }
+}
+
+@inline
+priv fn bilinear(v: [f32], i: u64, w: u64, c: u8, side: u8) -> [f32; 3] {
+    let rgb = [0.0f32; 3]
+    let horizontal = v[i - 1] + v[i + 1]
+    let vertical = v[i - w] + v[i + w]
+    rgb[c.to_u64()] = v[i]
+    if c == 1 {
+        rgb[side.to_u64()] = horizontal * 0.5f32
+        rgb[2 - side.to_u64()] = vertical * 0.5f32
+    } else {
+        rgb[1] = (horizontal + vertical) * 0.25f32
+        rgb[2 - c.to_u64()] = (v[i - w - 1] + v[i - w + 1] + v[i + w - 1] + v[i + w + 1]) * 0.25f32
+    }
+    rgb
+}

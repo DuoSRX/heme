@@ -1,0 +1,97 @@
+namespace heme.raw
+
+@derive(Copy, Eq, Show)
+pub enum Brand { SonyArw, Dng }
+
+@derive(Copy, Eq, Show)
+pub enum Compression { Uncompressed, SonyArw2Lossy, LosslessJpeg }
+
+@derive(Copy, Eq, Show)
+pub enum BayerPattern { Rggb, Bggr, Grbg, Gbrg }
+
+/// The red site's two parity bits identify the entire Bayer repeat.
+@inline
+priv fn red_site(p: BayerPattern) -> u64 {
+    match p { .Rggb => 0, .Grbg => 1, .Gbrg => 2, .Bggr => 3 }
+}
+
+@inline
+priv fn site(x: u64, y: u64) -> u64 { (x & 1) + 2 * (y & 1) }
+
+/// Return 0 for red, 1 for green, 2 for blue.
+@inline
+pub fn BayerPattern.color_at(p: BayerPattern, x: u64, y: u64) -> u8 {
+    let delta = site(x, y) ^ red_site(p)
+    ((delta & 1) + (delta >> 1)).to_u8()
+}
+
+pub fn BayerPattern.shifted(p: BayerPattern, dx: u64, dy: u64) -> BayerPattern {
+    match red_site(p) ^ site(dx, dy) { 0 => .Rggb, 1 => .Grbg, 2 => .Gbrg, _ => .Bggr }
+}
+
+@derive(Eq, Show)
+pub struct Metadata {
+    pub make: str = "",
+    pub model: str = "",
+    pub lens: str = "",
+    pub orientation: heme.core.ExifOrientation = .Normal,
+    pub iso: Option<u32> = .None,
+    pub exposure_time: Option<(u32, u32)> = .None,
+    pub f_number: Option<(u32, u32)> = .None,
+    pub focal_length: Option<(u32, u32)> = .None,
+    pub date_time_original: Option<str> = .None,
+    pub raw_exif: Vec<u8> = [],
+}
+
+@derive(Copy, Eq, Show)
+pub struct DecodeOptions {
+    pub max_pixels: u64 = 268435456,
+    pub preserve_exif: bool = true,
+}
+
+/// Sensor coordinates are absolute, including both rectangles and the
+/// origins of the pattern and four site levels. Precision is linearized.
+@derive(Eq, Show)
+pub struct Probe {
+    pub width: u32,
+    pub height: u32,
+    pub active_rect: heme.core.TileRect,
+    pub crop_rect: heme.core.TileRect,
+    pub bits_per_sample: u8,
+    pub pattern: BayerPattern,
+    pub black_level: [f32; 4],
+    pub white_level: [f32; 4],
+    pub wb_as_shot: [f32; 3],
+    pub xyz_to_cam_d65: [f32; 9],
+    pub brand: Brand,
+    pub compression: Compression,
+    pub info: Metadata,
+}
+
+/// A decoded sensor and its geometry, calibration and source metadata.
+@derive(Eq)
+pub struct Frame {
+    pub probe: Probe,
+    pub cfa: Vec<u16>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum DemosaicMethod { Rcd, Bilinear, HalfSize }
+
+@derive(Copy, Eq, Show)
+pub enum HighlightMode { Clip, Unclip, Blend }
+
+@derive(Copy, Eq, Show)
+pub enum WhiteBalance { AsShot, Multipliers { r: f32, g: f32, b: f32 }, Auto }
+
+@derive(Copy, Eq, Show)
+pub struct RenderOptions {
+    pub demosaic: DemosaicMethod = .Rcd,
+    pub wb: WhiteBalance = .AsShot,
+    pub highlights: HighlightMode = .Blend,
+    pub output_space: heme.core.ColorSpace = .LinearDisplayP3,
+    pub output_format: heme.core.PixelFormat = .F32,
+    pub apply_crop: bool = true,
+    pub auto_orient: bool = false,
+    pub exposure_ev: f32 = 0.0f32,
+}

@@ -1,0 +1,130 @@
+namespace heme.raw
+
+// Daylight ColorMatrix2 coefficients, in the 1/10000 units used by
+// LibRaw's colordata table. Bodies sharing a calibration are grouped.
+priv fn sony_matrix(model: str) -> Option<[f32; 9]> {
+    let m: [i32; 9] = match model {
+        "ILCE-7RM4" | "ILCE-7RM4A" => [7662,-2686,-660,-5240,12965,2530,-796,1508,6167],
+        "ILCE-7RM3" | "ILCE-7RM3A" => [6640,-1847,-503,-5238,13010,2474,-993,1673,6527],
+        "ILCE-7" | "ILCE-7M2" => [5271,-712,-347,-6153,13653,2763,-1601,2366,7242],
+        "ILCE-7R" => [4913,-541,-202,-6130,13513,2906,-1564,2151,7183],
+        "ILCE-7S" | "ILCE-7SM2" => [5838,-1430,-246,-3497,11477,2297,-748,1885,5778],
+        "DSC-RX1" | "DSC-RX1R" => [6344,-1612,-462,-4863,12477,2681,-865,1786,6899],
+        "ILCE-7RM2" | "DSC-RX1RM2" => [6629,-1900,-483,-4618,12349,2550,-622,1381,6514],
+        "ILCE-7RM5" | "ILCE-7CR" => [8200,-2976,-719,-4296,12053,2532,-429,1282,5774],
+        "ILCE-7M3" | "ILCE-7C" => [7374,-2389,-551,-5435,13162,2519,-1006,1795,6552],
+        "ILCE-7M4" | "ILCE-7CM2" | "ILME-FX2" => [7460,-2365,-588,-5687,13442,2474,-624,1156,6584],
+        "ILCE-7SM3" | "ILME-FX3" | "ILME-FX3A" | "ZV-E1" => [6912,-2127,-469,-4470,12175,2587,-398,1478,6492],
+        "ILCE-1" => [8161,-2947,-739,-4811,12668,2389,-437,1229,6524],
+        "ILCE-1M2" => [10058,-4074,-932,-4777,12731,2274,-544,1282,6102],
+        "ILCE-9" | "ILCE-9M2" => [6389,-1703,-378,-4562,12265,2587,-670,1489,6550],
+        "ILCE-9M3" => [9811,-3908,-752,-3704,11577,2417,-73,950,5980],
+        "ILCE-3000" | "ILCE-5000" | "ILCE-5100" | "ILCE-6000" => [5991,-1456,-455,-4764,12135,2980,-707,1425,6701],
+        "ILCE-6100" | "ILCE-6400" | "ILCE-6600" => [7657,-2847,-607,-4083,11966,2389,-684,1418,5844],
+        "ILCE-6300" | "ILCE-6500" => [5973,-1695,-419,-3826,11797,2293,-639,1398,5789],
+        "ILCE-6700" | "ILME-FX30" | "ZV-E10M2" => [6972,-2408,-600,-4330,12101,2515,-388,1277,5847],
+        _ => return .None,
+    }
+    let xyz = [0.0f32; 9]
+    for i in 0..9u64 { xyz[i] = m[i].to_f32() / 10000.0f32 }
+    .Some(xyz)
+}
+
+// The Alpha family uses a common pedestal, scaled for the sensor precision.
+// Modern Sony 16-bit containers still carry 14 significant bits.
+priv fn sony_defaults(bits: u8, model: str) -> (f32, f32) {
+    if bits == 12 { return (128.0f32, 4095.0f32) }
+    if bits == 16 && sony_matrix(model) is .None { return (2048.0f32, 65535.0f32) }
+    (512.0f32, 16383.0f32)
+}
+
+priv fn primary_xyz(space: heme.core.ColorSpace) -> [f32; 9] fails { heme.core.HemeError } {
+    match space {
+        .LinearDisplayP3 => [
+            0.48657095f32, 0.26566769f32, 0.19821729f32,
+            0.22897456f32, 0.69173852f32, 0.07928691f32,
+            0.0f32, 0.04511338f32, 1.04394437f32,
+        ],
+        .LinearAdobeRgb => [
+            0.57666904f32, 0.18555824f32, 0.18822865f32,
+            0.29734498f32, 0.62736357f32, 0.07529146f32,
+            0.02703136f32, 0.07068885f32, 0.99133754f32,
+        ],
+        .LinearSrgb => [
+            0.41239080f32, 0.35758434f32, 0.18048079f32,
+            0.21263901f32, 0.71516868f32, 0.07219232f32,
+            0.01933082f32, 0.11919478f32, 0.95053215f32,
+        ],
+        _ => fail .UnsupportedFormat { detail: "RAW output requires an RGB color space" },
+    }
+}
+
+priv fn product(a: [f32; 9], b: [f32; 9]) -> [f32; 9] {
+    let m = [0.0f32; 9]
+    for r in [0u64, 3, 6] {
+        for c in 0..3u64 {
+            m[r + c] = a[r] * b[c] + a[r + 1] * b[c + 3] + a[r + 2] * b[c + 6]
+        }
+    }
+    m
+}
+
+priv fn inverse(m: [f32; 9]) -> [f32; 9] fails { heme.core.HemeError } {
+    let inv = [0.0f32; 9]
+    for r in 0..3u64 {
+        let a = (r + 1) % 3 * 3
+        let b = (r + 2) % 3 * 3
+        for c in 0..3u64 {
+            let x = (c + 1) % 3
+            let y = (c + 2) % 3
+            inv[c * 3 + r] = m[a + x] * m[b + y] - m[a + y] * m[b + x]
+        }
+    }
+    let det = m[0] * inv[0] + m[1] * inv[3] + m[2] * inv[6]
+    if !std.f32.is_finite(det) || std.f32.abs(det) < 0.000001f32 {
+        fail .InvalidParameter { detail: "singular RAW color matrix" }
+    }
+    for i in 0..9u64 { inv[i] /= det }
+    inv
+}
+
+priv fn normalize_rows(mut m: [f32; 9]) fails { heme.core.HemeError } {
+    for r in [0u64, 3, 6] {
+        let sum = m[r] + m[r + 1] + m[r + 2]
+        if !std.f32.is_finite(sum) || sum <= 0.000001f32 {
+            fail .InvalidParameter { detail: "invalid camera neutral" }
+        }
+        for c in r..r + 3 { m[c] /= sum }
+    }
+}
+
+// Sony 0x7800 is a camera-to-RGB correction, not a DNG XYZ-to-camera
+// matrix. Assume sRGB primaries only when no model calibration is known.
+priv fn calibrated_xyz(model: str, correction: [f32; 9]) -> [f32; 9] {
+    if sony_matrix(model) is .Some(m) { return m }
+    let ccm = correction
+    if (try normalize_rows(mut ccm)) is .Ok(_) {
+        if (try primary_xyz(.LinearSrgb)) is .Ok(xyz) {
+            if (try inverse(product(xyz, ccm))) is .Ok(m) { return m }
+        }
+    }
+    [0.5991f32,-0.1456f32,-0.0455f32,-0.4764f32,1.2135f32,0.298f32,-0.0707f32,0.1425f32,0.6701f32]
+}
+
+/// Invert the working-to-camera transform after applying the camera's
+/// D65 neutral gains. The input samples have already been white balanced.
+pub fn cam_to_working_rgb(xyz_to_cam_d65: [f32; 9], space: heme.core.ColorSpace) -> [f32; 9]
+    fails { heme.core.HemeError } {
+    // Cmyk.to_linear() uses sRGB as an interchange space, so check the
+    // requested output before selecting the working primaries.
+    if space.default_channels() != 3 {
+        fail .UnsupportedFormat { detail: "RAW output requires an RGB color space" }
+    }
+    let m = product(xyz_to_cam_d65, primary_xyz(space.to_linear())?)
+    normalize_rows(mut m)?
+    let inv = inverse(m)?
+    for r in [0u64, 3, 6] {
+        inv[r + 2] = 1.0f32 - (inv[r] + inv[r + 1])
+    }
+    inv
+}

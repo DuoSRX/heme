@@ -1,0 +1,289 @@
+namespace heme.raw
+
+// All offsets and counts originate in classic TIFF (at most u32). Use
+// widened arithmetic and expose a field only after checking its full span.
+@derive(Copy)
+priv struct Directory {
+    at: u64 = 0,
+    count: u64 = 0,
+    le: bool = true,
+    base: u64 = 0,
+}
+
+@derive(Copy)
+priv struct Field {
+    at: u64 = 0,
+    count: u64 = 0,
+    size: u64 = 0,
+    kind: u64 = 0,
+    le: bool = true,
+}
+
+priv fn short(d: [u8], at: u64, le: bool) -> u64 {
+    if le { d.load_u16_le(at).to_u64() } else { d.load_u16_be(at).to_u64() }
+}
+
+priv fn long(d: [u8], at: u64, le: bool) -> u64 {
+    if le { d.load_u32_le(at).to_u64() } else { d.load_u32_be(at).to_u64() }
+}
+
+priv fn directory(d: [u8], pos: u64, le: bool, base: u64 = 0) -> Directory fails { heme.core.HemeError } {
+    if (base == 0 && pos < 8) || pos + 2 > d.len() { fail .MalformedInput { detail: "RAW directory offset" } }
+    let count = short(d, pos, le)
+    if count > 4096 || pos + 2 + 12 * count > d.len() { fail .MalformedInput { detail: "RAW directory length" } }
+    Directory { at: pos + 2, count, le, base }
+}
+
+priv fn root_ifd(d: [u8]) -> Directory fails { heme.core.HemeError } {
+    let le = d.starts_with(b"II")
+    if d.len() < 8 || (!le && !d.starts_with(b"MM")) || short(d, 2, le) != 42 {
+        fail .UnsupportedFormat { detail: "expected classic TIFF RAW header" }
+    }
+    directory(d, long(d, 4, le), le)?
+}
+
+priv fn field_at(dir: Directory, d: [u8], p: u64) -> Field {
+    let le = dir.le
+    let kind = short(d, p + 2, le)
+    let size = match kind {
+        1 | 2 | 6 | 7 => 1u64,
+        3 | 8 => 2u64,
+        4 | 9 | 11 | 13 => 4u64,
+        5 | 10 | 12 => 8u64,
+        _ => return Field {},
+    }
+    let count = long(d, p + 4, le)
+    let bytes = size * count
+    let at = p + 8
+    if bytes > 4 {
+        let offset = long(d, at, le)
+        // SR2 addresses are relative to the original TIFF header.
+        if offset < dir.base { return Field {} }
+        at = offset - dir.base
+    }
+    if at + bytes > d.len() { return Field {} }
+    Field { at, count, size, kind, le }
+}
+
+priv fn tag_field(dir: Directory, d: [u8], tag: u64) -> Field {
+    for i in 0..dir.count {
+        let p = dir.at + i * 12
+        if short(d, p, dir.le) == tag { return field_at(dir, d, p) }
+    }
+    Field {}
+}
+
+priv fn tag_uint(f: Field, d: [u8], i: u64, fallback: u64 = 0) -> u64 {
+    if i >= f.count || f.kind == 11 { return fallback }
+    let p = f.at + i * f.size
+    match f.size {
+        1 => d[p].to_u64(),
+        2 => short(d, p, f.le),
+        4 => long(d, p, f.le),
+        _ => fallback,
+    }
+}
+
+priv fn tag_value(dir: Directory, d: [u8], tag: u64, fallback: u64 = 0) -> u64 {
+    tag_uint(tag_field(dir, d, tag), d, 0, fallback)
+}
+
+priv fn tag_number(f: Field, d: [u8], i: u64) -> f64 fails { heme.core.HemeError } {
+    if i >= f.count { fail .MalformedInput { detail: "missing RAW tag value" } }
+    if f.kind == 11 || f.kind == 12 { fail .UnsupportedFormat { detail: "floating-point RAW field" } }
+    if f.size != 8 { return tag_uint(f, d, i).to_f64() }
+    let p = f.at + 8 * i
+    let den = long(d, p + 4, f.le)
+    if den == 0 { fail .MalformedInput { detail: "zero RAW denominator" } }
+    long(d, p, f.le).to_f64() / den.to_f64()
+}
+
+priv fn tag_ascii(dir: Directory, d: [u8], tag: u64) -> str {
+    let f = tag_field(dir, d, tag)
+    if f.size != 1 || f.count > 4096 { return "" }
+    let end = d.find_byte(f.at, f.at + f.count, 0)
+    while end > f.at && d[end - 1] == 32 { end -= 1 }
+    std.bytes.to_str(d[f.at..end]) ?? ""
+}
+
+priv fn tag_fraction(dir: Directory, d: [u8], tag: u64) -> Option<(u32, u32)> {
+    let f = tag_field(dir, d, tag)
+    if f.kind != 5 || f.count != 1 { return .None }
+    let den = long(d, f.at + 4, f.le)
+    if den == 0 { return .None }
+    .Some((long(d, f.at, f.le).to_u32(), den.to_u32()))
+}
+
+// Bound the queue as well as the visited set. An adversary can alias the
+// same offset array from every directory or cycle via the next-IFD link.
+priv fn directories(d: [u8], root: Directory) -> Vec<Directory> fails { heme.core.HemeError } {
+    let todo = Vec.with_capacity<u64>(64)
+    todo.push(root.at - 2)
+    let result: Vec<Directory> = []
+    while result.len() < todo.len() {
+        let dir = directory(d, todo[result.len()], root.le)?
+        result.push(dir)
+        let end = dir.at + 12 * dir.count
+        if end + 4 > d.len() { fail .MalformedInput { detail: "short RAW next IFD" } }
+        let next = long(d, end, dir.le)
+        if next != 0 {
+            if todo.len() >= 64 || todo.contains(next) { fail .MalformedInput { detail: "cyclic RAW directory" } }
+            todo.push(next)
+        }
+        for id in [330u64, 0x8769] {
+            let links = tag_field(dir, d, id)
+            if links.count == 0 { continue }
+            if links.size != 4 || links.count > 64 - todo.len() {
+                if id == 0x8769 { continue }
+                fail .MalformedInput { detail: "invalid RAW IFD links" }
+            }
+            for i in 0..links.count {
+                let off = tag_uint(links, d, i)
+                if id == 0x8769 {
+                    if todo.contains(off) || (try directory(d, off, root.le)).is_err() { continue }
+                    todo.push(off)
+                    continue
+                }
+                if todo.contains(off) { fail .MalformedInput { detail: "repeated RAW directory" } }
+                todo.push(off)
+            }
+        }
+    }
+    result
+}
+
+priv fn is_sensor(dir: Directory, d: [u8]) -> bool {
+    tag_value(dir, d, 262) == 32803 || tag_value(dir, d, 259) == 32767
+}
+
+priv fn tiff_source(root: Directory, d: [u8]) -> Option<Source> {
+    if tag_field(root, d, 0xc612).count != 0 { return .Some(.Dng) }
+    let make = tag_ascii(root, d, 271)
+    if make != "SONY" && make != "Sony" && make != "sony" { return .None }
+    if is_sensor(root, d) || tag_field(root, d, 330).count != 0 || tag_field(root, d, 0xc634).count != 0 {
+        return .Some(.SonyArw(root))
+    }
+    .None
+}
+
+priv const MEDIA_LINKS: [u16; 11] = [273, 279, 324, 325, 330, 513, 514, 0xc634, 0x7200, 0x7201, 0x7221]
+
+// Sony MakerNote offsets are absolute. Preserve the original layout of
+// EXIF, GPS and interoperability data, without copying unreferenced gaps,
+// previews or the sensor. Compact only the entry list within each IFD.
+priv fn preserve_tree(d: [u8], root: Directory) -> Option<Vec<u8>> {
+    let out = std.slice.to_vec(d[..8])
+    let dirs: Vec<Directory> = [root]
+    let budget = 16777216u64
+    let index = 0u64
+    while index < dirs.len() {
+        let dir = dirs[index]
+        let extent = dir.at + dir.count * 12 + 4
+        if extent > d.len() || extent > 16777216 { return .None }
+        if extent > out.len() { out.resize_u8(extent, 0) }
+        let kept = 0u64
+        for i in 0..dir.count {
+            let p = dir.at + i * 12
+            let tag = short(d, p, dir.le)
+            let media = false
+            if index == 0 {
+                for id in MEDIA_LINKS { if tag == id.to_u64() { media = true } }
+            }
+            if media {
+                continue
+            }
+            let f = field_at(dir, d, p)
+            if f.kind == 0 || f.kind == 13 { continue }
+            if (index == 0 && (tag == 0x8769 || tag == 0x8825)) || (index != 0 && tag == 0xa005) {
+                if dirs.len() >= 4 || f.kind != 4 || f.count != 1 { return .None }
+                let sub = directory(d, tag_uint(f, d, 0), dir.le) ?? return .None
+                dirs.push(sub)
+            }
+            let bytes = f.count * f.size
+            if bytes > 4 {
+                let end = f.at + bytes
+                if end > 16777216 || bytes > budget || f.at < 8 { return .None }
+                budget -= bytes
+                if end > out.len() { out.resize_u8(end, 0) }
+                let _ = std.slice.copy_bytes(mut out.slice_mut(f.at, end), d[f.at..end])
+            }
+            let dest = dir.at + kept * 12
+            let _ = std.slice.copy_bytes(mut out.slice_mut(dest, dest + 12), d[p..p + 12])
+            kept += 1
+        }
+        out[dir.at - 2] = if dir.le { kept.to_u8() } else { (kept >> 8).to_u8() }
+        out[dir.at - 1] = if dir.le { (kept >> 8).to_u8() } else { kept.to_u8() }
+        index += 1
+    }
+    .Some(move out)
+}
+
+priv fn metadata(d: [u8], root: Directory, exif: Directory, preserve: bool) -> Metadata {
+    let iso = tag_value(exif, d, 0x8827)
+    if iso == 0 || iso == 65535 { iso = tag_value(exif, d, 0x8832, iso) }
+    let time = tag_ascii(exif, d, 0x9003)
+    let info = Metadata {
+        make: tag_ascii(root, d, 271), model: tag_ascii(root, d, 272), lens: tag_ascii(exif, d, 0xa434),
+        orientation: heme.core.ExifOrientation.from_tag(tag_value(root, d, 274).to_u16()),
+        iso: if iso != 0 { .Some(iso.to_u32()) } else { .None },
+        date_time_original: if time != "" { .Some(move time) } else { .None },
+        exposure_time: tag_fraction(exif, d, 0x829a), f_number: tag_fraction(exif, d, 0x829d),
+        focal_length: tag_fraction(exif, d, 0x920a),
+    }
+    if preserve {
+        if preserve_tree(d, root) is .Some(tree) {
+            info.raw_exif = move tree
+        } else if (try heme.codecs.parse_exif(d)) is .Ok(doc) {
+            // A sparse TIFF can keep a small EXIF directory far from
+            // the header. Fall back to a compact rebased document.
+            let editable = doc
+            for tag in MEDIA_LINKS {
+                let _ = editable.remove_tag(.Ifd0, tag)
+            }
+            info.raw_exif = heme.codecs.serialize_exif(editable, false) ?? []
+        }
+    }
+    info
+}
+
+// Rank by resolution before encoded length. A tiny, high-quality
+// thumbnail may occupy more bytes than a larger compressed preview.
+priv fn preview_pixels(jpeg: [u8]) -> u64 {
+    if !jpeg.starts_with(b"\xff\xd8") { return 0 }
+    let p = 2u64
+    for _ in 0..256u64 {
+        if p + 4 > jpeg.len() || jpeg[p] != 255 { return 0 }
+        let marker = jpeg[p + 1]
+        let n = jpeg.load_u16_be(p + 2).to_u64()
+        if n < 2 || p + 2 + n > jpeg.len() { return 0 }
+        if marker == 0xc0 || marker == 0xc1 || marker == 0xc2 {
+            if n < 8 { return 0 }
+            return jpeg.load_u16_be(p + 5).to_u64() * jpeg.load_u16_be(p + 7).to_u64()
+        }
+        if marker == 0xc3 || marker == 0xda { return 0 }
+        p += 2 + n
+    }
+    0
+}
+
+priv fn consider_preview(d: [u8], at: u64, n: u64, mut best: (u64, u64, u64)) {
+    if n < 4 || at < 8 || at + n > d.len() || n > 134217728 { return }
+    let pixels = preview_pixels(d[at..at + n])
+    if pixels > best.2 || (pixels != 0 && pixels == best.2 && n > best.1) { best = (at, n, pixels) }
+}
+
+/// Copy only the largest self-contained preview. Sensor tiles never
+/// participate, even if they are individually wrapped in JPEG streams.
+pub fn extract_preview_jpeg(data: [u8]) -> Option<Vec<u8>> {
+    let root = root_ifd(data) ?? return .None
+    let dirs = directories(data, root) ?? return .None
+    let best = (0u64, 0u64, 0u64)
+    for dir in dirs.view_of() {
+        consider_preview(data, tag_value(dir, data, 513), tag_value(dir, data, 514), mut best)
+        if !is_sensor(dir, data) && tag_field(dir, data, 273).count == 1 {
+            consider_preview(data, tag_value(dir, data, 273), tag_value(dir, data, 279), mut best)
+        }
+    }
+    if best.1 == 0 { return .None }
+    .Some(std.slice.to_vec(data[best.0..best.0 + best.1]))
+}
