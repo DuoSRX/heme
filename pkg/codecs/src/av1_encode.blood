@@ -19,76 +19,93 @@ priv fn av_fwht(mut v: [i64], p: u64, step: u64) {
 // self-transpose, an ordinary rotation transposes by exchanging its inputs
 // and outputs. Keep four fractional bits through both passes.
 @inline
-priv fn av_fold(mut v: [i64], a: u64, b: u64) {
+@overflow(wrap)
+priv fn av_fold(mut v: [i64; 32], a: u64, b: u64) {
     let x = v[a]
     let y = v[b]
     v[a] = x + y
     v[b] = x - y
 }
 
-priv fn av_fdct(mut v: [i64], n: u64) {
+// Forward transforms only see 8-bit samples and slopes in [-16,16].
+// Even 32x32 coherent residuals and the Q12 products fit easily in i64.
+// Fixed-size lines let the constant rotations fold without slice checks.
+@inline
+@overflow(wrap)
+priv fn av_rotate(mut v: [i64; 32], a: u64, b: u64, angle: u64, flip: bool) {
+    let cos = AV_COS[angle]
+    let sin = AV_COS[av_abs(64 - angle.to_i64()).to_u64()]
+    let x = (v[a] * cos - v[b] * sin + 2048) >> 12
+    let y = (v[a] * sin + v[b] * cos + 2048) >> 12
+    v[a] = if flip { y } else { x }
+    v[b] = if flip { x } else { y }
+}
+
+@overflow(wrap)
+priv fn av_fdct(mut v: [i64; 32], n: u64) {
     // Fixed rotation indices avoid recalculating the angles on every line.
     if n == 32 {
         for i in 0..16u64 { av_fold(mut v, i, 31 - i) }
-        for i in 0..4u64 { av_butterfly(mut v, 27 - i, 20 + i, 32, true) }
+        for i in 0..4u64 { av_rotate(mut v, 27 - i, 20 + i, 32, true) }
         for i in 0..4u64 {
             av_fold(mut v, 16 + i, 23 - i)
             av_fold(mut v, 31 - i, 24 + i)
         }
-        for i in 0..4u64 { av_butterfly(mut v, 29 - i, 18 + i, if i < 2 { 48u64 } else { 112u64 }, true) }
+        for i in 0..4u64 { av_rotate(mut v, 29 - i, 18 + i, if i < 2 { 48u64 } else { 112u64 }, true) }
         for i in 0..2u64 {
             av_fold(mut v, 16 + i, 19 - i)
             av_fold(mut v, 23 - i, 20 + i)
             av_fold(mut v, 24 + i, 27 - i)
             av_fold(mut v, 31 - i, 28 + i)
         }
-        av_butterfly(mut v, 30, 17, 56, true)
-        av_butterfly(mut v, 29, 18, 120, true)
-        av_butterfly(mut v, 26, 21, 24, true)
-        av_butterfly(mut v, 25, 22, 88, true)
+        av_rotate(mut v, 30, 17, 56, true)
+        av_rotate(mut v, 29, 18, 120, true)
+        av_rotate(mut v, 26, 21, 24, true)
+        av_rotate(mut v, 25, 22, 88, true)
         for i in 0..4u64 {
             av_fold(mut v, 16 + 4 * i, 17 + 4 * i)
             av_fold(mut v, 19 + 4 * i, 18 + 4 * i)
         }
         let angles: [u64; 8] = [62, 30, 46, 14, 54, 22, 38, 6]
-        for i in 0..8u64 { av_butterfly(mut v, 31 - i, 16 + i, angles[i], false) }
+        for i in 0..8u64 { av_rotate(mut v, 31 - i, 16 + i, angles[i], false) }
     }
     if n >= 16 {
         for i in 0..8u64 { av_fold(mut v, i, 15 - i) }
-        av_butterfly(mut v, 13, 10, 32, true)
-        av_butterfly(mut v, 12, 11, 32, true)
+        av_rotate(mut v, 13, 10, 32, true)
+        av_rotate(mut v, 12, 11, 32, true)
         av_fold(mut v, 8, 11)
         av_fold(mut v, 9, 10)
         av_fold(mut v, 15, 12)
         av_fold(mut v, 14, 13)
-        av_butterfly(mut v, 14, 9, 48, true)
-        av_butterfly(mut v, 13, 10, 112, true)
+        av_rotate(mut v, 14, 9, 48, true)
+        av_rotate(mut v, 13, 10, 112, true)
         av_fold(mut v, 8, 9)
         av_fold(mut v, 11, 10)
         av_fold(mut v, 12, 13)
         av_fold(mut v, 15, 14)
-        av_butterfly(mut v, 15, 8, 60, false)
-        av_butterfly(mut v, 14, 9, 28, false)
-        av_butterfly(mut v, 13, 10, 44, false)
-        av_butterfly(mut v, 12, 11, 12, false)
+        av_rotate(mut v, 15, 8, 60, false)
+        av_rotate(mut v, 14, 9, 28, false)
+        av_rotate(mut v, 13, 10, 44, false)
+        av_rotate(mut v, 12, 11, 12, false)
     }
     if n >= 8 {
         for i in 0..4u64 { av_fold(mut v, i, 7 - i) }
-        av_butterfly(mut v, 6, 5, 32, true)
+        av_rotate(mut v, 6, 5, 32, true)
         av_fold(mut v, 4, 5)
         av_fold(mut v, 7, 6)
-        av_butterfly(mut v, 7, 4, 56, false)
-        av_butterfly(mut v, 6, 5, 24, false)
+        av_rotate(mut v, 7, 4, 56, false)
+        av_rotate(mut v, 6, 5, 24, false)
     }
     av_fold(mut v, 0, 3)
     av_fold(mut v, 1, 2)
-    av_butterfly(mut v, 0, 1, 32, true)
-    av_butterfly(mut v, 3, 2, 48, false)
+    av_rotate(mut v, 0, 1, 32, true)
+    av_rotate(mut v, 3, 2, 48, false)
 }
 
 // Approximate -log2(probability) in 1/32 bits, interpolating between
 // powers of two. Read the tile's current Q15 CDF without adapting it.
 @inline
+@overflow(wrap)
 priv fn av_rate(e: AvEc, off: u64, symbol: u64) -> i64 {
     let start = if symbol == 0 { 0u64 } else { e.cdf[off + symbol - 1].to_u64() }
     let mass = std.num.max(4u64, e.cdf[off + symbol].to_u64() - start)
@@ -112,6 +129,7 @@ priv fn av_end_rate(e: AvEc, area: u64, uv: u64, ctx: u64, k: u64) -> i64 {
 // ending here and with dropping the tail entirely. Distortion is relative
 // to coding zero, in squared Q4 transform units. Once the retained energy
 // covers even an expensive EOB, stop considering shorter tails.
+@overflow(wrap)
 priv fn av_quantize(mut t: AvTile, tx: AvTx, dc: i64, ac: i64, skip: u64) -> u64 {
     let w = tx.w
     let h = tx.h
@@ -121,7 +139,6 @@ priv fn av_quantize(mut t: AvTile, tx: AvTx, dc: i64, ac: i64, skip: u64) -> u64
     let shape = av_flag(h > w) + 2 * av_flag(w > h)
     // A bit costs 0.10 of a squared step. Q4 squared / Q5 rate = 8.
     let lambda = ac * ac * 4 / 5
-    let overhead = lambda * (av_rate(t.ec, skip, 0) - av_rate(t.ec, skip, 1))
     let cost = 0i64
     let end = 0u64
     let fixed = false
@@ -131,12 +148,14 @@ priv fn av_quantize(mut t: AvTile, tx: AvTx, dc: i64, ac: i64, skip: u64) -> u64
         let v = t.coeff[p]
         let a = av_abs(v)
         let step = 16 * (if p == 0 { dc } else { ac })
-        let nearest = (a + step / 2) / step
-        let level = nearest
-        if level == 0 && (fixed || end == 0) {
+        // Interior zeros have no effect once the end is fixed. Before
+        // the first nonzero they are outside the coded scan altogether.
+        if a < step / 2 && (fixed || end == 0) {
             t.coeff[p] = 0
             continue
         }
+        let nearest = if a < step / 2 { 0i64 } else { (a + step / 2) / step }
+        let level = nearest
         // Large levels can only fix the EOB after comparing the cost of
         // any later coefficients with stopping here. Their additional
         // range bits are common to both estimates.
@@ -189,43 +208,46 @@ priv fn av_quantize(mut t: AvTile, tx: AvTx, dc: i64, ac: i64, skip: u64) -> u64
         }
         t.coeff[p] = if v < 0 { -level } else { level }
     }
-    if !fixed && cost + overhead >= 0 {
+    if !fixed && end != 0 && cost + lambda * (av_rate(t.ec, skip, 0) - av_rate(t.ec, skip, 1)) >= 0 {
         for i in 0..end { t.coeff[t.scan[i]] = 0 }
         return 0
     }
     end
 }
 
+priv const AV_REV: [u64; 32] = [0, 16, 8, 24, 4, 20, 12, 28, 2, 18, 10, 26, 6, 22, 14, 30,
+        1, 17, 9, 25, 5, 21, 13, 29, 3, 19, 11, 27, 7, 23, 15, 31]
+
 // The butterfly output is bit-reversed. Transpose while permuting so
 // both passes operate on contiguous lines. Normalize to eight times the
 // orthonormal transform, plus four fractional bits for quantization.
+@overflow(wrap)
 priv fn av_dct_block(mut t: AvTile, tx: AvTx, plane: u64, slope: i64) {
     let w = tx.w
     let h = tx.h
     let stride = t.planes[plane].stride
     let pos = tx.y * stride + tx.x
+    let line = [0i64; 32]
     let sx = 5 - av_log(w)
     let sy = 5 - av_log(h)
-    let rev: [u64; 32] = [0, 16, 8, 24, 4, 20, 12, 28, 2, 18, 10, 26, 6, 22, 14, 30,
-        1, 17, 9, 25, 5, 21, 13, 29, 3, 19, 11, 27, 7, 23, 15, 31]
     for i in 0..h {
         for j in 0..w {
             let k = pos + i * stride + j
             let pred = t.planes[tx.plane].pixels[k].to_i64()
-            t.line[j] = t.planes[plane].source[k].to_i64() * 16 - 2 * slope * pred
+            line[j] = t.planes[plane].source[k].to_i64() * 16 - 2 * slope * pred
         }
-        av_fdct(mut t.line.view_of_mut(), w)
-        for j in 0..w { t.scratch[(rev[j] >> sx) * h + i] = t.line[j] }
+        av_fdct(mut line, w)
+        for j in 0..w { t.scratch[(AV_REV[j] >> sx) * h + i] = line[j] }
     }
     // The rectangular partitions have a 2:1 aspect ratio (1/sqrt(2) in Q12).
     let scale = if w == h { 4096i64 } else { 2896i64 }
     let shift = 8 + av_log(std.num.min(w, h)).to_i64()
     for i in 0..w {
-        for j in 0..h { t.line[j] = t.scratch[i * h + j] }
-        av_fdct(mut t.line.view_of_mut(), h)
+        for j in 0..h { line[j] = t.scratch[i * h + j] }
+        av_fdct(mut line, h)
         for j in 0..h {
-            let k = (rev[j] >> sy) * w + i
-            let v = (t.line[j] * scale + (1i64 << (shift - 1))) >> shift
+            let k = (AV_REV[j] >> sy) * w + i
+            let v = (line[j] * scale + (1i64 << (shift - 1))) >> shift
             if plane == tx.plane { t.coeff[k] = v }
             else { t.scratch[plane * 1024 + k] = v }
         }
@@ -236,6 +258,7 @@ priv fn av_dct_block(mut t: AvTile, tx: AvTx, plane: u64, slope: i64) {
 // adjacent levels and charge error in all three channels. Limit the
 // chroma penalty at the cost of coding a separate residual. This keeps
 // unrelated color detail from pulling green away from its own optimum.
+@overflow(wrap)
 priv fn av_joint_levels(mut t: AvTile, tx: AvTx, cfl: [i64; 3], ac: i64, chroma: i64) {
     let step = ac * 16
     let uv = chroma * 16
@@ -244,6 +267,13 @@ priv fn av_joint_levels(mut t: AvTile, tx: AvTx, cfl: [i64; 3], ac: i64, chroma:
         let g = t.coeff[k]
         let b = t.scratch[1024 + k]
         let r = t.scratch[2048 + k]
+        // At zero, even eliminating both chroma errors cannot pay for
+        // the cheapest nonzero green level and its signaling penalty.
+        if av_abs(g) < step / 2 && std.num.min(cap, b * b) + std.num.min(cap, r * r)
+            <= step * (step - 2 * av_abs(g)) + step * step / 2 {
+            t.coeff[k] = 0
+            continue
+        }
         let value = (av_abs(g) + step / 2) / step
         let nearest = if g < 0 { -value } else { value }
         let best = std.i64.MAX
@@ -304,6 +334,7 @@ priv fn av_forward(mut t: AvTile, f: AvFrame, tx: AvTx, cfl: [i64; 3], skip: u64
 // Reserve 64x64 for exact fills. For smaller blocks compare activity in
 // each quadrant, with a quantizer-dependent noise floor. A single strong
 // transition across the middle often needs only two transforms.
+@overflow(wrap)
 priv fn av_partition_choice(t: AvTile, f: AvFrame, x: u64, y: u64, n: u64) -> u64 {
     if n == 8 { return 0 }
     if n > 64 || x + n > t.w || y + n > t.h { return 3 }
@@ -359,6 +390,7 @@ priv fn av_partition_choice(t: AvTile, f: AvFrame, x: u64, y: u64, n: u64) -> u6
 // Compare full-block SAD and the current mode and angle bit costs.
 // A constant offset needs only one DC coefficient, so discount it when
 // scoring DC. The reversible path keeps its small fixed search budget.
+@overflow(wrap)
 priv fn av_mode(p: AvPlane, e: AvEc, off: u64, q: u64, x: u64, y: u64, w: u64, h: u64) -> u64 {
     let stride = p.stride
     if (x == 0 && y == 0) || w == 64 { return 0 }
@@ -388,38 +420,58 @@ priv fn av_mode(p: AvPlane, e: AvEc, off: u64, q: u64, x: u64, y: u64, w: u64, h
         loss[0] += av_abs(mean - dc) * 2
         dc = mean
     }
+    // A single edge runs from bottom-left through the corner to
+    // top-right. Extend the final sample for the D45 projection.
+    let edge = [0i64; 97]
+    edge[h] = corner
+    for i in 0..h { edge[h - 1 - i] = if x == 0 { dc } else { p.pixels[pos + i * stride - 1].to_i64() } }
+    for j in 0..w { edge[h + 1 + j] = if y == 0 { dc } else { p.pixels[pos + j - stride].to_i64() } }
+    for i in 0..h { edge[h + w + 1 + i] = right }
     let rows = if q == 0 { 4u64 } else { h }
     let cols = if q == 0 { 4u64 } else { w }
-    for row in 0..rows {
-        for col in 0..cols {
+    if x == 0 || y == 0 {
+        // Only DC and the two axis-aligned modes are available here.
+        for row in 0..rows {
             let i = if q == 0 { (2 * row + 1) * h / 8 } else { row }
+            let l = edge[h - 1 - i]
+            for col in 0..cols {
+                let j = if q == 0 { (2 * col + 1) * w / 8 } else { col }
+                let v = p.source[pos + i * stride + j].to_i64()
+                loss[0] += av_abs(v - dc)
+                loss[1] += av_abs(v - edge[h + 1 + j])
+                loss[2] += av_abs(v - l)
+            }
+        }
+        let best = if loss[1] < loss[0] { 1u64 } else { 0u64 }
+        return if loss[2] < loss[best] { 2u64 } else { best }
+    }
+    for row in 0..rows {
+        let i = if q == 0 { (2 * row + 1) * h / 8 } else { row }
+        let l = edge[h - 1 - i]
+        let du = av_abs(l - corner)
+        let weight = AV_SMOOTH[h + i]
+        for col in 0..cols {
             let j = if q == 0 { (2 * col + 1) * w / 8 } else { col }
             let v = p.source[pos + i * stride + j].to_i64()
-            let l = if x > 0 { p.pixels[pos + i * stride - 1].to_i64() } else { dc }
-            let u = if y > 0 { p.pixels[pos + j - stride].to_i64() } else { dc }
+            let u = edge[h + 1 + j]
             loss[0] += av_abs(v - dc)
             loss[1] += av_abs(v - u)
             loss[2] += av_abs(v - l)
-            if x == 0 || y == 0 { continue }
             let dl = av_abs(u - corner)
-            let du = av_abs(l - corner)
             let d = av_abs(l + u - 2 * corner)
             let pred = if dl <= du && dl <= d { l } else if du <= d { u } else { corner }
             loss[3] += av_abs(v - pred)
             let sh = right * 256 + AV_SMOOTH[w + j] * (l - right)
-            let sv = bottom * 256 + AV_SMOOTH[h + i] * (u - bottom)
+            let sv = bottom * 256 + weight * (u - bottom)
             loss[4] += av_abs(v - ((sh + sv + 256) >> 9))
             loss[5] += av_abs(v - ((sv + 128) >> 8))
             loss[6] += av_abs(v - ((sh + 128) >> 8))
-            let diag = if i == j { corner } else if i > j { p.pixels[pos + (i - j - 1) * stride - 1].to_i64() }
-                else { p.pixels[pos - stride + j - i - 1].to_i64() }
-            loss[7] += av_abs(v - diag)
-            loss[8] += av_abs(v - p.pixels[pos - stride + std.num.min(w - 1, i + j + 1)].to_i64())
+            loss[7] += av_abs(v - edge[h + j - i])
+            loss[8] += av_abs(v - edge[h + 2 + i + j])
         }
     }
     let best = 0u64
     for i in 1..9u64 {
-        if i >= 3 && (x == 0 || y == 0) { continue }
         if loss[i] < loss[best] { best = i }
     }
     modes[best]
@@ -428,6 +480,7 @@ priv fn av_mode(p: AvPlane, e: AvEc, off: u64, q: u64, x: u64, y: u64, w: u64, h
 // Fit the two CfL slopes to mean-free source samples. The mode must be
 // signaled before luma coefficients, so include estimated reconstruction
 // noise in the fit. av_predict uses the actual reconstructed luma.
+@overflow(wrap)
 priv fn av_cfl(t: AvTile, f: AvFrame, x: u64, y: u64, w: u64, h: u64, mode: u64) -> [i64; 3] {
     let sub = f.sub
     let n = ((w * h) >> (2 * sub)).to_i64()
@@ -443,12 +496,17 @@ priv fn av_cfl(t: AvTile, f: AvFrame, x: u64, y: u64, w: u64, h: u64, mode: u64)
             if sub != 0 {
                 l = (l + t.planes[0].source[a + 1] + t.planes[0].source[a + stride] + t.planes[0].source[a + stride + 1] + 2) / 4
             }
-            let v: [i64; 3] = [l.to_i64(), t.planes[1].source[b].to_i64(), t.planes[2].source[b].to_i64()]
-            for p in 0..3u64 {
-                sum[p] += v[p]
-                square[p] += v[p] * v[p]
-                cross[p] += v[p] * v[0]
-            }
+            let v = l.to_i64()
+            let u = t.planes[1].source[b].to_i64()
+            let r = t.planes[2].source[b].to_i64()
+            sum[0] += v
+            sum[1] += u
+            sum[2] += r
+            square[0] += v * v
+            square[1] += u * u
+            square[2] += r * r
+            cross[1] += u * v
+            cross[2] += r * v
         }
     }
     let step = av_quant(f, 0, false, f.q)
@@ -504,13 +562,22 @@ priv fn av_obu(mut out: Vec<u8>, kind: u8, bytes: [u8]) {
     out.push_bytes(bytes)
 }
 
+@overflow(wrap)
 priv fn av_source(mut t: AvTile, f: AvFrame, image: heme.core.RasterImage, alpha: bool) {
     for plane in mut t.planes {
         plane.source = Vec.filled<i32>(plane.stride * plane.height, 0)
     }
+    let packed = image.meta.format == .U8 && image.meta.layout is .Rgb | .Rgba && image.meta.alpha != .Premultiplied
+    let channels = image.tile.channels.to_u64()
+    let src = image.tile.u8_data.view_of()
     for y in 0..t.h {
+        let sy = std.num.min(f.h - 1, t.y + y)
         for x in 0..t.w {
-            let pixel = raster_rgba_straight(image, std.num.min(f.w - 1, t.x + x), std.num.min(f.h - 1, t.y + y))
+            let sx = std.num.min(f.w - 1, t.x + x)
+            let pixel = if packed {
+                let k = sy * image.tile.stride_elems + sx * channels
+                [src[k], src[k + 1], src[k + 2], if channels == 4 { src[k + 3] } else { 255u8 }]
+            } else { raster_rgba_straight(image, sx, sy) }
             let r = pixel[0].to_i32()
             let g = pixel[1].to_i32()
             let b = pixel[2].to_i32()
@@ -543,14 +610,425 @@ priv fn av_source(mut t: AvTile, f: AvFrame, image: heme.core.RasterImage, alpha
     }
 }
 
-priv fn av_encode_tile(f: AvFrame, i: u64, image: heme.core.RasterImage, alpha: bool) -> Vec<u8> fails { heme.core.HemeError } {
+// The encoder only signals DCT_DCT for lossy transforms. Reverse the
+// forward network with the 8-bit decoder's signed 16-bit stage clamps.
+// Lines are loaded directly in bit-reversed order.
+@inline
+@overflow(wrap)
+priv fn av_unfold(mut v: [i64; 32], a: u64, b: u64) {
+    let x = v[a]
+    let y = v[b]
+    v[a] = std.num.clamp(x + y, -32768i64, 32767i64)
+    v[b] = std.num.clamp(x - y, -32768i64, 32767i64)
+}
+
+@overflow(wrap)
+priv fn av_recon_line(mut v: [i64; 32], n: u64) {
+    av_rotate(mut v, 0, 1, 32, true)
+    av_rotate(mut v, 2, 3, 48, false)
+    av_unfold(mut v, 0, 3)
+    av_unfold(mut v, 1, 2)
+    if n == 4 { return }
+    av_rotate(mut v, 4, 7, 56, false)
+    av_rotate(mut v, 5, 6, 24, false)
+    av_unfold(mut v, 4, 5)
+    av_unfold(mut v, 7, 6)
+    av_rotate(mut v, 6, 5, 32, true)
+    for i in 0..4u64 { av_unfold(mut v, i, 7 - i) }
+    if n == 8 { return }
+    av_rotate(mut v, 8, 15, 60, false)
+    av_rotate(mut v, 9, 14, 28, false)
+    av_rotate(mut v, 10, 13, 44, false)
+    av_rotate(mut v, 11, 12, 12, false)
+    av_unfold(mut v, 8, 9)
+    av_unfold(mut v, 11, 10)
+    av_unfold(mut v, 12, 13)
+    av_unfold(mut v, 15, 14)
+    av_rotate(mut v, 14, 9, 48, true)
+    av_rotate(mut v, 13, 10, 112, true)
+    av_unfold(mut v, 8, 11)
+    av_unfold(mut v, 9, 10)
+    av_unfold(mut v, 15, 12)
+    av_unfold(mut v, 14, 13)
+    av_rotate(mut v, 13, 10, 32, true)
+    av_rotate(mut v, 12, 11, 32, true)
+    for i in 0..8u64 { av_unfold(mut v, i, 15 - i) }
+    if n == 16 { return }
+    let angles: [u64; 8] = [62, 30, 46, 14, 54, 22, 38, 6]
+    for i in 0..8u64 { av_rotate(mut v, 16 + i, 31 - i, angles[i], false) }
+    for i in 0..4u64 {
+        av_unfold(mut v, 16 + 4 * i, 17 + 4 * i)
+        av_unfold(mut v, 19 + 4 * i, 18 + 4 * i)
+    }
+    av_rotate(mut v, 30, 17, 56, true)
+    av_rotate(mut v, 29, 18, 120, true)
+    av_rotate(mut v, 26, 21, 24, true)
+    av_rotate(mut v, 25, 22, 88, true)
+    for i in 0..2u64 {
+        av_unfold(mut v, 16 + i, 19 - i)
+        av_unfold(mut v, 23 - i, 20 + i)
+        av_unfold(mut v, 24 + i, 27 - i)
+        av_unfold(mut v, 31 - i, 28 + i)
+    }
+    for i in 0..4u64 { av_rotate(mut v, 29 - i, 18 + i, if i < 2 { 48u64 } else { 112u64 }, true) }
+    for i in 0..4u64 {
+        av_unfold(mut v, 16 + i, 23 - i)
+        av_unfold(mut v, 31 - i, 24 + i)
+    }
+    for i in 0..4u64 { av_rotate(mut v, 27 - i, 20 + i, 32, true) }
+    for i in 0..16u64 { av_unfold(mut v, i, 31 - i) }
+}
+
+@overflow(wrap)
+priv fn av_recon_dct(mut t: AvTile, f: AvFrame, tx: AvTx, last: u64) {
+    let w = tx.w
+    let h = tx.h
+    let p = tx.plane
+    let stride = t.planes[p].stride
+    let start = tx.y * stride + tx.x
+    let dc = av_quant(f, p, true, f.q)
+    let ac = av_quant(f, p, false, f.q)
+    let rect = w != h
+    let shift = if rect { av_flag(w * h > 32) } else { std.num.min(2u64, av_log(w) - 2) }
+    let round = (1i64 << shift.to_i64()) / 2
+    let div = if w * h > 256 { 2i64 } else { 1i64 }
+    let sx = 5 - av_log(w)
+    let sy = 5 - av_log(h)
+    let line = [0i64; 32]
+    let rows = if last == 1 { 1u64 } else { h }
+    for y in 0..rows {
+        let active = false
+        for x in 0..w {
+            let k = y * w + x
+            let c = t.coeff[k]
+            let v = c * (if k == 0 { dc } else { ac }) / div
+            v = std.num.clamp(v, -32768i64, 32767i64)
+            if rect { v = (v * 2896 + 2048) >> 12 }
+            line[AV_REV[x] >> sx] = v
+            if v != 0 { active = true }
+        }
+        if active { av_recon_line(mut line, w) }
+        for x in 0..w { t.scratch[y * w + x] = (line[x] + round) >> shift.to_i64() }
+    }
+    if last == 1 {
+        let diff = (((t.scratch[0] * 2896 + 2048) >> 12) + 8) >> 4
+        for y in 0..h {
+            for x in 0..w {
+                let k = start + y * stride + x
+                t.planes[p].pixels[k] = std.num.clamp(t.planes[p].pixels[k] + diff.to_i32(), 0i32, 255i32)
+            }
+        }
+        return
+    }
+    for x in 0..w {
+        for y in 0..h { line[AV_REV[y] >> sy] = t.scratch[y * w + x] }
+        av_recon_line(mut line, h)
+        for y in 0..h {
+            let k = start + y * stride + x
+            let diff = (line[y] + 8) >> 4
+            t.planes[p].pixels[k] = std.num.clamp(t.planes[p].pixels[k] + diff.to_i32(), 0i32, 255i32)
+        }
+    }
+}
+
+// Encoding knows the symbol in advance. Only its two CDF boundaries
+// matter. Use the same Q15 subdivision and adaptation as av_sym.
+@inline
+@overflow(wrap)
+priv fn av_boundary(e: AvEc, off: u64, n: u64, s: u64) -> u64 {
+    e.span - ((((e.span >> 8) * ((32768 - e.cdf[off + s].to_u64()) >> 6)) >> 1) + 4 * (n - s - 1))
+}
+
+@overflow(wrap)
+priv fn av_put_symbol(mut e: AvEc, off: u64, n: u64, s: u64) {
+    let start = if s == 0 { 0u64 } else { av_boundary(e, off, n, s - 1) }
+    let end = if s + 1 == n { e.span } else { av_boundary(e, off, n, s) }
+    let bits = std.u64.leading_zeros(end - start) - 48
+    e.span = (end - start) << bits
+    e.code = (e.code + start) << bits
+    e.pos += bits
+    while e.pos > 8 {
+        e.pos -= 8
+        let byte = e.code >> (15 + e.pos)
+        e.code &= (1u64 << (15 + e.pos)) - 1
+        av_emit(mut e, byte)
+    }
+    if off != 0 && e.adapt {
+        let count = e.cdf[off + n]
+        let rate = 4u16 + (count >> 4) + av_flag(n > 3).to_u16()
+        for i in 0..n - 1 {
+            let v = e.cdf[off + i]
+            e.cdf[off + i] = if i < s { v - (v >> rate) } else { v + ((32768 - v) >> rate) }
+        }
+        if count < 32 { e.cdf[off + n] += 1 }
+    }
+}
+
+// DCT scan only. The full magnitudes are already available, so the
+// second pass can write signs and Golomb tails without rebuilding levels.
+@overflow(wrap)
+priv fn av_write_levels(mut e: AvEc, c: [i64], scan: [u64], tx: u64, uv: u64,
+    w: u64, h: u64, dc: u64, last: u64) -> u64 {
+    let area = w * h
+    let lg = av_log(area)
+    let offsets: [u64; 7] = [AV_EOB_PT_16, AV_EOB_PT_32, AV_EOB_PT_64, AV_EOB_PT_128, AV_EOB_PT_256, AV_EOB_PT_512, AV_EOB_PT_1024]
+    let index = if lg >= 9 { uv } else { uv * 2 }
+    let pt = if last == 0 { 0u64 } else { av_log(last) + 1 }
+    let ctx = tx * 2 + uv
+    let shape = av_flag(h > w) + 2 * av_flag(w > h)
+    av_put_symbol(mut e, offsets[lg - 4] + index * (lg + 2), lg + 1, pt)
+    if pt >= 2 {
+        let shift = pt - 2
+        av_put_symbol(mut e, AV_EOB_EXTRA + (ctx * 9 + shift) * 3, 2, (last >> shift) & 1)
+        av_literal(mut e, shift, last)
+    }
+    for i in 0..=last {
+        let k = last - i
+        let p = scan[k]
+        let v = av_abs(c[p]).to_u64()
+        let base = std.num.min(3u64, v)
+        if i == 0 {
+            let pos = if k == 0 { 0u64 } else if k <= area / 8 { 1u64 } else if k <= area / 4 { 2u64 } else { 3u64 }
+            av_put_symbol(mut e, AV_COEFF_BASE_EOB + (ctx * 4 + pos) * 4, 3, base - 1)
+        } else {
+            let pos = av_context(c, w, h, p, 0, false, shape)
+            av_put_symbol(mut e, AV_COEFF_BASE + (ctx * 42 + pos) * 5, 4, base)
+        }
+        if v >= 3 {
+            let pos = av_context(c, w, h, p, 0, true, shape)
+            let off = AV_COEFF_BR + (ctx * 21 + pos) * 5
+            for j in 1..=4u64 {
+                let extra = std.num.min(3u64, v - 3 * j)
+                av_put_symbol(mut e, off, 4, extra)
+                if extra < 3 { break }
+            }
+        }
+    }
+    let sum = 0u64
+    for i in 0..=last {
+        let value = c[scan[i]]
+        if value == 0 { continue }
+        let level = av_abs(value).to_u64()
+        av_put_symbol(mut e, if i == 0 { AV_DC_SIGN + (uv * 3 + dc) * 3 } else { 0u64 }, 2, av_flag(value < 0))
+        if level >= 15 {
+            let suffix = level - 14
+            let bits = av_log(suffix)
+            av_literal(mut e, 2 * bits + 1, suffix)
+        }
+        sum += level
+    }
+    std.num.min(sum, 63u64)
+}
+
+// For complete lossy blocks up to 32x32 each plane has one transform,
+// no split, no transform selection, and chroma mode DC or CfL only.
+// Keep the general syntax walk for partial superblocks and lossless.
+@overflow(wrap)
+priv fn av_write_transform(mut t: AvTile, f: AvFrame, tx: AvTx, cfl: [i64; 3]) {
+    let p = tx.plane
+    let uv = av_flag(p > 0)
+    let stride = t.planes[p].stride
+    let w = tx.w
+    let h = tx.h
+    let x4 = tx.x / 4
+    let y4 = (stride + tx.y) / 4
+    let top = 0u64
+    let left = 0u64
+    let sign = 0i64
+    for k in x4..x4 + w / 4 {
+        top |= t.planes[p].levels[k]
+        sign += t.planes[p].signs[k]
+    }
+    for k in y4..y4 + h / 4 {
+        left |= t.planes[p].levels[k]
+        sign += t.planes[p].signs[k]
+    }
+    let ctx = (av_log(w * h) - 3) / 2
+    let skip = if p == 0 { 0u64 } else { 7 + av_flag(top != 0) + av_flag(left != 0) }
+    let off = AV_TXB_SKIP + (ctx * 13 + skip) * 3
+    av_scan(mut t.scan.view_of_mut(), w, h, 0)
+    let last = av_forward(mut t, f, tx, cfl, off)
+    av_put_symbol(mut t.ec, off, 2, av_flag(last == 0))
+    let total = 0u64
+    let category = 0i64
+    if last > 0 {
+        if p == 0 && w < 32 && h < 32 {
+            let small = av_log(std.num.min(w, h)) - 2
+            av_put_symbol(mut t.ec, AV_INTRA_TX_TYPE_SET2 + (small * 13 + tx.mode) * 6, 5, 1)
+        }
+        let dc = if sign == 0 { 0u64 } else if sign < 0 { 1u64 } else { 2u64 }
+        total = av_write_levels(mut t.ec, t.coeff.view_of(), t.scan.view_of(), ctx, uv, w, h, dc, last - 1)
+        category = if t.coeff[0] == 0 { 0i64 } else if t.coeff[0] < 0 { -1i64 } else { 1i64 }
+        av_recon_dct(mut t, f, tx, last)
+    }
+    for k in x4..x4 + w / 4 {
+        t.planes[p].levels[k] = total
+        t.planes[p].signs[k] = category
+    }
+    let edge = 1 + std.num.min(3u64, av_log(w) - 1) * 4 + std.num.min(3u64, av_log(h) - 1) * 16
+    for i in 0..h / 4 {
+        t.planes[p].levels[y4 + i] = total
+        t.planes[p].signs[y4 + i] = category
+        let row = (tx.y / 4 + i) * (stride / 4) + x4
+        for j in 0..w / 4 {
+            t.planes[p].edges[row + j] = (edge + 64 * av_flag(j == 0) + 128 * av_flag(i == 0)).to_u8()
+        }
+    }
+}
+
+// The two chroma planes share the same Q3 downsampled luma and mean.
+// Build both predictions before either transform reuses the scratch.
+@overflow(wrap)
+priv fn av_predict_uv(mut t: AvTile, f: AvFrame, x: u64, y: u64, w: u64, h: u64, cfl: [i64; 3]) {
+    let sub = f.sub
+    let stride = t.planes[1].stride
+    let base = y * stride + x
+    let count = (w * av_flag(y != 0) + h * av_flag(x != 0)).to_i64()
+    let avg = 0i64
+    if cfl[1] != 0 || cfl[2] != 0 {
+        let pitch = t.planes[0].stride
+        let src = t.planes[0].pixels.view_of()
+        for i in 0..h {
+            let row = ((y + i) * pitch + x) << sub
+            for j in 0..w {
+                let k = row + (j << sub)
+                let sample = if sub == 0 { 8 * src[k] } else { 2 * (src[k] + src[k + 1] + src[k + pitch] + src[k + pitch + 1]) }
+                t.scratch[i * w + j] = sample.to_i64()
+                avg += sample.to_i64()
+            }
+        }
+        avg = (avg + (w * h / 2).to_i64()) / (w * h).to_i64()
+    }
+    for p in 1..3u64 {
+        let dst = t.planes[p].pixels.view_of_mut()
+        let dc = 0i64
+        if y != 0 { for j in 0..w { dc += dst[base - stride + j].to_i64() } }
+        if x != 0 { for i in 0..h { dc += dst[base - 1 + i * stride].to_i64() } }
+        dc = if count == 0 { 128i64 } else { (dc + count / 2) / count }
+        for i in 0..h {
+            for j in 0..w {
+                let v = if cfl[p] == 0 { 0i64 } else { (t.scratch[i * w + j] - avg) * cfl[p] }
+                let diff = (v + 32 - av_flag(v < 0).to_i64()) >> 6
+                dst[base + i * stride + j] = std.num.clamp(dc + diff, 0i64, 255i64).to_i32()
+            }
+        }
+    }
+}
+
+priv fn av_write_block(mut t: AvTile, f: AvFrame, x: u64, y: u64, w: u64, h: u64) {
+    let modes: [u64; 13] = [0, 1, 2, 3, 4, 4, 4, 4, 3, 0, 1, 2, 0]
+    let a = t.above[x / 4].mode
+    let l = t.left[y / 4].mode
+    av_put_symbol(mut t.ec, AV_SKIP, 2, 0)
+    let off = AV_INTRA_FRAME_Y_MODE + (5 * modes[a] + modes[l]) * 14
+    let mode = av_mode(t.planes[0], t.ec, off, f.q, x, y, w, h)
+    av_put_symbol(mut t.ec, off, 13, mode)
+    av_angle(mut t.ec, mode, av_block_id(w, h))
+    let cfl: [i64; 3] = [0, 0, 0]
+    let uv = 0u64
+    if !f.mono {
+        cfl = av_cfl(t, f, x, y, w, h, mode)
+        let signs = av_cfl_signs(cfl)
+        if signs != 0 { uv = 13 }
+        av_put_symbol(mut t.ec, AV_UV_MODE_CFL_ALLOWED + mode * 15, 14, uv)
+        if signs != 0 {
+            av_put_symbol(mut t.ec, AV_CFL_SIGN, 8, signs - 1)
+            for p in 1..3u64 {
+                if cfl[p] != 0 { av_put_symbol(mut t.ec, av_cfl_offset(signs, p), 16, av_abs(cfl[p]).to_u64() - 1) }
+            }
+        }
+    }
+    for p in 0..t.planes.len() {
+        let sub = if p == 0 { 0u64 } else { f.sub }
+        let tx = AvTx { x: x >> sub, y: y >> sub, w: w >> sub, h: h >> sub, plane: p,
+            mode: if p == 0 { mode } else { uv }, split: false, skip: false }
+        if p == 0 { av_predict(mut t, f, tx, 0, 0, 0, false, (x + w, y + h)) }
+        if p == 1 { av_predict_uv(mut t, f, tx.x, tx.y, tx.w, tx.h, cfl) }
+        av_write_transform(mut t, f, tx, cfl)
+    }
+    let info = AvNeighbor { w, h, txw: w, txh: h, mode }
+    for i in x / 4..(x + w) / 4 { t.above[i] = info }
+    for i in y / 4..(y + h) / 4 { t.left[i] = info }
+}
+
+priv fn av_write_partition(mut t: AvTile, f: AvFrame, x: u64, y: u64, n: u64) fails { heme.core.HemeError } {
+    let offsets: [u64; 4] = [AV_PARTITION_W8, AV_PARTITION_W16, AV_PARTITION_W32, AV_PARTITION_W64]
+    let ctx = av_flag(y > 0 && t.above[x / 4].w < n) + 2 * av_flag(x > 0 && t.left[y / 4].h < n)
+    let count = if n == 8 { 4u64 } else { 10u64 }
+    let part = av_partition_choice(t, f, x, y, n)
+    av_put_symbol(mut t.ec, offsets[av_log(n) - 3] + ctx * (count + 1), count, part)
+    if part == 3 {
+        for i in 0..4u64 { av_write_partition(mut t, f, x + i % 2 * (n / 2), y + i / 2 * (n / 2), n / 2)? }
+    } else if n == 64 {
+        av_block(mut t, f, x, y, n, n)?
+    } else {
+        let w = if part == 2 { n / 2 } else { n }
+        let h = if part == 1 { n / 2 } else { n }
+        av_write_block(mut t, f, x, y, w, h)
+        if part == 1 { av_write_block(mut t, f, x, y + h, w, h) }
+        if part == 2 { av_write_block(mut t, f, x + w, y, w, h) }
+    }
+}
+
+priv fn av_encoded_tile(f: AvFrame, i: u64, image: heme.core.RasterImage, alpha: bool) -> AvTile fails { heme.core.HemeError } {
     let t = av_tile(f, i, true, b"")
     av_source(mut t, f, image, alpha)
-    av_walk(mut t, f)?
+    if f.q == 0 || f.sb != 64 || f.screen != 0 || f.edge || f.filter || f.cdef || f.select_tx || !f.reduced_tx {
+        av_walk(mut t, f)?
+    } else {
+        for r in 0..(t.h + 63) / 64 {
+            for c in 0..(t.w + 63) / 64 {
+                let x = c * 64
+                let y = r * 64
+                if x + 64 <= t.w && y + 64 <= t.h { av_write_partition(mut t, f, x, y, 64)? }
+                else { av_partition(mut t, f, x, y, 64)? }
+            }
+        }
+    }
+    move t
+}
+
+priv fn av_encode_tile(f: AvFrame, i: u64, image: heme.core.RasterImage, alpha: bool) -> Vec<u8> fails { heme.core.HemeError } {
+    let t = av_encoded_tile(f, i, image, alpha)?
     av_finish(move t.ec)
 }
 
 priv fn av_encode_obus(image: heme.core.RasterImage, q: u64, mono: bool, alpha: bool, rgb: bool) -> Vec<u8> needs { AvExecution } fails { heme.core.HemeError } {
+    let preview: Option<heme.core.RasterImage> = .None
+    av_write_obus(image, q, mono, alpha, rgb, false, mut preview)?
+}
+
+// Intra prediction already reconstructs every coded sample. For quality
+// probes retain those planes, join before deblocking (including across tile
+// boundaries), then use the decoder's display conversion. Bound the live
+// tile count just as for an ordinary parallel decode.
+priv fn av_reconstruct(f: AvFrame, image: heme.core.RasterImage, mut data: Vec<u8>)
+    -> heme.core.RasterImage needs { AvExecution } fails { heme.core.HemeError } {
+    let count = f.cols * f.rows
+    let joined = av_tile(f, 0, false, b"", true)
+    if count > 1 { data.push(0) }
+    let first = 0u64
+    while first < count {
+        let n = std.num.min(count - first, AvExecution.batch_size())
+        let tiles = AvExecution.encode_batch(f, image, first, n)?
+        for t in move tiles {
+            av_join(mut joined, t, f)
+            let bytes = av_finish(move t.ec)
+            first += 1
+            if first < count { data.push_u32_le((bytes.len() - 1).to_u32()) }
+            data.append_copy(bytes)
+        }
+    }
+    av_post(mut joined, f)
+    let result = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(image.meta.width, image.meta.height)?)?
+    let view = HcView { w: f.w, h: f.h }
+    let job = AvJob { w: f.w, h: f.h, depth: 8, mono: false, alpha: false, source: view, view }
+    av_render(joined.planes.view_of(), f, job, mut result)?
+    move result
+}
+
+priv fn av_write_obus(image: heme.core.RasterImage, q: u64, mono: bool, alpha: bool, rgb: bool,
+    reconstruct: bool, mut preview: Option<heme.core.RasterImage>) -> Vec<u8> needs { AvExecution } fails { heme.core.HemeError } {
     let f = AvFrame { w: image.meta.width.to_u64(), h: image.meta.height.to_u64(), q, mono,
         levels: [q / 9, q / 9, q / 14, q / 14], sub: av_flag(!rgb), matrix: if rgb { 0u64 } else { 6u64 } }
     if !mono && q != 0 {
@@ -570,7 +1048,9 @@ priv fn av_encode_obus(image: heme.core.RasterImage, q: u64, mono: bool, alpha: 
     let frame = AvBits { enc: true, data: [] }
     av_header(mut frame, mut f)?
     let count = f.cols * f.rows
-    if count == 1 {
+    if reconstruct {
+        preview = .Some(av_reconstruct(f, image, mut frame.data)?)
+    } else if count == 1 {
         frame.data.append_copy(av_encode_tile(f, 0, image, alpha)?)
     } else {
         frame.data.push(0)

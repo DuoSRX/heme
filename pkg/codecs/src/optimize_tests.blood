@@ -195,3 +195,39 @@ test "optimizer scores an oriented AVIF in source coordinates" {
     assert r.best.meets_target && r.best.ssim == 1.0
     assert decode_avif(r.data, DecodeOptions {})?.image.tile == turn_raster(image, .Rotate90)?.tile
 }
+
+test "optimizer probe SSIM matches full metrics on partial windows at every sample depth" {
+    provide { std.tasks.PoolTasks } {
+        let a = webp_pattern(259, 137, 4)?
+        let b = webp_pattern(259, 137, 3)?
+        let opts = heme.ops.DiffOptions { generate_heatmap: false }
+        let full = heme.ops.compare_images(a, b, opts)?
+        assert heme.ops.compare_ssim(a, b)? == full.ssim
+        assert heme.ops.compare_ssim_parallel(a, b)? == full.ssim
+        let gray = heme.core.ImageMeta.new(3, 1, .U16, .GraySrgb, .GrayAlpha)?
+        let deep = heme.core.RasterImage.from_u16(gray, [0, 0, 32768, 65534, 32769, 65535])?
+        let real = heme.core.RasterImage.from_f32(gray.with_format(.F32), [0.1f32, 0.0f32, 0.5f32, 0.9999f32, 0.9f32, 1.0f32])?
+        assert heme.ops.compare_ssim(deep, real)? == heme.ops.compare_images(deep, real, opts)?.ssim
+        real.tile.f32_data[1] = std.f32.NAN
+        assert (try heme.ops.compare_ssim(deep, real)) is .Err(.InvalidParameter { .. })
+    }
+}
+
+test "optimizer reports complete metrics for passing and failing quality probes" {
+    let image = optimize_photo()?
+    let md = ImageMetadata.empty()
+    for target in [0.51f64, 1.0] {
+        let opts = OptimizeOptions { formats: [.Avif, .Webp, .Jpeg], min_ssim: target,
+            min_quality: 63, max_quality: 67, try_lossless: false }
+        let result = optimize_image(image, md, opts)?
+        for c in result.candidates {
+            assert c.quality == (if c.meets_target { opts.min_quality } else { opts.max_quality })
+            let jpeg = c.format == .Jpeg
+            let data = encode_image(image, c.format, md, EncodeOptions { quality: c.quality,
+                progressive: jpeg, trellis: jpeg, overshoot_deringing: jpeg })?
+            let decoded = decode_image(data, DecodeOptions {})?
+            let diff = heme.ops.compare_images(image, decoded.image, heme.ops.DiffOptions { generate_heatmap: false })?
+            assert c.bytes == data.len() && c.ssim == diff.ssim && c.psnr == diff.psnr_rgb && c.mean_delta_e == diff.mean_delta_e
+        }
+    }
+}

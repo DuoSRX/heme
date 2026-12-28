@@ -71,6 +71,7 @@ priv fn optimize_formats(image: heme.core.RasterImage, options: OptimizeOptions)
 // Inspect the original sample depth, including near-opaque U16 and F32.
 priv fn optimize_transparent(image: heme.core.RasterImage) -> bool {
     if !image.meta.layout.has_alpha() { return false }
+    if image.meta.format == .U8 { return !palette_opaque_u8(image) }
     let last = image.meta.channels() - 1
     for y in 0..image.meta.height.to_i64() {
         for x in 0..image.meta.width.to_i64() {
@@ -83,8 +84,11 @@ priv fn optimize_transparent(image: heme.core.RasterImage) -> bool {
 priv service OptimizeExecution {
     fn encode(image: heme.core.RasterImage, format: CodecFormat, md: ImageMetadata, enc: EncodeOptions)
         -> Vec<u8> fails { heme.core.HemeError }
+    fn avif(image: heme.core.RasterImage, md: ImageMetadata, enc: EncodeOptions, mut preview: Option<heme.core.RasterImage>)
+        -> Vec<u8> fails { heme.core.HemeError }
     fn decode(data: [u8]) -> DecodedImage fails { heme.core.HemeError }
     fn convert(image: heme.core.RasterImage, x: heme.ops.IccTransform) -> heme.core.RasterImage fails { heme.core.HemeError }
+    fn similarity(a: heme.core.RasterImage, b: heme.core.RasterImage) -> f64 fails { heme.core.HemeError }
     fn compare(a: heme.core.RasterImage, b: heme.core.RasterImage) -> heme.ops.DiffMetrics fails { heme.core.HemeError }
 }
 
@@ -93,11 +97,18 @@ priv layer OptimizeSerial: OptimizeExecution {
         -> Vec<u8> fails { heme.core.HemeError } {
         encode_image(image, format, md, enc)?
     }
+    fn avif(image: heme.core.RasterImage, md: ImageMetadata, enc: EncodeOptions, mut preview: Option<heme.core.RasterImage>)
+        -> Vec<u8> fails { heme.core.HemeError } {
+        provide { AvSerial } { av_write_still(image, md, enc, false, true, mut preview)? }
+    }
     fn decode(data: [u8]) -> DecodedImage fails { heme.core.HemeError } {
         decode_image(data, DecodeOptions { preserve_metadata: false })?
     }
     fn convert(image: heme.core.RasterImage, x: heme.ops.IccTransform) -> heme.core.RasterImage fails { heme.core.HemeError } {
         heme.ops.apply_icc_transform(image, x)?
+    }
+    fn similarity(a: heme.core.RasterImage, b: heme.core.RasterImage) -> f64 fails { heme.core.HemeError } {
+        heme.ops.compare_ssim(a, b)?
     }
     fn compare(a: heme.core.RasterImage, b: heme.core.RasterImage) -> heme.ops.DiffMetrics fails { heme.core.HemeError } {
         heme.ops.compare_images(a, b, heme.ops.DiffOptions { generate_heatmap: false })?
@@ -109,11 +120,18 @@ priv layer OptimizeParallel: OptimizeExecution needs { std.tasks.Tasks } {
         -> Vec<u8> fails { heme.core.HemeError } {
         encode_image_parallel(image, format, md, enc)?
     }
+    fn avif(image: heme.core.RasterImage, md: ImageMetadata, enc: EncodeOptions, mut preview: Option<heme.core.RasterImage>)
+        -> Vec<u8> fails { heme.core.HemeError } {
+        provide { AvParallel } { av_write_still(image, md, enc, false, true, mut preview)? }
+    }
     fn decode(data: [u8]) -> DecodedImage fails { heme.core.HemeError } {
         decode_image_parallel(data, DecodeOptions { preserve_metadata: false })?
     }
     fn convert(image: heme.core.RasterImage, x: heme.ops.IccTransform) -> heme.core.RasterImage fails { heme.core.HemeError } {
         heme.ops.apply_icc_transform_parallel(image, x)?
+    }
+    fn similarity(a: heme.core.RasterImage, b: heme.core.RasterImage) -> f64 fails { heme.core.HemeError } {
+        heme.ops.compare_ssim_parallel(a, b)?
     }
     fn compare(a: heme.core.RasterImage, b: heme.core.RasterImage) -> heme.ops.DiffMetrics fails { heme.core.HemeError } {
         heme.ops.compare_images_parallel(a, b, heme.ops.DiffOptions { generate_heatmap: false })?
@@ -131,6 +149,7 @@ priv struct Optimization {
 priv struct OptimizeTrial {
     score: OptimizeCandidate,
     data: Vec<u8>,
+    pending: Option<heme.core.RasterImage> = .None,
 }
 
 // Prefer passing results, then size. On failure prioritize staying inside
@@ -163,32 +182,62 @@ priv fn optimize_encode(job: Optimization, format: CodecFormat, enc: EncodeOptio
     OptimizeExecution.encode(job.reference, format, job.metadata, enc)?
 }
 
-priv fn optimize_measure(job: Optimization, format: CodecFormat, enc: EncodeOptions, move data: Vec<u8>)
+priv fn optimize_measure(job: Optimization, format: CodecFormat, enc: EncodeOptions, move data: Vec<u8>,
+    probe: bool = false, move preview: Option<heme.core.RasterImage> = .None)
     -> OptimizeTrial needs { OptimizeExecution } fails { heme.core.HemeError } {
-    let decoded = OptimizeExecution.decode(data)?
+    let decoded = match move preview {
+        .Some(img) => move img,
+        .None => OptimizeExecution.decode(data)?.image,
+    }
     // AVIF decodes in display coordinates. Score it in the same source
     // coordinates as the other candidates, including for mirrored images.
     if format == .Avif {
         let tag = av_orientation(job.source.meta, job.metadata)
         if tag != .Normal {
             let inverse: heme.core.ExifOrientation = match tag { .Rotate90 => .Rotate270, .Rotate270 => .Rotate90, _ => tag }
-            decoded.image = turn_raster(decoded.image, inverse)?
+            decoded = turn_raster(decoded, inverse)?
         }
     }
     if optimize_tagged(job, format, enc) && job.profile is .Some(x) {
-        decoded.image = OptimizeExecution.convert(decoded.image, x)?
+        decoded = OptimizeExecution.convert(decoded, x)?
     }
-    let diff = OptimizeExecution.compare(job.reference, decoded.image)?
     let opts = job.options
+    let defer_color = probe && opts.max_delta_e == 0.0
+    let (ssim, psnr, mean_delta_e) = if defer_color {
+        (OptimizeExecution.similarity(job.reference, decoded)?, 0.0f64, 0.0f64)
+    } else {
+        let diff = OptimizeExecution.compare(job.reference, decoded)?
+        (diff.ssim, diff.psnr_rgb, diff.mean_delta_e)
+    }
     // Even the exact PNG encoder can select indexed color (IHDR color type 3).
     let palette = enc.palette || (format == .Png && data[25] == 3)
     let score = OptimizeCandidate {
         format, quality: enc.quality, lossless: enc.lossless, palette,
-        bytes: data.len(), ssim: diff.ssim, psnr: diff.psnr_rgb, mean_delta_e: diff.mean_delta_e,
-        meets_target: diff.ssim >= opts.min_ssim && (opts.max_delta_e == 0.0 || diff.mean_delta_e <= opts.max_delta_e)
+        bytes: data.len(), ssim, psnr, mean_delta_e,
+        meets_target: ssim >= opts.min_ssim && (opts.max_delta_e == 0.0 || mean_delta_e <= opts.max_delta_e)
             && (opts.max_bytes == 0 || data.len() <= opts.max_bytes),
     }
-    OptimizeTrial { score, data: move data }
+    OptimizeTrial { score, data: move data, pending: if defer_color { .Some(move decoded) } else { .None } }
+}
+
+// For photographic content 1 - SSIM falls roughly exponentially with
+// quality. Seed with an approximate number of quality steps per halving,
+// then use the measured slope. Guesses only reorder probes. Always narrow
+// by an actual measurement and fall back to bisection on a poor fit.
+priv fn optimize_guess(format: CodecFormat, score: OptimizeCandidate, target: f64,
+    previous: Option<OptimizeCandidate>, lo: u8, hi: u8) -> u8 {
+    let mid = lo + (hi - lo) / 2
+    if target == 1.0 || score.ssim == 1.0 || format == .Jxl { return mid }
+    let q = score.quality.to_f64()
+    let error = std.f64.log2((1.0 - score.ssim) / (1.0 - target))
+    let steps = match format { .Avif => 16.5f64, .Webp => 19.0f64, _ => 22.5f64 }
+    if previous is .Some(prev) {
+        if prev.ssim == 1.0 || prev.ssim == score.ssim { return mid }
+        let slope = (q - prev.quality.to_f64()) / std.f64.log2((1.0 - prev.ssim) / (1.0 - score.ssim))
+        if slope <= 0.0 || slope > 48.0 { return mid }
+        steps = slope
+    }
+    std.num.clamp(std.f64.round(q + steps * error).to_u8(), lo, hi)
 }
 
 priv fn optimize_quality(job: Optimization, format: CodecFormat)
@@ -201,13 +250,19 @@ priv fn optimize_quality(job: Optimization, format: CodecFormat)
     let best: Option<OptimizeTrial> = .None
     let fitting: Vec<u8> = []
     let chosen = enc
+    let previous: Option<OptimizeCandidate> = .None
+    let guesses = if opts.max_bytes == 0 && opts.max_delta_e == 0.0 { 3u8 } else { 0u8 }
+    let next = if opts.max_bytes == 0 { lo } else { lo + (hi - lo) / 2 }
     while lo <= hi {
         // Quantization on flat graphics can pass at the minimum and fail
         // higher up. Probe that endpoint before narrowing the interval.
-        let q = if opts.max_bytes == 0 && lo == opts.min_quality { lo } else { lo + (hi - lo) / 2 }
+        let q = next
         enc.quality = q
         enc.lossless = q == 100 && format is .Webp | .Jxl
-        let data = optimize_encode(job, format, enc)?
+        let preview: Option<heme.core.RasterImage> = .None
+        let data = if format == .Avif && opts.max_bytes == 0 && job.metadata.icc.is_empty() {
+            OptimizeExecution.avif(job.reference, job.metadata, enc, mut preview)?
+        } else { optimize_encode(job, format, enc)? }
         if opts.max_bytes != 0 {
             // Only the highest fitting quality needs a decode in budget mode.
             let fits = data.len() <= opts.max_bytes
@@ -216,17 +271,26 @@ priv fn optimize_quality(job: Optimization, format: CodecFormat)
                 chosen = enc
             }
             if fits { lo = q + 1 } else { hi = q - 1 }
+            if lo <= hi { next = lo + (hi - lo) / 2 }
             continue
         }
-        let trial = optimize_measure(job, format, enc, move data)?
+        let trial = optimize_measure(job, format, enc, move data, true, move preview)?
+        let score = trial.score
         if trial.score.meets_target {
             if q == opts.min_quality { return move trial }
             hi = q - 1
-            if best is .Some(previous) && !optimize_prefer(trial.score, previous.score, 0) { continue }
-            best = .Some(move trial)
+            if !(best is .Some(old) && !optimize_prefer(score, old.score, 0)) { best = .Some(move trial) }
         } else {
             if q == opts.max_quality { return move trial }
             lo = q + 1
+        }
+        if lo <= hi {
+            next = lo + (hi - lo) / 2
+            if guesses > 0 {
+                next = optimize_guess(format, score, opts.min_ssim, previous, lo, hi)
+                previous = .Some(score)
+                guesses -= 1
+            }
         }
     }
     if best is .Some(winner) { return move winner }
@@ -270,6 +334,13 @@ priv fn optimize_run(job: Optimization, formats: [CodecFormat])
                 if best is .None && i + 1 == formats.len() { fail e }
             },
             .Ok(trial) => {
+                // Only the reported candidate per format needs all metrics.
+                if trial.pending is .Some(image) {
+                    let diff = OptimizeExecution.compare(job.reference, image)?
+                    trial.score.psnr = diff.psnr_rgb
+                    trial.score.mean_delta_e = diff.mean_delta_e
+                }
+                trial.pending = .None
                 candidates.push(trial.score)
                 if best is .Some(prev) && !optimize_prefer(trial.score, prev.score, job.options.max_bytes) { continue }
                 best = .Some(move trial)
