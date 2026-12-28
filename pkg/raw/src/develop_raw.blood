@@ -4,7 +4,11 @@ priv const STRIP_HEIGHT: u64 = 96
 priv const BLOCK_WIDTH: u64 = 192
 
 priv struct Development {
-    rect: heme.core.TileRect,
+    grid_x: u64,
+    grid_y: u64,
+    offset_x: u64,
+    offset_y: u64,
+    lens: LensMapping,
     orientation: heme.core.ExifOrientation,
     method: DemosaicMethod,
     highlights: HighlightMode,
@@ -104,7 +108,15 @@ priv fn prepare(f: Frame, o: RenderOptions, requested: Option<heme.core.TileRect
     if !std.f32.is_finite(exposure) || exposure <= 0.0f32 || exposure > 1.0e15f32 {
         fail .InvalidParameter { detail: "invalid RAW exposure" }
     }
-    Development { rect, viewport, orientation, method: o.demosaic, highlights: o.highlights, output_space: o.output_space, scale,
+    // Extend sampling into the active margins while preserving the output
+    // quad phase. Only complete, aligned quads can contribute to HalfSize.
+    let offset_x = (rect.x - f.probe.active_rect.x).to_u64() / step
+    let offset_y = (rect.y - f.probe.active_rect.y).to_u64() / step
+    let grid_x = rect.x.to_u64() - offset_x * step
+    let grid_y = rect.y.to_u64() - offset_y * step
+    Development { grid_x, grid_y, offset_x, offset_y, viewport, orientation,
+        lens: lens_mapping(f.probe, o.lens_corrections, grid_x, grid_y, step)?,
+        method: o.demosaic, highlights: o.highlights, output_space: o.output_space, scale,
         matrix: cam_to_working_rgb(f.probe.xyz_to_cam_d65, o.output_space)?, exposure, width, height }
 }
 
@@ -114,7 +126,7 @@ priv fn source_coord(dev: Development, local_x: u64, local_y: u64) -> (u64, u64)
     let y = dev.viewport.y.to_u64() + local_y
     let w = dev.width - 1
     let h = dev.height - 1
-    match dev.orientation {
+    let pos = match dev.orientation {
         .Normal => (x, y),
         .FlipH => (w - x, y),
         .Rotate180 => (w - x, h - y),
@@ -124,12 +136,24 @@ priv fn source_coord(dev: Development, local_x: u64, local_y: u64) -> (u64, u64)
         .Transverse => (w - y, h - x),
         .Rotate270 => (w - y, x),
     }
+    (pos.0 + dev.offset_x, pos.1 + dev.offset_y)
 }
 
 @inline
-priv fn linear(f: Frame, dev: Development, i: u64, k: u64) -> f32 {
+priv fn linear(f: Frame, dev: Development, i: u64, k: u64, x: u64, y: u64) -> f32 {
     let v = std.f32.max(0.0f32, f.cfa[i].to_f32() - f.probe.black_level[k]) * dev.scale[k]
-    if dev.highlights == .Clip { std.f32.min(1.0f32, v) } else { v }
+    if dev.highlights == .Clip { v = std.f32.min(1.0f32, v) }
+    if dev.lens.shading {
+        let gx = (x - dev.grid_x).to_f32()
+        let gy = (y - dev.grid_y).to_f32()
+        if dev.method == .HalfSize {
+            // The two sites of a quad straddle its centre by 1/4 pixel.
+            gx = gx * 0.5f32 - 0.25f32
+            gy = gy * 0.5f32 - 0.25f32
+        }
+        v *= shading_gain(f.probe.lens_profile.vignetting, dev.lens, gx, gy)
+    }
+    v
 }
 
 @inline
@@ -137,8 +161,8 @@ priv fn half_pixel(f: Frame, dev: Development, x: u64, y: u64) -> [f32; 3] {
     let w = f.probe.width.to_u64()
     let p = y * w + x
     let k = site(x, y)
-    let quad = [linear(f, dev, p, k), linear(f, dev, p + 1, k ^ 1),
-        linear(f, dev, p + w, k ^ 2), linear(f, dev, p + w + 1, k ^ 3)]
+    let quad = [linear(f, dev, p, k, x, y), linear(f, dev, p + 1, k ^ 1, x + 1, y),
+        linear(f, dev, p + w, k ^ 2, x, y + 1), linear(f, dev, p + w + 1, k ^ 3, x + 1, y + 1)]
     let r = red_site(f.probe.pattern) ^ k
     [quad[r], 0.5f32 * (quad[r ^ 1] + quad[r ^ 2]), quad[r ^ 3]]
 }
@@ -154,8 +178,7 @@ priv fn chroma_squared(rgb: [f32; 3], mean: f32) -> f32 {
 // Match the chroma magnitude of the clipped color while preserving the
 // original mean and hue. Exposure can still recover highlights above one.
 @inline
-priv fn blend_highlights(mut v: [f32; 3]) {
-    let clip = 1.0f32
+priv fn blend_highlights(mut v: [f32; 3], clip: f32) {
     if std.f32.max(v[0], std.f32.max(v[1], v[2])) <= clip { return }
     let c = [std.f32.min(v[0], clip), std.f32.min(v[1], clip), std.f32.min(v[2], clip)]
     let mv = (v[0] + v[1] + v[2]) / 3.0f32
@@ -177,9 +200,9 @@ priv fn encode_channel(value: f32, space: heme.core.ColorSpace) -> f32 {
 }
 
 @inline
-priv fn finish(rgb: [f32; 3], dev: Development) -> [f32; 3] {
+priv fn finish(rgb: [f32; 3], dev: Development, clip: f32) -> [f32; 3] {
     let v = rgb
-    if dev.highlights == .Blend { blend_highlights(mut v) }
+    if dev.highlights == .Blend { blend_highlights(mut v, clip) }
     // Evaluate in differences around blue to preserve a neutral exactly.
     let result = [0.0f32; 3]
     for c in 0..3u64 {
@@ -203,7 +226,7 @@ priv fn normalized_tile(f: Frame, dev: Development, x: u64, y: u64, w: u64, h: u
     for j in 0..h {
         let yy = reflected((y + j).to_i64() - border.to_i64(), area.y, area.h)
         let at = yy * f.probe.width.to_u64()
-        for i in 0..w { s.tile[j * w + i] = linear(f, dev, at + s.cols[i], site(s.cols[i], yy)) }
+        for i in 0..w { s.tile[j * w + i] = linear(f, dev, at + s.cols[i], site(s.cols[i], yy), s.cols[i], yy) }
     }
 }
 
@@ -213,11 +236,11 @@ priv fn render_block<T: heme.core.FilterSample>(f: Frame, dev: Development,
     let b = source_coord(dev, x0 + width - 1, y0 + height - 1)
     let left = std.num.min(a.0, b.0)
     let top = std.num.min(a.1, b.1)
-    let border = if dev.method == .Rcd { RCD_BORDER } else { 1u64 }
+    let border = demosaic_border(dev.method)
     let w = std.num.max(a.0, b.0) - left + 1 + border * 2
     let h = std.num.max(a.1, b.1) - top + 1 + border * 2
-    let x = dev.rect.x.to_u64() + left
-    let y = dev.rect.y.to_u64() + top
+    let x = dev.grid_x + left
+    let y = dev.grid_y + top
     let pattern = f.probe.pattern.shifted(x + border, y + border)
     if dev.method != .HalfSize { normalized_tile(f, dev, x, y, w, h, border, mut s) }
     if dev.method == .Rcd { rcd(mut s, w, h, pattern) }
@@ -230,9 +253,10 @@ priv fn render_block<T: heme.core.FilterSample>(f: Frame, dev: Development,
             let rgb = match dev.method {
                 .Rcd => [s.red[k], s.green[k], s.blue[k]],
                 .Bilinear => bilinear(s.tile, k, w, pattern.color_at(tx, ty), pattern.color_at(tx ^ 1, ty)),
-                .HalfSize => half_pixel(f, dev, dev.rect.x.to_u64() + 2 * pos.0, dev.rect.y.to_u64() + 2 * pos.1),
+                .HalfSize => half_pixel(f, dev, dev.grid_x + 2 * pos.0, dev.grid_y + 2 * pos.1),
             }
-            let pixel = finish(rgb, dev)
+            let clip = blend_limit(f.probe.lens_profile, dev, pos.0.to_f32(), pos.1.to_f32())
+            let pixel = finish(rgb, dev, clip)
             let at = j * stride + 3 * (x0 + i)
             for c in 0..3u64 { dst[at + c] = heme.core.FilterSample.quantized(pixel[c]) }
         }
@@ -242,6 +266,10 @@ priv fn render_block<T: heme.core.FilterSample>(f: Frame, dev: Development,
 priv fn develop_strip<T: heme.core.FilterSample>(f: Frame, dev: Development, width: u64, y: u64, mut chunk: [T]) {
     let stride = width * 3
     let height = chunk.len() / stride
+    if dev.lens.distortion || dev.lens.ca {
+        warp_strip(f, dev, width, y, mut chunk)
+        return
+    }
     let block = std.num.min(BLOCK_WIDTH, width)
     let scratch = if dev.orientation.swaps_axes() { scratch_for(dev.method, height, block) }
         else { scratch_for(dev.method, block, height) }

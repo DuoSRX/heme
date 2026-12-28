@@ -49,6 +49,52 @@ pub struct DecodeOptions {
     pub preserve_exif: bool = true,
 }
 
+/// Radial profiles use evenly spaced samples from the optical centre to
+/// the corner of the unrotated crop. Geometry maps output to source.
+/// Empty curves are absent. Identity is 1 for every multiplier.
+@derive(Eq, Show)
+pub struct LensProfile {
+    pub vignetting: Vec<f32> = [],
+    pub distortion: Vec<f32> = [],
+    pub ca_red: Vec<f32> = [],
+    pub ca_blue: Vec<f32> = [],
+    pub distortion_scale: f32 = 1.0f32,
+    pub vignetting_recommended: bool = false,
+    pub ca_recommended: bool = false,
+    pub distortion_recommended: bool = false,
+}
+
+pub fn LensProfile.has_vignetting(p: LensProfile) -> bool { !p.vignetting.is_empty() }
+pub fn LensProfile.has_distortion(p: LensProfile) -> bool { !p.distortion.is_empty() }
+pub fn LensProfile.has_ca(p: LensProfile) -> bool { !p.ca_red.is_empty() && !p.ca_blue.is_empty() }
+pub fn LensProfile.has_any(p: LensProfile) -> bool { p.has_vignetting() || p.has_ca() || p.has_distortion() }
+
+/// Corrections are independent and disabled by default. In recommended
+/// mode each selected component also requires its profile recommendation.
+@derive(Copy, Eq, Show)
+pub struct LensCorrectionOptions {
+    pub vignetting: bool = false,
+    pub chromatic_aberration: bool = false,
+    pub distortion: bool = false,
+    pub follow_camera: bool = false,
+}
+
+/// Force distortion and lateral CA without adding shading gain.
+pub fn LensCorrectionOptions.optical() -> LensCorrectionOptions {
+    LensCorrectionOptions { chromatic_aberration: true, distortion: true }
+}
+
+/// Force every available curve. Sony RAWs with 0x7031 = 257 or 272 already
+/// include shading compensation. Enabling 0x7032 here applies it twice.
+pub fn LensCorrectionOptions.all() -> LensCorrectionOptions {
+    LensCorrectionOptions { vignetting: true, ..LensCorrectionOptions.optical() }
+}
+
+/// Follow the profile recommendations. Sony shading is always excluded.
+pub fn LensCorrectionOptions.recommended() -> LensCorrectionOptions {
+    LensCorrectionOptions { follow_camera: true, ..LensCorrectionOptions.all() }
+}
+
 /// Sensor coordinates are absolute, including both rectangles and the
 /// origins of the pattern and four site levels. Precision is linearized.
 @derive(Eq, Show)
@@ -66,6 +112,7 @@ pub struct Probe {
     pub brand: Brand,
     pub compression: Compression,
     pub info: Metadata,
+    pub lens_profile: LensProfile = LensProfile {},
 }
 
 /// A decoded sensor and its geometry, calibration and source metadata.
@@ -93,5 +140,6 @@ pub struct RenderOptions {
     pub output_format: heme.core.PixelFormat = .F32,
     pub apply_crop: bool = true,
     pub auto_orient: bool = false,
+    pub lens_corrections: LensCorrectionOptions = LensCorrectionOptions {},
     pub exposure_ev: f32 = 0.0f32,
 }

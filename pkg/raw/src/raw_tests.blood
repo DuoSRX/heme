@@ -870,3 +870,518 @@ test "Color calibration table covers the Alpha family and rejects singular user 
     assert (try cam_to_working_rgb(fallback, .LinearAdobeRgb)).is_ok()
     assert (try cam_to_working_rgb([0.0f32; 9], .LinearSrgb)).is_err()
 }
+
+priv fn lens_arw() -> Vec<u8> {
+    let d = synthetic_arw(4, 2, 14, 1, Vec.filled<u8>(16, 0))
+    // Make room for six additional raw SubIFD entries before ExifIFD.
+    put16(mut d, 128, 17)
+    put32(mut d, 246, 344)
+    for i in 0..8u64 { d[344 + i] = d[320 + i] }
+    let tags: Vec<u8> = []
+    entry(mut tags, 0x7031, 3, 1, 257)
+    entry(mut tags, 0x7032, 8, 17, 816)
+    entry(mut tags, 0x7034, 3, 1, 1)
+    entry(mut tags, 0x7035, 8, 33, 850)
+    entry(mut tags, 0x7036, 3, 1, 0)
+    entry(mut tags, 0x7037, 8, 17, 916)
+    tags.push_u32_le(0)
+    for i in 0..tags.len() { d[262 + i] = tags[i] }
+    d.push_u16_le(16)
+    for i in 0..16u16 { d.push_u16_le(if i == 15 { 8192 } else { 0 }) }
+    d.push_u16_le(32)
+    for _ in 0..16u64 { d.push_u16_le(0xfe00) }
+    for _ in 0..16u64 { d.push_u16_le(1024) }
+    d.push_u16_le(16)
+    for i in 0..16u16 { d.push_u16_le(if i == 0 { 0xfffe } else { 16 * i }) }
+    d
+}
+
+test "Sony signed radial profiles survive Off and recommend only optical corrections" {
+    let d = lens_arw()
+    let p = probe(d, DecodeOptions {})?.lens_profile
+    assert p == decode_frame(d, DecodeOptions { preserve_exif: false })?.probe.lens_profile
+    assert p.has_any() && p.has_vignetting() && p.has_ca() && p.has_distortion()
+    assert !p.vignetting_recommended && p.ca_recommended && !p.distortion_recommended
+    assert p.vignetting.len() == 16 && p.vignetting[0] == 1.0f32 && close_to(p.vignetting[15], std.f32.sqrt(2.0f32))
+    assert p.ca_red.len() == 16 && p.ca_blue.len() == 16
+    assert p.ca_red[0] == 1.0f32 - 512.0f32 / 2097152.0f32
+    assert p.ca_blue[15] == 1.0f32 + 1024.0f32 / 2097152.0f32
+    assert p.distortion[0] == 1.0f32 - 2.0f32 / 16384.0f32
+    assert p.distortion[15] == 1.0f32 + 240.0f32 / 16384.0f32
+    assert close_to(p.distortion_scale * radial(p.distortion, p.distortion_scale), 1.0f32)
+    put16(mut d, 270, 272)
+    put16(mut d, 294, 0)
+    put16(mut d, 318, 17)
+    let q = probe(d, DecodeOptions {})?.lens_profile
+    assert !q.vignetting_recommended && !q.ca_recommended && q.distortion_recommended && q.has_ca()
+    put16(mut d, 270, 256)
+    put16(mut d, 318, 1)
+    let r = probe(d, DecodeOptions {})?.lens_profile
+    assert !r.vignetting_recommended && r.has_vignetting() && r.distortion_recommended
+    put16(mut d, 270, 511)
+    put16(mut d, 294, 255)
+    put16(mut d, 318, 255)
+    assert !probe(d, DecodeOptions {})?.lens_profile.has_any()
+}
+
+test "Sony 257 and 272 retain manual shading but never apply it in recommended mode" {
+    let d = lens_arw()
+    let f = patch(101, 101, .Rggb, [1024u16; 3])?
+    let opts = RenderOptions { demosaic: .Bilinear, output_space: .LinearSrgb }
+    let base = render(f, opts)?
+    for status in [257u16, 272] {
+        put16(mut d, 270, status)
+        f.probe.lens_profile = probe(d, DecodeOptions {})?.lens_profile
+        assert f.probe.lens_profile.has_vignetting() && !f.probe.lens_profile.vignetting_recommended
+        opts.lens_corrections = LensCorrectionOptions.recommended()
+        assert render(f, opts)? == base
+        opts.lens_corrections = LensCorrectionOptions.optical()
+        assert render(f, opts)? == base
+        opts.lens_corrections = LensCorrectionOptions { vignetting: true }
+        assert render(f, opts)?.tile.f32_data[0] > 0.33f32
+        opts.lens_corrections = LensCorrectionOptions.all()
+        assert render(f, opts)?.tile.f32_data[0] > 0.33f32
+    }
+}
+
+test "Sony padded 11 knot curves split CA at the active count and prefer SubIFD over IFD0 and SR2" {
+    let d = lens_arw()
+    put16(mut d, 816, 11)
+    put16(mut d, 850, 22)
+    put16(mut d, 916, 11)
+    put16(mut d, 874, 256)
+    // Replace the preview pair with a distinct shading profile in IFD0.
+    for i in 0..24u64 { d[58 + i] = d[262 + i] }
+    put16(mut d, 66, 256)
+    put32(mut d, 78, 950)
+    d.push_u16_le(11)
+    for _ in 0..16u64 { d.push_u16_le(8192) }
+    let p = probe(d, DecodeOptions {})?.lens_profile
+    assert !p.vignetting_recommended && p.vignetting.len() == 11 && p.distortion.len() == 11
+    assert p.vignetting[0] == 1.0f32
+    assert p.ca_red.len() == 11 && p.ca_blue.len() == 11 && p.ca_blue[0] == 1.0f32 + 256.0f32 / 2097152.0f32
+    put16(mut d, 274, 0)
+    let fallback = probe(d, DecodeOptions {})?.lens_profile
+    assert !fallback.vignetting_recommended && close_to(fallback.vignetting[0], std.f32.sqrt(2.0f32))
+    // Replace the SR2 directory with an independently addressed profile.
+    let sr: Vec<u8> = []
+    sr.push_u16_le(2)
+    entry(mut sr, 0x7036, 3, 1, 1)
+    entry(mut sr, 0x7037, 8, 17, 606)
+    sr.push_u32_le(0)
+    sr.push_bytes(d.view_of()[916..950])
+    sony_decrypt(mut sr.view_of_mut(), 0x44332211)
+    for i in 0..sr.len() { d[576 + i] = sr[i] }
+    assert !probe(d, DecodeOptions {})?.lens_profile.distortion_recommended
+    put16(mut d, 322, 0)
+    let private_profile = probe(d, DecodeOptions {})?.lens_profile
+    assert private_profile.distortion_recommended && private_profile.distortion == p.distortion
+}
+
+test "Sony unavailable SubIFD statuses clear each SR2 fallback even without replacement data" {
+    let d = lens_arw()
+    let offset = d.len().to_u32()
+    let sr: Vec<u8> = []
+    sr.push_u16_le(6)
+    entry(mut sr, 0x7031, 3, 1, 257)
+    entry(mut sr, 0x7032, 8, 17, offset + 78)
+    entry(mut sr, 0x7034, 3, 1, 1)
+    entry(mut sr, 0x7035, 8, 33, offset + 112)
+    entry(mut sr, 0x7036, 3, 1, 17)
+    entry(mut sr, 0x7037, 8, 17, offset + 178)
+    sr.push_u32_le(0)
+    sr.push_bytes(d.view_of()[816..950])
+    sony_decrypt(mut sr.view_of_mut(), 0x44332211)
+    put32(mut d, 522, offset)
+    put32(mut d, 534, sr.len().to_u32())
+    d.push_bytes(sr)
+    for field in [274u64, 298, 322] { put16(mut d, field, 0) }
+    let fallback = probe(d, DecodeOptions {})?.lens_profile
+    assert fallback.has_vignetting() && fallback.has_ca() && fallback.has_distortion()
+    assert fallback.ca_recommended && fallback.distortion_recommended
+    for status in [255u16, 511] {
+        for field in [270u64, 294, 318] {
+            let changed = d.clone()
+            put16(mut changed, field, status)
+            let p = probe(changed, DecodeOptions {})?.lens_profile
+            assert p.has_vignetting() == (field != 270) && !p.vignetting_recommended
+            assert p.ca_red.is_empty() == (field == 294) && p.ca_blue.is_empty() == (field == 294)
+            assert p.ca_recommended == (field != 294)
+            assert p.has_distortion() == (field != 318) && p.distortion_recommended == (field != 318)
+        }
+    }
+}
+
+test "Corrupt optional lens fields never invalidate the sensor or unrelated components" {
+    let good = lens_arw()
+    let baseline = decode_frame(good, DecodeOptions {})?
+    for field in [274u64,298,322] {
+        for defect in 0..4u64 {
+            let d = good.clone()
+            if defect == 0 { put16(mut d, field + 2, 11) }
+            if defect == 1 { put32(mut d, field + 4, 0xffffffff) }
+            if defect == 2 { put32(mut d, field + 8, 0xfffffffe) }
+            if defect == 3 { put16(mut d, d.view_of().load_u32_le(field + 8).to_u64(), 15) }
+            let frame = decode_frame(d, DecodeOptions {})?
+            let p = frame.probe.lens_profile
+            assert frame.cfa == baseline.cfa
+            assert p.has_vignetting() == (field != 274) && p.has_ca() == (field != 298) && p.has_distortion() == (field != 322)
+        }
+    }
+    for n in 816..950u64 {
+        let p = decode_frame(good.view_of()[..n], DecodeOptions {})?.probe.lens_profile
+        assert p.has_vignetting() == (n >= 850) && p.has_ca() == (n >= 916) && !p.has_distortion()
+    }
+    put16(mut good, 818, 32767)
+    put16(mut good, 918, 32768)
+    let p = decode_frame(good, DecodeOptions {})?.probe.lens_profile
+    assert !p.has_vignetting() && !p.has_distortion() && p.has_ca()
+}
+
+priv fn test_profile() -> LensProfile {
+    LensProfile {
+        vignetting: [1.0f32, 1.02f32, 1.17f32, 1.51f32],
+        ca_red: [1.0f32, 1.004f32, 0.994f32], ca_blue: [0.998f32, 1.001f32, 1.006f32],
+        distortion: [1.0f32, 0.98f32, 1.04f32, 1.01f32], distortion_scale: 1.0f32 / 1.04f32,
+        ca_recommended: true, vignetting_recommended: true,
+    }
+}
+
+test "Absent, disabled and unity lens profiles preserve the original render exactly" {
+    let f = patch(37, 25, .Grbg, [0u16; 3])?
+    for i in 0..f.cfa.len() { f.cfa[i] = (i * 937 % 4913).to_u16() }
+    let all = RenderOptions { lens_corrections: LensCorrectionOptions.all() }
+    let base = render(f, RenderOptions {})?
+    assert !f.probe.lens_profile.has_any() && render(f, all)? == base
+    f.probe.lens_profile = test_profile()
+    assert render(f, RenderOptions {})? == base
+    let rec = render(f, RenderOptions { lens_corrections: LensCorrectionOptions.recommended() })?
+    assert rec != base && rec != render(f, all)?
+    assert rec == render(f, RenderOptions { lens_corrections: LensCorrectionOptions {
+        vignetting: true, chromatic_aberration: true } })?
+    f.probe.lens_profile = LensProfile {
+        vignetting: [1.0f32,1.0f32], ca_red: [1.0f32,1.0f32],
+        ca_blue: [1.0f32,1.0f32], distortion: [1.0f32,1.0f32],
+    }
+    assert render(f, all)? == base
+}
+
+test "Enabled malformed custom lens components and scales return InvalidParameter" {
+    let f = patch(16, 12, .Rggb, [1024u16; 3])?
+    let opts = RenderOptions { lens_corrections: LensCorrectionOptions.all() }
+    let nan = std.f32.from_bits(0x7fc00001)
+    for count in [1u64, 1000] {
+        f.probe.lens_profile = LensProfile { vignetting: Vec.filled<f32>(count, 1.0f32) }
+        assert (try render(f, opts)) is .Err(.InvalidParameter { .. })
+        f.probe.lens_profile = LensProfile { ca_red: [1.0f32,1.0f32], ca_blue: Vec.filled<f32>(count, 1.0f32) }
+        assert (try render(f, opts)) is .Err(.InvalidParameter { .. })
+        f.probe.lens_profile = LensProfile { distortion: Vec.filled<f32>(count, 1.0f32) }
+        assert (try render(f, opts)) is .Err(.InvalidParameter { .. })
+        assert (try f.probe.lens_profile.compute_distortion_scale(16, 12)) is .Err(.InvalidParameter { .. })
+    }
+    f.probe.lens_profile = LensProfile { vignetting: [1.0f32, nan] }
+    assert (try render(f, opts)) is .Err(.InvalidParameter { .. })
+    assert render(f, RenderOptions {})? == render(f, RenderOptions { lens_corrections: LensCorrectionOptions.optical() })?
+    f.probe.lens_profile = LensProfile { ca_red: [1.0f32, 0.99f32] }
+    assert (try render(f, opts)) is .Err(.InvalidParameter { .. })
+    f.probe.lens_profile.ca_blue = [nan, 1.0f32]
+    assert (try render(f, opts)) is .Err(.InvalidParameter { .. })
+    f.probe.lens_profile = LensProfile { distortion: [1.0f32, 1.5f32, 0.5f32] }
+    assert (try render(f, opts)) is .Err(.InvalidParameter { .. })
+    f.probe.lens_profile = test_profile()
+    for scale in [0.49f32, 2.01f32, nan] {
+        f.probe.lens_profile.distortion_scale = scale
+        assert (try render(f, opts)) is .Err(.InvalidParameter { .. })
+    }
+}
+
+test "Shading lifts linear corners before output clipping and transfer, leaving centre exposure unchanged" {
+    let f = patch(101, 101, .Rggb, [1024u16; 3])?
+    f.probe.lens_profile.vignetting = [1.0f32, 1.0f32, 2.0f32]
+    let options = RenderOptions { demosaic: .Bilinear, output_space: .LinearSrgb, highlights: .Unclip,
+        lens_corrections: LensCorrectionOptions { vignetting: true } }
+    let image = render(f, options)?
+    let t = 2.0f32 * (100.0f32 / 101.0f32) - 1.0f32
+    let expected = 0.25f32 * (1.0f32 + 0.5f32 * t * (1.0f32 + 3.0f32 * t - 2.0f32 * t * t))
+    assert close_to(image.tile.f32_data[0], expected)
+    assert close_to(image.tile.f32_data[3 * 5100], 0.25f32)
+    options.output_space = .Srgb
+    assert close_to(render(f, options)?.tile.f32_data[0], encode_channel(expected, .Srgb))
+    f.probe.lens_profile.vignetting = [6.0f32,6.0f32]
+    options.output_space = .LinearSrgb
+    options.exposure_ev = -1.0f32
+    for method in [DemosaicMethod.HalfSize, .Bilinear, .Rcd] {
+        options.demosaic = method
+        options.highlights = .Unclip
+        assert close_to(render(f, options)?.tile.f32_data[0], 0.75f32)
+        options.highlights = .Clip
+        assert close_to(render(f, options)?.tile.f32_data[0], 0.75f32)
+    }
+}
+
+test "A 1.79x corner gain preserves sky color until the final output clamp" {
+    let f = patch(65, 65, .Rggb, [500,590,710])?
+    for k in 0..4u64 { f.probe.white_level[k] = f.probe.black_level[k] + 1000.0f32 }
+    f.probe.lens_profile.vignetting = [1.0f32, 1.79f32, 1.79f32]
+    f.probe.lens_profile.distortion = [0.98f32, 0.98f32]
+    let sky = [0.50f32, 0.59f32, 0.71f32]
+    let corner = heme.core.TileRect.from_size(1, 1)
+    for method in [DemosaicMethod.Rcd, .Bilinear, .HalfSize] {
+        for warp in [false,true] {
+            let opts = RenderOptions { demosaic: method, output_space: .LinearSrgb,
+                lens_corrections: LensCorrectionOptions { vignetting: true, distortion: warp } }
+            for mode in [HighlightMode.Blend, .Clip] {
+                opts.highlights = mode
+                for ev in [0.0f32, -1.0f32] {
+                    opts.exposure_ev = ev
+                    let pixel = render_rect(f, corner, opts)?
+                    for c in 0..3u64 {
+                        let expected = sky[c] * 1.79f32 * std.f32.exp2(ev)
+                        if mode == .Clip { expected = std.f32.min(1.0f32, expected) }
+                        assert close_to(pixel.tile.f32_data[c], expected)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "Shading below unity keeps saturated sensor white neutral with unequal white balance" {
+    let f = patch(12, 12, .Rggb, [4096u16; 3])?
+    f.probe.wb_as_shot = [2.5f32,1.0f32,1.5f32]
+    f.probe.lens_profile.vignetting = [0.75f32, 0.75f32]
+    f.probe.lens_profile.ca_red = [1.01f32, 1.01f32]
+    f.probe.lens_profile.ca_blue = [0.99f32, 0.99f32]
+    for method in [DemosaicMethod.Rcd, .Bilinear, .HalfSize] {
+        for mode in [HighlightMode.Blend, .Clip] {
+            let opts = RenderOptions { demosaic: method, highlights: mode, lens_corrections: LensCorrectionOptions.all() }
+            let image = render(f, opts)?
+            let white = if mode == .Clip { 0.75f32 } else { 1.25f32 }
+            for v in image.tile.f32_data.view_of() { assert close_to(v, white) }
+        }
+    }
+}
+
+test "Blend uses the shading gain at the distorted green source" {
+    let f = patch(101, 101, .Gbrg, [2048,2416,2908])?
+    // Radius moves from 0.56 to 0.84, crossing the gain transition.
+    f.probe.lens_profile.vignetting = [1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.79f32, 1.79f32]
+    f.probe.lens_profile.distortion = [1.5f32, 1.5f32]
+    let opts = RenderOptions { demosaic: .Bilinear, lens_corrections: LensCorrectionOptions.all() }
+    let pixel = heme.core.TileRect { x: 10, y: 50, w: 1, h: 1 }
+    let sky = render_rect(f, pixel, opts)?
+    assert sky == render_rect(f, pixel, RenderOptions { highlights: .Unclip, ..opts })?
+}
+
+test "Catmull-Rom interpolation stays within the disc and dark background tap range" {
+    let window = heme.core.TileRect.from_size(17, 17)
+    let disc = Vec.filled<f32>(window.area(), 0.0f32)
+    for y in 0..17u64 {
+        for x in 0..17u64 {
+            let dx = x.to_i64() - 8
+            let dy = y.to_i64() - 8
+            if dx * dx + dy * dy <= 16 { disc[y * 17 + x] = 4.0f32 }
+        }
+    }
+    // The outer lobe of an unbounded Catmull-Rom filter goes negative here.
+    assert bicubic(disc, window, 0, 2.5f32, 8.0f32) == 0.0f32
+    for y in 0..65u64 {
+        for x in 0..65u64 {
+            let v = bicubic(disc, window, 0, x.to_f32() * 0.25f32, y.to_f32() * 0.25f32)
+            assert v >= 0.0f32 && v <= 4.0f32
+        }
+    }
+}
+
+test "Distortion scale fits the reachable corner and interior boundary peaks" {
+    let p = LensProfile { distortion: [1.0f32, 1.0f32, 1.2f32] }
+    let scale = p.compute_distortion_scale(9504, 6336)?
+    // On the last segment g(s) = 0.8 + 0.4s. The 1.2 knot is outside the crop.
+    assert scale > 1.0f32 / 1.2f32 && close_to(scale * (0.8f32 + 0.4f32 * scale), 1.0f32)
+    p.distortion = [1.0f32, 1.0f32, 1.1f32, 1.0f32]
+    assert close_to(p.compute_distortion_scale(9504, 6336)?, 1.0f32 / 1.1f32)
+    assert (try p.compute_distortion_scale(0, 6336)) is .Err(.InvalidParameter { .. })
+}
+
+priv fn grid_value(x: f32, y: f32) -> f32 {
+    0.5f32 + 0.16f32 * (std.f32.cos(x * 0.25f32) + std.f32.cos(y * 0.25f32))
+}
+
+test "Barrel and pincushion corrections restore a synthetic grid without dark borders" {
+    let f = patch(257, 193, .Rggb, [0u16; 3])?
+    let opts = RenderOptions { demosaic: .Bilinear, output_space: .LinearSrgb, highlights: .Unclip }
+    for amount in [-0.09f32, 0.09f32] {
+        f.probe.lens_profile.distortion = [1.0f32, 1.0f32 + amount]
+        let scale = f.probe.lens_profile.compute_distortion_scale(257, 193)?
+        if amount > 0.0f32 { assert close_to(scale * (1.0f32 + amount * scale), 1.0f32) } else { assert scale > 1.0f32 }
+        f.probe.lens_profile.distortion_scale = scale
+        let radius = 0.5f32 * std.f32.sqrt(257.0f32 * 257.0f32 + 193.0f32 * 193.0f32)
+        for y in 0..193u64 {
+            for x in 0..257u64 {
+                let dx = x.to_f32() - 128.0f32
+                let dy = y.to_f32() - 96.0f32
+                // Invert r_source = u (1 + amount * u) analytically.
+                let r = std.f32.sqrt(dx * dx + dy * dy) / radius
+                let inv = if r > 1.0f32 + amount { 1.0f32 / (1.0f32 + amount) }
+                    else { 2.0f32 / (1.0f32 + std.f32.sqrt(1.0f32 + 4.0f32 * amount * r)) }
+                let v = grid_value(dx * inv / scale, dy * inv / scale)
+                f.cfa[y * 257 + x] = f.probe.black_level[site(x, y)].to_u16() + (4096.0f32 * v).to_u16()
+            }
+        }
+        let base = render(f, opts)?
+        let fixed = render(f, RenderOptions { lens_corrections: LensCorrectionOptions.all(), ..opts })?
+        let before = 0.0f32
+        let after = 0.0f32
+        for y in 0..193u64 {
+            for x in 0..257u64 {
+                let truth = grid_value(x.to_f32() - 128.0f32, y.to_f32() - 96.0f32)
+                let k = 3 * (y * 257 + x)
+                before += std.f32.abs(base.tile.f32_data[k] - truth)
+                after += std.f32.abs(fixed.tile.f32_data[k] - truth)
+                for c in 0..3u64 { assert fixed.tile.f32_data[k + c] > 0.1f32 }
+            }
+        }
+        assert after < before * 0.15f32
+    }
+}
+
+test "CA restores red and blue edges on both sides of the optical centre without moving green" {
+    let f = patch(401, 33, .Rggb, [0u16; 3])?
+    let factors = [0.98f32,1.0f32,1.02f32]
+    for y in 0..33u64 {
+        for x in 0..401u64 {
+            let dx = std.f32.abs(x.to_f32() - 200.0f32)
+            let offset = dx / factors[f.probe.pattern.color_at(x, y).to_u64()] - 150.0f32
+            let v = std.f32.clamp(0.5f32 + offset / 12.0f32, 0.1f32, 0.9f32)
+            f.cfa[y * 401 + x] = f.probe.black_level[site(x, y)].to_u16() + (v * 4096.0f32).to_u16()
+        }
+    }
+    f.probe.lens_profile.ca_red = [0.98f32,0.98f32]
+    f.probe.lens_profile.ca_blue = [1.02f32,1.02f32]
+    let options = RenderOptions { demosaic: .Bilinear, output_space: .LinearSrgb, highlights: .Unclip }
+    let base = render(f, options)?
+    let fixed = render(f, RenderOptions { lens_corrections: LensCorrectionOptions.all(), ..options })?
+    for x in [50u64,350] {
+        let k = 3 * (16 * 401 + x)
+        assert base.tile.f32_data[k] > 0.7f32 && base.tile.f32_data[k + 2] < 0.3f32
+        for c in 0..3u64 { assert std.f32.abs(fixed.tile.f32_data[k + c] - 0.5f32) < 0.0003f32 }
+        assert close_to(base.tile.f32_data[k + 1], fixed.tile.f32_data[k + 1])
+    }
+}
+
+test "CA samples distinct red and blue sites in the active margins on both sides of a crop" {
+    let f = patch(421, 41, .Rggb, [0u16; 3])?
+    f.probe.active_rect = heme.core.TileRect { x: 2, y: 2, w: 417, h: 37 }
+    f.probe.crop_rect = heme.core.TileRect { x: 10, y: 4, w: 401, h: 33 }
+    for i in 0..f.cfa.len() { f.cfa[i] += (8 * (i % 421)).to_u16() }
+    f.probe.lens_profile.ca_red = [1.02f32, 1.02f32]
+    f.probe.lens_profile.ca_blue = [1.02f32, 1.02f32]
+    let opts = RenderOptions { demosaic: .Bilinear, output_space: .LinearSrgb,
+        lens_corrections: LensCorrectionOptions { chromatic_aberration: true } }
+    let image = render(f, opts)?
+    for x in [0u64, 1, 2, 398, 399, 400] {
+        let offset = 3 * (16 * 401 + x)
+        let green = x.to_f32() + 10.0f32
+        let outer = 210.0f32 + (green - 210.0f32) * 1.02f32
+        assert close_to(image.tile.f32_data[offset], outer / 512.0f32)
+        assert close_to(image.tile.f32_data[offset + 1], green / 512.0f32)
+        assert close_to(image.tile.f32_data[offset + 2], outer / 512.0f32)
+    }
+}
+
+priv fn exact_slice(full: heme.core.RasterImage, part: heme.core.RasterImage, rect: heme.core.TileRect) -> bool {
+    for y in 0..rect.h.to_u64() {
+        let first = (y + rect.y.to_u64()) * full.tile.stride_elems + 3 * rect.x.to_u64()
+        for k in 0..part.tile.stride_elems {
+            let want = full.tile.f32_data[first + k]
+            if want.to_bits() != part.tile.f32_data[y * part.tile.stride_elems + k].to_bits() { return false }
+        }
+    }
+    true
+}
+
+test "Lens calibration stays fixed when the output expands to an asymmetric active area" {
+    let f = patch(239, 145, .Bggr, [0u16; 3])?
+    for i in 0..f.cfa.len() { f.cfa[i] = ((i * 733 + i / 3) % 4900).to_u16() }
+    f.probe.active_rect = heme.core.TileRect { x: 3, y: 5, w: 231, h: 137 }
+    f.probe.crop_rect = heme.core.TileRect { x: 13, y: 13, w: 205, h: 117 }
+    f.probe.lens_profile = test_profile()
+    for method in [DemosaicMethod.Rcd, .Bilinear, .HalfSize] {
+        let step = if method == .HalfSize { 2i64 } else { 1i64 }
+        for lens in [LensCorrectionOptions { vignetting: true }, LensCorrectionOptions.optical(), LensCorrectionOptions.all()] {
+            let opts = RenderOptions { demosaic: method, lens_corrections: lens }
+            let crop = render(f, opts)?
+            let active = render(f, RenderOptions { apply_crop: false, ..opts })?
+            let rect = heme.core.TileRect { x: 10 / step, y: 8 / step, w: crop.meta.width, h: crop.meta.height }
+            assert exact_slice(active, crop, rect)
+        }
+    }
+}
+
+test "Combined warp preserves exact sensor pixels through all EXIF orientations, odd crops and loupe seams" {
+    let f = patch(409, 217, .Gbrg, [0u16; 3])?
+    for i in 0..f.cfa.len() { f.cfa[i] = ((i * 733 + i / 3) % 4900).to_u16() }
+    f.probe.crop_rect = heme.core.TileRect { x: 5, y: 7, w: 401, h: 207 }
+    f.probe.lens_profile = test_profile()
+    provide { std.tasks.PoolTasks } {
+        for crop in [true, false] {
+            for method in [DemosaicMethod.Rcd, .Bilinear, .HalfSize] {
+                let opts = RenderOptions { demosaic: method, auto_orient: true, apply_crop: crop,
+                    lens_corrections: LensCorrectionOptions.all() }
+                f.probe.info.orientation = .Normal
+                let base = render(f, opts)?
+                let w = base.meta.width.to_u64()
+                let h = base.meta.height.to_u64()
+                for orientation in [heme.core.ExifOrientation.Normal, .FlipH, .Rotate180, .FlipV,
+                    .Transpose, .Rotate90, .Transverse, .Rotate270] {
+                    f.probe.info.orientation = orientation
+                    let full = render_parallel(f, opts)?
+                    let rect = heme.core.TileRect { x: 3, y: 5, w: full.meta.width - 3, h: full.meta.height - 5 }
+                    let tile = render_rect_parallel(f, rect, opts)?
+                    assert tile == render_rect(f, rect, opts)? && exact_slice(full, tile, rect)
+                    // Forward mapping from unrotated sensor pixels, independent
+                    // of the renderer's inverse output-to-sensor transform.
+                    for y in 0..h {
+                        for x in 0..w {
+                            let q = match orientation {
+                                .Normal => (x, y), .FlipH => (w - 1 - x, y),
+                                .Rotate180 => (w - 1 - x, h - 1 - y), .FlipV => (x, h - 1 - y),
+                                .Transpose => (y, x), .Rotate90 => (h - 1 - y, x),
+                                .Transverse => (h - 1 - y, w - 1 - x), .Rotate270 => (y, w - 1 - x),
+                            }
+                            for k in 0..3u64 {
+                                let value = full.tile.f32_data[q.1 * full.tile.stride_elems + q.0 * 3 + k]
+                                assert value.to_bits() == base.tile.f32_data[3 * (y * w + x) + k].to_bits()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "Random lens viewports are exact at clamped edges and on tiny frames" (seed: u64) {
+    verify.property(seed: seed, trials: 48u64) { mut t =>
+        let w = 2 + t.pick(78)
+        let h = 2 + t.pick(78)
+        let .Ok(frame) = try patch(w.to_u32(), h.to_u32(), .Bggr, [0u16; 3]) else { return false }
+        let f = frame
+        for i in 0..f.cfa.len() { f.cfa[i] = (i * 937 % 4913).to_u16() }
+        f.probe.lens_profile = test_profile()
+        f.probe.info.orientation = heme.core.ExifOrientation.from_tag((1 + t.pick(8)).to_u16())
+        let opts = RenderOptions {
+            auto_orient: true, demosaic: [DemosaicMethod.Rcd, .Bilinear, .HalfSize][t.pick(3)],
+            lens_corrections: LensCorrectionOptions {
+                distortion: t.pick(2) == 0, vignetting: t.pick(2) == 0, chromatic_aberration: true,
+            },
+        }
+        let .Ok(full) = try render(f, opts) else { return false }
+        let x = t.pick(full.meta.width.to_u64())
+        let y = t.pick(full.meta.height.to_u64())
+        let rect = heme.core.TileRect { x: x.to_i64(), y: y.to_i64(),
+            w: (1 + t.pick(full.meta.width.to_u64() - x)).to_u32(), h: (1 + t.pick(full.meta.height.to_u64() - y)).to_u32() }
+        let .Ok(part) = try render_rect(f, rect, opts) else { return false }
+        exact_slice(full, part, rect)
+    }
+}

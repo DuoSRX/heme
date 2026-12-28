@@ -94,11 +94,12 @@ priv fn sony_layout(d: [u8], root: Directory, options: DecodeOptions) -> ArwLayo
     let precision = if compression == .SonyArw2Lossy { 14u8 } else { bits.to_u8() }
     let rects = sony_rects(d, sensor, w, h, info.model)?
     let cal = sony_calibration(d, root, exif, sensor, pattern, precision, info.model)?
+    cal.lens.distortion_scale = cal.lens.compute_distortion_scale(rects.1.w, rects.1.h)?
     let probe = Probe {
         width: w.to_u32(), height: h.to_u32(), active_rect: rects.0, crop_rect: rects.1,
         pattern, bits_per_sample: precision, black_level: cal.black, white_level: cal.white,
         wb_as_shot: cal.wb, xyz_to_cam_d65: calibrated_xyz(info.model, cal.correction),
-        compression, brand: .SonyArw, info: move info,
+        compression, brand: .SonyArw, info: move info, lens_profile: move cal.lens,
     }
     ArwLayout { probe: move probe, offsets, lengths, block_w: bw, block_h: bh, tiled, knots: cal.knots }
 }
