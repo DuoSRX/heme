@@ -1,0 +1,260 @@
+namespace heme.develop
+
+// CIE daylight locus, anchored to the working D65 white. Shift by one
+// reciprocal megakelvin per temperature unit. Tint moves off the locus.
+priv fn daylight(temp: f32, tint: f32) -> [f32; 3] {
+    let u = 1.0f32/6504.0f32 + temp*0.000001f32
+    let x = if u >= 1.0f32/7000.0f32 {
+        0.244063f32 + u*(99.11f32 + u*(2967800.0f32 - 4607000000.0f32*u))
+    } else {
+        0.23704f32 + u*(247.48f32 + u*(1901800.0f32 - 2006400000.0f32*u))
+    }
+    let y = -3.0f32*x*x + 2.87f32*x - 0.275f32 - tint*0.0004f32
+    [x/y, 1.0f32, (1.0f32-x-y)/y]
+}
+
+priv fn adaptation(space: heme.core.ColorSpace, wb: WhiteBalance, ev: f32) -> [f32; 9] {
+    let exposure = std.f32.exp2(ev)
+    if (wb == WhiteBalance {}) {
+        return [exposure,0.0f32,0.0f32,0.0f32,exposure,0.0f32,0.0f32,0.0f32,exposure]
+    }
+    let bradford = [0.8951f32,0.2664f32,-0.1614f32, -0.7502f32,1.7135f32,0.0367f32,
+        0.0389f32,-0.0685f32,1.0296f32]
+    let white = daylight(0.0f32, 0.0f32)
+    let target = daylight(wb.temp, wb.tint)
+    let base = transform(bradford, white[0], white[1], white[2])
+    let dest = transform(bradford, target[0], target[1], target[2])
+    let m = product(bradford, xyz(space))
+    let scaled = m
+    for i in 0..9u64 { scaled[i] *= exposure * dest[i/3] / base[i/3] }
+    product(inverse(m), scaled)
+}
+
+@overflow(wrap)
+priv fn adapt(m: [f32; 9], mut dst: [f32]) {
+    for j in 0..dst.len()/3 {
+        let i = j*3
+        let p = transform(m, dst[i], dst[i+1], dst[i+2])
+        for c in 0..3u64 { dst[i+c] = p[c] }
+    }
+}
+
+@overflow(wrap)
+priv fn light_row(src: [f32], m: [f32; 9], y: u64, mut row: [f32]) {
+    let start = y*row.len()
+    for x in 0..row.len() {
+        let v = luminance(m, src, (start+x)*3)
+        row[x] = std.f32.log2(std.f32.max(v, 0.0f32) + 0.00390625f32)
+    }
+}
+
+priv fn light_plane(img: heme.core.RasterImage) -> Vec<f32> needs { Strips } {
+    let out = Vec.filled<f32>(img.meta.bounds().area(), 0.0f32)
+    let matrix = xyz(img.meta.color_space)
+    Strips.run(.Luma { rgb: img.tile.f32_data.view_of(), matrix }, mut out[..], img.meta.width.to_u64())
+    move out
+}
+
+@overflow(wrap)
+priv fn dark_row(rgb: [f32], y: u64, mut row: [f32]) {
+    let start = y * row.len()
+    for x in 0..row.len() {
+        let i = (start+x)*3
+        row[x] = unit(std.f32.min(rgb[i], std.f32.min(rgb[i+1], rgb[i+2])))
+    }
+}
+
+@overflow(wrap)
+priv fn minimum_row(src: [f32], vertical: bool, radius: u64, y: u64, mut row: [f32]) {
+    let w = row.len()
+    let h = src.len()/w
+    for x in 0..w {
+        let v = src[y*w+x]
+        for d in 1..=radius {
+            let i = if vertical { before(y,d)*w+x } else { y*w+before(x,d) }
+            let j = if vertical { after(y,d,h)*w+x } else { y*w+after(x,d,w) }
+            v = std.f32.min(v, std.f32.min(src[i], src[j]))
+        }
+        row[x] = v
+    }
+}
+
+// Rank eroded minima, so a hot pixel cannot nominate itself. Use a
+// minimum sample count on small images and keep all ties at the cutoff.
+// A fixed traversal makes the color averages independent of pool width.
+@overflow(wrap)
+priv fn airlight(rgb: [f32], dark: [f32]) -> [f32; 3] {
+    let hist = [0u64; 1024]
+    for v in dark { hist[(v*1023.0f32).to_u64()] += 1 }
+    let target = std.num.min(dark.len(),std.num.max(64u64,dark.len()/1000))
+    let count = 0u64
+    let upper = 1024u64
+    let bin = 1024u64
+    while count < target {
+        bin -= 1
+        count += hist[bin]
+        // Trim sparse, brighter bins, including the surviving center of
+        // an isolated white patch. Never split a group of tied samples.
+        if count <= std.num.min(36u64,target/2) { upper = bin }
+    }
+    let sums = [0.0f64; 3]
+    count = 0
+    for i in 0..dark.len() {
+        let level = (dark[i]*1023.0f32).to_u64()
+        if level < bin || level >= upper { continue }
+        count += 1
+        for c in 0..3u64 { sums[c] += unit(rgb[3*i+c]).to_f64() }
+    }
+    let air = [0.0f32; 3]
+    for c in 0..3u64 { air[c] = std.f32.max(0.01f32,(sums[c]/count.to_f64()).to_f32()) }
+    air
+}
+
+@overflow(wrap)
+priv fn haze_row(veil: [f32], air: [f32; 3], amount: f32, y: u64, mut row: [f32]) {
+    let w = row.len()/3
+    let level = std.f32.min(air[0],std.f32.min(air[1],air[2]))
+    for x in 0..w {
+        let fog = unit(veil[y*w+x]/level)
+        let loss = amount * 0.9f32 * fog * (1.0f32 - 0.85f32*smooth((fog-0.6f32)*2.5f32))
+        for c in 0..3u64 {
+            let i = 3*x+c
+            let v = row[i]
+            let delta = (v-air[c]) * loss / (1.0f32-loss)
+            // Roll off removal over the last fifth of a channel's range.
+            let toe = std.f32.max(0.0f32,v)*0.2f32
+            let safe = if delta < -4.0f32*toe {
+                -5.0f32*toe + toe*toe/(-delta-3.0f32*toe)
+            } else { delta }
+            row[i] += safe * (1.0f32 - smooth((v-0.8f32)*2.5f32))
+        }
+    }
+}
+
+priv fn dehaze_airlight(img: heme.core.RasterImage, scale: f32) -> [f32; 3] needs { Strips } {
+    let w = img.meta.width.to_u64()
+    let radius = scaled(3,scale)
+    let dark = Vec.filled<f32>(img.meta.bounds().area(), 0.0f32)
+    Strips.run(.Dark { rgb: img.tile.f32_data.view_of() }, mut dark[..], w)
+    {
+        let temp = Vec.filled<f32>(dark.len(), 0.0f32)
+        Strips.run(.Minimum { src: dark.view_of(), vertical: false, radius }, mut temp[..], w)
+        Strips.run(.Minimum { src: temp.view_of(), vertical: true, radius }, mut dark[..], w)
+    }
+    airlight(img.tile.f32_data.view_of(),dark)
+}
+
+priv fn dehaze(mut img: heme.core.RasterImage, amount: f32, scale: f32, air_override: Option<[f32; 3]>) needs { Strips } {
+    let w = img.meta.width.to_u64()
+    let radius = scaled(3,scale)
+    let dark = Vec.filled<f32>(img.meta.bounds().area(), 0.0f32)
+    Strips.run(.Dark { rgb: img.tile.f32_data.view_of() }, mut dark[..], w)
+    {
+        let temp = Vec.filled<f32>(dark.len(), 0.0f32)
+        Strips.run(.Minimum { src: dark.view_of(), vertical: false, radius }, mut temp[..], w)
+        Strips.run(.Minimum { src: temp.view_of(), vertical: true, radius }, mut dark[..], w)
+    }
+    let air = air_override ?? airlight(img.tile.f32_data.view_of(),dark)
+    let l = light_plane(img)
+    let veil = guided(l,dark,w,scaled(16,scale),0.05f32)
+    Strips.run(.Haze { veil: veil.view_of(), air, amount: amount*0.01f32 }, mut img.tile.f32_data[..], w*3)
+}
+
+priv struct TonePlan {
+    light: [f32],
+    base: [f32],
+    matrix: [f32; 9],
+    tone: Tone,
+    clarity: f32,
+    global: bool,
+    gains: [f32],
+    edge_radius: u64,
+}
+
+@inline
+priv fn local_gain(t: Tone, clarity: f32, light: f32, base: f32) -> f32 {
+    let high = smooth((base+2.6f32)/3.2f32)
+    let low = smooth((-base-1.9f32)/3.4f32)
+    let mid = (1.0f32-high)*(1.0f32-low)
+    let detail = std.f32.clamp(light-base, -0.8f32, 0.8f32)
+    // Spread recovery across enough stops to keep the base monotone
+    // even at full strength. At +2 EV the gain approaches -2.45 stops.
+    let recovery = if t.highlights < 0.0f32 { 0.0245f32*smooth((base+2.3f32)/4.3f32) } else { 0.009f32*high }
+    std.f32.exp2(t.highlights*recovery + t.shadows*0.016f32*low + clarity*0.01f32*mid*detail)
+}
+
+@inline
+priv fn global_gain(t: Tone, value: f32) -> f32 {
+    let ev = std.f32.log2(std.f32.max(0.0f32, value) + 0.00390625f32) - std.f32.log2(0.18390625f32)
+    let contrast = t.contrast * 0.004f32 * ev / std.f32.sqrt(1.0f32 + ev*ev*0.16f32)
+    let ends = t.whites*0.01f32*smooth((ev-0.6f32)/3.0f32) + t.blacks*0.015f32*smooth((-ev-0.8f32)/3.6f32)
+    std.f32.exp2(contrast + ends)
+}
+
+// Sample the global transfer at 512 mantissas per stop from 2^-8
+// (the log offset) through 2^6. Interpolate in linear Y and evaluate
+// directly on small images and over-range speculars.
+priv fn gain_table(t: Tone) -> Vec<f32> {
+    let table = Vec.with_capacity<f32>(7169)
+    for j in 0..=7168u32 {
+        let v = std.f32.from_bits(0x3b800000u32 + (j<<14))
+        table.push(global_gain(t,v-0.00390625f32))
+    }
+    move table
+}
+
+@inline
+@overflow(wrap)
+priv fn gain_at(plan: TonePlan, v: f32) -> f32 {
+    if plan.gains.is_empty() || !(v < 63.99609375f32) { return global_gain(plan.tone,v) }
+    let bits = std.f32.to_bits(std.f32.max(0.0f32,v)+0.00390625f32)-0x3b800000u32
+    let idx = (bits>>14).to_u64()
+    mix(plan.gains[idx],plan.gains[idx+1],(bits&16383).to_f32()/16384.0f32)
+}
+
+@overflow(wrap)
+priv fn tone_row(plan: TonePlan, y: u64, mut row: [f32]) {
+    let w = row.len()/3
+    for x in 0..w {
+        let i = 3*x
+        let j = y*w+x
+        let gain = 1.0f32
+        if !plan.base.is_empty() {
+            // Interpolation can mix a constant-side fit across one grid
+            // cell. Suppress that residual at strong, multi-stop boundaries.
+            let l = plan.light
+            let d = plan.edge_radius
+            let dx = l[y*w+after(x,d,w)] - l[y*w+before(x,d)]
+            let dy = l[after(y,d,l.len()/w)*w+x] - l[before(y,d)*w+x]
+            let edge = smooth((dx*dx+dy*dy-1.0f32)/8.0f32)
+            let base = mix(plan.base[j],l[j],edge)
+            gain = local_gain(plan.tone, plan.clarity, l[j], base)
+        }
+        if plan.global { gain *= gain_at(plan, gain * luminance(plan.matrix, row, i)) }
+        for c in 0..3u64 { row[i+c] *= gain }
+    }
+}
+
+priv fn adjust_tone(mut img: heme.core.RasterImage, recipe: Recipe, frame: Framing, air: Option<[f32; 3]>) needs { Strips } {
+    let t = recipe.tone
+    let d = recipe.detail
+    if (recipe.wb != WhiteBalance {}) || t.exposure_ev != 0.0f32 {
+        let matrix = adaptation(img.meta.color_space, recipe.wb, t.exposure_ev)
+        Strips.run(.Adapt { matrix }, mut img.tile.f32_data[..], 12288)
+    }
+    if d.dehaze != 0.0f32 { dehaze(mut img, d.dehaze, frame.scale, air) }
+    let local = t.shadows != 0.0f32 || t.highlights != 0.0f32 || d.clarity != 0.0f32
+    let global = t.contrast != 0.0f32 || t.whites != 0.0f32 || t.blacks != 0.0f32
+    if !local && !global { return }
+    let w = img.meta.width.to_u64()
+    let light: Vec<f32> = []
+    let base: Vec<f32> = []
+    if local {
+        light = light_plane(img)
+        base = guided(light, light, w, frame.tone_radius, 0.035f32)
+    }
+    let gains = if global && img.meta.bounds().area() >= 32768 { gain_table(t) } else { Vec.new<f32>() }
+    let plan = TonePlan { gains: gains.view_of(), light: light.view_of(), base: base.view_of(), tone: t, matrix: xyz(img.meta.color_space),
+        clarity: d.clarity, global, edge_radius: scaled(4,frame.scale) }
+    Strips.run(.ToneMap { plan }, mut img.tile.f32_data[..], w*3)
+}

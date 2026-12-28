@@ -1,0 +1,234 @@
+namespace heme.develop
+
+// Shifted square root with a tangent below Y=0.006. Keeping the toe
+// linear avoids a downward bias when averaging noisy, near-black samples.
+priv const TOE_ROOT: f32 = 0.0894427191f32
+
+@inline
+priv fn vst(y: f32) -> f32 {
+    if y <= 0.006f32 { std.f32.max(0.0f32,y)/(2.0f32*TOE_ROOT) }
+    else { std.f32.sqrt(y+0.002f32) - 0.005f32/TOE_ROOT }
+}
+
+@inline
+priv fn inverse_vst(v: f32) -> f32 {
+    if v <= 0.003f32/TOE_ROOT { return std.f32.max(v,0.0f32)*(2.0f32*TOE_ROOT) }
+    let root_y = v + 0.005f32/TOE_ROOT
+    root_y*root_y-0.002f32
+}
+
+// Two color differences span the plane orthogonal to Y. Normalize them
+// by the local noise scale, with the same finite toe as the luma guide.
+@overflow(wrap)
+priv fn noise_planes(rgb: [f32], m: [f32; 9], n: u64, k: u64, mut dst: [f32]) {
+    let start = k * 8192
+    let i = start % n
+    let c = start / n
+    for sample in mut dst {
+        let light = luminance(m,rgb,3*i)
+        if c == 0 { sample = vst(light) }
+        else {
+            let norm = std.f32.sqrt(std.f32.max(0.008f32,light+0.002f32))
+            sample = (rgb[3*i+(c-1)*2]-light)/norm
+        }
+        i += 1
+        if i == n {
+            i = 0
+            c += 1
+        }
+    }
+}
+
+priv struct CleanPlanes {
+    light: [f32],
+    a: [f32],
+    b: [f32],
+    matrix: [f32; 9],
+    chroma: f32,
+    range: f32,
+    luma: bool,
+}
+
+@overflow(wrap)
+priv fn denoised(planes: CleanPlanes, k: u64, mut dst: [f32]) {
+    let m = planes.matrix
+    for j in 0..dst.len()/3 {
+        let i = k*4096+j
+        let old = luminance(m,dst,j*3)
+        let light = if planes.luma { inverse_vst(planes.light[i]) } else { old }
+        let norm = std.f32.sqrt(std.f32.max(0.008f32,old+0.002f32))
+        let a = (dst[j*3]-old)/norm
+        let b = (dst[j*3+2]-old)/norm
+        if planes.chroma > 0.0f32 {
+            // A large joint color residual can mark an isoluminant edge
+            // that is invisible to the denoised luminance guide.
+            let da = planes.a[i]-a
+            let db = planes.b[i]-b
+            let edge = smooth(((da*da+db*db)/planes.range-0.25f32)/0.75f32)
+            let weight = planes.chroma*(1.0f32-edge)
+            a += weight*da
+            b += weight*db
+        }
+        let scale = std.f32.sqrt(std.f32.max(0.008f32,light+0.002f32))
+        dst[3*j] = light+scale*a
+        dst[3*j+1] = light-scale*(m[3]*a+m[5]*b)/m[4]
+        dst[3*j+2] = light+scale*b
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn before(i: u64, d: u64) -> u64 { std.num.max(i, d) - d }
+
+@inline
+@overflow(wrap)
+priv fn after(i: u64, d: u64, n: u64) -> u64 { std.num.min(i+d, n-1) }
+
+// Cubic B-spline à trous. Select the five rows once, or use five
+// overlapping horizontal spans. Only the short borders need scalar taps.
+@overflow(wrap)
+priv fn wave_row(src: [f32], d: u64, vertical: bool, y: u64, mut row: [f32]) {
+    let w = row.len()
+    let h = src.len()/w
+    let mid = y*w
+    let left = if vertical { 0u64 } else { 2*d }
+    let p = if vertical { [before(y,2*d)*w, before(y,d)*w, mid, after(y,d,h)*w, after(y,2*d,h)*w] }
+        else { [mid,mid+d,mid+2*d,mid+3*d,mid+4*d] }
+    let x = 0u64
+    let four = std.simd.f32x4.splat(4.0f32)
+    let six = std.simd.f32x4.splat(6.0f32)
+    let scale = std.simd.f32x4.splat(0.0625f32)
+    while x < w {
+        if x >= left && x+4+left <= w {
+            let j = x-left
+            let a = std.simd.f32x4.add(std.simd.f32x4.load_slice(src,p[0]+j), std.simd.f32x4.load_slice(src,p[4]+j))
+            let b = std.simd.f32x4.add(std.simd.f32x4.load_slice(src,p[1]+j), std.simd.f32x4.load_slice(src,p[3]+j))
+            let s = std.simd.f32x4.fma(six, std.simd.f32x4.load_slice(src,p[2]+j), std.simd.f32x4.fma(four,b,a))
+            std.simd.f32x4.store_slice(std.simd.f32x4.mul(scale,s), mut row, x)
+            x += 4
+        } else {
+            if vertical {
+                row[x] = (src[p[0]+x]+src[p[4]+x]+4.0f32*(src[p[1]+x]+src[p[3]+x])+6.0f32*src[mid+x])*0.0625f32
+            } else {
+                row[x] = (src[mid+before(x,2*d)]+src[mid+after(x,2*d,w)]
+                    +4.0f32*(src[mid+before(x,d)]+src[mid+after(x,d,w)])+6.0f32*src[mid+x])*0.0625f32
+            }
+            x += 1
+        }
+    }
+}
+
+// Subtract only the part rejected by the non-negative garrote. Large
+// coefficients retain their amplitude. Suppress shrinkage across a step.
+@overflow(wrap)
+priv fn shrink(src: [f32], low: [f32], threshold: f32, d: u64, y: u64, mut row: [f32]) {
+    let w = row.len()
+    let h = src.len()/w
+    let top = before(y,d)*w
+    let bottom = after(y,d,h)*w
+    let t2 = threshold * threshold
+    for x in 0..w {
+        let i = y*w+x
+        let detail = src[i]-low[i]
+        let dx = low[y*w+after(x,d,w)] - low[y*w+before(x,d)]
+        let dy = low[bottom+x] - low[top+x]
+        let edge = 1.0f32 - smooth((dx*dx + dy*dy) / (12.0f32*t2))
+        row[x] -= edge * detail * (t2 / std.f32.max(t2, detail*detail))
+    }
+}
+
+// Test the center against the other eight samples only. Scale thresholds
+// and strengths by luma_detail, and treat bright spikes more gently than
+// dark sensor specks so stars and specular pinpoints survive high detail.
+@overflow(wrap)
+priv fn impulse_row(src: [f32], dark_thresh: f32, bright_thresh: f32, dark_amount: f32, bright_amount: f32,
+    y: u64, mut row: [f32]) {
+    let w = row.len()
+    let h = src.len()/w
+    for x in 0..w {
+        let i = y*w+x
+        let v = src[i]
+        row[x] = v
+        if x == 0 || x+1 == w || y == 0 || y+1 == h { continue }
+        if (v >= src[i-1] && v <= src[i+1]) || (v >= src[i+1] && v <= src[i-1]) { continue }
+        let neighbors = [src[i-w-1],src[i-w],src[i-w+1],src[i-1],src[i+1],src[i+w-1],src[i+w],src[i+w+1]]
+        let lo = neighbors[0]
+        let hi = neighbors[0]
+        for t in neighbors {
+            lo = std.f32.min(lo,t)
+            hi = std.f32.max(hi,t)
+        }
+        let dark = lo-v
+        let bright = v-hi
+        let amount = if dark > 0.0f32 {
+            if dark <= std.f32.max(dark_thresh,(hi-lo)*0.25f32) { continue }
+            dark_amount
+        } else if bright > 0.0f32 {
+            if bright <= std.f32.max(bright_thresh,(hi-lo)*0.35f32) { continue }
+            bright_amount
+        } else { continue }
+        if amount <= 0.0f32 { continue }
+        for j in 1..8u64 {
+            let a = neighbors[j]
+            let pos = j
+            while pos > 0 && neighbors[pos-1] > a {
+                neighbors[pos] = neighbors[pos-1]
+                pos -= 1
+            }
+            neighbors[pos] = a
+        }
+        row[x] = mix(v,(neighbors[3]+neighbors[4])*0.5f32,amount)
+    }
+}
+
+priv fn wavelet(light: [f32], w: u64, d: Denoise, scale: f32) -> Vec<f32> needs { Strips } {
+    let result = Vec.filled<f32>(light.len(), 0.0f32)
+    let keep = d.luma_detail*0.01f32
+    let base_amt = smooth(d.luma*0.025f32)*scale*scale
+    let dark_thresh = (0.003f32+0.012f32*keep)*scale
+    let bright_thresh = (0.02f32+0.28f32*keep)*scale
+    let dark_amount = base_amt*(1.0f32-smooth((keep-0.55f32)/0.45f32))
+    let bright_amount = base_amt*(1.0f32-smooth(keep*1.35f32))
+    Strips.run(.Impulse { src: light, dark_thresh, bright_thresh, dark_amount, bright_amount },mut result[..],w)
+    let prev = result.clone()
+    let temp = Vec.filled<f32>(light.len(), 0.0f32)
+    let low = Vec.filled<f32>(light.len(), 0.0f32)
+    let threshold = std.f32.max(0.0000001f32, d.luma * 0.00055f32 * scale * (1.5f32 - d.luma_detail * 0.01f32))
+    let last = 0u64
+    for radius in [1u64, 2u64, 4u64] {
+        let stride = scaled(radius,scale)
+        if stride == last { continue }
+        last = stride
+        Strips.run(.Wave { src: prev.view_of(), stride, vertical: false }, mut temp[..], w)
+        Strips.run(.Wave { src: temp.view_of(), stride, vertical: true }, mut low[..], w)
+        Strips.run(.Shrink { src: prev.view_of(), low: low.view_of(), threshold, stride }, mut result[..], w)
+        let swap = move prev
+        prev = move low
+        low = move swap
+        threshold *= 0.45f32
+    }
+    move result
+}
+
+priv fn denoise(mut img: heme.core.RasterImage, d: Denoise, scale: f32) needs { Strips } {
+    if d.luma == 0.0f32 && d.chroma == 0.0f32 { return }
+    let w = img.meta.width.to_u64()
+    let n = img.meta.bounds().area()
+    let matrix = xyz(img.meta.color_space)
+    let planes = Vec.filled<f32>(if d.chroma > 0.0f32 { n*3 } else { n }, 0.0f32)
+    Strips.run(.NoisePlanes { rgb: img.tile.f32_data.view_of(), matrix, count: n }, mut planes[..], 8192)
+    let l = planes.view_of()[..n]
+    let clean = if d.luma > 0.0f32 { wavelet(l, w, d, scale) } else { Vec.new<f32>() }
+    let light = if clean.is_empty() { l } else { clean.view_of() }
+    let a: Vec<f32> = []
+    let b: Vec<f32> = []
+    if d.chroma > 0.0f32 {
+        let radius = scaled(8,scale)
+        let eps = 0.0004f32*scale*scale
+        a = guided(light, planes.view_of()[n..2*n], w, radius, eps)
+        b = guided(light, planes.view_of()[2*n..], w, radius, eps)
+    }
+    let filtered = CleanPlanes { light, a: a.view_of(), b: b.view_of(), matrix, chroma: d.chroma*0.01f32,
+        range: 0.04f32*scale*scale, luma: d.luma > 0.0f32 }
+    Strips.run(.Denoised { planes: filtered }, mut img.tile.f32_data[..], 4096*3)
+}

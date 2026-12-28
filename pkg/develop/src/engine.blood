@@ -1,0 +1,264 @@
+namespace heme.develop
+
+@derive(Copy, Eq, Show)
+pub enum LutSpace { Srgb, Linear }
+
+pub struct RenderOptions {
+    pub output_space: heme.core.ColorSpace = .DisplayP3,
+    pub output_format: heme.core.PixelFormat = .U8,
+    pub compute_histogram: bool = true,
+    pub max_edge: u32 = 0,
+    pub lut: Option<heme.ops.CubeLut> = .None,
+    pub lut_space: LutSpace = .Srgb,
+}
+
+pub struct Output {
+    pub image: heme.core.RasterImage,
+    pub histogram: Option<Histogram>,
+}
+
+@derive(Eq, Show)
+pub struct Histogram {
+    pub r: [u64; 256] = [0u64; 256],
+    pub g: [u64; 256] = [0u64; 256],
+    pub b: [u64; 256] = [0u64; 256],
+    pub luma: [u64; 256] = [0u64; 256],
+    pub clipped_shadows: u64 = 0,
+    pub clipped_highlights: u64 = 0,
+}
+
+@overflow(wrap)
+priv fn accumulate<T: heme.core.FilterSample>(src: [T], m: heme.core.ImageMeta, stride: u64, top: u64,
+    end: u64, mut hist: Histogram) {
+    let matrix = xyz(m.color_space)
+    for y in top..end {
+        for x in 0..m.width.to_u64() {
+            let i = y*stride+x*3
+            let r = src[i].normalized()
+            let g = src[i+1].normalized()
+            let b = src[i+2].normalized()
+            hist.r[heme.core.f32_to_u8_round(r).to_u64()] += 1
+            hist.g[heme.core.f32_to_u8_round(g).to_u64()] += 1
+            hist.b[heme.core.f32_to_u8_round(b).to_u64()] += 1
+            hist.luma[heme.core.f32_to_u8_round(matrix[3]*r+matrix[4]*g+matrix[5]*b).to_u64()] += 1
+            if r <= 0.0f32 || g <= 0.0f32 || b <= 0.0f32 { hist.clipped_shadows += 1 }
+            if r >= 1.0f32 || g >= 1.0f32 || b >= 1.0f32 { hist.clipped_highlights += 1 }
+        }
+    }
+}
+
+priv fn histogram_rows(image: heme.core.RasterImage, top: u64, end: u64) -> Histogram {
+    let h = Histogram {}
+    let m = image.meta
+    let stride = image.tile.stride_elems
+    match m.format {
+        .F32 => accumulate(image.tile.f32_data.view_of(), m, stride, top, end, mut h),
+        .U16 => accumulate(image.tile.u16_data.view_of(), m, stride, top, end, mut h),
+        .U8 => accumulate(image.tile.u8_data.view_of(), m, stride, top, end, mut h),
+    }
+    move h
+}
+
+/// Count each pixel at most once per clipping direction, in the raster's
+/// current encoding. Bins round to the nearest 8-bit value.
+pub fn compute_histogram(image: heme.core.RasterImage) -> Histogram fails { heme.core.HemeError } {
+    check_rgb(image)?
+    histogram_rows(image, 0, image.meta.height.to_u64())
+}
+
+priv fn hist_parallel(image: heme.core.RasterImage) -> Histogram needs { std.tasks.Tasks } {
+    let height = image.meta.height.to_u64()
+    let count = std.num.min(height, std.num.min(32u64,std.tasks.Tasks.width()))
+    let partial = std.tasks.for_n_bounded(count, count, { i =>
+        histogram_rows(image, i*height/count, (i+1)*height/count)
+    })
+    let h = Histogram {}
+    for part in partial.view_of() {
+        for i in 0..256u64 {
+            h.r[i] += part.r[i]
+            h.g[i] += part.g[i]
+            h.b[i] += part.b[i]
+            h.luma[i] += part.luma[i]
+        }
+        h.clipped_shadows += part.clipped_shadows
+        h.clipped_highlights += part.clipped_highlights
+    }
+    move h
+}
+
+@derive(Copy)
+priv struct Conversion {
+    matrix: [f32; 9],
+    convert: bool,
+    space: heme.core.ColorSpace,
+}
+
+@inline
+@overflow(wrap)
+priv fn output_rgb(src: [f32], plan: Conversion, i: u64) -> [f32; 3] {
+    let p = if plan.convert { transform(plan.matrix,src[i],src[i+1],src[i+2]) }
+        else { [src[i],src[i+1],src[i+2]] }
+    if plan.space.is_linear() { p } else { display_rgb(p[0],p[1],p[2]) }
+}
+
+@overflow(wrap)
+priv fn output_strip<T: heme.core.FilterSample>(src: [f32], plan: Conversion, k: u64, mut dst: [T]) {
+    let start = k*12288
+    for j in 0..dst.len()/3 {
+        let i = start + j*3
+        let p = output_rgb(src,plan,i)
+        for c in 0..3u64 {
+            dst[j*3+c] = heme.core.FilterSample.quantized(transfer(p[c],plan.space,false))
+        }
+    }
+}
+
+// For 8-bit destinations the forward transfer is a staircase. Find
+// its exact f32 transitions once, then index using the upper 16 bits.
+// Each bin is narrower than the distance between two transitions.
+priv fn byte_bins(space: heme.core.ColorSpace) -> Vec<u32> {
+    let bins = Vec.filled<u32>(2048,255u32 << 16)
+    let start = 0u64
+    for code in 0..255u32 {
+        let lo = 0x38000000u32
+        let hi = 0x3f800000u32
+        while lo < hi {
+            let mid = lo+(hi-lo)/2
+            let x = transfer(std.f32.from_bits(mid),space,false)
+            if heme.core.f32_to_u8_round(x).to_u32() <= code { lo = mid+1 } else { hi = mid }
+        }
+        let idx = ((lo>>16)&2047).to_u64()
+        for j in start..idx { bins[j] = code<<16 }
+        bins[idx] = ((code+1)<<16)-(lo&65535)
+        start = idx+1
+    }
+    move bins
+}
+
+@overflow(wrap)
+priv fn byte_strip(src: [f32], plan: Conversion, bins: [u32], k: u64, mut dst: [u8]) {
+    let start = k*12288
+    for j in 0..dst.len()/3 {
+        let i = start+j*3
+        let p = output_rgb(src,plan,i)
+        for c in 0..3u64 {
+            let bits = std.f32.to_bits(std.f32.clamp(p[c],0.000030517578125f32,1.0f32))
+            dst[j*3+c] = ((bins[((bits>>16)&2047).to_u64()]+(bits&65535))>>16).to_u8()
+        }
+    }
+}
+
+priv fn write_serial(src: [f32], plan: Conversion, mut dst: heme.core.TileBuffer) {
+    match dst.format {
+        .U8 => {
+            if src.len() < 16384 || plan.space == .AdobeRgb { output_strip(src,plan,0,mut dst.u8_data[..]) }
+            else { byte_strip(src,plan,byte_bins(plan.space),0,mut dst.u8_data[..]) }
+        },
+        .U16 => output_strip(src,plan,0,mut dst.u16_data[..]),
+        .F32 => output_strip(src,plan,0,mut dst.f32_data[..]),
+    }
+}
+
+priv fn write_parallel(src: [f32], plan: Conversion, mut dst: heme.core.TileBuffer) needs { std.tasks.Tasks } {
+    match dst.format {
+        .U8 => {
+            if src.len() < 16384 || plan.space == .AdobeRgb {
+                std.tasks.par_for_chunks_mut(mut dst.u8_data[..],12288,{ k, mut part => output_strip(src,plan,k,mut part) })
+            } else {
+                let bins = byte_bins(plan.space)
+                std.tasks.par_for_chunks_mut(mut dst.u8_data[..],12288,{ k, mut part => byte_strip(src,plan,bins,k,mut part) })
+            }
+        },
+        .U16 => std.tasks.par_for_chunks_mut(mut dst.u16_data[..],12288,{ k, mut part => output_strip(src,plan,k,mut part) }),
+        .F32 => std.tasks.par_for_chunks_mut(mut dst.f32_data[..],12288,{ k, mut part => output_strip(src,plan,k,mut part) }),
+    }
+}
+
+priv fn finish(move image: heme.core.RasterImage, histogram: bool) -> Output needs { Strips } {
+    let bins: Option<Histogram> = if histogram { .Some(Strips.hist(image)) } else { .None }
+    Output { image: move image, histogram: move bins }
+}
+
+// Settings for disabled tools (such as sharpening radius) are inert.
+// Bypass transfer conversion too, preserving the source bit for bit.
+priv fn neutral(r: Recipe) -> bool {
+    let d = r.detail
+    let c = r.color
+    let g = c.grade
+    for w in [g.shadows, g.midtones, g.highlights] {
+        if w.saturation != 0.0f32 || w.luminance != 0.0f32 { return false }
+    }
+    (r.wb == WhiteBalance {}) && (r.tone == Tone {}) && (r.crop == Crop {}) && (c.hsl == Hsl {})
+        && r.denoise.luma == 0.0f32 && r.denoise.chroma == 0.0f32
+        && d.clarity == 0.0f32 && d.dehaze == 0.0f32 && d.vignette == 0.0f32 && d.sharpen_amount == 0.0f32
+        && c.saturation == 0.0f32 && c.vibrance == 0.0f32
+        && identity_curve(r.curves.master) && identity_curve(r.curves.red)
+        && identity_curve(r.curves.green) && identity_curve(r.curves.blue)
+}
+
+priv fn render(input: heme.core.RasterImage, recipe: Recipe, options: RenderOptions) -> Output
+    needs { Strips } fails { heme.core.HemeError } {
+    recipe.validate()?
+    check_rgb(input)?
+    let space = options.output_space
+    let format = options.output_format
+    if space.default_channels() != 3 || (space.is_linear() && format == .U8) {
+        fail .InvalidParameter { detail: "expected RGB output, linear requires U16 or F32" }
+    }
+    let source = source_meta(input.meta)?
+    let same = source.color_space == space && source.format == format
+    let fits = options.max_edge == 0 || std.num.max(input.meta.width,input.meta.height) <= options.max_edge
+    let cube = options.lut.is_some() && recipe.color.lut_strength > 0.0f32
+    if same && fits && !cube && neutral(recipe) {
+        let copy = input.clone()
+        copy.meta = source
+        if format == .F32 {
+            for v in mut copy.tile.f32_data { v = finite_sample(v) }
+        }
+        return finish(move copy, options.compute_histogram)
+    }
+    let frame = framing(source,recipe,options.max_edge)?
+    let img = linear_image(input, frame)?
+    // Estimate dehaze airlight from a small full-frame proxy so cropping
+    // out the sky never shifts atmospheric color across the remaining frame.
+    let air: Option<[f32; 3]> = if recipe.detail.dehaze != 0.0f32 {
+        let full_frame = framing(source, Recipe {}, 256)?
+        let proxy = linear_image(input, full_frame)?
+        if (recipe.wb != WhiteBalance {}) || recipe.tone.exposure_ev != 0.0f32 {
+            let matrix = adaptation(proxy.meta.color_space, recipe.wb, recipe.tone.exposure_ev)
+            Strips.run(.Adapt { matrix }, mut proxy.tile.f32_data[..], 12288)
+        }
+        .Some(dehaze_airlight(proxy, full_frame.scale))
+    } else { .None }
+    let maps = tables(recipe.curves)
+    denoise(mut img, recipe.denoise, frame.scale)
+    adjust_tone(mut img, recipe, frame, air)
+    if active(maps) { Strips.run(.Curved { tables: maps }, mut img.tile.f32_data[..], 12288) }
+    adjust_color(mut img, recipe.color)
+    let display_out = !space.is_linear() || format != .F32
+    if cube && options.lut is .Some(lut) {
+        apply_lut(mut img,lut,options.lut_space,display_out,recipe.color.lut_strength)?
+    }
+    sharpen(mut img, recipe.detail, frame.scale)?
+    geometry(mut img, frame, recipe.crop, recipe.detail.vignette)?
+    if img.meta.color_space == space && format == .F32 {
+        img.meta.icc = .None
+        return finish(move img, options.compute_histogram)
+    }
+    let m = img.meta.with_format(format).with_color_space(space)
+    let convert = img.meta.color_space != space.to_linear()
+    m.icc = .None
+    let out = heme.core.RasterImage.zeros(m)?
+    let plan = Conversion { matrix: product(inverse(xyz(space)),xyz(img.meta.color_space)), convert, space }
+    Strips.write(img.tile.f32_data.view_of(), plan, mut out.tile)
+    finish(move out, options.compute_histogram)
+}
+
+pub fn process(input: heme.core.RasterImage, recipe: Recipe, options: RenderOptions) -> Output fails { heme.core.HemeError } {
+    provide { Serial } { render(input, recipe, options)? }
+}
+
+pub fn process_parallel(input: heme.core.RasterImage, recipe: Recipe, options: RenderOptions)
+    -> Output needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    provide { Parallel } { render(input, recipe, options)? }
+}
