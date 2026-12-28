@@ -1,0 +1,116 @@
+namespace heme.develop
+
+priv const PREVIEW_SAMPLES: u64 = 134217728u64
+
+@derive(Copy, Eq, Show)
+pub struct SmartPreviewOptions {
+    pub max_edge: u32 = 2560u32,
+    pub quality: u8 = 88u8,
+    pub headroom_stops: f32 = 4.0f32,
+}
+
+// HSP1 stores the actual primaries independently of the JXL carrier.
+// Use the same transfer for all primaries so no gamut conversion is needed.
+priv fn preview_tag(space: heme.core.ColorSpace) -> u8 {
+    match space {
+        .LinearSrgb => 1,
+        .LinearDisplayP3 => 2,
+        .LinearAdobeRgb => 3,
+        _ => 0,
+    }
+}
+
+pub fn encode_smart_preview(linear_rgb: heme.core.RasterImage, options: SmartPreviewOptions)
+    -> Vec<u8> fails { heme.core.HemeError } {
+    provide { Serial } { encode_preview(linear_rgb, options)? }
+}
+
+pub fn encode_smart_preview_parallel(linear_rgb: heme.core.RasterImage, options: SmartPreviewOptions)
+    -> Vec<u8> needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    provide { Parallel } { encode_preview(linear_rgb, options)? }
+}
+
+priv fn encode_preview(linear_rgb: heme.core.RasterImage, options: SmartPreviewOptions)
+    -> Vec<u8> needs { Strips } fails { heme.core.HemeError } {
+    check_rgb(linear_rgb)?
+    let tag = preview_tag(linear_rgb.meta.color_space)
+    let stops = options.headroom_stops
+    if tag == 0 || linear_rgb.meta.format != .F32 || options.quality < 1 || options.quality > 100
+        || !within(stops, 0.0f32, 16.0f32) || options.max_edge == 0 || options.max_edge > 65536 {
+        fail .InvalidParameter { detail: "invalid Smart Preview settings or non-linear F32 RGB source" }
+    }
+    let m = fit(linear_rgb.meta, options.max_edge)
+    if m.total_samples() > PREVIEW_SAMPLES { fail .LimitExceeded { detail: "Smart Preview sample limit" } }
+    let carrier = heme.core.RasterImage.zeros(heme.core.ImageMeta.new(m.width, m.height, .U16, .Srgb, .Rgb)?)?
+    let scale = 65535.0f32 / std.f32.log2(1.0f32 + 64.0f32 * std.f32.exp2(stops))
+    Strips.pack(linear_rgb, m, scale, mut carrier.tile.u16_data[..])
+    // Log expansion magnifies small codec errors. Reserve the high end of
+    // the VarDCT scale for editing and keep q100 for lossless U16 codes.
+    let quality = 100u8 - (105u8 - options.quality) / 6
+    let opts = heme.codecs.EncodeOptions { quality, lossless: options.quality == 100, strip_metadata: true }
+    let payload = Strips.encode(carrier, opts)?
+    let out: Vec<u8> = b"HSP1"
+    out.push(tag)
+    out.push(m.orientation.to_tag().to_u8())
+    out.push_u16_le(0)
+    out.push_u32_le(std.f32.to_bits(stops))
+    let checksum = std.hash.crc32_from(std.hash.crc32(out.view_of()), payload.view_of())
+    out.push_u32_le(checksum)
+    out.append_move(move payload)
+    move out
+}
+
+pub fn decode_smart_preview(bytes: [u8]) -> heme.core.RasterImage fails { heme.core.HemeError } {
+    decode_smart_preview_with_limit(bytes, PREVIEW_SAMPLES / 3)?
+}
+
+/// Limit the JPEG XL carrier before allocating its decoded samples.
+pub fn decode_smart_preview_with_limit(bytes: [u8], max_pixels: u64) -> heme.core.RasterImage fails { heme.core.HemeError } {
+    provide { Serial } { decode_preview(bytes, max_pixels)? }
+}
+
+pub fn decode_smart_preview_parallel(bytes: [u8]) -> heme.core.RasterImage
+    needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    provide { Parallel } { decode_preview(bytes, PREVIEW_SAMPLES / 3)? }
+}
+
+priv fn decode_preview(bytes: [u8], limit: u64) -> heme.core.RasterImage
+    needs { Strips } fails { heme.core.HemeError } {
+    if bytes.len() < 18 || !bytes.starts_with(b"HSP1") || bytes[5] < 1 || bytes[5] > 8
+        || bytes.load_u16_le(6) != 0 || !bytes[16..].starts_with(b"\xff\x0a")
+        || bytes.load_u32_le(12) != std.hash.crc32_from(std.hash.crc32(bytes[..12]), bytes[16..]) {
+        fail .MalformedInput { detail: "invalid or damaged HSP1" }
+    }
+    let space: heme.core.ColorSpace = match bytes[4] {
+        1 => .LinearSrgb,
+        2 => .LinearDisplayP3,
+        3 => .LinearAdobeRgb,
+        _ => fail .MalformedInput { detail: "unknown HSP1 primaries" },
+    }
+    let stops = std.f32.from_bits(bytes.load_u32_le(8))
+    if !within(stops, 0.0f32, 16.0f32) { fail .MalformedInput { detail: "invalid HSP1 headroom" } }
+    let opts = heme.codecs.DecodeOptions { max_pixels: std.num.min(limit, PREVIEW_SAMPLES / 3), preserve_metadata: false }
+    let decoded = Strips.decode(bytes[16..], opts)?
+    let m = decoded.image.meta
+    if m.format != .U16 || m.layout != .Rgb || m.color_space != .Srgb || m.orientation != .Normal {
+        fail .MalformedInput { detail: "invalid HSP1 carrier" }
+    }
+    let meta = m.with_format(.F32).with_color_space(space)
+    meta.orientation = heme.core.ExifOrientation.from_tag(bytes[5].to_u16())
+    let result = heme.core.RasterImage.zeros(meta)?
+    let src = decoded.image.tile.u16_data.view_of()
+    let scale = std.f32.log2(1.0f32 + 64.0f32 * std.f32.exp2(stops)) / 65535.0f32
+    Strips.run(.Expand { src, scale }, mut result.tile.f32_data[..], 16384)
+    move result
+}
+
+priv fn pack_row(input: heme.core.RasterImage, m: heme.core.ImageMeta, scale: f32, y: u64, mut row: [u16]) {
+    let reduced = Vec.filled<f32>(row.len(), 0.0f32)
+    let horizontal = Axis { source: input.meta.width.to_u64(), target: m.width.to_u64() }
+    let vertical = Axis { source: input.meta.height.to_u64(), target: m.height.to_u64() }
+    reduce_row(input.tile.f32_data.view_of(),input.tile.stride_elems,input.meta.color_space,horizontal,vertical,y,mut reduced[..])
+    for i in 0..row.len() {
+        let x = std.f32.max(0.0f32, reduced[i])
+        row[i] = (scale * std.f32.log2(1.0f32 + 64.0f32 * x) + 0.5f32).to_u16()
+    }
+}

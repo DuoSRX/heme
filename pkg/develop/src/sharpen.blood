@@ -1,0 +1,93 @@
+namespace heme.develop
+
+@overflow(wrap)
+priv fn blur_row(src: [f32], weights: [f32], vertical: bool, y: u64, mut row: [f32]) {
+    let w = row.len()
+    let h = src.len()/w
+    let r = weights.len()/2
+    let x = 0u64
+    while x < w {
+        if x+4 <= w && (vertical || (x >= r && x+4+r <= w)) {
+            let sum = std.simd.f32x4.splat(0.0f32)
+            for j in 0..weights.len() {
+                let i = if vertical { (std.num.clamp(y+j,r,h-1+r)-r)*w+x } else { y*w+x+j-r }
+                sum = std.simd.f32x4.fma(std.simd.f32x4.load_slice(src,i), std.simd.f32x4.splat(weights[j]), sum)
+            }
+            std.simd.f32x4.store_slice(sum, mut row, x)
+            x += 4
+        } else {
+            let sum = 0.0f32
+            for j in 0..weights.len() {
+                let i = if vertical { (std.num.clamp(y+j,r,h-1+r)-r)*w+x } else { y*w+std.num.clamp(x+j,r,w-1+r)-r }
+                sum = std.f32.fma(weights[j],src[i],sum)
+            }
+            row[x] = sum
+            x += 1
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn sharp_row(src: [f32], soft: [f32], matrix: [f32; 9], amount: f32, masking: f32, y: u64, mut row: [f32]) {
+    let w = row.len()/3
+    let top = before(y,1)*w
+    let bottom = after(y,1,src.len()/w)*w
+    let threshold = masking*0.003f32
+    for x in 0..w {
+        let left = before(x,1)
+        let right = after(x,1,w)
+        let i = y*w+x
+        let gain = amount*0.01f32
+        if threshold > 0.0f32 {
+            let dx = src[y*w+right]-src[y*w+left]
+            let dy = src[bottom+x]-src[top+x]
+            let edge = smooth((std.f32.sqrt(dx*dx+dy*dy)-threshold)/threshold)
+            gain *= mix(1.0f32,edge,smooth(masking*0.1f32))
+        }
+        if gain == 0.0f32 { continue }
+        let center = src[i]
+        let lo = center
+        let hi = center
+        for start in [top,y*w,bottom] {
+            for j in start+left..=start+right {
+                lo = std.f32.min(lo,src[j])
+                hi = std.f32.max(hi,src[j])
+            }
+        }
+        let p = std.f32.clamp(center+(center-soft[i])*gain,lo,hi)
+        if p == center { continue }
+        // Invert the same log toe used for detail and masking. A single
+        // ratio preserves chromaticity and cannot introduce a sign change.
+        let old = luminance(matrix,row,3*x)
+        if old <= 1.0e-6f32 { continue }
+        let value = std.f32.max(0.0f32,std.f32.exp2(p)-0.00390625f32)
+        let ratio = value/old
+        if ratio < 1.0f32 {
+            // Keep a previously visible channel above the first sRGB
+            // half-code, even in a neighborhood containing absolute black.
+            for c in 0..3u64 {
+                let v = row[3*x+c]
+                if v > 0.000151765f32 { ratio = std.f32.max(ratio,0.000151765f32/v) }
+            }
+        }
+        for c in 0..3u64 { row[3*x+c] *= ratio }
+    }
+}
+
+priv fn sharpen(mut img: heme.core.RasterImage, d: Detail, scale: f32) needs { Strips } fails { heme.core.HemeError } {
+    if d.sharpen_amount == 0.0f32 { return }
+    let w = img.meta.width.to_u64()
+    let kernel = heme.core.build_gaussian_kernel_1d(d.sharpen_radius*scale)?
+    let weights = kernel.view_of()
+    if weights[weights.len()/2] == 1.0f32 { return }
+    let matrix = xyz(img.meta.color_space)
+    let light = light_plane(img)
+    let soft = Vec.filled<f32>(light.len(),0.0f32)
+    {
+        let tmp = Vec.filled<f32>(light.len(),0.0f32)
+        Strips.run(.Blur { src: light.view_of(), weights, vertical: false }, mut tmp[..], w)
+        Strips.run(.Blur { src: tmp.view_of(), weights, vertical: true }, mut soft[..], w)
+    }
+    Strips.run(.Sharpen { src: light.view_of(), soft: soft.view_of(), matrix, amount: d.sharpen_amount,
+        masking: d.sharpen_masking }, mut img.tile.f32_data[..], w*3)
+}

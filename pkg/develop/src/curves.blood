@@ -1,0 +1,189 @@
+namespace heme.develop
+
+priv struct Tables {
+    master: Vec<f32>,
+    red: Vec<f32>,
+    green: Vec<f32>,
+    blue: Vec<f32>,
+}
+
+priv fn identity_curve(points: [CurvePoint]) -> bool {
+    if points.is_empty() { return true }
+    if points[0].x != 0.0f32 || points[points.len()-1].x != 1.0f32 { return false }
+    for p in points { if p.x != p.y { return false } }
+    true
+}
+
+// Fritsch-Carlson monotonicity limiter. Use f64 for the secants so
+// distinct, very closely spaced f32 knots cannot overflow the slope.
+priv fn curve_table(p: [CurvePoint]) -> Vec<f32> {
+    if identity_curve(p) { return [] }
+    let n = p.len()
+    let slope = Vec.filled<f64>(n-1, 0.0f64)
+    let tangent = Vec.filled<f64>(n, 0.0f64)
+    for i in 0..n-1 {
+        let d = (p[i+1].y.to_f64()-p[i].y.to_f64()) / (p[i+1].x.to_f64()-p[i].x.to_f64())
+        slope[i] = d
+        if i == 0 { tangent[0] = d }
+        else if d * slope[i-1] > 0.0f64 { tangent[i] = 0.5f64 * (d + slope[i-1]) }
+    }
+    tangent[n-1] = slope[n-2]
+    for i in 0..n-1 {
+        if slope[i] == 0.0f64 {
+            tangent[i] = 0.0f64
+            tangent[i+1] = 0.0f64
+        } else {
+            let a = tangent[i]/slope[i]
+            let b = tangent[i+1]/slope[i]
+            let len = std.f64.sqrt(a*a+b*b)
+            if len > 3.0f64 {
+                tangent[i] *= 3.0f64/len
+                tangent[i+1] *= 3.0f64/len
+            }
+        }
+    }
+    let table = Vec.with_capacity<f32>(1024)
+    let i = 0u64
+    for k in 0..1024u64 {
+        let x = k.to_f64()/1023.0f64
+        while i+2 < n && x > p[i+1].x.to_f64() { i += 1 }
+        let dx = p[i+1].x.to_f64()-p[i].x.to_f64()
+        let t = std.f64.clamp((x-p[i].x.to_f64())/dx, 0.0f64, 1.0f64)
+        let s = 1.0f64-t
+        let value = s*s*((1.0f64+2.0f64*t)*p[i].y.to_f64() + t*dx*tangent[i])
+            + t*t*((1.0f64+2.0f64*s)*p[i+1].y.to_f64() - s*dx*tangent[i+1])
+        table.push(value.to_f32())
+    }
+    move table
+}
+
+@inline
+@overflow(wrap)
+priv fn lookup(table: [f32], v: f32) -> f32 {
+    if table.is_empty() { return v }
+    let x = unit(v)*1023.0f32
+    let i = std.num.min(x.to_u64(), 1022u64)
+    mix(table[i],table[i+1],x-i.to_f32())
+}
+
+@inline
+priv fn curve_channel(master: [f32], channel: [f32], v: f32) -> f32 {
+    if master.is_empty() && channel.is_empty() { return v }
+    let x = transfer(unit(v),.Srgb,false)
+    let y = lookup(channel,lookup(master,x))
+    // Extend the boundary with unit slope in linear light.
+    transfer(y,.Srgb,true) + (v-unit(v))
+}
+
+@overflow(wrap)
+priv fn curve_strip(t: Tables, mut p: [f32]) {
+    let master = t.master.view_of()
+    for j in 0..p.len()/3 {
+        let i = j*3
+        p[i] = curve_channel(master,t.red,p[i])
+        p[i+1] = curve_channel(master,t.green,p[i+1])
+        p[i+2] = curve_channel(master,t.blue,p[i+2])
+    }
+}
+
+priv fn tables(c: Curves) -> Tables {
+    Tables { master: curve_table(c.master), red: curve_table(c.red), green: curve_table(c.green), blue: curve_table(c.blue) }
+}
+
+priv fn active(t: Tables) -> bool {
+    !(t.master.is_empty() && t.red.is_empty() && t.green.is_empty() && t.blue.is_empty())
+}
+
+// For display output, grade the highlight-safe display color directly so
+// over-white excess cannot bleed color past a mono or inverting LUT. For
+// linear F32 output, normalize HDR excess by a scalar peak so identity LUTs
+// preserve both headroom and signed out-of-gamut negatives, while mono and
+// inverting LUTs grade highlights cleanly without colored rings.
+@inline
+priv fn lut_scale(r: f32, g: f32, b: f32, ceiling: [f32; 3], srgb: bool) -> f32 {
+    if srgb { return std.f32.max(1.0f32, std.f32.max(r, std.f32.max(g, b))) }
+    let sr = if ceiling[0] > 1.0e-6f32 { r / ceiling[0] } else { 1.0f32 }
+    let sg = if ceiling[1] > 1.0e-6f32 { g / ceiling[1] } else { 1.0f32 }
+    let sb = if ceiling[2] > 1.0e-6f32 { b / ceiling[2] } else { 1.0f32 }
+    std.f32.max(1.0f32, std.f32.max(sr, std.f32.max(sg, sb)))
+}
+
+@overflow(wrap)
+priv fn encode_lut(src: [f32], floor: [f32; 3], ceiling: [f32; 3], srgb: bool, display_out: bool, k: u64, mut dst: [f32]) {
+    let start = k*12288
+    for j in 0..dst.len()/3 {
+        let i = start+3*j
+        let r = src[i]
+        let g = src[i+1]
+        let b = src[i+2]
+        if display_out {
+            let rgb = display_rgb(r,g,b)
+            for c in 0..3u64 {
+                let v = if srgb { transfer(unit(rgb[c]),.Srgb,false) } else { unit(rgb[c]) }
+                dst[3*j+c] = std.f32.clamp(v,floor[c],ceiling[c])
+            }
+        } else {
+            let s = lut_scale(r,g,b,ceiling,srgb)
+            let inv = 1.0f32/s
+            let vals = [r*inv,g*inv,b*inv]
+            for c in 0..3u64 {
+                let v = if srgb { transfer(unit(vals[c]),.Srgb,false) } else { vals[c] }
+                dst[3*j+c] = std.f32.clamp(v,floor[c],ceiling[c])
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn blend_lut(graded: [f32], floor: [f32; 3], ceiling: [f32; 3], srgb: bool, display_out: bool,
+    strength: f32, k: u64, mut p: [f32]) {
+    let start = k*12288
+    for j in 0..p.len()/3 {
+        let i = 3*j
+        let r = p[i]
+        let g = p[i+1]
+        let b = p[i+2]
+        if display_out {
+            let rgb = display_rgb(r,g,b)
+            for c in 0..3u64 {
+                let mapped = finite_sample(graded[start+i+c])
+                let out = if srgb { transfer(mapped,.Srgb,true) } else { mapped }
+                p[i+c] = mix(rgb[c],out,strength)
+            }
+        } else {
+            let s = lut_scale(r,g,b,ceiling,srgb)
+            let inv = 1.0f32/s
+            let vals = [r*inv,g*inv,b*inv]
+            for c in 0..3u64 {
+                let mapped = finite_sample(graded[start+i+c])
+                let lo = if srgb { std.f32.max(0.0f32,floor[c]) } else { floor[c] }
+                let neg = if vals[c] < lo { vals[c]-lo } else { 0.0f32 }
+                let base_out = if srgb { transfer(mapped,.Srgb,true) } else { mapped }
+                let out = (base_out+neg)*s
+                p[i+c] = mix(p[i+c],out,strength)
+            }
+        }
+    }
+}
+
+priv fn apply_lut(mut img: heme.core.RasterImage, lut: heme.ops.CubeLut, space: LutSpace,
+    display_out: bool, strength: f32) needs { Strips } fails { heme.core.HemeError } {
+    let floor = lut.domain_min
+    let ceiling = lut.domain_max
+    let srgb = space == .Srgb
+    // Bound the two temporary code buffers to about one megapixel each.
+    let rows = std.num.max(1u64,1048576u64/img.meta.width.to_u64())
+    let y = 0u64
+    while y < img.meta.height.to_u64() {
+        let end = std.num.min(y+rows,img.meta.height.to_u64())
+        let band = heme.core.RasterImage.zeros(img.meta.with_size(img.meta.width,(end-y).to_u32())?)?
+        let lo = y*img.meta.row_elems()
+        let hi = end*img.meta.row_elems()
+        Strips.run(.EncodeLut { src: img.tile.f32_data.view_of()[lo..hi], floor, ceiling, srgb, display_out },
+            mut band.tile.f32_data[..],12288)
+        let graded = Strips.cube(band,lut,1.0f32)?
+        Strips.run(.BlendLut { graded: graded.tile.f32_data.view_of(), floor, ceiling, srgb, display_out, strength },
+            mut img.tile.f32_data[lo..hi],12288)
+        y = end
+    }
+}

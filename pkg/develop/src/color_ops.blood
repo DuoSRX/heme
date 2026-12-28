@@ -1,0 +1,174 @@
+namespace heme.develop
+
+// Compose the Oklab transform with the working primaries. The public
+// heme.ops sRGB helpers expect transferred RGB. Here we already have linear RGB.
+priv fn lms_matrix(space: heme.core.ColorSpace) -> [f32; 9] {
+    let m = [
+        0.4122214708f32, 0.5363325363f32, 0.0514459929f32,
+        0.2119034982f32, 0.6806995451f32, 0.1073969566f32,
+        0.0883024619f32, 0.2817188376f32, 0.6299787005f32,
+    ]
+    if space == .LinearSrgb { m } else { product(m, product(inverse(xyz(.LinearSrgb)), xyz(space))) }
+}
+
+// Exponent interpolation seeds two Halley steps. Use the library for
+// exceptional magnitudes where cubing the estimate risks under/overflow.
+@inline
+@overflow(wrap)
+priv fn root(v: f32) -> f32 {
+    let x = std.f32.abs(v)
+    if x < 1.0e-30f32 || x > 1.0e30f32 { return std.f32.cbrt(v) }
+    let y = std.f32.from_bits(std.f32.to_bits(x)/3 + 709921077u32)
+    for _ in 0..2u64 {
+        let cube = y*y*y
+        y *= (cube+2.0f32*x)/(2.0f32*cube+x)
+    }
+    if v < 0.0f32 { -y } else { y }
+}
+
+@inline
+@overflow(wrap)
+priv fn to_lab(m: [f32; 9], rgb: [f32], i: u64) -> [f32; 3] {
+    let v = transform(m, rgb[i], rgb[i+1], rgb[i+2])
+    let l = root(v[0])
+    let a = root(v[1])
+    let b = root(v[2])
+    [0.2104542553f32*l + 0.7936177850f32*a - 0.0040720468f32*b,
+        1.9779984951f32*l - 2.4285922050f32*a + 0.4505937099f32*b,
+        0.0259040371f32*l + 0.7827717662f32*a - 0.8086757660f32*b]
+}
+
+@inline
+@overflow(wrap)
+priv fn from_lab(m: [f32; 9], light: f32, a: f32, b: f32) -> [f32; 3] {
+    let l = light + 0.3963377774f32*a + 0.2158037573f32*b
+    let mid = light - 0.1055613458f32*a - 0.0638541728f32*b
+    let s = light - 0.0894841775f32*a - 1.2914855480f32*b
+    transform(m, l*l*l, mid*mid*mid, s*s*s)
+}
+
+priv struct ColorPlan {
+    forward: [f32; 9],
+    back: [f32; 9],
+    angular: Vec<[f32; 4]>,
+    saturation: f32,
+    vibrance: f32,
+    grade: bool,
+    wheels: [[f32; 3]; 3],
+    balance: f32,
+    width: f32,
+}
+
+// Oklch hue angles for red through magenta. Neighboring raised cosines
+// sum to one, including the interval crossing zero. Store unit rotations
+// to avoid taking sine and cosine per sample.
+priv fn angular_table(h: Hsl) -> Vec<[f32; 4]> {
+    let stops = [29.0f32, 56.0f32, 106.0f32, 145.0f32, 195.0f32, 264.0f32, 304.0f32, 336.0f32, 389.0f32]
+    let b = bands(h)
+    let shifts = [0.0f32; 8]
+    for i in 0..8u64 { shifts[i] = b[i].hue*0.25f32 }
+    // Opposing edits on neighboring bands can close even a 27° gap.
+    // Keep their centers ordered and interpolate hue linearly between them.
+    for i in 0..8u64 {
+        let j = (i+1)%8
+        let gap = (stops[i+1]-stops[i])*0.96f32
+        let closing = shifts[i]-shifts[j]
+        if closing > gap {
+            shifts[i] *= gap/closing
+            shifts[j] *= gap/closing
+        }
+    }
+    let out = Vec.with_capacity<[f32; 4]>(1025)
+    for j in 0..=1024u64 {
+        // Sample by octant slope, so interpolation needs no per-pixel atan2.
+        let offset = (j%128).to_f32()/128.0f32
+        let base = (j/256).to_f32()*90.0f32
+        let angle = if (j/128)%2 == 0 { base + std.f32.atan(offset)*180.0f32/std.f32.PI }
+            else { base + 90.0f32 - std.f32.atan(1.0f32-offset)*180.0f32/std.f32.PI }
+        if angle < stops[0] { angle += 360.0f32 }
+        let i = 0u64
+        while angle > stops[i+1] { i += 1 }
+        let x = (angle-stops[i])/(stops[i+1]-stops[i])
+        let w = 0.5f32 - 0.5f32 * std.f32.cos(std.f32.PI*x)
+        let a = b[i]
+        let z = b[(i+1)%8]
+        let shift = mix(shifts[i],shifts[(i+1)%8],x)
+        let gain = 1.0f32 + mix(a.saturation,z.saturation,w)*0.01f32
+        let rotate = heme.ops.oklch_to_oklab([0.0f32,gain,shift])
+        let dist = std.f32.min(std.f32.abs(angle-50.0f32),std.f32.abs(angle-410.0f32))
+        let skin = smooth((dist-12.0f32)/30.0f32)
+        out.push([rotate[1],rotate[2],mix(a.luminance,z.luminance,w)*0.003f32,0.18f32+0.82f32*skin])
+    }
+    move out
+}
+
+priv fn wheel(w: GradeWheel) -> [f32; 3] {
+    heme.ops.oklch_to_oklab([w.luminance*0.0015f32, w.saturation*0.0012f32, w.hue_deg])
+}
+
+@overflow(wrap)
+priv fn grade_strip(plan: ColorPlan, mut rgb: [f32]) {
+    for j in 0..rgb.len()/3 {
+        let i = 3*j
+        let p = to_lab(plan.forward, rgb, i)
+        let light = p[0]
+        let a = p[1]
+        let b = p[2]
+        let vibrance = 1.0f32
+        if !plan.angular.is_empty() {
+            let chroma = std.f32.sqrt(a*a+b*b)
+            let ax = std.f32.abs(a)
+            let ay = std.f32.abs(b)
+            let slope = 128.0f32*std.f32.min(ax,ay)/std.f32.max(1.0e-20f32,std.f32.max(ax,ay))
+            let x = if ax >= ay { slope } else { 256.0f32-slope }
+            if a < 0.0f32 { x = 512.0f32-x }
+            if b < 0.0f32 { x = 1024.0f32-x }
+            let idx = std.num.min(x.to_u64(),1023u64)
+            let f = x-idx.to_f32()
+            let u = plan.angular[idx]
+            let v = plan.angular[idx+1]
+            let re = mix(u[0],v[0],f)
+            let im = mix(u[1],v[1],f)
+            let lum = mix(u[2],v[2],f)
+            if !plan.grade && plan.saturation == 1.0f32 && plan.vibrance == 0.0f32
+                && re == 1.0f32 && im == 0.0f32 && lum == 0.0f32 { continue }
+            a = re*p[1] - im*p[2]
+            b = im*p[1] + re*p[2]
+            light *= 1.0f32 + lum*smooth(chroma*40.0f32)
+            vibrance += plan.vibrance * mix(u[3],v[3],f) * (1.0f32-smooth(chroma/0.25f32))
+        }
+        let gain = vibrance*plan.saturation
+        a *= gain
+        b *= gain
+        if plan.grade {
+            let l = light+plan.balance
+            let lo = 1.0f32-smooth((l-0.38f32)/plan.width+0.5f32)
+            let hi = smooth((l-0.74f32)/plan.width+0.5f32)
+            let mid = 1.0f32-lo-hi
+            let exposure = smooth(light*6.0f32)
+            let delta = [0.0f32; 3]
+            for c in 0..3u64 {
+                delta[c] = exposure * (lo*plan.wheels[0][c]+mid*plan.wheels[1][c]+hi*plan.wheels[2][c])
+            }
+            light += delta[0]
+            a += delta[1]
+            b += delta[2]
+        }
+        let q = from_lab(plan.back, light, a, b)
+        for c in 0..3u64 { rgb[i+c] = q[c] }
+    }
+}
+
+priv fn adjust_color(mut img: heme.core.RasterImage, color: Color) needs { Strips } {
+    let g = color.grade
+    let wheels = [wheel(g.shadows),wheel(g.midtones),wheel(g.highlights)]
+    let grade = wheels != [[0.0f32; 3]; 3]
+    let angular = (color.hsl != Hsl {}) || color.vibrance != 0.0f32
+    if !grade && !angular && color.saturation == 0.0f32 { return }
+    let forward = lms_matrix(img.meta.color_space)
+    let plan = ColorPlan { forward, back: inverse(forward), wheels, grade,
+        angular: if angular { angular_table(color.hsl) } else { [] },
+        saturation: 1.0f32 + color.saturation*0.01f32, vibrance: color.vibrance*0.01f32,
+        balance: g.balance*0.0025f32, width: 0.08f32+g.blending*0.006f32 }
+    Strips.run(.Grade { plan }, mut img.tile.f32_data[..], 4096*3)
+}

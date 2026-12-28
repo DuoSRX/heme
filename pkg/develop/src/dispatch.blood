@@ -1,0 +1,135 @@
+namespace heme.develop
+
+// Each pass borrows its inputs for the duration of the call. Serial and
+// parallel evaluation use the same kernels and identical strip boundaries.
+@derive(Copy)
+priv enum Pass {
+    Blur { src: [f32], weights: [f32], vertical: bool },
+    Sharpen { src: [f32], soft: [f32], matrix: view [f32; 9], amount: f32, masking: f32 },
+    Geometry { plan: view Mapping, src: [f32] },
+    Vignette { height: u64, amount: f32 },
+    Curved { tables: view Tables },
+    EncodeLut { src: [f32], floor: [f32; 3], ceiling: [f32; 3], srgb: bool, display_out: bool },
+    BlendLut { graded: [f32], floor: [f32; 3], ceiling: [f32; 3], srgb: bool, display_out: bool, strength: f32 },
+    Grade { plan: view ColorPlan },
+    Adapt { matrix: [f32; 9] },
+    Luma { rgb: [f32], matrix: view [f32; 9] },
+    Dark { rgb: [f32] },
+    Minimum { src: [f32], vertical: bool, radius: u64 },
+    Haze { veil: [f32], air: [f32; 3], amount: f32 },
+    ToneMap { plan: view TonePlan },
+    NoisePlanes { rgb: [f32], matrix: view [f32; 9], count: u64 },
+    Impulse { src: [f32], dark_thresh: f32, bright_thresh: f32, dark_amount: f32, bright_amount: f32 },
+    Denoised { planes: view CleanPlanes },
+    Wave { src: [f32], stride: u64, vertical: bool },
+    Shrink { src: [f32], low: [f32], threshold: f32, stride: u64 },
+    Moments { grid: view Grid, guide: [f32], signal: [f32] },
+    BoxRows { src: [f32], radius: u64 },
+    BoxCols { src: [f32], w: u64, radius: u64 },
+    Coefficients { eps: f32 },
+    Reconstruct { grid: view Grid, guide: [f32], coeff: [f32] },
+    Linear { input: view heme.core.RasterImage, frame: view Framing },
+    Expand { src: [u16], scale: f32 },
+}
+
+priv fn run_strip(pass: Pass, k: u64, mut dst: [f32]) {
+    match pass {
+        .Blur { src, weights, vertical } => blur_row(src, weights, vertical, k, mut dst),
+        .Sharpen { src, soft, matrix, amount, masking } => sharp_row(src, soft, matrix, amount, masking, k, mut dst),
+        .Geometry { plan, src } => remap(plan, src, k, mut dst),
+        .Vignette { height, amount } => vignette(height, amount, k, mut dst),
+        .Curved { tables } => curve_strip(tables, mut dst),
+        .EncodeLut { src, floor, ceiling, srgb, display_out } => encode_lut(src,floor,ceiling,srgb,display_out,k,mut dst),
+        .BlendLut { graded, floor, ceiling, srgb, display_out, strength } => blend_lut(graded,floor,ceiling,srgb,display_out,strength,k,mut dst),
+        .Grade { plan } => grade_strip(plan, mut dst),
+        .Adapt { matrix } => adapt(matrix, mut dst),
+        .Luma { rgb, matrix } => light_row(rgb, matrix, k, mut dst),
+        .Dark { rgb } => dark_row(rgb, k, mut dst),
+        .Minimum { src, vertical, radius } => minimum_row(src, vertical, radius, k, mut dst),
+        .Haze { veil, air, amount } => haze_row(veil, air, amount, k, mut dst),
+        .ToneMap { plan } => tone_row(plan, k, mut dst),
+        .NoisePlanes { rgb, matrix, count } => noise_planes(rgb, matrix, count, k, mut dst),
+        .Impulse { src, dark_thresh, bright_thresh, dark_amount, bright_amount } =>
+            impulse_row(src, dark_thresh, bright_thresh, dark_amount, bright_amount, k, mut dst),
+        .Denoised { planes } => denoised(planes, k, mut dst),
+        .Wave { src, stride, vertical } => wave_row(src, stride, vertical, k, mut dst),
+        .Shrink { src, low, threshold, stride } => shrink(src, low, threshold, stride, k, mut dst),
+        .Moments { grid, guide, signal } => moments(grid, guide, signal, k, mut dst),
+        .BoxRows { src, radius } => box_row(src, k, radius, mut dst),
+        .BoxCols { src, w, radius } => box_cols(src, w, k * box_rows(radius), radius, mut dst),
+        .Coefficients { eps } => coefficients(mut dst, eps),
+        .Reconstruct { grid, guide, coeff } => reconstruct(grid, guide, coeff, k, mut dst),
+        .Linear { input, frame } => {
+            let stride = input.tile.stride_elems
+            match input.meta.format {
+                .F32 => reduce_row(input.tile.f32_data.view_of(),stride,frame.space,frame.horizontal,frame.vertical,k,mut dst),
+                .U16 => reduce_row(input.tile.u16_data.view_of(),stride,frame.space,frame.horizontal,frame.vertical,k,mut dst),
+                .U8 => reduce_row(input.tile.u8_data.view_of(),stride,frame.space,frame.horizontal,frame.vertical,k,mut dst),
+            }
+        },
+        .Expand { src, scale } => {
+            for i in 0..dst.len() {
+                dst[i] = (std.f32.exp2(scale * src[k * 16384 + i].to_f32()) - 1.0f32) / 64.0f32
+            }
+        },
+    }
+}
+
+priv service Strips {
+    fn hist(image: heme.core.RasterImage) -> Histogram
+    fn write(src: [f32], plan: Conversion, mut dst: heme.core.TileBuffer)
+    fn run(pass: Pass, mut dst: [f32], size: u64)
+    fn pack(input: heme.core.RasterImage, m: heme.core.ImageMeta, scale: f32, mut dst: [u16])
+    fn encode(img: heme.core.RasterImage, opts: heme.codecs.EncodeOptions) -> Vec<u8> fails { heme.core.HemeError }
+    fn decode(data: [u8], opts: heme.codecs.DecodeOptions) -> heme.codecs.DecodedImage fails { heme.core.HemeError }
+    fn cube(img: heme.core.RasterImage, lut: heme.ops.CubeLut, strength: f32) -> heme.core.RasterImage fails { heme.core.HemeError }
+}
+
+priv fn serial<T>(mut dst: [T], size: u64, f: |u64, mut [T]| -> ()) {
+    let i = 0u64
+    while i < dst.len() {
+        let end = std.num.min(i + size, dst.len())
+        f(i / size, mut dst[i..end])
+        i = end
+    }
+}
+
+priv layer Serial: Strips {
+    fn hist(image: heme.core.RasterImage) -> Histogram { histogram_rows(image, 0, image.meta.height.to_u64()) }
+    fn write(src: [f32], plan: Conversion, mut dst: heme.core.TileBuffer) { write_serial(src, plan, mut dst) }
+    fn run(pass: Pass, mut dst: [f32], size: u64) {
+        serial(mut dst, size, { k, mut chunk => run_strip(pass, k, mut chunk) })
+    }
+    fn pack(input: heme.core.RasterImage, m: heme.core.ImageMeta, scale: f32, mut dst: [u16]) {
+        serial(mut dst, m.row_elems(), { k, mut row => pack_row(input, m, scale, k, mut row) })
+    }
+    fn encode(img: heme.core.RasterImage, opts: heme.codecs.EncodeOptions) -> Vec<u8> fails { heme.core.HemeError } {
+        heme.codecs.encode_jxl(img, heme.codecs.ImageMetadata.empty(), opts)?
+    }
+    fn decode(data: [u8], opts: heme.codecs.DecodeOptions) -> heme.codecs.DecodedImage fails { heme.core.HemeError } {
+        heme.codecs.decode_jxl(data, opts)?
+    }
+    fn cube(img: heme.core.RasterImage, lut: heme.ops.CubeLut, strength: f32) -> heme.core.RasterImage fails { heme.core.HemeError } {
+        heme.ops.apply_cube_lut(img, lut, strength)?
+    }
+}
+
+priv layer Parallel: Strips needs { std.tasks.Tasks } {
+    fn hist(image: heme.core.RasterImage) -> Histogram { hist_parallel(image) }
+    fn write(src: [f32], plan: Conversion, mut dst: heme.core.TileBuffer) { write_parallel(src, plan, mut dst) }
+    fn run(pass: Pass, mut dst: [f32], size: u64) {
+        std.tasks.par_for_chunks_mut(mut dst, size, { k, mut chunk => run_strip(pass, k, mut chunk) })
+    }
+    fn pack(input: heme.core.RasterImage, m: heme.core.ImageMeta, scale: f32, mut dst: [u16]) {
+        std.tasks.par_for_chunks_mut(mut dst, m.row_elems(), { k, mut row => pack_row(input, m, scale, k, mut row) })
+    }
+    fn encode(img: heme.core.RasterImage, opts: heme.codecs.EncodeOptions) -> Vec<u8> fails { heme.core.HemeError } {
+        heme.codecs.encode_jxl_parallel(img, heme.codecs.ImageMetadata.empty(), opts)?
+    }
+    fn decode(data: [u8], opts: heme.codecs.DecodeOptions) -> heme.codecs.DecodedImage fails { heme.core.HemeError } {
+        heme.codecs.decode_jxl_parallel(data, opts)?
+    }
+    fn cube(img: heme.core.RasterImage, lut: heme.ops.CubeLut, strength: f32) -> heme.core.RasterImage fails { heme.core.HemeError } {
+        heme.ops.apply_cube_lut_parallel(img, lut, strength)?
+    }
+}

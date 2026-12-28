@@ -1,0 +1,82 @@
+# heme.develop
+
+An opt-in, pure Blood RGB developer. Add `heme.develop` with the `.Scheduler` capability to an application that edits photos. The package depends on `heme.core`, `heme.ops` and `heme.codecs`. It has no sensor decoder dependency. The CLI, server, Wasm and FFI packages do not depend on it.
+
+Keep the source raster and the recipe separately. A render borrows the source and returns a new image. A linear F32 RGB raster retains signed samples and highlights above white. A gamma RGB raster from a regular image decoder is also a valid source.
+
+For camera files, start with the default `heme.raw` highlight mode `.Blend` to reduce false color in camera space before the color matrix. It preserves the mean and leaves exposure headroom. Choose `.Unclip` with linear F32 output to keep the original channel ratios for recovery. The developer reduces over-white chroma for display, but lowering exposure can reveal false colors already present in an unclipped source.
+
+```blood
+pub fn viewport(source: heme.core.RasterImage) -> heme.develop.Output
+    needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let edits = heme.develop.Recipe {
+        tone: heme.develop.Tone { exposure_ev: 0.3f32, highlights: -52.0f32, shadows: 38.0f32 },
+        denoise: heme.develop.Denoise { chroma: 75.0f32, luma: 55.0f32 },
+    }
+    heme.develop.process_parallel(source, edits, heme.develop.RenderOptions { max_edge: 1600 })?
+}
+```
+
+Provide `std.tasks.PoolTasks` at the application entry point for parallel functions. The serial functions require no scheduler. Both use the same strip boundaries and kernels. Each worker accumulates its own histogram, and merging uses integer sums.
+
+## Rendering and persistence
+
+- `process` and `process_parallel` accept an RGB `RasterImage`, a `Recipe` and `RenderOptions`. The result contains `image` and an optional `histogram`. Validate recipes independently with `edits.validate()?`. All public operations report `heme.core.HemeError`.
+- `Recipe.version` defaults to 1. Persist edits with `std.json.encode(edits)` and reload with `std.json.decode<heme.develop.Recipe>(text)?`. Store the source and optional Cube asset separately. Reapply the same recipe to the full source for export.
+- `Recipe {}` preserves valid pixels exactly when the dimensions, format and resolved color space match and no Cube is applied. Input samples outside ±1,000,000 are bounded to that range and non-finite samples become zero. The default output is U8 Display P3 with a histogram. For HDR editing, set `output_format: .F32` and `output_space` to the source's linear space.
+- Supported spaces are `.Srgb`, `.DisplayP3`, `.AdobeRgb` and their `.LinearSrgb`, `.LinearDisplayP3`, `.LinearAdobeRgb` equivalents. RGB U8, U16 and F32 inputs may have padded rows. On a decoded `.Srgb` raster, an embedded `.DisplayP3` or `.AdobeRgb` profile selects the actual primaries and transfer. Custom ICC profiles cause `.UnsupportedFormat`. Convert them before rendering. Linear U8 output fails with `.InvalidParameter`. Integer output rounds and clips. Alpha, grayscale and CMYK require conversion to RGB before editing.
+- `max_edge: 0` renders at full size. A positive value fits the longer side of the turned crop without upscaling. Reduction integrates each output footprint in linear light, including padding for straightening and spatial filters. Filter radii are specified in source pixels. Previews scale the radii and noise thresholds to the reduction ratio. Nonlinear operations can still differ from a downscaled export.
+- `compute_histogram(image)?` returns four 256-bin `u64` arrays. RGB and primary-weighted luma use the output encoding and round to the nearest byte. `clipped_shadows` counts pixels with any channel at or below zero. `clipped_highlights` counts pixels with any channel at or above one. A saturated primary can count in both. Use `compute_histogram: false` to skip collection.
+
+## Recipe controls and order
+
+Every setting must be finite. Signed sliders run from −100 to 100 and unsigned strengths from 0 to 100 unless specified below. All settings default to neutral.
+
+1. **Denoise** uses a shifted square root of luminance with a linear toe below 0.006. `luma` corrects isolated impulses using the eight neighboring samples, then shrinks three B3-spline wavelet bands at source strides 1, 2 and 4. Higher `luma_detail` lowers the threshold and retains more texture. Its default is 50. `chroma` smooths normalized red and blue differences from luminance. Filtered luminance guides both channels and a joint color weight protects edges of equal brightness.
+2. **White balance and exposure** use a single matrix. `temp` shifts the daylight white from D65 in reciprocal megakelvin, with positive values warming the image. `tint` moves the white toward magenta for positive values and green for negative values. Bradford adaptation operates in XYZ cone coordinates. `exposure_ev` spans −5 to +5 stops.
+3. **Dehaze** estimates RGB airlight from the brightest 0.1% of a 7×7 dark channel, with a minimum sample count and trimming for isolated bright patches. A luminance guide refines the veil. The correction fades near black and bright sky. Negative values add haze.
+4. **Tone and clarity** share a guided decomposition of log luminance. Sliding means of the guide, signal, second moment and cross moment produce local linear regressions. Broad filters reduce the moment grid by two or four and interpolate the averaged coefficients against full-resolution guidance. This keeps work linear in pixel count. `highlights` and `shadows` adjust the base, and `clarity` adjusts midtone detail. Global `contrast` pivots around linear 0.18. `whites` and `blacks` shape the ends. At −100, `highlights` lowers the brightest regions by up to 2.45 stops. Display conversion reduces chroma only where a channel exceeds white, preserving the mean and hue. A hot pixel cannot switch the tone mapping of the rest of the frame.
+5. **Curves** apply `master` followed by `red`, `green` and `blue` in sRGB-encoded coordinates. Empty arrays are identity. Supply at least two unit-square points with strictly increasing x. End values extend to the edges of the unit interval. Beyond white, linear excess is added back to the mapped endpoint. Fritsch-Carlson tangent limiting preserves monotonic sections including plateaus. Each active curve becomes a 1024-entry table.
+6. **Color** blends eight HSL bands cyclically in Oklch. Hue sliders move up to 25 degrees and opposing shifts keep neighboring hues ordered. Vibrance favors low chroma and protects skin hues. Saturation scales Oklab chroma before grading, so a fully desaturated image can still receive split toning. Grading wheels take `hue_deg` from 0 to 360, unsigned saturation and signed luminance. Signed balance and unsigned blending control the three luminance ranges. Supply a parsed `heme.ops.CubeLut` through `RenderOptions.lut`. The default `lut_space: .Srgb` uses the sRGB transfer function with the working primaries. Set `lut_space: .Linear` for a scene-linear table. `lut_strength` runs from 0 to 1 and defaults to 1. The Cube evaluator uses tetrahedral interpolation for 3D tables and clamps lookup coordinates to the supplied domain. The grade applies the linear change to the original RGB, preserving excess above the domain maximum.
+7. **Sharpening** blurs and masks log luminance, bounds the result by the local 3×3 extrema and scales RGB by a nonnegative luminance ratio. `sharpen_amount` spans 0 to 150, `sharpen_radius` spans 0.5 to 3 pixels and defaults to 1. Higher `sharpen_masking` suppresses low gradients.
+8. **Geometry and vignette** use 0 to 3 clockwise quarter turns, then horizontal and vertical flips. Normalized crop edges refer to this transformed image and must enclose a positive rectangle. `angle_deg` spans −45 to 45 degrees clockwise around the crop center. The combined inverse transform uses integer copies for right angles and bilinear sampling with clamped frame borders for straightening. The source orientation tag is preserved. Use an auto-oriented raster for display-relative coordinates. Signed `vignette` applies after cropping. Negative values darken the corners. Positive lift fades to zero at white.
+
+## HDR Smart Previews
+
+```blood
+pub fn proxy(source: heme.core.RasterImage) -> heme.core.RasterImage
+    needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let bytes = heme.develop.encode_smart_preview_parallel(source, heme.develop.SmartPreviewOptions {})?
+    heme.develop.decode_smart_preview_parallel(bytes)?
+}
+```
+
+The serial pair is `encode_smart_preview` and `decode_smart_preview`. Use `decode_smart_preview_with_limit(bytes, max_pixels)` for untrusted files. It enforces the smaller of the supplied limit and the built-in pixel budget before decoding the JPEG XL raster. The encoder requires linear F32 RGB and uses the same area reduction as rendering. `SmartPreviewOptions` defaults to a 2560-pixel long edge, quality 88 and 4 stops of headroom. Valid ranges are 1–65536 pixels, quality 1–100 and 0–16 stops. The JPEG XL sample budget is 134,217,728 RGB samples.
+
+HSP1 has a 16-byte header followed by a U16 RGB JPEG XL codestream. All multibyte fields are little endian.
+
+| Offset | Type | Meaning |
+| --- | --- | --- |
+| 0 | 4 bytes | ASCII `HSP1` |
+| 4 | u8 | 1 linear sRGB, 2 linear Display P3, 3 linear Adobe RGB |
+| 5 | u8 | EXIF orientation 1–8 |
+| 6 | u16 | Reserved, zero |
+| 8 | f32 | Headroom in stops |
+| 12 | u32 | IEEE CRC32 of bytes 0–11 followed by the codestream |
+
+The carrier's sRGB tag selects the codec path. HSP1 gives the actual primaries and transfer. For `M = 2^headroom_stops`, each sample is bounded to `[0,M]` then encoded as `log2(1 + 64*x) / log2(1 + 64*M)`. The decoder reconstructs `(2^(code * log2(1 + 64*M)) - 1) / 64` from the normalized 16-bit code.
+
+The default uses VarDCT at internal quality 98. The mapping `100 - ceil((100-quality)/6)` reserves precision for log expansion. Quality 100 selects lossless Modular coding of the quantized codes. Very large rasters can also trigger the codec's Modular fallback. Even at quality 100, downsampling, finite headroom and quantization lose information. Keep the original to recover negative gamut values, highlights beyond the selected range, or full-resolution detail.
+
+## Verification
+
+Run `export PATH="$HOME/.blood/bin:$PATH" && blood test pkg/develop --release` for offline fixtures. The suite covers storage, validation, JSON, gamut and transfer conversions, regression against a direct guided filter, synthetic noise and step edges, geometry, histogram agreement, damaged previews and serial versus parallel equality.
+
+Local Apple M4 measurements used native optimization level 3, ThinLTO, the default pool and auto-oriented RCD demosaicing with as-shot white balance, unclipped linear Display P3 F32. The camera files are unnecessary for the tests.
+
+- **DSC01459.ARW** took 48.6 ms for a prebuilt 1600×1067 linear proxy and 105.1 ms starting from the 9504×6336 linear source with `max_edge: 1600`. Both are medians of eight warm parallel renders excluding RAW decoding. The recipe used temperature +12, exposure +0.3 EV, highlights −52, shadows +38, contrast +15, clarity +25, vibrance +20, blue saturation +10 and a 240° shadow wheel at saturation 10. It also used chroma 75, luma 55 and sharpening 75 with masking 32. Both timings include U8 Display P3 conversion and the histogram.
+- **Preview agreement** was 49.93 dB PSNR on the same frame and recipe, comparing the direct 1600px preview with the full linear F32 export area-reduced to 1600px. Both paths used the same final U8 Display P3 conversion and a peak code of 255.
+- **Highlight recovery** produced neutral white at sun pixel (585, 695) in the unedited 1600px Display P3 preview. On the full frame, +2 EV exposure placed 42,450 pixels in the linear luminance range 3.8–4.2. Setting highlights to −100 reduced their mean sRGB luma code from 255 to 213.5.
+- **High ISO** at chroma 75, luma 55 and detail 50 reduced isolated dark samples on DSC05610.ARW from 2,258 to 2 per megapixel and on DSC06767.ARW from 12,759 to 80 per megapixel. The count includes interior pixels with linear luminance below half of every neighbor's luminance, with all eight neighbors positive. This measures isolated outliers and can include real texture.
+- **DSC07311.ARW** at sharpening amount 100 produced no newly nonpositive channels and no additional channels rounded to sRGB code zero in the working primaries.
+- **Smart Preview** at 2560×1707 used 972,837 bytes at quality 88. Linear RGB RMSE was 0.003292 against the area-reduced input bounded to [0,16]. PSNR was 60.27 dB using the observed peak 3.3981, or 49.65 dB relative to unit white. The mean absolute relative error over 83,461 samples above white was 1.01%. Quality 100 used 16,239,992 bytes and reduced that error to 0.00264%. File size depends on scene detail.

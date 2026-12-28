@@ -1,0 +1,182 @@
+namespace heme.develop
+
+priv struct Mapping {
+    crop: Crop,
+    w: u64,
+    h: u64,
+    left: u64,
+    top: u64,
+    cx: f32,
+    cy: f32,
+    sine: f32,
+    cosine: f32,
+}
+
+@overflow(wrap)
+priv fn remap(plan: Mapping, src: [f32], y: u64, mut row: [f32]) {
+    let c = plan.crop
+    let w = plan.w
+    let h = plan.h
+    let xmax = (w-1).to_f32()
+    let ymax = (h-1).to_f32()
+    let odd = c.turns%2 == 1
+    let top = (y + plan.top).to_f32()
+    for x in 0..row.len()/3 {
+        let u = (x + plan.left).to_f32()
+        let v = top
+        if c.angle_deg != 0.0f32 {
+            let dx = u-plan.cx
+            let dy = v-plan.cy
+            u = plan.cx + plan.cosine*dx + plan.sine*dy
+            v = plan.cy - plan.sine*dx + plan.cosine*dy
+        }
+        if c.flip_h { u = (if odd { ymax } else { xmax }) - u }
+        if c.flip_v { v = (if odd { xmax } else { ymax }) - v }
+        let (sx,sy) = match c.turns {
+            1 => (v,ymax-u),
+            2 => (xmax-u,ymax-v),
+            3 => (xmax-v,u),
+            _ => (u,v),
+        }
+        let xx = std.f32.clamp(sx,0.0f32,xmax)
+        let yy = std.f32.clamp(sy,0.0f32,ymax)
+        let x0 = xx.to_u64()
+        let y0 = yy.to_u64()
+        let i = (y0*w+x0)*3
+        if c.angle_deg == 0.0f32 {
+            for ch in 0..3u64 { row[3*x+ch] = src[i+ch] }
+        } else {
+            let dx = if x0+1 < w { 3u64 } else { 0u64 }
+            let dy = if y0+1 < h { w*3 } else { 0u64 }
+            let a = xx-x0.to_f32()
+            let b = yy-y0.to_f32()
+            for ch in 0..3u64 {
+                let j = i+ch
+                row[3*x+ch] = mix(mix(src[j],src[j+dx],a),mix(src[j+dy],src[j+dy+dx],a),b)
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn vignette(height: u64, amount: f32, y: u64, mut row: [f32]) {
+    let w = row.len()/3
+    let dy = (2.0f32*y.to_f32() + 1.0f32 - height.to_f32()) / height.to_f32()
+    for x in 0..w {
+        let dx = (2.0f32*x.to_f32() + 1.0f32 - w.to_f32()) / w.to_f32()
+        let gain = std.f32.exp2(amount*0.012f32*smooth((dx*dx+dy*dy)*0.5f32))
+        if gain > 1.0f32 {
+            // Fade the lift continuously to zero at white, preserving hue.
+            let i = x*3
+            let peak = std.f32.max(row[i],std.f32.max(row[i+1],row[i+2]))
+            gain /= 1.0f32 + (gain-1.0f32)*unit(peak)
+        }
+        for c in 0..3u64 { row[x*3+c] *= gain }
+    }
+}
+
+priv fn crop_span(lo: f32, hi: f32, n: u32) -> (u32,u32) {
+    let first = std.num.min(n-1, (lo*n.to_f32()+0.5f32).to_u32())
+    let end = std.num.clamp((hi*n.to_f32()+0.5f32).to_u32(),first+1,n)
+    (first,end-first)
+}
+
+// Source positions are measured in units of 1/target of a source pixel.
+// Adding a filter margin must never change the sampling phase of a crop.
+@derive(Copy)
+priv struct Axis {
+    source: u64,
+    target: u64,
+    origin: u64 = 0,
+    leading: u32 = 0,
+    trailing: u32 = 0,
+}
+
+priv struct Framing {
+    space: heme.core.ColorSpace,
+    horizontal: Axis,
+    vertical: Axis,
+    dest: heme.core.ImageMeta,
+    left: u32,
+    top: u32,
+    width: u32,
+    height: u32,
+    scale: f32,
+    tone_radius: u64,
+}
+
+priv fn scaled(radius: u64, scale: f32) -> u64 {
+    std.num.max(1u64,(radius.to_f32()*scale+0.5f32).to_u64())
+}
+
+// Sum the support of consecutive filters. Guided filters average twice
+// and interpolate coefficients from grid cells up to four pixels apart.
+priv fn filter_margin(r: Recipe, radius: u64, scale: f32) -> u64 {
+    let pad = 0u64
+    if r.denoise.luma > 0.0f32 {
+        // A one-pixel impulse neighborhood, two taps each way per
+        // wavelet level and one final stride for the edge gradient.
+        let last = scaled(4,scale)
+        pad += 1 + 2*(1 + scaled(2,scale) + last) + last
+    }
+    if r.denoise.chroma > 0.0f32 { pad += 2*scaled(8,scale)+8 }
+    if r.detail.dehaze != 0.0f32 { pad += scaled(3,scale)+2*scaled(16,scale)+8 }
+    if r.tone.shadows != 0.0f32 || r.tone.highlights != 0.0f32 || r.detail.clarity != 0.0f32 {
+        pad += 2*radius+8
+    }
+    if r.detail.sharpen_amount != 0.0f32 { pad += std.f32.ceil(3.0f32*r.detail.sharpen_radius*scale).to_u64() }
+    pad
+}
+
+priv fn padded_axis(start: u32, size: u32, extent: u32, output: u32, extra: f32, reverse: bool) -> Axis {
+    let source = size.to_u64()
+    let target = output.to_u64()
+    let pad = std.f32.ceil(extra).to_u64()
+    let left = start.to_u64()*target
+    let right = (extent-start-size).to_u64()*target
+    let leading = std.num.min(pad,left/source)
+    let trailing = std.num.min(pad,right/source)
+    let origin = if reverse { right-trailing*source } else { left-leading*source }
+    Axis { source, target, origin, leading: leading.to_u32(), trailing: trailing.to_u32() }
+}
+
+// Fit the requested crop first. Map its padded bounds back to the native
+// raster so reduction still integrates contiguous, linear-light rows.
+priv fn framing(m: heme.core.ImageMeta, r: Recipe, edge: u32) -> Framing fails { heme.core.HemeError } {
+    let c = r.crop
+    let odd = c.turns%2 == 1
+    let ow = if odd { m.height } else { m.width }
+    let oh = if odd { m.width } else { m.height }
+    let (x,w) = crop_span(c.left,c.right,ow)
+    let (y,h) = crop_span(c.top,c.bottom,oh)
+    let out = fit(m.with_size(w,h)?,edge)
+    let scale = std.num.max(out.width,out.height).to_f32()/std.num.max(w,h).to_f32()
+    let tone_radius = scaled(std.num.clamp(std.num.max(ow,oh).to_u64()/80,8u64,64u64),scale)
+    let pad = filter_margin(r,tone_radius,scale).to_f32()
+    let sine = std.f32.sin(std.f32.abs(c.angle_deg)*std.f32.PI/180.0f32)
+    let dx = if c.angle_deg == 0.0f32 { 0.0f32 } else { 1.0f32+0.5f32*sine*out.height.to_f32() }
+    let dy = if c.angle_deg == 0.0f32 { 0.0f32 } else { 1.0f32+0.5f32*sine*out.width.to_f32() }
+    let u = padded_axis(x,w,ow,out.width,pad+dx,c.flip_h != (c.turns == 1 || c.turns == 2))
+    let v = padded_axis(y,h,oh,out.height,pad+dy,c.flip_v != (c.turns == 2 || c.turns == 3))
+    let dw = out.width+u.leading+u.trailing
+    let dh = out.height+v.leading+v.trailing
+    let dest = if odd { out.with_size(dh,dw)? } else { out.with_size(dw,dh)? }
+    Framing { space: m.color_space, horizontal: if odd { v } else { u }, vertical: if odd { u } else { v },
+        dest, left: u.leading, top: v.leading, width: out.width, height: out.height, scale, tone_radius }
+}
+
+priv fn geometry(mut img: heme.core.RasterImage, f: Framing, c: Crop, amount: f32) needs { Strips } fails { heme.core.HemeError } {
+    if c.turns != 0 || c.flip_h || c.flip_v || c.angle_deg != 0.0f32 || f.width != img.meta.width || f.height != img.meta.height {
+        let m = img.meta
+        let out = heme.core.RasterImage.zeros(m.with_size(f.width,f.height)?)?
+        let (sine,cosine) = std.f32.sin_cos(c.angle_deg*std.f32.PI/180.0f32)
+        let plan = Mapping { crop: c, w: m.width.to_u64(), h: m.height.to_u64(),
+            left: f.left.to_u64(), top: f.top.to_u64(), sine, cosine,
+            cx: f.left.to_f32()+(f.width-1).to_f32()*0.5f32, cy: f.top.to_f32()+(f.height-1).to_f32()*0.5f32 }
+        Strips.run(.Geometry { plan, src: img.tile.f32_data.view_of() }, mut out.tile.f32_data[..], out.meta.row_elems())
+        img = move out
+    }
+    if amount != 0.0f32 {
+        Strips.run(.Vignette { height: img.meta.height.to_u64(), amount }, mut img.tile.f32_data[..], img.meta.row_elems())
+    }
+}
