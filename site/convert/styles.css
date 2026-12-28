@@ -328,11 +328,43 @@ footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6p
 .byline a:hover { color: var(--hot); }
 
 /* Dropping: a curtain of red ink runs down the page */
-.curtain { position: fixed; inset: 0 0 auto; z-index: 9; height: 100%; pointer-events: none; visibility: hidden; transform: translateY(-125%); transition: transform .3s cubic-bezier(.3, .7, .2, 1), visibility 0s .3s; }
-.curtain div { display: grid; place-content: center; height: calc(100% - 100px); margin-bottom: -1px; background: var(--red); color: #0d0305; text-align: center; }
-.curtain strong { font: 700 clamp(110px, 25vw, 400px)/.8 var(--din); letter-spacing: -.035em; text-transform: uppercase; filter: url(#stamp); }
-.curtain p { margin-top: 26px; font: 700 clamp(16px, 2vw, 24px)/1.3 var(--mono); }
-.curtain svg { width: 100%; height: 120px; }
+.curtain {
+  position: fixed;
+  inset: 0;
+  z-index: 9;
+  display: flex;
+  flex-direction: column;
+  pointer-events: none;
+  visibility: hidden;
+  transform: translateY(-125%);
+  transition: transform .3s cubic-bezier(.3, .7, .2, 1), visibility 0s .3s;
+}
+.curtain div {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  padding: clamp(20px, 4dvh, 48px) var(--gutter);
+  margin-bottom: -1px;
+  background: var(--red);
+  color: #0d0305;
+  text-align: center;
+}
+.curtain strong {
+  max-width: 100%;
+  font: 700 clamp(52px, min(14vw, 19dvh), 220px)/.86 var(--din);
+  letter-spacing: -.03em;
+  text-transform: uppercase;
+  text-wrap: balance;
+  filter: url(#stamp);
+}
+.curtain p {
+  margin-top: clamp(14px, 2.6dvh, 28px);
+  font: 700 clamp(14px, min(1.8vw, 2.6dvh), 22px)/1.35 var(--mono);
+}
+.curtain svg { width: 100%; height: clamp(56px, 11dvh, 110px); flex-shrink: 0; }
 .curtain path { fill: var(--red); stroke: none; }
 .dragging .curtain { visibility: visible; transform: none; transition: transform .34s cubic-bezier(.3, .7, .2, 1); }
 
