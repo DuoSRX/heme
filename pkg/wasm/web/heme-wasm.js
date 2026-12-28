@@ -20,6 +20,7 @@ export class HemeWasm {
   #e;
   // Remember sizes, never views, to avoid re-rendering large previews on every edit.
   #previewSizes = [4 * 1024 * 1024, 16384];
+  #heatmapSize = 4 * 1024 * 1024;
 
   static async load(wasmUrl) {
     const response = await fetch(wasmUrl);
@@ -42,7 +43,7 @@ export class HemeWasm {
 
   // Scope scratch buffers to one synchronous call. Any allocation or export
   // can grow Wasm memory, so only pointers and lengths survive across calls.
-  #call(fn, args, sizes, read) {
+  #call(fn, args, sizes, read, allowEmpty = false) {
     const e = this.#e;
     const allocations = [];
     const alloc = size => {
@@ -57,10 +58,14 @@ export class HemeWasm {
       while (allocations.length > mark) e.blood_free(...allocations.pop());
     };
     try {
-      const params = args.flatMap(arg => {
-        if (typeof arg === "number") return [arg];
-        let bytes = typeof arg === "string" ? utf8.encode(arg) : asBytes(arg);
-        if (bytes.buffer === e.memory.buffer) bytes = bytes.slice();
+      // Snapshot both diff inputs before the first allocation can detach either.
+      const inputs = args.map(arg => {
+        if (typeof arg === "number") return arg;
+        const bytes = typeof arg === "string" ? utf8.encode(arg) : asBytes(arg);
+        return bytes.buffer === e.memory.buffer ? bytes.slice() : bytes;
+      });
+      const params = inputs.flatMap(bytes => {
+        if (typeof bytes === "number") return [bytes];
         const slice = alloc(bytes.length);
         new Uint8Array(e.memory.buffer, ...slice).set(bytes);
         return slice;
@@ -78,7 +83,7 @@ export class HemeWasm {
           release(mark);
           continue;
         }
-        if (n <= 0) throw new Error("Heme rejected the image, operations or format");
+        if (n < 0 || (!allowEmpty && n === 0)) throw new Error("Heme rejected the image, operations or format");
         const views = outputs.map(([ptr, size], i) =>
           new Uint8Array(e.memory.buffer, ptr, i === 0 ? n : size));
         return read(views, elapsed);
@@ -92,6 +97,37 @@ export class HemeWasm {
   probe(input) {
     return this.#call(this.#e.heme_probe_json, [asBytes(input)], [512],
       ([json]) => JSON.parse(decoder.decode(json)));
+  }
+
+  phash(bytes) {
+    if (!this.#e.heme_phash) throw new Error("heme.wasm does not export heme_phash");
+    return this.#call(this.#e.heme_phash, [asBytes(bytes)], [256],
+      ([json]) => JSON.parse(decoder.decode(json)));
+  }
+
+  diff(bytesA, bytesB, options = {}) {
+    if (!this.#e.heme_diff) throw new Error("heme.wasm does not export heme_diff");
+    if (!options || typeof options !== "object" || Array.isArray(options)) {
+      throw new TypeError("Expected diff options");
+    }
+    const { deltaE = 2, heatmap = true, ignoreAlpha = false, autoOrient = true, resizeToMatch = false } = options;
+    if (!Number.isFinite(deltaE) || deltaE < 0 || deltaE > 100) {
+      throw new RangeError("deltaE must be between 0 and 100");
+    }
+    if (![heatmap, ignoreAlpha, autoOrient, resizeToMatch].every(value => typeof value === "boolean")) {
+      throw new TypeError("Expected boolean diff flags");
+    }
+    const flags = (heatmap ? 1 : 0) | (ignoreAlpha ? 2 : 0) | (autoOrient ? 4 : 0) | (resizeToMatch ? 8 : 0);
+    const start = performance.now();
+    return this.#call(this.#e.heme_diff, [asBytes(bytesA), asBytes(bytesB), Math.round(deltaE * 100), flags],
+      [heatmap ? this.#heatmapSize : 4, 2048], ([pixels, json]) => {
+        const { meta } = readMetadata(json);
+        const expected = heatmap && !meta.size_mismatch ? meta.width * meta.height * 4 : 0;
+        if (pixels.length !== expected) throw new Error("Invalid Heme heatmap size");
+        if (pixels.length) this.#heatmapSize = Math.max(65536, pixels.length);
+        return { ...meta, heatmap: pixels.length ? new Uint8ClampedArray(pixels) : null,
+          elapsed_ms: performance.now() - start };
+      }, true);
   }
 
   // Example ops string "orient,smartcrop:800x600:attention:lanczos3,sharpen:1:0.5".

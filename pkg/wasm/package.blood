@@ -1,6 +1,9 @@
 Package {
     name: "heme.wasm"
-    ffi: Ffi { symbols: ["heme_version", "heme_probe_json", "heme_render_rgba", "heme_transcode", "heme_optimize"] }
+    ffi: Ffi { symbols: [
+        "heme_version", "heme_probe_json", "heme_render_rgba", "heme_transcode", "heme_optimize",
+        "heme_phash", "heme_diff"
+    ] }
     caps: [.Scheduler]
     test_caps: [.Scheduler]
     deps: [

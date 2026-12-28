@@ -14,6 +14,12 @@ pub struct WasmOptimizeResult {
     pub meta_json: str,
 }
 
+/// Empty heatmap when disabled or when the source sizes cannot be compared.
+pub struct WasmDiffResult {
+    pub heatmap_rgba: Vec<u8>,
+    pub meta_json: str,
+}
+
 namespace heme.wasm
 
 pub fn api_version() -> u32 {
@@ -61,20 +67,26 @@ priv fn try_icc_to_srgb(image: heme.core.RasterImage, icc: [u8])
     heme.ops.apply_icc_transform(image, xform)?
 }
 
-priv fn render(
-    input: [u8], ops_spec: str, strip_height: u32, preview: bool, strip_profile: bool = false,
-) -> Frame fails { heme.core.HemeError } {
-    let steps = parse_ops(ops_spec)?
-    let plan = shrink_plan(input, steps)
-    let options = decode_options(input, plan.0)
+priv fn decode_frame(input: [u8], options: heme.codecs.DecodeOptions, convert_profile: bool)
+    -> heme.codecs.DecodedImage fails { heme.core.HemeError } {
     let decoded = heme.codecs.decode_image(input, options)?
-    if (preview || strip_profile || decoded.image.meta.layout == .Cmyk) && !decoded.metadata.icc.is_empty() {
+    if (convert_profile || decoded.image.meta.layout == .Cmyk) && !decoded.metadata.icc.is_empty() {
         if (try try_icc_to_srgb(decoded.image, decoded.metadata.icc)) is .Ok(converted) {
             decoded.image = move converted
         }
         decoded.image.meta.icc = .None
         decoded.metadata.icc.clear()
     }
+    move decoded
+}
+
+priv fn render(
+    input: [u8], ops_spec: str, strip_height: u32, preview: bool, strip_profile: bool = false,
+) -> Frame fails { heme.core.HemeError } {
+    let steps = parse_ops(ops_spec)?
+    let plan = shrink_plan(input, steps)
+    let options = decode_options(input, plan.0)
+    let decoded = decode_frame(input, options, preview || strip_profile)?
     let pipe = heme.core.Pipeline.new()
     let id = pipe.add_raster(move decoded.image)?
     if pipe.meta_of(id)?.layout == .Cmyk { id = pipe.add_convert_color(id, .Srgb)? }
@@ -150,7 +162,13 @@ pub fn run_pipeline_rgba(
 ) -> heme.wasm.api.WasmRenderResult fails { heme.core.HemeError } {
     let frame = render(input, ops_spec, strip_height, true)?
     let m = frame.image.meta
-    let rgba = move frame.image.tile.u8_data
+    let rgba = rgba_bytes(move frame.image)
+    heme.wasm.api.WasmRenderResult { rgba: move rgba, width: m.width, height: m.height, meta_json: move frame.meta_json }
+}
+
+priv fn rgba_bytes(move image: heme.core.RasterImage) -> Vec<u8> {
+    let m = image.meta
+    let rgba = move image.tile.u8_data
     if m.layout == .Rgb {
         // Expand backwards so the source data can share the output allocation.
         let pixels = m.bounds().area()
@@ -164,7 +182,96 @@ pub fn run_pipeline_rgba(
             rgba[4 * p] = rgba[3 * p]
         }
     }
-    heme.wasm.api.WasmRenderResult { rgba: move rgba, width: m.width, height: m.height, meta_json: move frame.meta_json }
+    move rgba
+}
+
+priv struct ComparisonImage {
+    image: heme.core.RasterImage,
+    format: str,
+    dhash: u64,
+    phash: u64,
+}
+
+// Preserve source precision and avoid rendering another full raster for an
+// already oriented RGB or grayscale image.
+priv fn comparison_image(input: [u8], auto_orient: bool) -> ComparisonImage fails { heme.core.HemeError } {
+    let decoded = decode_frame(input, decode_options(input), true)?
+    let image = move decoded.image
+    let cmyk = image.meta.layout == .Cmyk
+    if cmyk || (auto_orient && image.meta.orientation != .Normal) {
+        let pipe = heme.core.Pipeline.new()
+        let id = pipe.add_raster(move image)?
+        if cmyk { id = pipe.add_convert_color(id, .Srgb)? }
+        if auto_orient { id = heme.ops.add_auto_orient(mut pipe, id)? }
+        image = render_stage(pipe, id)?
+    }
+    let dhash = heme.ops.compute_dhash(image)?
+    let phash = heme.ops.compute_phash(image)?
+    ComparisonImage { image: move image, format: format_name(decoded.format), dhash, phash }
+}
+
+pub fn phash_image_json(input: [u8]) -> str fails { heme.core.HemeError } {
+    let a = comparison_image(input, true)?
+    let m = a.image.meta
+    let json = "{\"format\":\"${a.format}\",\"width\":${m.width},\"height\":${m.height}"
+    json.push(",\"dhash\":\"${heme.ops.hash_hex(a.dhash)}\",\"phash\":\"${heme.ops.hash_hex(a.phash)}\"}")
+    json
+}
+
+priv fn hash_fields(mut json: str, name: str, a: u64, b: u64) {
+    json.push(",\"${name}_a\":\"${heme.ops.hash_hex(a)}\",\"${name}_b\":\"${heme.ops.hash_hex(b)}\"")
+    json.push(",\"${name}_distance\":${heme.ops.hamming_distance(a, b)},\"${name}_similarity\":${heme.ops.hash_similarity(a, b)}")
+}
+
+@derive(Copy)
+pub struct DiffGeometry {
+    pub auto_orient: bool = true,
+    pub resize_to_match: bool = false,
+}
+
+/// Hash both displayed originals, then optionally resize B for the pixel metrics.
+pub fn diff_images(
+    input_a: [u8], input_b: [u8], options: heme.ops.DiffOptions, geometry: DiffGeometry = DiffGeometry {},
+) -> heme.wasm.api.WasmDiffResult fails { heme.core.HemeError } {
+    let a = comparison_image(input_a, geometry.auto_orient)?
+    let b = comparison_image(input_b, geometry.auto_orient)?
+    let ma = a.image.meta
+    let mb = b.image.meta
+    let different = ma.width != mb.width || ma.height != mb.height
+    let resized_b = different && geometry.resize_to_match
+    let size_mismatch = different && !geometry.resize_to_match
+    if resized_b {
+        let pipe = heme.core.Pipeline.new()
+        let src = pipe.add_raster(move b.image)?
+        let scale = Resize { width: ma.width, height: ma.height, fit: .Force, kernel: .Lanczos3 }
+        let id = apply_step(mut pipe, src, .Scale(scale), .None, heme.codecs.DecodeOptions.default().max_pixels)?
+        b.image = render_stage(pipe, id)?
+    }
+    let m = if size_mismatch {
+        heme.ops.DiffMetrics {
+            width: ma.width, height: ma.height, total_pixels: 0, diff_pixels: 0, diff_ratio: 0.0,
+            max_channel_diff: 0, mae: 0.0, rmse: 0.0, psnr_rgb: 0.0, psnr_luma: 0.0, ssim: 0.0,
+            max_delta_e: 0.0, mean_delta_e: 0.0, heatmap: .None,
+        }
+    } else {
+        heme.ops.compare_images(a.image, b.image, options)?
+    }
+    let json = "{\"width\":${m.width},\"height\":${m.height}"
+    json.push(",\"width_a\":${ma.width},\"height_a\":${ma.height},\"format_a\":\"${a.format}\",\"bytes_a\":${input_a.len()}")
+    json.push(",\"width_b\":${mb.width},\"height_b\":${mb.height},\"format_b\":\"${b.format}\",\"bytes_b\":${input_b.len()}")
+    json.push(",\"size_mismatch\":$size_mismatch,\"resized_b\":$resized_b")
+    json.push(",\"total_pixels\":${m.total_pixels},\"diff_pixels\":${m.diff_pixels},\"diff_ratio\":${m.diff_ratio}")
+    json.push(",\"max_channel_diff\":${m.max_channel_diff},\"mae\":${m.mae},\"rmse\":${m.rmse}")
+    json.push(",\"psnr_rgb\":${m.psnr_rgb},\"psnr_luma\":${m.psnr_luma},\"ssim\":${m.ssim}")
+    json.push(",\"max_delta_e\":${m.max_delta_e},\"mean_delta_e\":${m.mean_delta_e}")
+    hash_fields(mut json, "dhash", a.dhash, b.dhash)
+    hash_fields(mut json, "phash", a.phash, b.phash)
+    json.push("}")
+    let heatmap_rgba: Vec<u8> = match move m.heatmap {
+        .Some(image) => rgba_bytes(move image),
+        .None => [],
+    }
+    heme.wasm.api.WasmDiffResult { heatmap_rgba: move heatmap_rgba, meta_json: move json }
 }
 
 // Shared export presets for the bridge and desktop inspector.
@@ -314,7 +421,13 @@ pub fn heme_probe_json(input: [u8], mut out_json: [u8]) -> i32 {
     write_bytes(json, mut out_json)
 }
 
-// Both dual-output exports include the trailing NUL in the required JSON size.
+@export("heme_phash")
+pub fn heme_phash(input: [u8], mut out_json: [u8]) -> i32 {
+    let json = phash_image_json(input) ?? return -1
+    write_bytes(json, mut out_json)
+}
+
+// Dual-output exports include the trailing NUL in the required JSON size.
 priv fn write_result(bytes: [u8], json: str, mut out_bytes: [u8], mut out_meta_json: [u8]) -> i32 {
     if bytes.len() > out_bytes.len() || json.len() >= out_meta_json.len() {
         required(mut out_bytes, bytes.len())
@@ -324,6 +437,21 @@ priv fn write_result(bytes: [u8], json: str, mut out_bytes: [u8], mut out_meta_j
     let _ = write_bytes(json, mut out_meta_json)
     out_meta_json[json.len()] = 0
     write_bytes(bytes, mut out_bytes)
+}
+
+@export("heme_diff")
+pub fn heme_diff(
+    input_a: [u8], input_b: [u8], delta_e_x100: u32, flags: u32,
+    mut out_heatmap_rgba: [u8], mut out_meta_json: [u8],
+) -> i32 {
+    if delta_e_x100 > 10000 { return -1 }
+    let options = heme.ops.DiffOptions {
+        delta_e_threshold: delta_e_x100.to_f32() / 100.0f32,
+        generate_heatmap: (flags & 1) != 0, ignore_alpha: (flags & 2) != 0,
+    }
+    let geometry = DiffGeometry { auto_orient: (flags & 4) != 0, resize_to_match: (flags & 8) != 0 }
+    let result = diff_images(input_a, input_b, options, geometry) ?? return -1
+    write_result(result.heatmap_rgba, result.meta_json, mut out_heatmap_rgba, mut out_meta_json)
 }
 
 @export("heme_render_rgba")
