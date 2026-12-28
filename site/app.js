@@ -1,8 +1,10 @@
-// Local checkout preview fallback: GitHub Pages deploys ./playground/ and ./convert/.
+// Local checkout preview fallback: GitHub Pages deploys ./playground/, ./convert/ and ./diff/.
 if (["localhost", "127.0.0.1", "[::1]", ""].includes(location.hostname)) {
   for (const link of document.querySelectorAll("[data-live]")) {
     const raw = link.getAttribute("href") || "";
-    link.href = raw.includes("convert") ? "https://heme.cc/convert/" : "https://heme.cc/playground/";
+    if (raw.includes("convert")) link.href = "https://heme.cc/convert/";
+    else if (raw.includes("diff")) link.href = "https://heme.cc/diff/";
+    else link.href = "https://heme.cc/playground/";
   }
 }
 
@@ -377,3 +379,87 @@ function setupWipe() {
 setupWipe();
 $("#linear-link").addEventListener("click", () => $("#linear").click());
 $("#palette-link").addEventListener("click", () => $("dialog").showModal());
+
+// Live browser Wasm benchmark (lazy-loaded on click; zero cost on initial page load).
+const benchBtn = $("#run-wasm-bench");
+if (benchBtn) {
+  let wasmPromise;
+  const kb = n => `${(n / 1024).toFixed(0)} KB`;
+  const pct = (a, b) => `${Math.round((1 - b / a) * 100)}% smaller`;
+  const runBench = async () => {
+    const status = $("#wasm-bench-status");
+    const list = $("#wasm-bench-list");
+    benchBtn.disabled = true;
+    status.hidden = false;
+    list.hidden = false;
+    list.innerHTML = "";
+    try {
+      status.textContent = "Loading heme.wasm and 1248×832 test photos…";
+      const params = new URLSearchParams(location.search);
+      const wasmUrl = params.get("wasm") || "./playground/heme.wasm";
+      if (!wasmPromise) {
+        wasmPromise = import("./playground/heme-wasm.js").then(mod => mod.HemeWasm.load(wasmUrl));
+      }
+      const [wasm, pngRes, jpgRes] = await Promise.all([
+        wasmPromise,
+        fetch("assets/samples/citrus.png"),
+        fetch("assets/samples/cliffside.jpg"),
+      ]);
+      if (!pngRes.ok || !jpgRes.ok) throw new Error("Could not load sample photos");
+      const png = new Uint8Array(await pngRes.arrayBuffer());
+      const jpg = new Uint8Array(await jpgRes.arrayBuffer());
+
+      // Warm up JIT/Wasm once
+      status.textContent = "Warming up WebAssembly…";
+      await new Promise(r => setTimeout(r, 16));
+      wasm.probe(jpg);
+
+      const tasks = [
+        ["PNG → WebP (q80)", () => {
+          const { bytes } = wasm.transcode(png, "", "webp", 80, false);
+          return `${kb(png.length)} → ${kb(bytes.length)} (${pct(png.length, bytes.length)})`;
+        }],
+        ["JPG → Trellis JPG (q85)", () => {
+          const { bytes } = wasm.transcode(jpg, "", "jpg-trellis", 85, false);
+          return `${kb(jpg.length)} → ${kb(bytes.length)} (${pct(jpg.length, bytes.length)})`;
+        }],
+        ["Resize 1248×832 → 624×416", () => {
+          const { bytes } = wasm.transcode(jpg, "resize:624x416:fit", "webp", 82, false);
+          return `Lanczos3 linear-light · ${kb(bytes.length)} WebP`;
+        }],
+        ["JPG → AVIF (q65)", () => {
+          const { bytes } = wasm.transcode(jpg, "", "avif", 65, false);
+          return `${kb(jpg.length)} → ${kb(bytes.length)} (${pct(jpg.length, bytes.length)})`;
+        }],
+      ];
+      if (typeof wasm.diff === "function") {
+        const { bytes: webpRef } = wasm.transcode(jpg, "", "webp", 80, false);
+        tasks.push(["Visual Diff + Heatmap", () => {
+          const d = wasm.diff(jpg, webpRef, { deltaE: 2.0, heatmap: true });
+          return `SSIM ${d.ssim.toFixed(4)} · ΔE ${d.mean_delta_e.toFixed(2)} · 1.04 MP`;
+        }]);
+      }
+
+      const tAll = performance.now();
+      for (const [label, fn] of tasks) {
+        status.textContent = `Running ${label}…`;
+        await new Promise(r => setTimeout(r, 16));
+        const t0 = performance.now();
+        const detail = fn();
+        const ms = performance.now() - t0;
+        const li = document.createElement("li");
+        li.innerHTML = `<strong>${ms < 100 ? ms.toFixed(1) : Math.round(ms)} ms</strong><b>${label}</b><small>${detail}</small>`;
+        list.append(li);
+      }
+      const total = Math.round(performance.now() - tAll);
+      const cores = navigator.hardwareConcurrency || 1;
+      status.textContent = `Done in ${total} ms (1 Wasm thread · your browser reports ${cores} CPU cores for batch /convert/).`;
+      benchBtn.querySelector("span").textContent = "Run again";
+    } catch (err) {
+      status.textContent = `Benchmark unavailable here (${err.message}). Try it live on heme.cc.`;
+    } finally {
+      benchBtn.disabled = false;
+    }
+  };
+  benchBtn.addEventListener("click", runBench);
+}

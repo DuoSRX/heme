@@ -78,7 +78,7 @@
       <a href="#conformance">Conformance</a>
       <a href="#benchmarks">Benchmarks</a>
       <a href="#showcase">Showcase</a>
-      <a href="#features">Features</a>
+      <a data-live href="./diff/">Diff</a>
       <a data-live href="./playground/">Workbench</a>
     </div>
     <a class="docs" href="https://github.com/DuoSRX/heme#readme">Docs <svg aria-hidden="true"><use href="#arrow"/></svg></a>
@@ -357,6 +357,17 @@
       <div><strong>25 <small>ms/img</small></strong><p>Uncached 12 MP DSLR → thumbnail</p></div>
       <div><strong>15.7 <small>MiB</small></strong><p>Peak RSS under load</p></div>
     </div>
+    <div class="live-bench" id="live-bench">
+      <div class="live-bench-head">
+        <div>
+          <h3>Try it on your CPU</h3>
+          <p>Runs real <code>heme.wasm</code> locally on 1248×832 test photos — single-threaded WebAssembly, zero uploads.</p>
+        </div>
+        <button type="button" class="cta secondary" id="run-wasm-bench"><svg aria-hidden="true"><use href="#play"/></svg><span>Run browser benchmark</span></button>
+      </div>
+      <p class="live-bench-status" id="wasm-bench-status" role="status" hidden></p>
+      <ol class="live-bench-list" id="wasm-bench-list" hidden></ol>
+    </div>
   </section>
 
   <section class="section showcase" id="showcase" aria-labelledby="show-title">
@@ -471,11 +482,12 @@ BLOOD_CPU=native blood build heme.workbench.main --opt 3 -o ./heme-workbench
     </div>
     <nav aria-label="Footer">
       <a href="#top" class="brand"><img src="assets/logo-208.png" width="40" height="40" alt="">Heme</a>
-      <a href="https://github.com/DuoSRX/heme/blob/main/LICENSE">MIT license</a>
+      <a data-live href="./convert/">Convert</a>
+      <a data-live href="./diff/">Diff</a>
+      <a data-live href="./playground/">Workbench</a>
       <a href="https://github.com/DuoSRX/heme">GitHub</a>
       <a href="https://github.com/DuoSRX/heme/releases">Releases</a>
       <a href="https://github.com/DuoSRX/heme/blob/main/CHANGELOG.md">Changelog</a>
-      <a href="https://github.com/DuoSRX/heme/blob/main/ROADMAP.md">Roadmap</a>
     </nav>
     <p class="byline">Built by <a href="https://xavier-perez.com">Xavier Perez</a> · <a href="https://xavier-perez.com">Website</a> · <a href="https://github.com/DuoSRX">GitHub</a> · <a href="https://x.com/DuoSRX">X</a></p>
   </div>
