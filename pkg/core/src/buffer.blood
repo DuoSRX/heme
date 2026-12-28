@@ -153,20 +153,6 @@ pub fn TileBuffer.writer(mut b: TileBuffer) -> TileWriter {
     }
 }
 
-// r is a full-width row range selected by the partition plan.
-priv fn strip_writer(mut b: TileBuffer, r: TileRect) -> TileWriter {
-    let lo = (r.y - b.rect.y).to_u64() * b.stride_elems
-    let hi = lo + r.h.to_u64() * b.stride_elems
-    let channels = b.channels
-    let stride_elems = b.stride_elems
-    TileWriter {
-        rect: r, format: b.format, channels, stride_elems,
-        u8_data: if b.format is .U8 { b.u8_data.slice_mut(lo, hi) } else { b.u8_data.view_of_mut() },
-        u16_data: if b.format is .U16 { b.u16_data.slice_mut(lo, hi) } else { b.u16_data.view_of_mut() },
-        f32_data: if b.format is .F32 { b.f32_data.slice_mut(lo, hi) } else { b.f32_data.view_of_mut() },
-    }
-}
-
 /// Convert a normalized `[0.0, 1.0]` f32 sample into a rounded u8 `[0, 255]`.
 @inline
 pub fn f32_to_u8_round(v: f32) -> u8 {
@@ -249,7 +235,12 @@ pub fn TileWriter.set_f32(mut b: TileWriter, img_x: i64, img_y: i64, ch: u8, val
 /// Copy pixels for `copy_rect` (which must be contained in both `src.rect` and `dst.rect`)
 /// between buffers of matching `PixelFormat` and `channels`.
 pub fn TileBuffer.blit_from(mut dst: TileBuffer, src: TileBuffer, copy_rect: TileRect) fails { HemeError } {
-    let writer = dst.writer()
+    let writer = TileWriter {
+        rect: dst.rect, format: dst.format, channels: dst.channels, stride_elems: dst.stride_elems,
+        u8_data: dst.u8_data.view_of_mut(),
+        u16_data: dst.u16_data.view_of_mut(),
+        f32_data: dst.f32_data.view_of_mut(),
+    }
     writer.blit_from(src, copy_rect)?
 }
 

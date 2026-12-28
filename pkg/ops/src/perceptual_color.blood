@@ -276,7 +276,13 @@ pub fn perceptual_to_image(image: PerceptualImage) -> heme.core.RasterImage fail
         fail .InvalidParameter { detail: "perceptual pixel count does not match dimensions" }
     }
     let output = heme.core.RasterImage.zeros(m)?
-    let writer = output.tile.writer()
+    let writer = heme.core.TileWriter {
+        rect: output.tile.rect, format: output.tile.format, channels: output.tile.channels,
+        stride_elems: output.tile.stride_elems,
+        u8_data: output.tile.u8_data.view_of_mut(),
+        u16_data: output.tile.u16_data.view_of_mut(),
+        f32_data: output.tile.f32_data.view_of_mut(),
+    }
     for y in 0..m.height.to_i64() {
         for x in 0..m.width.to_i64() {
             let p = image.pixels[y.to_u64() * m.width.to_u64() + x.to_u64()]
@@ -392,11 +398,21 @@ priv fn sharp_linear<T: heme.core.FilterSample>(src: [T], at: u64, m: heme.core.
     convert(p, m.color_space, .LinearSrgb)
 }
 
+priv struct WideSharpPlan {
+    small: heme.core.ImageMeta,
+    reduced: heme.core.TileBuffer,
+    weights: Vec<f32>,
+    spans: Vec<Span>,
+    h: u32,
+    top: u64,
+    ch: u64,
+}
+
 // Reduce only (alpha * L*, alpha). Chroma stays at full resolution, and
 // reconstruction needs just one vertical and one horizontal row per worker.
-priv fn wide_sharp_rows<T: heme.core.FilterSample + std.Copy + std.Portable + std.Shareable>(
-    src: [T], mut dst: [T], m: heme.core.ImageMeta, stride: u64, grid: BlurGrid, amount: f32, threshold: f32,
-) needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+priv fn wide_sharp_prepare<T: heme.core.FilterSample + std.Copy + std.Portable + std.Shareable>(
+    src: [T], m: heme.core.ImageMeta, stride: u64, grid: BlurGrid,
+) -> WideSharpPlan needs { std.tasks.Tasks } fails { heme.core.HemeError } {
     let w = grid.width / grid.factor
     let h = grid.height / grid.factor
     let ch = m.channels().to_u64()
@@ -430,36 +446,31 @@ priv fn wide_sharp_rows<T: heme.core.FilterSample + std.Copy + std.Portable + st
     let reduced = heme.core.pull_tile(FullBackend.new(), pipe, soft, small.bounds())?
     let weights = Vec.with_capacity<f32>(4 * m.width.to_u64())
     let spans = [make_span(x + left.to_i64(), w, grid.width, 0, .Bicubic, mut weights) for x in 0..m.width.to_i64()]
-    let rows = 32u64
-    std.tasks.par_for_chunks_mut(mut dst, rows * m.row_elems(), { batch, mut chunk =>
-        let temp = Vec.filled<f32>(small.row_elems(), 0.0f32)
-        let blur = Vec.filled<f32>(2 * m.width.to_u64(), 0.0f32)
-        let taps = Vec.with_capacity<f32>(5)
-        for y in 0..chunk.len() / m.row_elems() {
-            let sy = batch * rows + y
-            taps.clear()
-            let span = make_span((sy + top).to_i64(), h, grid.height, 0, .Bicubic, mut taps)
-            resize_vertical(reduced.f32_data.view_of(), mut temp[..], taps.view_of(), [span], small.row_elems())
-            resize_horizontal(temp.view_of(), mut blur[..], weights.view_of(), spans.view_of(), small.row_elems(), 2, 1)
-            for x in 0..m.width.to_u64() {
-                let at = sy * stride + x * ch
-                let p = sharp_linear(src, at, m)
-                let xyz = xyz_d65_to_d50(color_product(to_xyz(.LinearSrgb), [p[0], p[1], p[2]]))
-                let l = xyz_lab(xyz, WHITE_D50)
-                sharp_pixel(src, mut chunk, m, at, y * m.row_elems() + x * ch, [l[0], l[1], l[2], p[3]],
-                    blur[2 * x], blur[2 * x + 1], amount, threshold)
-            }
-        }
-    })
+    WideSharpPlan { small, reduced: move reduced, weights: move weights, spans: move spans, h, top, ch }
 }
 
-priv fn sharp_rows<T: heme.core.FilterSample + std.Copy + std.Portable + std.Shareable>(
-    src: [T], mut dst: [T], meta: heme.core.ImageMeta, stride: u64, kernel: [f32], amount: f32, threshold: f32,
-) needs { std.tasks.Tasks } {
-    let rows = 32u64
-    std.tasks.par_for_chunks_mut(mut dst, rows * meta.row_elems(), { i, mut chunk =>
-        sharp_strip(src, mut chunk, meta, stride, i * rows, kernel, amount, threshold)
-    })
+priv fn wide_sharp_chunk<T: heme.core.FilterSample + std.Copy>(
+    src: [T], mut chunk: [T], m: heme.core.ImageMeta, stride: u64, grid: BlurGrid,
+    plan: WideSharpPlan, y0: u64, amount: f32, threshold: f32,
+) {
+    let temp = Vec.filled<f32>(plan.small.row_elems(), 0.0f32)
+    let blur = Vec.filled<f32>(2 * m.width.to_u64(), 0.0f32)
+    let taps = Vec.with_capacity<f32>(5)
+    for y in 0..chunk.len() / m.row_elems() {
+        let sy = y0 + y
+        taps.clear()
+        let span = make_span((sy + plan.top).to_i64(), plan.h, grid.height, 0, .Bicubic, mut taps)
+        resize_vertical(plan.reduced.f32_data.view_of(), mut temp[..], taps.view_of(), [span], plan.small.row_elems())
+        resize_horizontal(temp.view_of(), mut blur[..], plan.weights.view_of(), plan.spans.view_of(), plan.small.row_elems(), 2, 1)
+        for x in 0..m.width.to_u64() {
+            let at = sy * stride + x * plan.ch
+            let p = sharp_linear(src, at, m)
+            let xyz = xyz_d65_to_d50(color_product(to_xyz(.LinearSrgb), [p[0], p[1], p[2]]))
+            let l = xyz_lab(xyz, WHITE_D50)
+            sharp_pixel(src, mut chunk, m, at, y * m.row_elems() + x * plan.ch, [l[0], l[1], l[2], p[3]],
+                blur[2 * x], blur[2 * x + 1], amount, threshold)
+        }
+    }
 }
 
 /// L*-only unsharp mask with clamped borders. Threshold is in L* units.
@@ -484,18 +495,55 @@ priv fn sharpen_checked(image: heme.core.RasterImage, sigma: f32, amount: f32, t
     let out = heme.core.RasterImage.zeros(m)?
     if sigma > EXACT_BLUR_SIGMA {
         let grid = blur_grid(m, sigma, .ClampEdge)
+        let rows = 32u64
+        let step = rows * m.row_elems()
         match m.format {
-            .U8 => wide_sharp_rows(image.tile.u8_data.view_of(), mut out.tile.u8_data[..], m, stride, grid, amount, threshold)?,
-            .U16 => wide_sharp_rows(image.tile.u16_data.view_of(), mut out.tile.u16_data[..], m, stride, grid, amount, threshold)?,
-            .F32 => wide_sharp_rows(image.tile.f32_data.view_of(), mut out.tile.f32_data[..], m, stride, grid, amount, threshold)?,
+            .U8 => {
+                let src = image.tile.u8_data.view_of()
+                let plan = wide_sharp_prepare(src, m, stride, grid)?
+                std.tasks.par_for_chunks_mut(mut out.tile.u8_data[..], step, { batch, mut chunk =>
+                    wide_sharp_chunk(src, mut chunk, m, stride, grid, plan, batch * rows, amount, threshold)
+                })
+            },
+            .U16 => {
+                let src = image.tile.u16_data.view_of()
+                let plan = wide_sharp_prepare(src, m, stride, grid)?
+                std.tasks.par_for_chunks_mut(mut out.tile.u16_data[..], step, { batch, mut chunk =>
+                    wide_sharp_chunk(src, mut chunk, m, stride, grid, plan, batch * rows, amount, threshold)
+                })
+            },
+            .F32 => {
+                let src = image.tile.f32_data.view_of()
+                let plan = wide_sharp_prepare(src, m, stride, grid)?
+                std.tasks.par_for_chunks_mut(mut out.tile.f32_data[..], step, { batch, mut chunk =>
+                    wide_sharp_chunk(src, mut chunk, m, stride, grid, plan, batch * rows, amount, threshold)
+                })
+            },
         }
     } else {
         let kernel = heme.core.build_gaussian_kernel_1d(sigma)?
         let k = kernel.view_of()
+        let rows = 32u64
+        let step = rows * m.row_elems()
         match m.format {
-            .U8 => sharp_rows(image.tile.u8_data.view_of(), mut out.tile.u8_data[..], m, stride, k, amount, threshold),
-            .U16 => sharp_rows(image.tile.u16_data.view_of(), mut out.tile.u16_data[..], m, stride, k, amount, threshold),
-            .F32 => sharp_rows(image.tile.f32_data.view_of(), mut out.tile.f32_data[..], m, stride, k, amount, threshold),
+            .U8 => {
+                let src = image.tile.u8_data.view_of()
+                std.tasks.par_for_chunks_mut(mut out.tile.u8_data[..], step, { i, mut chunk =>
+                    sharp_strip(src, mut chunk, m, stride, i * rows, k, amount, threshold)
+                })
+            },
+            .U16 => {
+                let src = image.tile.u16_data.view_of()
+                std.tasks.par_for_chunks_mut(mut out.tile.u16_data[..], step, { i, mut chunk =>
+                    sharp_strip(src, mut chunk, m, stride, i * rows, k, amount, threshold)
+                })
+            },
+            .F32 => {
+                let src = image.tile.f32_data.view_of()
+                std.tasks.par_for_chunks_mut(mut out.tile.f32_data[..], step, { i, mut chunk =>
+                    sharp_strip(src, mut chunk, m, stride, i * rows, k, amount, threshold)
+                })
+            },
         }
     }
     move out

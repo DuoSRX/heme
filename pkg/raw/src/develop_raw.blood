@@ -239,14 +239,6 @@ priv fn render_block<T: heme.core.FilterSample>(f: Frame, dev: Development,
     }
 }
 
-priv fn develop<T: heme.core.FilterSample + std.Portable + std.Shareable>(f: Frame, dev: Development,
-    width: u64, mut dst: [T]) needs { std.tasks.Tasks } {
-    let stride = width * 3
-    std.tasks.par_for_chunks_mut(mut dst, STRIP_HEIGHT * stride, { index, mut chunk =>
-        develop_strip(f, dev, width, index * STRIP_HEIGHT, mut chunk)
-    })
-}
-
 priv fn develop_strip<T: heme.core.FilterSample>(f: Frame, dev: Development, width: u64, y: u64, mut chunk: [T]) {
     let stride = width * 3
     let height = chunk.len() / stride
@@ -292,10 +284,17 @@ priv fn render_parallel_impl(frame: Frame, options: RenderOptions, requested: Op
     let dev = prepare(frame, options, requested)?
     let result = output(frame, dev, options)?
     let w = result.meta.width.to_u64()
+    let step = STRIP_HEIGHT * w * 3
     match options.output_format {
-        .F32 => develop(frame, dev, w, mut result.tile.f32_data.view_of_mut()),
-        .U16 => develop(frame, dev, w, mut result.tile.u16_data.view_of_mut()),
-        .U8 => develop(frame, dev, w, mut result.tile.u8_data.view_of_mut()),
+        .F32 => std.tasks.par_for_chunks_mut(mut result.tile.f32_data.view_of_mut(), step, { index, mut chunk =>
+            develop_strip(frame, dev, w, index * STRIP_HEIGHT, mut chunk)
+        }),
+        .U16 => std.tasks.par_for_chunks_mut(mut result.tile.u16_data.view_of_mut(), step, { index, mut chunk =>
+            develop_strip(frame, dev, w, index * STRIP_HEIGHT, mut chunk)
+        }),
+        .U8 => std.tasks.par_for_chunks_mut(mut result.tile.u8_data.view_of_mut(), step, { index, mut chunk =>
+            develop_strip(frame, dev, w, index * STRIP_HEIGHT, mut chunk)
+        }),
     }
     result
 }

@@ -17,7 +17,12 @@ impl heme.core.OpBackend for FullBackend {
         inputs: [heme.core.TileBuffer],
         mut dst: heme.core.TileBuffer,
     ) fails { heme.core.HemeError } {
-        let writer = dst.writer()
+        let writer = heme.core.TileWriter {
+            rect: dst.rect, format: dst.format, channels: dst.channels, stride_elems: dst.stride_elems,
+            u8_data: dst.u8_data.view_of_mut(),
+            u16_data: dst.u16_data.view_of_mut(),
+            f32_data: dst.f32_data.view_of_mut(),
+        }
         b.eval_into(pipe, node_id, out_rect, inputs, mut writer)?
     }
 
