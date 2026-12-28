@@ -1451,7 +1451,8 @@ priv fn jpeg_intervals(data: [u8], pos: u64, scan: JpegScan, workers: u64, sampl
         let end = p
         let marker = jpeg_marker(data, mut p)?
         let last = i + 1 == intervals
-        if (!last && marker != 0xd0 + (i % 8).to_u8()) || (last && marker >= 0xd0 && marker <= 0xd7) {
+        let trailing_rst = last && scan.mcus % scan.restart == 0 && marker == 0xd0 + (i % 8).to_u8()
+        if (!last && marker != 0xd0 + (i % 8).to_u8()) || (last && !trailing_rst && marker >= 0xd0 && marker <= 0xd7) {
             fail .MalformedInput { detail: "JPEG restart marker mismatch" }
         }
         if last || (i + 1) % group == 0 {
@@ -1641,11 +1642,19 @@ priv fn jpeg_join_icc(mut hdr: JpegHeaders) fails { heme.core.HemeError } {
 }
 
 // Return the SOS payload offset, leaving p at its entropy, or zero at EOI.
-priv fn jpeg_next_scan(data: [u8], mut p: u64, mut hdr: JpegHeaders, options: DecodeOptions, windowed: bool = false)
-    -> u64 fails { heme.core.HemeError } {
+priv fn jpeg_next_scan(data: [u8], mut p: u64, mut hdr: JpegHeaders, options: DecodeOptions,
+    windowed: bool = false, after_scan: bool = false) -> u64 fails { heme.core.HemeError } {
+    let allow_trailing_rst = after_scan && hdr.restart != 0
     while p < data.len() {
         let marker = jpeg_marker(data, mut p)?
         if marker == 0xd9 { return 0 }
+        // Adobe Lightroom and some libjpeg-derived encoders emit a final
+        // standalone RST marker after the last full restart interval before EOI.
+        if allow_trailing_rst && marker >= 0xd0 && marker <= 0xd7 {
+            allow_trailing_rst = false
+            continue
+        }
+        allow_trailing_rst = false
         if p + 2 > data.len() { fail .MalformedInput { detail: "missing JPEG segment length" } }
         let len = data.load_u16_be(p).to_u64()
         if len < 2 || p + len > data.len() { fail .MalformedInput { detail: "invalid JPEG segment length" } }
@@ -1700,8 +1709,9 @@ priv fn jpeg_decode(data: [u8], options: DecodeOptions) -> DecodedImage
     let hdr = jpeg_headers(data, options)?
     let p = 2u64
     let recovering = false
+    let scanned = false
     loop {
-        let start = try { jpeg_next_scan(data, mut p, mut hdr, options)? } catch {
+        let start = try { jpeg_next_scan(data, mut p, mut hdr, options, false, scanned)? } catch {
             heme.core.HemeError.MalformedInput { detail } => {
                 if recovering { break }
                 fail .MalformedInput { detail: detail.clone() }
@@ -1709,6 +1719,7 @@ priv fn jpeg_decode(data: [u8], options: DecodeOptions) -> DecodedImage
             _ => ?,
         }
         if start == 0 { break }
+        scanned = true
         let scan = jpeg_scan_header(data, p, data[start..p], mut hdr.frame, hdr.q, hdr.restart, options.lenient)?
         if !options.lenient {
             p = JpegExecution.scan(data, p, mut hdr.frame, hdr.tables, scan)?
@@ -1843,7 +1854,7 @@ priv fn jpeg_stream_entropy(mut r: JpegStreamReader, count: u64) -> bool fails {
     r.decoded += count
     if r.decoded != r.scan.mcus / r.scan.cols { return false }
     let p = r.batch.bits.pos
-    if jpeg_next_scan(r.data, mut p, mut r.hdr, DecodeOptions { preserve_metadata: false })? != 0 {
+    if jpeg_next_scan(r.data, mut p, mut r.hdr, DecodeOptions { preserve_metadata: false }, false, true)? != 0 {
         fail .MalformedInput { detail: "unexpected extra JPEG scan" }
     }
     true
