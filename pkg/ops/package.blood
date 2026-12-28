@@ -1,9 +1,9 @@
 Package {
     name: "heme.ops"
-    caps: [.Scheduler]
-    test_caps: [.Scheduler]
+    caps: [.Fs, .Scheduler]
+    test_caps: [.Fs, .Scheduler]
     deps: [
-        Dep { name: "heme.core", caps: [.Scheduler] }
+        Dep { name: "heme.core", caps: [.Fs, .Scheduler] }
     ]
     test_deps: [
         Dep { name: "verify", source: .Blood }
