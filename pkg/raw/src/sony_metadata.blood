@@ -24,7 +24,84 @@ priv fn sony_decrypt(mut bytes: [u8], key: u32) {
     }
 }
 
+// The count word is separate from TIFF's fixed storage count. APS-C
+// bodies also use 11 knots with padding after the last channel.
+priv fn sony_knots(d: [u8], f: Field, channels: u64) -> u64 {
+    if f.kind != 8 || f.count != 1 + 16 * channels { return 0 }
+    let n = tag_uint(f, d, 0)
+    if n == 16 * channels { return 16 }
+    if n == 11 * channels { return 11 }
+    0
+}
+
+priv fn sony_status(d: [u8], dir: Directory, id: u64) -> u64 {
+    let f = tag_field(dir, d, id)
+    if f.count == 1 && (f.kind == 3 || f.kind == 8) { tag_uint(f, d, 0) } else { 0 }
+}
+
+// An explicit unavailable status overrides even a valid fallback curve.
+// Missing, disabled or unfamiliar switches still allow manual selection.
+priv fn sony_unavailable(status: u64) -> bool { status == 255 || status == 511 }
+
+priv fn sony_lens(d: [u8], dir: Directory, mut p: LensProfile) {
+    let v = tag_field(dir, d, 0x7032)
+    let nv = sony_knots(d, v, 1)
+    let shading = sony_status(d, dir, 0x7031)
+    // Both 257 and 272 already include shading compensation in the CFA.
+    // Retain the curve for explicit use only, regardless of camera status.
+    p.vignetting_recommended = false
+    if sony_unavailable(shading) {
+        p.vignetting.clear()
+    } else if nv != 0 {
+        let gains = Vec.with_capacity<f32>(nv)
+        for i in 0..nv {
+            let value = tag_uint(v, d, i + 1).to_i16().to_f32()
+            // Sony shading model used by RawTherapee.
+            let gain = std.f32.exp2(std.f32.exp2(value / 8192.0f32 - 1.0f32) - 0.5f32)
+            gains.push(gain)
+        }
+        if valid_curve(gains, 0.125f32, 8.0f32) {
+            p.vignetting = move gains
+        }
+    }
+    let c = tag_field(dir, d, 0x7035)
+    let nc = sony_knots(d, c, 2)
+    let ca = sony_status(d, dir, 0x7034)
+    if sony_unavailable(ca) {
+        p.ca_red.clear()
+        p.ca_blue.clear()
+        p.ca_recommended = false
+    } else if nc != 0 {
+        let red = Vec.with_capacity<f32>(nc)
+        let blue = Vec.with_capacity<f32>(nc)
+        for i in 0..nc {
+            red.push(1.0f32 + tag_uint(c, d, i + 1).to_i16().to_f32() / 2097152.0f32)
+            blue.push(1.0f32 + tag_uint(c, d, i + 1 + nc).to_i16().to_f32() / 2097152.0f32)
+        }
+        p.ca_red = move red
+        p.ca_blue = move blue
+        p.ca_recommended = ca == 1
+    }
+    let g = tag_field(dir, d, 0x7037)
+    let ng = sony_knots(d, g, 1)
+    let distortion = sony_status(d, dir, 0x7036)
+    if sony_unavailable(distortion) {
+        p.distortion.clear()
+        p.distortion_recommended = false
+    } else if ng != 0 {
+        let factors = Vec.with_capacity<f32>(ng)
+        for i in 0..ng {
+            factors.push(1.0f32 + tag_uint(g, d, i + 1).to_i16().to_f32() / 16384.0f32)
+        }
+        if valid_distortion(factors) {
+            p.distortion = move factors
+            p.distortion_recommended = distortion == 1 || distortion == 17
+        }
+    }
+}
+
 priv struct Calibration {
+    lens: LensProfile = LensProfile {},
     black: [f32; 4],
     white: [f32; 4],
     wb: [f32; 3] = [1.0f32; 3],
@@ -117,8 +194,12 @@ priv fn sony_calibration(d: [u8], root: Directory, exif: Directory, sensor: Dire
         sony_decrypt(mut buf.view_of_mut(), long(d, key.at, dir.le).to_u32())
         let sr2 = directory(buf, 0, dir.le, off)?
         read_calibration(buf, sr2, pattern, mut cal)?
+        sony_lens(buf, sr2, mut cal.lens)
         break
     }
+    // Prefer the raw SubIFD over IFD0 and SR2, per valid component.
+    if root.at != sensor.at { sony_lens(d, root, mut cal.lens) }
+    sony_lens(d, sensor, mut cal.lens)
     // Modern Alpha cameras duplicate SR2 data in the raw SubIFD. Use
     // its explicit DNG WhiteLevel in preference to the private RGB limit.
     for dir in [maker, private_ifd, root, sensor] {
@@ -238,9 +319,13 @@ priv fn sony_rects(d: [u8], dir: Directory, w: u64, h: u64, model: str)
     let origin = tag_field(dir, d, 0xc61f)
     let size = tag_field(dir, d, 0xc620)
     // 7031/7032 are also used for lens corrections (scalar + array).
-    if origin.count == 0 && size.count == 0 && tag_field(dir, d, 0x7031).count == 2 && tag_field(dir, d, 0x7032).count == 2 {
-        origin = tag_field(dir, d, 0x7031)
-        size = tag_field(dir, d, 0x7032)
+    if origin.count == 0 && size.count == 0 {
+        let a = tag_field(dir, d, 0x7031)
+        let b = tag_field(dir, d, 0x7032)
+        if a.count == 2 && b.count == 2 && (a.kind == 3 || a.kind == 4) && (b.kind == 3 || b.kind == 4) {
+            origin = a
+            size = b
+        }
     }
     if (origin.count != 0 && origin.count != 2) || (size.count != 0 && size.count != 2) {
         fail .MalformedInput { detail: "invalid Sony crop tag" }

@@ -1,0 +1,305 @@
+namespace heme.raw
+
+// Validate supplied samples before using them for indexing or tile sizes.
+priv fn valid_curve(values: [f32], low: f32, high: f32) -> bool {
+    if values.len() < 2 || values.len() > 256 { return false }
+    for v in values {
+        if !std.f32.is_finite(v) || v < low || v > high { return false }
+    }
+    true
+}
+
+// For a linear segment g(t), d(t*g(t))/dt is linear too. Check
+// both ends so corrupt curves cannot fold or stretch a small viewport
+// into an arbitrarily large source allocation.
+priv fn valid_distortion(values: [f32]) -> bool {
+    if !valid_curve(values, 0.5f32, 1.5f32) { return false }
+    for i in 1..values.len() {
+        let slope = values[i] - values[i - 1]
+        let a = values[i - 1] + (i - 1).to_f32() * slope
+        let b = values[i] + i.to_f32() * slope
+        if std.f32.min(a, b) <= 0.0f32 || std.f32.max(a, b) > 4.0f32 { return false }
+    }
+    true
+}
+
+priv fn non_identity(values: [f32]) -> bool {
+    for v in values { if v != 1.0f32 { return true } }
+    false
+}
+
+@inline
+priv fn radial(values: [f32], r: f32) -> f32 {
+    let last = values.len() - 1
+    let t = std.f32.min(r, 1.0f32) * last.to_f32()
+    let i = std.num.min(t.to_u64(), last - 1)
+    mix(values[i], values[i + 1], t - i.to_f32())
+}
+
+/// Fit the distortion curve to the unrotated crop. Assign the result to
+/// distortion_scale after changing the curve or crop aspect ratio.
+pub fn LensProfile.compute_distortion_scale(p: LensProfile, crop_w: u32, crop_h: u32)
+    -> f32 fails { heme.core.HemeError } {
+    if crop_w == 0 || crop_h == 0 {
+        fail .InvalidParameter { detail: "empty lens calibration crop" }
+    }
+    let values = p.distortion.view_of()
+    if !values.is_empty() && !valid_distortion(values) {
+        fail .InvalidParameter { detail: "invalid lens distortion curve" }
+    }
+    if !non_identity(values) { return 1.0f32 }
+    let w = crop_w.to_f32()
+    let h = crop_h.to_f32()
+    let edge = std.f32.min(w, h) / std.f32.sqrt(w * w + h * h)
+    let last = (values.len() - 1).to_f32()
+    let lo = 0.5f32
+    let hi = 2.0f32
+    for _ in 0..24u64 {
+        let s = 0.5f32 * (lo + hi)
+        // Only radii between the scaled short edge and scaled corner
+        // occur on the boundary. Either endpoint can lie between knots.
+        let start = std.f32.min(edge * s, 1.0f32)
+        let end = std.f32.min(s, 1.0f32)
+        let peak = std.f32.max(radial(values, start), radial(values, end))
+        for i in 1..values.len() - 1 {
+            if i.to_f32() > start * last && i.to_f32() < end * last { peak = std.f32.max(peak, values[i]) }
+        }
+        if s * peak <= 1.0f32 { lo = s } else { hi = s }
+    }
+    lo
+}
+
+@derive(Copy)
+priv struct LensMapping {
+    shading: bool,
+    distortion: bool,
+    ca: bool,
+    scale: f32,
+    cx: f32,
+    cy: f32,
+    inv_radius: f32,
+    grid_width: u64,
+    grid_height: u64,
+}
+
+priv fn lens_mapping(probe: Probe, o: LensCorrectionOptions, grid_x: u64, grid_y: u64, step: u64)
+    -> LensMapping fails { heme.core.HemeError } {
+    let p = probe.lens_profile
+    let shading = o.vignetting && (!o.follow_camera || p.vignetting_recommended) && p.has_vignetting()
+    let ca = o.chromatic_aberration && (!o.follow_camera || p.ca_recommended)
+        && (!p.ca_red.is_empty() || !p.ca_blue.is_empty())
+    let distortion = o.distortion && (!o.follow_camera || p.distortion_recommended) && p.has_distortion()
+    if shading && !valid_curve(p.vignetting, 0.125f32, 8.0f32) {
+        fail .InvalidParameter { detail: "invalid lens shading curve" }
+    }
+    if ca && (!valid_curve(p.ca_red, 0.98f32, 1.02f32) || !valid_curve(p.ca_blue, 0.98f32, 1.02f32)) {
+        fail .InvalidParameter { detail: "invalid lens chromatic aberration curves" }
+    }
+    if distortion && (!valid_distortion(p.distortion) || !std.f32.is_finite(p.distortion_scale)
+        || p.distortion_scale < 0.5f32 || p.distortion_scale > 2.0f32) {
+        fail .InvalidParameter { detail: "invalid lens distortion curve or scale" }
+    }
+    // Express the calibrated crop in the active sampling grid. HalfSize
+    // coordinates denote quad centres even when the crop has odd extents.
+    let crop = probe.crop_rect
+    let w = crop.w.to_f32() / step.to_f32()
+    let h = crop.h.to_f32() / step.to_f32()
+    LensMapping {
+        shading: shading && non_identity(p.vignetting),
+        ca: ca && (non_identity(p.ca_red) || non_identity(p.ca_blue)),
+        distortion: distortion && non_identity(p.distortion), scale: p.distortion_scale,
+        cx: (crop.x.to_u64() - grid_x).to_f32() / step.to_f32() + (w - 1.0f32) * 0.5f32,
+        cy: (crop.y.to_u64() - grid_y).to_f32() / step.to_f32() + (h - 1.0f32) * 0.5f32,
+        inv_radius: 2.0f32 / std.f32.sqrt(w * w + h * h),
+        grid_width: (probe.active_rect.right().to_u64() - grid_x) / step,
+        grid_height: (probe.active_rect.bottom().to_u64() - grid_y) / step,
+    }
+}
+
+@inline
+priv fn cubic(a: f32, b: f32, c: f32, d: f32, t: f32) -> f32 {
+    let u = c - a
+    let v = 2.0f32 * a - 5.0f32 * b + 4.0f32 * c - d
+    let w = 3.0f32 * (b - c) + d - a
+    b + 0.5f32 * t * (u + t * (v + t * w))
+}
+
+// Limit cubic shading interpolation to the adjacent gain range.
+@inline
+priv fn shading_gain(values: [f32], lens: LensMapping, x: f32, y: f32) -> f32 {
+    let dx = x - lens.cx
+    let dy = y - lens.cy
+    let r = std.f32.min(1.0f32, std.f32.sqrt(dx * dx + dy * dy) * lens.inv_radius)
+    let last = values.len() - 1
+    let t = r * last.to_f32()
+    let i = std.num.min(t.to_u64(), last - 1)
+    let b = values[i]
+    let c = values[i + 1]
+    let v = cubic(values[std.num.max(i, 1) - 1], b, c, values[std.num.min(i + 2, last)], t - i.to_f32())
+    std.f32.clamp(v, std.f32.min(b, c), std.f32.max(b, c))
+}
+
+// Sensor white is scaled along with the signal. Use green as the common
+// reference for the three channels after distortion and lateral CA.
+@inline
+priv fn blend_limit(p: LensProfile, dev: Development, green_x: f32, green_y: f32) -> f32 {
+    if dev.highlights != .Blend || !dev.lens.shading { return 1.0f32 }
+    shading_gain(p.vignetting, dev.lens, green_x, green_y)
+}
+
+@derive(Copy)
+priv struct WarpPoint {
+    x: [f32; 3] = [0.0f32; 3],
+    y: [f32; 3] = [0.0f32; 3],
+}
+
+@inline
+priv fn warped(p: LensProfile, dev: Development, x: u64, y: u64) -> WarpPoint {
+    let dx = x.to_f32() - dev.lens.cx
+    let dy = y.to_f32() - dev.lens.cy
+    let r = std.f32.sqrt(dx * dx + dy * dy) * dev.lens.inv_radius
+    let g = if dev.lens.distortion { dev.lens.scale * radial(p.distortion, r * dev.lens.scale) } else { 1.0f32 }
+    let factors = [g; 3]
+    // CA is relative to green at the distorted source radius.
+    if dev.lens.ca {
+        factors[0] *= radial(p.ca_red, r * g)
+        factors[2] *= radial(p.ca_blue, r * g)
+    }
+    let point = WarpPoint {}
+    for k in 0..3u64 {
+        let delta = factors[k] - 1.0f32
+        point.x[k] = std.f32.clamp(x.to_f32() + dx * delta, 0.0f32, (dev.lens.grid_width - 1).to_f32())
+        point.y[k] = std.f32.clamp(y.to_f32() + dy * delta, 0.0f32, (dev.lens.grid_height - 1).to_f32())
+    }
+    point
+}
+
+// Bound the actual taps, including interior extrema of nonmonotonic
+// curves. Keep the original global coordinates for tile-independent
+// subpixel weights. All three planes share the same demosaic window.
+priv fn warp_window(p: LensProfile, dev: Development, x: u64, y: u64, w: u64, h: u64,
+    mut points: [WarpPoint]) -> heme.core.TileRect {
+    let left = dev.lens.grid_width
+    let top = dev.lens.grid_height
+    let right = 0u64
+    let bottom = 0u64
+    for j in 0..h {
+        for i in 0..w {
+            let pos = source_coord(dev, x + i, y + j)
+            let q = warped(p, dev, pos.0, pos.1)
+            points[j * w + i] = q
+            for k in 0..3u64 {
+                let xx = q.x[k].to_u64()
+                let yy = q.y[k].to_u64()
+                left = std.num.min(left, xx)
+                top = std.num.min(top, yy)
+                right = std.num.max(right, xx)
+                bottom = std.num.max(bottom, yy)
+            }
+        }
+    }
+    left = std.num.max(1u64, left) - 1
+    top = std.num.max(1u64, top) - 1
+    right = std.num.min(right + 3, dev.lens.grid_width)
+    bottom = std.num.min(bottom + 3, dev.lens.grid_height)
+    heme.core.TileRect { x: left.to_i64(), y: top.to_i64(), w: (right - left).to_u32(), h: (bottom - top).to_u32() }
+}
+
+priv fn ensure_plane(mut v: Vec<f32>, n: u64) {
+    if v.len() < n { v = Vec.filled<f32>(n + n / 8, 0.0f32) }
+}
+
+// Keep the three camera-space planes through the single interpolation.
+// Bilinear and HalfSize materialize only the samples in the tap window.
+priv fn camera_tile(f: Frame, dev: Development, window: heme.core.TileRect, border: u64, mut s: RcdScratch) {
+    let w = window.w.to_u64() + 2 * border
+    let h = window.h.to_u64() + 2 * border
+    let n = w * h
+    ensure_plane(mut s.red, n)
+    ensure_plane(mut s.green, n)
+    ensure_plane(mut s.blue, n)
+    let step = if dev.method == .HalfSize { 2u64 } else { 1u64 }
+    let x = dev.grid_x + step * window.x.to_u64()
+    let y = dev.grid_y + step * window.y.to_u64()
+    let pattern = f.probe.pattern.shifted(x + border, y + border)
+    if dev.method != .HalfSize {
+        if s.cols.len() < w { s.cols = Vec.filled<u64>(w + w / 8, 0) }
+        ensure_plane(mut s.tile, n)
+        normalized_tile(f, dev, x, y, w, h, border, mut s)
+    }
+    if dev.method == .Rcd {
+        ensure_plane(mut s.vh, n)
+        ensure_plane(mut s.pq, n)
+        ensure_plane(mut s.low, n)
+        rcd(mut s, w, h, pattern)
+        return
+    }
+    for j in border..h - border {
+        for i in border..w - border {
+            let k = j * w + i
+            let v = if dev.method == .HalfSize { half_pixel(f, dev, x + 2 * i, y + 2 * j) }
+                else { bilinear(s.tile, k, w, pattern.color_at(i, j), pattern.color_at(i ^ 1, j)) }
+            s.red[k] = v[0]
+            s.green[k] = v[1]
+            s.blue[k] = v[2]
+        }
+    }
+}
+
+@inline
+priv fn bicubic(v: [f32], window: heme.core.TileRect, border: u64, x: f32, y: f32) -> f32 {
+    let ix = x.to_u64()
+    let iy = y.to_u64()
+    let tx = x - ix.to_f32()
+    let ty = y - iy.to_f32()
+    let w = window.w.to_u64()
+    let h = window.h.to_u64()
+    let stride = w + 2 * border
+    let u = ix - window.x.to_u64()
+    let t = iy - window.y.to_u64()
+    let x0 = std.num.max(u, 1) - 1
+    let x2 = std.num.min(u + 1, w - 1)
+    let x3 = std.num.min(u + 2, w - 1)
+    let rows = [std.num.max(t, 1) - 1, t, std.num.min(t + 1, h - 1), std.num.min(t + 2, h - 1)]
+    let a = [0.0f32; 4]
+    let low = v[(t + border) * stride + border + u]
+    let high = low
+    for j in 0..4u64 {
+        let i = (rows[j] + border) * stride + border
+        let p = v[i + x0]
+        let q = v[i + u]
+        let r = v[i + x2]
+        let s = v[i + x3]
+        low = std.f32.min(low, std.f32.min(std.f32.min(p, q), std.f32.min(r, s)))
+        high = std.f32.max(high, std.f32.max(std.f32.max(p, q), std.f32.max(r, s)))
+        a[j] = cubic(p, q, r, s, tx)
+    }
+    std.f32.clamp(cubic(a[0], a[1], a[2], a[3], ty), low, high)
+}
+
+priv fn warp_strip<T: heme.core.FilterSample>(f: Frame, dev: Development, width: u64, y: u64, mut chunk: [T]) {
+    let stride = width * 3
+    let h = chunk.len() / stride
+    let border = demosaic_border(dev.method)
+    let points = Vec.filled<WarpPoint>(std.num.min(BLOCK_WIDTH, width) * h, WarpPoint {})
+    let s = RcdScratch {}
+    let x = 0u64
+    while x < width {
+        let w = std.num.min(BLOCK_WIDTH, width - x)
+        let window = warp_window(f.probe.lens_profile, dev, x, y, w, h, mut points)
+        camera_tile(f, dev, window, border, mut s)
+        for j in 0..h {
+            for i in 0..w {
+                let q = points[j * w + i]
+                let rgb = [bicubic(s.red, window, border, q.x[0], q.y[0]),
+                    bicubic(s.green, window, border, q.x[1], q.y[1]),
+                    bicubic(s.blue, window, border, q.x[2], q.y[2])]
+                let clip = blend_limit(f.probe.lens_profile, dev, q.x[1], q.y[1])
+                let pixel = finish(rgb, dev, clip)
+                let at = j * stride + 3 * (x + i)
+                for k in 0..3u64 { chunk[at + k] = heme.core.FilterSample.quantized(pixel[k]) }
+            }
+        }
+        x += w
+    }
+}

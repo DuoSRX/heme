@@ -44,19 +44,73 @@ The default decode limit is 268,435,456 sensor sites. The independent `heme.core
 
 `frame.probe.active_rect` and `crop_rect` use absolute sensor coordinates. The Bayer pattern and four black and white levels share the sensor origin, ordered top left, top right, bottom left, bottom right. Disabling `apply_crop` selects the active area. Demosaicing uses neighbors across crop and viewport edges, with parity-preserving reflection at the active boundaries. `.HalfSize` averages the green pair in each complete quad and drops an unmatched final row or column.
 
+## Embedded lens corrections
+
+All corrections default to off. Inspect `frame.probe.lens_profile` with `has_any()`, `has_vignetting()`, `has_ca()` and `has_distortion()`. Use the same options for a full render and its viewports.
+
+```blood
+let options = heme.raw.RenderOptions {
+    auto_orient: true,
+    lens_corrections: heme.raw.LensCorrectionOptions.recommended(),
+}
+```
+
+- `recommended()` follows the profile recommendations. On Sony it respects the distortion and lateral chromatic aberration (CA) switches and always skips shading.
+- `optical()` forces distortion and lateral CA wherever available, even if the camera had them off. It leaves shading off.
+- `LensCorrectionOptions { chromatic_aberration: true }` selects only lateral CA. Absent components are skipped.
+- `all()` forces every available curve, including shading. **Sony RAWs with 0x7031 set to 257 or 272 already include shading compensation.** Both `all()` and an explicit `LensCorrectionOptions { vignetting: true }` apply the 0x7032 gain a second time.
+
+The optical centre and radius always come from the unrotated `probe.crop_rect` and its half diagonal. With `apply_crop: false`, the same calibration extends into the active margins. Both modes sample real pixels outside the crop and clamp at the active boundary. Half-size samples use the centres of complete quads aligned to the selected output origin.
+
+Shading uses bounded cubic interpolation on the linear sensor samples before demosaicing. The renderer reverses EXIF orientation and combines distortion and CA into one Catmull–Rom warp before color conversion. Each channel stays within the range of its 16 source samples. Each block reads just the required taps and their demosaicing neighbors.
+
+For a custom `LensProfile`, use 2–256 finite multipliers per curve. Shading accepts [0.125, 8], both CA curves accept [0.98, 1.02], and distortion accepts [0.5, 1.5] with a radial mapping slope in (0, 4]. The scale must be in [0.5, 2]. An enabled malformed component, including an incomplete CA pair, returns `.InvalidParameter`. To fit a custom curve to the crop, set the scale before rendering.
+
+```blood
+let crop = frame.probe.crop_rect
+frame.probe.lens_profile.distortion = [1.0f32, 1.01f32, 1.04f32]
+frame.probe.lens_profile.distortion_scale = frame.probe.lens_profile.compute_distortion_scale(crop.w, crop.h)?
+let corrected = heme.raw.render(frame, heme.raw.RenderOptions {
+    lens_corrections: heme.raw.LensCorrectionOptions { distortion: true },
+})?
+```
+
+### Sony ARW interpretation
+
+The raw SubIFD takes precedence over IFD0 (and SR2 if carrying `0x7031`–`0x7037`) independently for each curve; older bodies that store lens curves only in SR2 `0x797D`/`0x7980`/`0x7982` are not parsed yet. An explicit unavailable status (255 or 511) clears any lower-priority curve and recommendation for that component. The fixed 17- and 33-word signed fields include a count word. Both 16-knot and padded 11-knot layouts occur. The [ExifTool tag definitions](https://github.com/exiftool/exiftool/blob/master/lib/Image/ExifTool/Exif.pm) describe the switches.
+
+| Component | Status / data | Camera Auto | Off | Recommended when | Multiplier at a knot |
+|---|---|---|---|---|---|
+| Shading | 0x7031 / 0x7032 | 257, 272 | 256 | Never | `2^(2^(v / 8192 - 1) - 0.5)` |
+| Lateral CA | 0x7034 / 0x7035 | 1 | 0 | Status 1 | `1 + c / 2097152`, red then blue |
+| Distortion | 0x7036 / 0x7037 | 1, 17 | 0 | Status 1 or 17 | `1 + d / 16384` |
+
+Following [FlashRaw’s Sony measurements](https://github.com/ybouane/flashraw/blob/main/docs/design/lens-correction.md#sony), knot `i` lies at radius `i / (N - 1)`, including the centre and corner (verified on 3:2 Sony ARWs; non-3:2 in-camera crops use the crop half diagonal and remain untested). Geometry uses linear interpolation and holds the final value beyond the corner. For normalized output radius `r`, the green source radius is `r * s * g(r * s)`. The scale `s` fits the peak multiplier between the scaled short edge and scaled corner, including both interpolated endpoints. Red and blue multiply the green radius by their own curves evaluated there. The optional shading model follows [RawTherapee](https://github.com/RawTherapee/RawTherapee/blob/dev/rtengine/lensmetadata.cc).
+
 ## Color and highlights
 
 Defaults are RCD demosaicing, as-shot white balance, `.Blend`, linear Display P3, F32 and the recommended crop. The image retains the source orientation tag unless `auto_orient` is set.
 
 Black subtraction clamps negative sensor noise to zero before demosaicing so RCD ratio denominators stay positive. All white balance modes divide the gains by the smallest gain. `.Multipliers` accepts relative gains or camera coefficients. `.Auto` uses a deterministic gray-world estimate from unsaturated quads across the selected crop or active area, independent of the viewport.
 
-- `.Blend` reduces chroma when a white-balanced channel exceeds 1.0. It preserves the mean of the three camera channels, keeping highlight detail available for negative `exposure_ev`.
-- `.Clip` limits white-balanced samples and clamps the converted, exposed output to [0, 1].
+- `.Blend` reduces chroma above sensor white, preserving the mean of the three camera channels for negative `exposure_ev`. The threshold is 1.0 without shading or the local shading gain at the green source position.
+- `.Clip` limits white-balanced samples to 1.0 before shading gain and clamps the converted, exposed output to [0, 1].
 - `.Unclip` with F32 preserves highlight headroom above 1.0 and signed out-of-gamut values after the color matrix.
 
 The matrix and exposure operate in linear light. Choose `.LinearSrgb`, `.LinearDisplayP3` or `.LinearAdobeRgb` for linear output. For encoded output, `.Srgb` and `.DisplayP3` use the sRGB transfer curve and `.AdobeRgb` uses a power of 256/563. F32 and U16 accept all six spaces. U8 requires an encoded space. Integer outputs clip and round to the destination range.
 
 ## Verification
+
+Across 12 Sony captures with shading status 257 or 272, the decoded RAW agreed with the embedded preview within ±0.08 EV at the edges. Applying the shading curve again brightened corners by up to 0.96 EV too much. Channel alignment on the A7R IV samples supported red first and blue second in 0x7035. With all corrections enabled, full-frame and 1600 × 1000 viewport renders took roughly twice as long as uncorrected RCD on an Apple M4 with 10 workers.
+
+For four [raw.pixls.us](https://raw.pixls.us/) CC0 samples with distortion status 17, the table shows median green-channel displacement from the embedded JPEG in full-resolution pixels after fitting translation and scale.
+
+| Sample | Camera | Uncorrected | Distortion only |
+|---|---|---:|---:|
+| 3463 | DSC-RX100M7 | 5.70 | 0.36 |
+| 3590 | ILCE-6600 | 3.92 | 0.52 |
+| 4855 | ZV-E10 | 5.92 | 0.52 |
+| 6735 | ILCE-6700 | 15.18 | 0.60 |
 
 Run `export PATH="$HOME/.blood/bin:$PATH" && blood test pkg/raw --release` for offline fixtures. The ARW2 test includes a 32-byte group and independently decoded reference samples from [raw.pixls.us](https://raw.pixls.us/) CC0 capture 3480. The SR2 test also checks the first 16 known stream bytes, independently of its round-trip builder.
 

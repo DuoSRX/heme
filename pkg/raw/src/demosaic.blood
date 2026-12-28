@@ -9,18 +9,22 @@ priv const EPS: f32 = 0.00001f32
 // One workspace per output strip, sized for its widest block. Every
 // pass writes its entire valid window before the next pass reads it.
 priv struct RcdScratch {
-    cols: Vec<u64>,
-    tile: Vec<f32>,
-    vh: Vec<f32>,
-    pq: Vec<f32>,
-    low: Vec<f32>,
-    red: Vec<f32>,
-    green: Vec<f32>,
-    blue: Vec<f32>,
+    cols: Vec<u64> = [],
+    tile: Vec<f32> = [],
+    vh: Vec<f32> = [],
+    pq: Vec<f32> = [],
+    low: Vec<f32> = [],
+    red: Vec<f32> = [],
+    green: Vec<f32> = [],
+    blue: Vec<f32> = [],
+}
+
+priv fn demosaic_border(method: DemosaicMethod) -> u64 {
+    match method { .Rcd => RCD_BORDER, .Bilinear => 1u64, .HalfSize => 0u64 }
 }
 
 priv fn scratch_for(method: DemosaicMethod, width: u64, height: u64) -> RcdScratch {
-    let pad = match method { .Rcd => 2 * RCD_BORDER, .Bilinear => 2u64, .HalfSize => 0u64 }
+    let pad = 2 * demosaic_border(method)
     let cols = if method == .HalfSize { 0u64 } else { width + pad }
     let n = cols * (height + pad)
     let planes = if method == .Rcd { n } else { 0u64 }
