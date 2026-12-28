@@ -6,6 +6,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-27
+
+### Added
+- **Perceptual Auto-Optimizer (`heme optimize`, `heme-server q:auto`, `heme.wasm` & `heme.cc/convert/`):**
+  - Added pure-Blood `optimize_image` / `optimize_image_parallel` (`pkg/codecs/src/optimize.blood`) that binary-searches encoder quality against measured windowed SSIM (`--min-ssim`), OKLab ΔE (`--max-delta-e`), or hard file-size budgets (`--max-bytes`), and runs multi-format shootouts (`out.auto` / `--formats webp,avif,jpg,jxl,png`) keeping the smallest passing output.
+  - Added `heme optimize INPUT OUTPUT` (including `--batch`, `--json`, `-` stdin/stdout piping, animation protection, same-file `.auto` overwrite protection, and HDR gain-map preservation).
+  - Added `q:auto` / `q=auto` / `min_ssim=...` perceptual auto-quality in `heme-server` with cached `X-Heme-Quality` and `X-Heme-SSIM` headers.
+  - Exposed `heme_optimize` in Wasm ABI v1 (`HemeWasm.optimize(...)`) and added the **Auto (SSIM)** preset with live target SSIM slider to `https://heme.cc/convert/`.
+- **End-to-End Ultra HDR Gain Maps (iPhone HEIC / Pixel Ultra HDR JPEG ↔ AVIF / JPEG):**
+  - Added pixel-free `probe_gain_map_info`, lockstep geometric transforms (`orient`, `crop`, `smartcrop`, `rotate`, `flip`, `flop`, `resize` across SDR base + half/full-res gain maps), and unified JPEG/AVIF gain-map encoding.
+  - Automatically preserves Ultra HDR gain maps across `heme convert`, `heme resize`, `heme pipeline`, `heme optimize`, `heme-server`, and `heme.wasm` (with graceful SDR fallback on damaged secondary gain maps, `--strip-gain-map`, and P3-aware `--hdr-tonemap`).
+  - Added `gain_map` / `hdr_headroom` reporting in `heme info`, `heme_probe_json`, and live **`HDR`** / **`HDR preserved`** badges in `https://heme.cc/convert/`.
+- **TrueType SVG Text & Wrapping (`pkg/ops`, `pkg/codecs`):**
+  - Added SFNT `name`/`OS/2`/`head` metadata, `Font.glyph_outline`, and CSS `FontRegistry` matching with fallback chains.
+  - Wired TrueType glyph outlines, kerning, Arabic/BiDi shaping, SVG 2 `inline-size` multi-line wrapping, EXIF-oriented `<image>` decoding, and preloaded asset maps into `decode_svg_with_options`.
+- **Site SEO, Zero-Credit Samples & Portfolio Links (`site/`):**
+  - Added `robots.txt`, `sitemap.xml`, 1200×630 OpenGraph share banners (`og-home.jpg`, `og-convert.jpg`), canonical/Twitter/JSON-LD schema, zero-credit twilight sample photos in `/convert/`, and author links.
+
+### Fixed
+- **HEIF / AVIF Orientation Interop (`pkg/codecs`):** Reset EXIF orientation tag after applying HEIC/AVIF `irot`/`imir` transforms (preventing double rotation when converting HEIC → JPEG) and emit ISO/IEC 23008-12 `irot`/`imir` properties on AVIF encode (verified across all 8 EXIF orientations against `heif-dec`, `libvips`, and Apple `sips`).
+- **FFI & Wasm Malformed ICC Fallback:** Gracefully drop malformed or channel-mismatched ICC chunks during best-effort sRGB conversion when stripping metadata (`815/815` `--release` tests, `0` lint findings).
+
 ## [0.4.2] - 2026-12-27
 
 ### Added
