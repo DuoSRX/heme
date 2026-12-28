@@ -650,6 +650,30 @@ test "JPEG parallel restart decoding handles partial rows, wraparound and invali
     }
 }
 
+test "JPEG accepts a single trailing restart marker before EOI across serial, parallel and streaming decoders" {
+    provide { std.tasks.PoolTasks } {
+        // 64 MCUs with DRI=8 -> 8 exact intervals (RST0..RST6 internally, trailing RST7 before EOI).
+        let diffs = Vec.filled<i32>(64, 0)
+        for i in 0..diffs.len() { diffs[i] = (i % 13).to_i32() - 6 }
+        let base = audit_dc_jpeg(diffs, 8)
+        let sof = std.bytes.find(base, 0, base.len(), b"\xff\xc0")
+        base.put_u16_be(sof + 5, 8 * 8)
+        base.put_u16_be(sof + 7, 8 * 8)
+        let expected = decode_jpeg(base, DecodeOptions {})?
+        // Splice Adobe-style padded trailing RST7 (0xFF 0xFF 0xD7) right before EOI (0xFF 0xD9).
+        let trailing = base.slice(0, base.len() - 2)
+        trailing.push_bytes(b"\xff\xff\xd7\xff\xd9")
+        assert decode_jpeg(trailing, DecodeOptions {})? == expected
+        assert decode_jpeg_parallel(trailing, DecodeOptions {})? == expected
+        check_jpeg_windows(trailing)?
+        // A second consecutive trailing RST marker must still fail.
+        let doubled = base.slice(0, base.len() - 2)
+        doubled.push_bytes(b"\xff\xd7\xff\xd0\xff\xd9")
+        assert (try decode_jpeg(doubled, DecodeOptions {})).is_err()
+        assert (try decode_jpeg_parallel(doubled, DecodeOptions {})).is_err()
+    }
+}
+
 test "JPEG restart row count fits DRI even at maximum width" {
     assert jpeg_band_rows(8192, 8192, 1) == 8192
     assert jpeg_band_rows(8192, 8192, 2) == 7
