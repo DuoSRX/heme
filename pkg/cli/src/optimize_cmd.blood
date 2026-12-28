@@ -91,17 +91,50 @@ priv fn optimize_text(r: OptimizeReport) -> str {
     line
 }
 
-priv fn optimize_file(move data: Vec<u8>, output: str, replace_extension: bool,
-    job: Job, options: heme.codecs.OptimizeOptions) -> (OptimizeReport, Vec<u8>)
-    needs { std.tasks.Tasks } fails { heme.core.HemeError } {
-    let input_bytes = data.len()
+priv fn optimize_data(move data: Vec<u8>, job: Job, options: heme.codecs.OptimizeOptions)
+    -> heme.codecs.OptimizeResult needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    if job.page is .None && heme.codecs.is_animated(data) {
+        fail .InvalidParameter { detail: "optimize does not preserve animation. Pass --first-frame or --page N to optimize a single frame" }
+    }
+    let formats = options.formats
+    if !job.encode.strip_metadata && !job.strip_gain_map &&
+        (formats.is_empty() || formats.contains(.Jpeg) || formats.contains(.Avif)) &&
+        read_gain_map(data, job)? is .Some(bundle) {
+        let result = heme.codecs.optimize_image_parallel(bundle.base.image, bundle.base.metadata, options)?
+        let format = result.best.format
+        if format is .Jpeg | .Avif {
+            result.data = heme.codecs.encode_gain_map_bundle_parallel(bundle, format, optimized_encoding(result.best))?
+        }
+        return move result
+    }
     let (decoded, _) = decode_owned(move data, job)?
-    let result = heme.codecs.optimize_image_parallel(decoded.image, decoded.metadata, options)?
+    heme.codecs.optimize_image_parallel(decoded.image, decoded.metadata, options)?
+}
+
+priv fn same_file(input: str, output: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if batch_key(std.sys.Fs.resolve(input)?) == batch_key(std.sys.Fs.resolve(output)?) { return true }
+    if std.sys.Fs.exists(output)? && std.sys.Fs.stat(output)?.file_id() is .Some(id) {
+        return std.sys.Fs.stat(input)?.file_id() == .Some(id)
+    }
+    false
+}
+
+priv fn optimize_file(move data: Vec<u8>, input: str, output: str, replace_extension: bool,
+    job: Job, options: heme.codecs.OptimizeOptions) -> (OptimizeReport, Vec<u8>)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, heme.core.HemeError } {
+    let input_bytes = data.len()
+    let result = optimize_data(move data, job, options)?
+    // Keep every candidate comparable at its measured primary size. The
+    // output's byte limit and savings include any reattached gain map.
     let score = score_report(result.best)
+    if options.max_bytes != 0 && result.data.len() > options.max_bytes { score.meets_target = false }
     let path = if replace_extension {
         std.path.with_extension_in(std.path.host_flavor(), output, score.format)
             ?? fail .InvalidParameter { detail: "expected output file name" }
     } else { output.clone() }
+    if replace_extension && !is_stdio_path(input) && same_file(input, path)? {
+        fail .InvalidParameter { detail: "resolved output path would overwrite input file. Choose a different output name or directory" }
+    }
     let candidates: Vec<CandidateReport> = []
     for c in result.candidates { candidates.push(CandidateReport { score: score_report(c), bytes: c.bytes }) }
     let report = OptimizeReport { output: path, input_bytes, output_bytes: result.data.len(),
@@ -126,7 +159,8 @@ priv fn optimize_batch(input: str, output: str, job: Job, options: heme.codecs.O
         if entry.kind != .File { continue }
         let .Some(src) = heme.codecs.format_from_path(entry.name) else { continue }
         if src == .Pdf { continue }
-        let (file, bytes) = optimize_file(std.sys.Fs.read("$input/${entry.name}")?, "$output/${entry.name}", true, job, options)?
+        let source = "$input/${entry.name}"
+        let (file, bytes) = optimize_file(std.sys.Fs.read(source)?, source, "$output/${entry.name}", true, job, options)?
         if !destinations.insert(batch_key(file.output)) {
             fail .InvalidParameter { detail: "multiple inputs map to '${file.output}'" }
         }
@@ -190,14 +224,13 @@ priv fn optimize_command(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Stdi
     if options.min_quality > options.max_quality { fail .InvalidParameter { detail: "--min-q exceeds --max-q" } }
     options.strip_metadata = job.encode.strip_metadata
     if batch { return optimize_batch(input, output, job, options, json)? }
-    let auto = output.ascii_lower_str().ends_with(".auto")
-    if !auto && !is_stdio_path(output) && options.formats.is_empty() {
-        if (try std.path.extension_in(std.path.host_flavor(), output)) is .Ok(ext) {
-            options.formats = optimize_formats(ext)?
-        }
+    let ext = try std.path.extension_in(std.path.host_flavor(), output)
+    let auto = output.ascii_lower_str().ends_with(".auto") || ext.is_err()
+    if !auto && !is_stdio_path(output) && options.formats.is_empty() && ext is .Ok(name) {
+        options.formats = optimize_formats(name)?
     }
     let replace = !is_stdio_path(output) && (auto || options.formats.len() != 1)
-    let (file, bytes) = optimize_file(read_file_or_stdin(input)?, output, replace, job, options)?
+    let (file, bytes) = optimize_file(read_file_or_stdin(input)?, input, output, replace, job, options)?
     write_file_or_stdout(file.output, bytes)?
     let report = if json { std.json.encode(file) } else { optimize_text(file) }
     if is_stdio_path(output) {

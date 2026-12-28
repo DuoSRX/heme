@@ -226,9 +226,12 @@ test "Wasm applies gain map geometry in order and falls back to SDR for incompat
         assert false
         return
     }
-    assert b.base.image.meta.width == 4 && b.base.image.meta.height == 6
-    assert b.gain_map.meta.width == 2 && b.gain_map.meta.height == 3
-    assert b.gain_map.tile.sample_f32(0, 0, 0) > b.gain_map.tile.sample_f32(0, 2, 0)
+    // The crop is 4x6 in stored coordinates. The pending EXIF 6 becomes
+    // an AVIF quarter turn on both images, so the display size is 6x4.
+    assert b.base.image.meta.orientation == .Normal && b.base.metadata.orientation == .Normal
+    assert b.base.image.meta.width == 6 && b.base.image.meta.height == 4
+    assert b.gain_map.meta.width == 3 && b.gain_map.meta.height == 2
+    assert b.gain_map.tile.sample_f32(2, 0, 0) > b.gain_map.tile.sample_f32(0, 0, 0)
     for spec in ["resize:8x4,blur:1", "grayscale", "rotate:90.5"] {
         assert !heme.codecs.has_gain_map(transcode_image(jpg, spec, "jpg", 80, false)?)
     }
@@ -428,4 +431,17 @@ test "Wasm smartcrop retains the original source for preview metrics across stag
     assert quality.mse > 0.0
     assert std.f64.abs(json.field("mse")?.as_f64()? - quality.mse) < 0.0001
     assert std.f64.abs(json.field("ssim")?.as_f64()? - quality.ssim) < 0.0001
+}
+
+test "Wasm falls back to the primary when the secondary JPEG is damaged" {
+    let jpg = ultra_hdr_jpeg()?
+    let second = jpg.view_of().find(2, jpg.len(), b"\xff\xd8")
+    let table = jpg.view_of().find(second, jpg.len(), b"\xff\xdb")
+    assert table + 4 < jpg.len()
+    jpg[table + 4] = 255 // Invalid quantization table precision, intact container.
+    assert heme.codecs.has_gain_map(jpg)
+    assert (try heme.codecs.decode_with_gain_map(jpg, heme.codecs.DecodeOptions {})).is_err()
+    let out = transcode_image(jpg, "orient", "avif", 85, false)?
+    assert !heme.codecs.has_gain_map(out)
+    assert out == transcode_image(jpg.view_of()[..second], "orient", "avif", 85, false)?
 }

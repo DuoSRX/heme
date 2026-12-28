@@ -122,30 +122,6 @@ priv fn shrink_plan(data: [u8], steps: Vec<Step>) -> (u32, Option<Size>) {
     (1, .None)
 }
 
-// parse_exif_orientation validates IFD0 and its extent. Only patch the
-// inline SHORT so maker notes, unknown tags and their offsets stay intact.
-priv fn normalize_orientation(mut metadata: heme.codecs.ImageMetadata) {
-    metadata.orientation = .Normal
-    let d = metadata.exif.view_of()
-    if heme.codecs.parse_exif_orientation(d) == .Normal { return }
-    let start = if d.starts_with(b"Exif\x00\x00") { 6u64 } else { 0u64 }
-    let little = d[start..].starts_with(b"II")
-    let offset = if little { d.load_u32_le(start + 4) } else { d.load_u32_be(start + 4) }
-    let pos = start + offset.to_u64()
-    let count = if little { d.load_u16_le(pos) } else { d.load_u16_be(pos) }
-    for i in 0..count.to_u64() {
-        let p = pos + 2 + i * 12
-        if little && d[p..].starts_with(b"\x12\x01\x03\x00\x01\x00\x00\x00") {
-            metadata.exif.put_u16_le(p + 8, 1)
-            return
-        }
-        if !little && d[p..].starts_with(b"\x01\x12\x00\x03\x00\x00\x00\x01") {
-            metadata.exif.put_u16_be(p + 8, 1)
-            return
-        }
-    }
-}
-
 priv fn check_pixels(w: u32, h: u32, limit: u64) fails { heme.core.HemeError } {
     if w.to_u64() * h.to_u64() > limit { fail .LimitExceeded { detail: "pixel budget exceeded" } }
 }
@@ -210,9 +186,9 @@ priv fn srgb_transform(icc: [u8]) -> heme.ops.IccTransform fails { heme.core.Hem
 
 // Apply the source profile before operations such as resize assume a transfer
 // curve. Untagged CMYK uses the standard four-ink conversion in the DAG.
-priv fn prepare_image(move image: heme.core.RasterImage, mut metadata: heme.codecs.ImageMetadata, job: Job)
-    -> heme.core.RasterImage needs { std.tasks.Tasks } fails { heme.core.HemeError } {
-    if !job.to_srgb { return move image }
+priv fn prepare_image(move image: heme.core.RasterImage, mut metadata: heme.codecs.ImageMetadata, job: Job,
+    tonemap: bool = false) -> heme.core.RasterImage needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    if !job.to_srgb && !tonemap { return move image }
     if !metadata.icc.is_empty() {
         let transform = srgb_transform(metadata.icc)?
         let out = heme.ops.apply_icc_transform_parallel(image, transform)?
@@ -525,7 +501,7 @@ priv fn preserve_gain_map(format: heme.codecs.CodecFormat, job: Job) -> bool {
         match step {
             .Orient | .Scale | .SmartCrop | .Crop | .Flip | .Flop => {},
             .Rotate(deg) => {
-                if deg != 0.0f32 && deg != 90.0f32 && deg != 180.0f32 && deg != 270.0f32 { return false }
+                if std.f64.rem_euclid(deg.to_f64(), 90.0) != 0.0 { return false }
             },
             _ => return false,
         }
@@ -539,7 +515,10 @@ priv fn edit_gain_map(move bundle: heme.codecs.GainMapBundle, job: Job)
         bundle = match step {
             .Orient => heme.codecs.orient_gain_map_bundle(bundle)?,
             .Crop(rect) => heme.codecs.crop_gain_map_bundle(bundle, rect)?,
-            .Rotate(deg) => heme.codecs.rotate_gain_map_bundle(bundle, deg.to_u32())?,
+            .Rotate(deg) => {
+                let angle = std.f64.rem_euclid(deg.to_f64(), 360.0).to_u32()
+                heme.codecs.rotate_gain_map_bundle(bundle, angle)?
+            },
             .Flip | .Flop => heme.codecs.flip_gain_map_bundle(bundle, step is .Flip)?,
             .Scale(r) => {
                 let (out, crop) = scale_plan(bundle.base.image.meta, r, .None, job.max_pixels)?
@@ -559,18 +538,38 @@ priv fn edit_gain_map(move bundle: heme.codecs.GainMapBundle, job: Job)
     move bundle
 }
 
+// Only a requested tone map requires a decodable secondary. Keep errors
+// from subsequent edits and encoding distinct from a broken gain image.
+priv fn read_gain_map(data: [u8], job: Job) -> Option<heme.codecs.GainMapBundle>
+    needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    if (job.page ?? 0u32) != 0 || !heme.codecs.has_gain_map(data) || heme.codecs.is_animated(data) { return .None }
+    let decoded = match try heme.codecs.decode_with_gain_map_parallel(data, decode_options(job)) {
+        .Ok(result) => move result,
+        .Err(e) => {
+            if job.hdr_tonemap is .Some { fail e }
+            return .None
+        },
+    }
+    let .Some(bundle) = decoded else { return .None }
+    bundle.base.image = prepare_image(move bundle.base.image, mut bundle.base.metadata, job, job.hdr_tonemap is .Some)?
+    .Some(move bundle)
+}
+
+priv fn optimized_encoding(best: heme.codecs.OptimizeCandidate) -> heme.codecs.EncodeOptions {
+    let jpeg = best.format == .Jpeg
+    heme.codecs.EncodeOptions { quality: best.quality, lossless: best.lossless,
+        progressive: jpeg, trellis: jpeg, overshoot_deringing: jpeg }
+}
+
 priv fn gain_map_product(data: [u8], target: Option<heme.codecs.CodecFormat>, job: Job)
     -> Option<Product> needs { std.tasks.Tasks } fails { heme.core.HemeError } {
     let .Some(format) = target else { return .None }
     if job.hdr_tonemap is .None && !preserve_gain_map(format, job) { return .None }
-    if (job.page ?? 0u32) != 0 || !heme.codecs.has_gain_map(data) || heme.codecs.is_animated(data) { return .None }
-    let .Some(bundle) = heme.codecs.decode_with_gain_map_parallel(data, decode_options(job))? else { return .None }
-    bundle.base.image = prepare_image(move bundle.base.image, mut bundle.base.metadata, job)?
+    let .Some(bundle) = read_gain_map(data, job)? else { return .None }
     if job.hdr_tonemap is .Some(exposure) {
         let hdr = heme.codecs.apply_gain_map(bundle.base.image, bundle.gain_map, bundle.metadata,
-            bundle.metadata.alternate_hdr_headroom)?
+            std.f32.max(bundle.metadata.base_hdr_headroom, bundle.metadata.alternate_hdr_headroom))?
         bundle.base.image = heme.codecs.tonemap_hdr_to_srgb(hdr, exposure)?
-        bundle.base.metadata.icc.clear()
         return .Some(render_still(move bundle.base, .None, format, job)?)
     }
     let edited = edit_gain_map(move bundle, job)?
@@ -582,9 +581,7 @@ priv fn gain_map_product(data: [u8], target: Option<heme.codecs.CodecFormat>, jo
         // encode inside the bundle writer so the second image is retained.
         let best = heme.codecs.optimize_image_parallel(edited.base.image, edited.base.metadata,
             heme.codecs.OptimizeOptions { formats: [format], min_ssim })?.best
-        let jpeg = format == .Jpeg
-        encode = heme.codecs.EncodeOptions { quality: best.quality, lossless: best.lossless,
-            progressive: jpeg, trellis: jpeg, overshoot_deringing: jpeg }
+        encode = optimized_encoding(best)
         measured = .Some((best.quality, best.ssim))
     }
     let bytes = heme.codecs.encode_gain_map_bundle_parallel(edited, format, encode)?
@@ -633,7 +630,7 @@ priv fn append_step(
         pipe.nodes[id.id.to_u64()].meta.icc = .None
     }
     if step is .Scale { first = .None }
-    if step is .Orient { normalize_orientation(mut metadata) }
+    if step is .Orient { metadata.normalize_orientation() }
     check_pixels(m.width, m.height, limit)?
     id
 }

@@ -11,6 +11,8 @@ priv fn usage() -> str {
     s.push("  heme optimize INPUT OUTPUT [options]  |  heme optimize --batch IN_DIR OUT_DIR [options]\n")
     s.push("    --formats webp,avif,jpg,jxl,png,gif,qoi  --min-q 30  --max-q 95  --strip  --json\n")
     s.push("    --min-ssim 0.985  --max-delta-e N  --max-bytes SIZE (bytes, 150k or 1.5mb)\n")
+    s.push("    Select animated input with --first-frame or --page N. Candidates compare primary images.\n")
+    s.push("    JPEG and AVIF winners retain HDR gain maps unless --strip or --strip-gain-map is set.\n")
     s.push("    Use .auto to select the smallest passing format, or '-' for pipes (reports go to stderr with binary stdout).\n")
     s.push("  heme convert INPUT OUTPUT [encoding options]   (use '-' for stdin/stdout piping)\n")
     s.push("  heme resize INPUT OUTPUT --width W [--height H] [--fit contain|cover|fill] [--smartcrop attention|entropy|centre] [--kernel K]\n")

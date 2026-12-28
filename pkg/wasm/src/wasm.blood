@@ -102,7 +102,7 @@ priv fn render(
             pipe.nodes[id.id.to_u64()].meta.icc = .None
         }
         if step is .Scale { first = .None }
-        if step is .Orient { normalize_orientation(mut decoded.metadata) }
+        if step is .Orient { decoded.metadata.normalize_orientation() }
         check_pixels(m.width, m.height, options.max_pixels)?
     }
     if preview {
@@ -196,13 +196,9 @@ priv fn gain_map_compatible(steps: Vec<Step>) -> bool {
 }
 
 priv fn transcode_gain_map(
-    input: [u8], steps: Vec<Step>, fmt: heme.codecs.CodecFormat, options: heme.codecs.EncodeOptions,
+    move bundle: heme.codecs.GainMapBundle, decode: heme.codecs.DecodeOptions, steps: Vec<Step>,
+    fmt: heme.codecs.CodecFormat, options: heme.codecs.EncodeOptions,
 ) -> Vec<u8> fails { heme.core.HemeError } {
-    // Keep both source grids at full resolution until their shared resize.
-    let decode = decode_options(input)
-    let .Some(bundle) = heme.codecs.decode_with_gain_map(input, decode)? else {
-        fail .MalformedInput { detail: "missing gain map" }
-    }
     for step in steps {
         match step {
             .Orient => bundle = heme.codecs.orient_gain_map_bundle(bundle)?,
@@ -255,7 +251,11 @@ pub fn transcode_image(
     }
     if (fmt == .Avif || (fmt == .Jpeg && !lossless)) && heme.codecs.has_gain_map(input) {
         let steps = parse_ops(ops_spec)?
-        if gain_map_compatible(steps) { return transcode_gain_map(input, steps, fmt, options)? }
+        // A damaged secondary must not prevent rendering a valid primary.
+        let decode = decode_options(input)
+        if gain_map_compatible(steps) && (try heme.codecs.decode_with_gain_map(input, decode)) is .Ok(.Some(bundle)) {
+            return transcode_gain_map(move bundle, decode, steps, fmt, options)?
+        }
     }
     let strip_profile = fmt is .Gif | .Ico | .Qoi | .Bmp | .Tga | .Pdf
     let frame = render(input, ops_spec, 64, false, strip_profile)?

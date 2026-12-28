@@ -1000,3 +1000,36 @@ test "SVG preloaded raster assets, sniffed data URIs, target sizing and bounded 
     assert (try decode_svg_with_options(nested, DecodeOptions {}, opt)).is_err()
     assert (try decode_svg(xml, DecodeOptions {})).is_err()
 }
+
+test "SVG bounds a thousand font families and charges for every face" {
+    let opt = SvgOptions {}
+    for i in 0..8u64 { opt.fonts.add_face("face$i", 400, false, svg_test_font(true)?) }
+    let names = "missing,".repeat(999).concat("face7")
+    let .Some(fallback) = opt.fonts.resolve(names, 400, false, 65) else { assert false
+        return
+    }
+    assert fallback.0 == 0
+    let .Some(last) = opt.fonts.resolve("missing,".repeat(15).concat("face7"), 400, false, 65) else { assert false
+        return
+    }
+    assert last.0 == 7
+    let text = "A".repeat(1100)
+    assert (try svg_card("<text font-family='$names'>$text</text>", opt)) is .Err(.LimitExceeded { .. })
+}
+
+test "SVG applies EXIF before fitting both preloaded and inline images" {
+    let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(32, 16)?)?
+    for i in 0..512u64 { image.tile.u8_data[3 * i + (if i % 32 < 16 { 0u64 } else { 2u64 })] = 255 }
+    let md = ImageMetadata { exif: build_exif_orientation(.Rotate90), icc: [] }
+    let xml = "<svg width='16' height='32'><image href='asset:photo' width='16' height='32'/></svg>"
+    for fmt in [CodecFormat.Jpeg, .Png] {
+        let blob = encode_image(image, fmt, md, EncodeOptions { quality: 100 })?
+        let payload = std.enc.base64_str(blob, .Standard)
+        let opt = SvgOptions {}
+        opt.assets.insert("asset:photo", move blob)
+        let result = decode_svg_with_options(xml, DecodeOptions { preserve_metadata: false }, opt)?
+        assert svg_pixel(result, 8, 4) >> 24 > 245 && ((svg_pixel(result, 8, 28) >> 8) & 255) > 245
+        let inline = xml.replace("asset:photo", "data:image/${fmt.extension()};base64,$payload")
+        assert decode_svg(inline, DecodeOptions {})? == result
+    }
+}

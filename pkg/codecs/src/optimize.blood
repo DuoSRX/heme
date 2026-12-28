@@ -36,7 +36,7 @@ pub struct OptimizeCandidate {
 pub struct OptimizeResult {
     pub best: OptimizeCandidate,
     pub data: Vec<u8>,
-    /// One result per evaluated format, in request order.
+    /// One result per successful format, in request order.
     pub candidates: Vec<OptimizeCandidate>,
 }
 
@@ -166,6 +166,15 @@ priv fn optimize_encode(job: Optimization, format: CodecFormat, enc: EncodeOptio
 priv fn optimize_measure(job: Optimization, format: CodecFormat, enc: EncodeOptions, move data: Vec<u8>)
     -> OptimizeTrial needs { OptimizeExecution } fails { heme.core.HemeError } {
     let decoded = OptimizeExecution.decode(data)?
+    // AVIF decodes in display coordinates. Score it in the same source
+    // coordinates as the other candidates, including for mirrored images.
+    if format == .Avif {
+        let tag = av_orientation(job.source.meta, job.metadata)
+        if tag != .Normal {
+            let inverse: heme.core.ExifOrientation = match tag { .Rotate90 => .Rotate270, .Rotate270 => .Rotate90, _ => tag }
+            decoded.image = turn_raster(decoded.image, inverse)?
+        }
+    }
     if optimize_tagged(job, format, enc) && job.profile is .Some(x) {
         decoded.image = OptimizeExecution.convert(decoded.image, x)?
     }
@@ -193,7 +202,9 @@ priv fn optimize_quality(job: Optimization, format: CodecFormat)
     let fitting: Vec<u8> = []
     let chosen = enc
     while lo <= hi {
-        let q = lo + (hi - lo) / 2
+        // Quantization on flat graphics can pass at the minimum and fail
+        // higher up. Probe that endpoint before narrowing the interval.
+        let q = if opts.max_bytes == 0 && lo == opts.min_quality { lo } else { lo + (hi - lo) / 2 }
         enc.quality = q
         enc.lossless = q == 100 && format is .Webp | .Jxl
         let data = optimize_encode(job, format, enc)?
@@ -209,6 +220,7 @@ priv fn optimize_quality(job: Optimization, format: CodecFormat)
         }
         let trial = optimize_measure(job, format, enc, move data)?
         if trial.score.meets_target {
+            if q == opts.min_quality { return move trial }
             hi = q - 1
             if best is .Some(previous) && !optimize_prefer(trial.score, previous.score, 0) { continue }
             best = .Some(move trial)
@@ -249,14 +261,23 @@ priv fn optimize_format(job: Optimization, format: CodecFormat)
 
 priv fn optimize_run(job: Optimization, formats: [CodecFormat])
     -> OptimizeResult needs { OptimizeExecution } fails { heme.core.HemeError } {
-    let best = optimize_format(job, formats[0])?
-    let candidates: Vec<OptimizeCandidate> = [best.score]
-    for f in formats[1..] {
-        let trial = optimize_format(job, f)?
-        candidates.push(trial.score)
-        if optimize_prefer(trial.score, best.score, job.options.max_bytes) { best = move trial }
+    // Limits differ by codec. Keep the last error until one format succeeds.
+    let best: Option<OptimizeTrial> = .None
+    let candidates: Vec<OptimizeCandidate> = []
+    for i in 0..formats.len() {
+        match try optimize_format(job, formats[i]) {
+            .Err(e) => {
+                if best is .None && i + 1 == formats.len() { fail e }
+            },
+            .Ok(trial) => {
+                candidates.push(trial.score)
+                if best is .Some(prev) && !optimize_prefer(trial.score, prev.score, job.options.max_bytes) { continue }
+                best = .Some(move trial)
+            },
+        }
     }
-    OptimizeResult { best: best.score, data: move best.data, candidates: move candidates }
+    let .Some(winner) = best else { fail .InvalidParameter { detail: "no candidate formats" } }
+    OptimizeResult { best: winner.score, data: move winner.data, candidates: move candidates }
 }
 
 priv fn optimize_profile(icc: [u8]) -> heme.ops.IccTransform fails { heme.core.HemeError } {

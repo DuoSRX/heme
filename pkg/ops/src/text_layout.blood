@@ -333,7 +333,7 @@ priv fn FontRegistry.match_face(reg: FontRegistry, family: str, weight: u16, ita
     best
 }
 
-/// Try each CSS family in order, then any face covering the scalar. Commas
+/// Try the first 16 CSS families, then any face covering the scalar. Commas
 /// inside quoted family names do not separate entries.
 pub fn FontRegistry.resolve(reg: FontRegistry, families: str, weight: u16, italic: bool, scalar: u32)
     -> Option<(u64, u16)> {
@@ -341,7 +341,9 @@ pub fn FontRegistry.resolve(reg: FontRegistry, families: str, weight: u16, itali
     let bytes: [u8] = families
     let start = 0u64
     let quote = 0u8
+    let entries = 0u64
     for i in 0..=bytes.len() {
+        if entries == 16 { break }
         if i < bytes.len() {
             let c = bytes[i]
             if quote != 0 {
@@ -351,6 +353,7 @@ pub fn FontRegistry.resolve(reg: FontRegistry, families: str, weight: u16, itali
             if c == 34 || c == 39 { quote = c }
             if c != 44 { continue }
         }
+        entries += 1
         let name = families[start..i].trim()
         start = i+1
         if name.len() >= 2 && (name.starts_with("'") && name.ends_with("'") ||

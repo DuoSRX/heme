@@ -277,10 +277,8 @@ priv fn hc_dimensions(v: HcView) -> (u64, u64) {
     if v.rotation % 2 == 0 { (v.w, v.h) } else { (v.h, v.w) }
 }
 
-priv fn hc_raster_info(mut meta: heme.core.ImageMeta, metadata: ImageMetadata, rotation: u64, mirror: u64, prem: bool) {
-    // Leave the raw EXIF intact. Only a raster without an applied HEIF
-    // orientation still needs its EXIF transform at auto-orient time.
-    if rotation == 0 && mirror == 0 { meta.orientation = metadata.orientation }
+priv fn hc_raster_info(mut meta: heme.core.ImageMeta, metadata: ImageMetadata, prem: bool) {
+    meta.orientation = metadata.orientation
     meta.icc = profile_kind(metadata.icc)
     if prem { meta.alpha = .Premultiplied }
 }
@@ -462,7 +460,7 @@ priv fn hc_meta(plan: HcPlan) -> heme.core.ImageMeta fails { heme.core.HemeError
     let ch = 1 + 2 * av_flag(!plan.mono) + av_flag(plan.alpha)
     let meta = heme.core.ImageMeta.new(w.to_u32(), h.to_u32(), if plan.depth == 8 { .U8 } else { .U16 },
         plan.color_space, heme.core.ChannelLayout.from_channels(ch.to_u8())?)?
-    hc_raster_info(mut meta, plan.metadata, v.rotation, v.mirror, plan.prem)
+    hc_raster_info(mut meta, plan.metadata, plan.prem)
     meta
 }
 
@@ -521,12 +519,7 @@ priv fn hc_plan(d: [u8], options: DecodeOptions) -> HcPlan fails { heme.core.Hem
         plan.metadata.icc.push_bytes(d[icc.p..icc.end])
         if exif != 0 {
             let bytes = hc_payload(d, plan.items[exif - 1], 16777216)?
-            if bytes.len() < 4 { fail .MalformedInput { detail: "HEIF Exif item" } }
-            let skip = bytes.view_of().load_u32_be(0).to_u64()
-            if skip > bytes.len() - 4 { fail .MalformedInput { detail: "HEIF Exif offset" } }
-            let pos = if skip == 6 && bytes.view_of()[4..].starts_with(b"Exif\x00\x00") { 4u64 } else { 4 + skip }
-            plan.metadata.exif.push_bytes(bytes.view_of()[pos..])
-            plan.metadata.orientation = parse_exif_orientation(plan.metadata.exif.view_of())
+            av_read_exif(bytes, mut plan.metadata, plan.transform.rotation != 0 || plan.transform.mirror != 0)?
         }
     }
     plan

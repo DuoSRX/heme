@@ -209,14 +209,17 @@ priv fn av_exif(d: [u8], meta: AvBox, id: u64, mut metadata: ImageMetadata) fail
     av_read_exif(bytes.view_of(), mut metadata)?
 }
 
-priv fn av_read_exif(bytes: [u8], mut metadata: ImageMetadata) fails { heme.core.HemeError } {
-    if bytes.len() < 4 { fail .MalformedInput { detail: "AVIF Exif item" } }
+priv fn av_read_exif(bytes: [u8], mut metadata: ImageMetadata, transformed: bool = false) fails { heme.core.HemeError } {
+    if bytes.len() < 4 { fail .MalformedInput { detail: "HEIF Exif item" } }
     let skip = bytes.load_u32_be(0).to_u64()
-    if skip > bytes.len() - 4 { fail .MalformedInput { detail: "AVIF Exif offset" } }
+    if skip > bytes.len() - 4 { fail .MalformedInput { detail: "HEIF Exif offset" } }
     let pos = if skip == 6 && exif_prefix(bytes[4..]) == 6 { 4u64 } else { 4 + skip }
     metadata_limit(bytes.len() - pos)?
     metadata.exif.push_bytes(bytes[pos..])
-    metadata.orientation = parse_exif_orientation(metadata.exif.view_of())
+    // Container transforms are baked into pixels on decode. Do not let
+    // the original EXIF tag replay them on export to JPEG or PNG.
+    if transformed { metadata.normalize_orientation() }
+    else { metadata.orientation = parse_exif_orientation(metadata.exif.view_of()) }
 }
 
 // A job decodes one av01 item. Source is the rectangle contributed by that
@@ -367,7 +370,8 @@ priv fn av_plan(d: [u8], options: DecodeOptions) -> AvPlan fails { heme.core.Hem
         plan.config.metadata.icc.push_bytes(d[icc.p..icc.end])
         if exif != 0 {
             let bytes = hc_payload(d, items[exif - 1], PROFILE_LIMIT + 4)?
-            av_read_exif(bytes.view_of(), mut plan.config.metadata)?
+            let transformed = plan.config.rotation != 0 || plan.config.mirror != 0
+            av_read_exif(bytes, mut plan.config.metadata, transformed)?
         }
     }
     plan.items = move items

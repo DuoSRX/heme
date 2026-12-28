@@ -328,7 +328,7 @@ priv fn write_stamp(input: str, output: str, o: StampOptions) -> str needs { std
     let src = pipe.add_raster(move decoded.0.image)?
     let alpha = o.blend is .Clear | .Source | .In | .Out | .DestIn | .DestOut | .DestAtop | .Xor
     let oriented = heme.ops.add_auto_orient(mut pipe, src)?
-    normalize_orientation(mut metadata)
+    metadata.normalize_orientation()
     let base = stamp_canvas(mut pipe, oriented, alpha)?
     if pipe.meta_of(src)?.color_space != pipe.meta_of(base)?.color_space { metadata.icc.clear() }
     let overlay = stamp_overlay(mut pipe, base, o)?

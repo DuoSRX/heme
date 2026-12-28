@@ -554,7 +554,7 @@ priv fn gm_permute<T: std.Copy>(src: [T], mut dst: [T], tile: heme.core.TileBuff
     }
 }
 
-priv fn gm_turn_image(img: heme.core.RasterImage, tag: heme.core.ExifOrientation)
+priv fn turn_raster(img: heme.core.RasterImage, tag: heme.core.ExifOrientation)
     -> heme.core.RasterImage fails { heme.core.HemeError } {
     let meta = img.meta
     if tag.swaps_axes() { meta = meta.with_size(meta.height, meta.width)? }
@@ -570,16 +570,16 @@ priv fn gm_turn_image(img: heme.core.RasterImage, tag: heme.core.ExifOrientation
 priv fn gm_turn(bundle: GainMapBundle, tag: heme.core.ExifOrientation) -> GainMapBundle fails { heme.core.HemeError } {
     gm_check_bundle(bundle)?
     if tag == .Normal { return bundle.clone() }
-    gm_edited(bundle, gm_turn_image(bundle.base.image, tag)?, gm_turn_image(bundle.gain_map, tag)?)
+    gm_edited(bundle, turn_raster(bundle.base.image, tag)?, turn_raster(bundle.gain_map, tag)?)
 }
 
 /// Consume the base EXIF orientation exactly once, even for a smaller or
-/// untagged secondary image. An already oriented HEIF raster can retain raw EXIF.
+/// untagged secondary image.
 pub fn orient_gain_map_bundle(bundle: GainMapBundle) -> GainMapBundle fails { heme.core.HemeError } {
     let out = gm_turn(bundle, bundle.base.image.meta.orientation)?
     out.base.image.meta.orientation = .Normal
     out.gain_map.meta.orientation = .Normal
-    anim_update_orientation(mut out.base.metadata, .Normal)
+    out.base.metadata.normalize_orientation()
     out
 }
 
@@ -1273,9 +1273,12 @@ priv fn gm_avif_props(mut out: Vec<u8>, base: [u8], map: [u8], primary: AvBox, s
     let orig = av_find(base, a, b"ipco")?
     let count = 0u8
     out.push_bytes(base[orig.p..orig.end])
+    // Reuse the primary's ordered transforms on the gain and tone-map items.
+    let transforms: Vec<u8> = []
     while orig.p < orig.end {
-        let _ = hc_box(mut orig, base)?
+        let prop = hc_box(mut orig, base)?
         count += 1
+        if hc_is(prop, b"irot") || hc_is(prop, b"imir") { transforms.push(128 + count) }
     }
     let other = av_find(map, b, b"ipco")?
     // The gain stream has ispe, av1C, pixi and nclx. Its samples have no
@@ -1313,16 +1316,18 @@ priv fn gm_avif_props(mut out: Vec<u8>, base: [u8], map: [u8], primary: AvBox, s
     out.push_u32_be(hc_take(mut assoc, base, 4)?.to_u32() + 2)
     out.push_bytes(base[assoc.p..assoc.end])
     out.push_u16_be(tone_id)
-    out.push(3)
+    out.push(3 + transforms.len().to_u8())
     out.push(1)
     out.push(count + 5)
     out.push(count + 6)
+    out.append_copy(transforms)
     out.push_u16_be(map_id)
-    out.push(4)
+    out.push(4 + transforms.len().to_u8())
     out.push(count + 1)
     out.push(count + 130)
     out.push(count + 3)
     out.push(count + 4)
+    out.append_copy(transforms)
     av_end(mut out, ma)
     av_end(mut out, props)
 }
@@ -1426,7 +1431,7 @@ priv fn gm_encode_avif(base: heme.core.RasterImage, gain_map: heme.core.RasterIm
     gm_check_map(gain_map)?
     let tone = serialize_iso21496_metadata(gm_meta, .Tmap)?
     let main = av_encode(base, img_meta, options)?
-    let secondary = av_encode(gain_map, ImageMetadata.empty(), options)?
+    let secondary = av_encode(gain_map, ImageMetadata.empty(), options, true)?
     let mono = base.meta.channels() < 3 && gain_map.meta.layout == .Gray && !gm_meta.is_multichannel
     gm_avif_mux(main, secondary, tone, mono, gm_meta.alternate_hdr_headroom > gm_meta.base_hdr_headroom)?
 }

@@ -125,3 +125,81 @@ test "CLI optimize batch reports totals, preserves originals on collision and cl
         assert std.sys.Fs.list(fixed)?.len() == 1 && std.sys.Fs.read("$fixed/alpha.jpg")?.view_of() == b"original"
     }
 }
+
+test "CLI optimize rejects GIF WebP and AVIF animations without a frame selection" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let src = temp.join("animated")?
+        let out = temp.join("frame.qoi")?
+        for fmt in [heme.codecs.CodecFormat.Gif, .Webp, .Avif] {
+            let data = heme.codecs.encode_animated(cli_animation()?, fmt, heme.codecs.EncodeOptions { lossless: true })?
+            std.sys.Fs.write(src, data)?
+            assert execute(["optimize", src.clone(), out.clone()]) == 2
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("--first-frame") && !std.sys.Fs.exists(out)?
+            assert execute(["optimize", src.clone(), out.clone(), "--page", "1"]) == 0
+            assert heme.codecs.decode_qoi(std.sys.Fs.read(out)?, heme.codecs.DecodeOptions {})?.image.tile.u8_data[2] >= 245
+            std.sys.Fs.remove(out)?
+        }
+    }
+}
+
+test "CLI optimize guards auto names, missing extensions, aliases and batch inputs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let dir = temp.path()
+        let src = temp.join("photo.jpg")?
+        let jpeg = sample_jpeg()?
+        std.sys.Fs.write(src, jpeg)?
+        let name = if std.os.macos() || std.path.host_flavor() == .Windows { "PHOTO" } else { "photo" }
+        for path in ["$dir/photo.auto", "$dir/./$name.auto", "$dir/photo"] {
+            assert execute(["optimize", src.clone(), path.clone(), "--formats", "jpg"]) == 2
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("overwrite input") && std.sys.Fs.read(src)? == jpeg
+        }
+        assert execute(["optimize", "--batch", dir.clone(), dir.clone(), "--formats", "jpg"]) == 2
+        assert std.sys.Fs.read(src)? == jpeg && std.sys.Fs.list(dir)?.len() == 1
+        if (try std.sys.Fs.symlink(src, "$dir/link.jpg")) is .Ok {
+            assert execute(["optimize", src.clone(), "$dir/link.auto", "--formats", "jpg"]) == 2
+            assert std.sys.Fs.read(src)? == jpeg
+        }
+        let qoi = heme.codecs.encode_qoi(pattern(1)?)?
+        std.sys.Fs.write("$dir/tiny.qoi", qoi)?
+        assert execute(["optimize", "$dir/tiny.qoi", "$dir/tiny.png", "--formats", "jpg,qoi"]) == 2
+        assert std.sys.Fs.read("$dir/tiny.qoi")? == qoi
+    }
+}
+
+test "CLI optimize preserves JPEG and AVIF gain maps at the winning quality and reports final bytes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let src = temp.join("source.jpg")?
+        std.sys.Fs.write(src, cli_hdr(2, .Rotate90)?)?
+        let input = cli_read_hdr(src)?
+        for fmt in [heme.codecs.CodecFormat.Jpeg, .Avif] {
+            let out = temp.join("out.${fmt.extension()}")?
+            let report = std.json.decode<OptimizeReport>(run(["optimize", src.clone(), out.clone(), "--json",
+                "--min-q", "80", "--max-q", "80", "--min-ssim", "0.9"])?)?
+            let bytes = std.sys.Fs.read(out)?
+            assert report.output_bytes == bytes.len() && report.candidates[0].bytes < bytes.len()
+            let result = cli_read_hdr(out)?
+            assert result.metadata == input.metadata && result.base.format == fmt
+            let jpeg = fmt == .Jpeg
+            let enc = heme.codecs.EncodeOptions { quality: report.score.quality, lossless: report.score.lossless,
+                progressive: jpeg, trellis: jpeg, overshoot_deringing: jpeg }
+            let primary = heme.codecs.encode_image_parallel(input.base.image, fmt, input.base.metadata, enc)?
+            assert report.candidates[0].bytes == primary.len()
+            assert bytes == heme.codecs.encode_gain_map_bundle_parallel(input, fmt, enc)?
+            for flag in ["--strip", "--strip-gain-map"] {
+                assert execute(["optimize", src.clone(), out.clone(), flag.clone()]) == 0
+                assert !heme.codecs.has_gain_map(std.sys.Fs.read(out)?)
+            }
+        }
+        let out = temp.join("budget.jpg")?
+        let report = std.json.decode<OptimizeReport>(run(["optimize", src, out, "--json", "--max-bytes", "1kb",
+            "--min-ssim", "0.9"])?)?
+        assert report.output_bytes > 1000 && !report.score.meets_target
+        assert report.candidates[0].bytes <= 1000 && report.candidates[0].score.meets_target
+    }
+}

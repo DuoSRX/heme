@@ -47,7 +47,11 @@ test "AVIF brand list, metadata associations and orientation" {
     let md = ImageMetadata { exif: build_exif_orientation(.Rotate90), orientation: .Rotate90, icc: b"Display P3" }
     let file = encode_avif(image, md, EncodeOptions { lossless: true })?
     let items = av_parse(file.view_of(), DecodeOptions {})?
-    assert items.metadata == md && items.alpha.len() > 0
+    let normalized = ImageMetadata { exif: build_exif_orientation(.Normal), icc: md.icc.clone() }
+    assert items.metadata == normalized && items.alpha.len() > 0
+    assert items.rotation == 3 && items.mirror == 0
+    // Simulate an external file carrying both transforms and stale EXIF.
+    items.metadata = md.clone()
     assert items.nclx && items.matrix == 0 && items.primaries == 1 && items.transfer == 13 && items.full
     let stripped = av_parse(file.view_of(), DecodeOptions { preserve_metadata: false })?
     assert stripped.metadata == ImageMetadata.empty()
@@ -59,7 +63,8 @@ test "AVIF brand list, metadata associations and orientation" {
             let oriented = av_file(items)
             let meta = probe_avif(oriented.view_of(), DecodeOptions {})?
             let result = decode_avif_raw(oriented.view_of(), DecodeOptions {})?
-            assert result.image.meta == meta && result.metadata == md
+            assert result.image.meta == meta
+            assert result.metadata == if rotation == 0 && mirror == 0 { md } else { normalized }
             assert meta.icc == .DisplayP3
             assert meta.orientation == if rotation == 0 && mirror == 0 { .Rotate90 } else { .Normal }
             let w = meta.width.to_u64()
@@ -76,6 +81,29 @@ test "AVIF brand list, metadata associations and orientation" {
                 }
                 for c in 0..4u64 { assert result.image.tile.u8_data[4 * i + c] == image.tile.u8_data[4 * original + c] }
             }
+        }
+    }
+}
+
+test "AVIF writes all pending orientations as item transforms for color and alpha" {
+    let image = webp_pattern(7, 13, 4)?
+    for i in 1u16..=8 {
+        let tag = heme.core.ExifOrientation.from_tag(i)
+        let expected = turn_raster(image, tag)?
+        for source in 0..3u64 {
+            let md = ImageMetadata.empty()
+            image.meta.orientation = .Normal
+            if source == 0 { md.exif = build_exif_orientation(tag) }
+            else if source == 1 { md.orientation = tag }
+            else { image.meta.orientation = tag }
+            let bytes = encode_avif(image, md, EncodeOptions { lossless: true, strip_metadata: source == 2 })?
+            let items = av_parse(bytes, DecodeOptions {})?
+            assert (items.rotation != 0) == (i == 3 || i >= 5)
+            assert (items.mirror != 0) == (i == 2 || i == 4 || i == 5 || i == 7)
+            let decoded = decode_avif(bytes, DecodeOptions {})?
+            assert decoded.image.tile == expected.tile && decoded.image.meta.orientation == .Normal
+            assert decoded.metadata.orientation == .Normal
+            if source == 0 { assert decoded.metadata.exif == build_exif_orientation(.Normal) }
         }
     }
 }

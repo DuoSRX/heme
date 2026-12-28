@@ -88,6 +88,34 @@ test "HEIC lossless GBR, alpha, Exif, ICC and metadata stripping" {
     assert replaced
 }
 
+test "HEIC applied irot resets EXIF before JPEG and PNG export" {
+    let src = std.enc.base64_decode_vec(HC_LOSSLESS, .Standard)?
+    let meta = gm_avif_meta(src)?
+    let props = av_find(src, meta, b"iprp")?
+    let co = av_find(src, props, b"ipco")?
+    let ma = av_find(src, props, b"ipma")?
+    let loc = av_find(src, meta, b"iloc")?
+    // Add property 9 and use it after clap in place of the color pixi.
+    let d = src.slice(0, co.end)
+    let rotation = av_begin(mut d, b"irot")
+    d.push(3)
+    av_end(mut d, rotation)
+    d.push_bytes(src.view_of()[co.end..])
+    for p in [meta.p - 12, props.p - 8, co.p - 8, loc.p + 12, loc.p + 30, loc.p + 48] {
+        d.put_u32_be(p, src.view_of().load_u32_be(p) + 9)
+    }
+    d[ma.p + 9 + 14] = 0x84
+    d[ma.p + 9 + 15] = 0x89
+    let result = decode_heic(d, DecodeOptions {})?
+    assert result.image.meta.orientation == .Normal && result.metadata.orientation == .Normal
+    assert !result.metadata.exif.is_empty() && parse_exif_orientation(result.metadata.exif) == .Normal
+    for format in [CodecFormat.Jpeg, .Png] {
+        let file = encode_image(result.image, format, result.metadata, EncodeOptions {})?
+        let decoded = decode_image(file, DecodeOptions {})?
+        assert decoded.image.meta.orientation == .Normal && decoded.metadata.exif.len() > 0
+    }
+}
+
 test "HEIC iloc v0 v1 v2 and offset validation for split extents" {
     for version in 0..3u32 {
         let d: Vec<u8> = b"abcdefgh"

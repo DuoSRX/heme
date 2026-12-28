@@ -51,7 +51,10 @@ test "codec audit AVIF cdsc selects the primary Exif and applies the TIFF offset
     let image = webp_pattern(7, 3, 4)?
     let exif = build_exif_orientation(.Rotate90)
     let md = ImageMetadata { icc: [], exif: exif.clone(), orientation: .Rotate90 }
-    let d = encode_avif(image, md, EncodeOptions { lossless: true })?
+    // Remux an EXIF-only file, without the encoder's new irot property.
+    let items = av_parse(encode_avif(image, ImageMetadata.empty(), EncodeOptions { lossless: true })?, DecodeOptions {})?
+    items.metadata = md.clone()
+    let d = av_file(items)
     assert decode_avif(d, DecodeOptions {})?.metadata == md
     // Make the second infe describe Exif 3 and the last Exif 2. The
     // original cdsc and iloc still link item 3 to the primary.
