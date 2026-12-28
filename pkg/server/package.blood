@@ -2,10 +2,10 @@ Package {
     name: "heme.server"
     entry: "heme.server.main"
     deps: [
-        Dep { name: "heme.core", source: .Path { path: "../core" }, caps: [.Scheduler] }
-        Dep { name: "heme.ops", source: .Path { path: "../ops" }, caps: [.Scheduler] }
-        Dep { name: "heme.codecs", source: .Path { path: "../codecs" }, caps: [.Scheduler] }
-        Dep { name: "heme.cli", source: .Path { path: "../cli" }, caps: [.Scheduler] }
+        Dep { name: "heme.core", caps: [.Scheduler] }
+        Dep { name: "heme.ops", caps: [.Scheduler] }
+        Dep { name: "heme.codecs", caps: [.Scheduler] }
+        Dep { name: "heme.cli", caps: [.Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }
