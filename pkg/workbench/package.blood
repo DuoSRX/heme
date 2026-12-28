@@ -2,10 +2,10 @@ Package {
     name: "heme.workbench"
     entry: "heme.workbench.main"
     deps: [
-        Dep { name: "heme.core", source: .Path { path: "../core" }, caps: [.Scheduler] }
-        Dep { name: "heme.ops", source: .Path { path: "../ops" }, caps: [.Scheduler] }
-        Dep { name: "heme.codecs", source: .Path { path: "../codecs" }, caps: [.Scheduler] }
-        Dep { name: "heme.wasm", source: .Path { path: "../wasm" }, caps: [.Scheduler] }
+        Dep { name: "heme.core", caps: [.Scheduler] }
+        Dep { name: "heme.ops", caps: [.Scheduler] }
+        Dep { name: "heme.codecs", caps: [.Scheduler] }
+        Dep { name: "heme.wasm", caps: [.Scheduler] }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
     ]
