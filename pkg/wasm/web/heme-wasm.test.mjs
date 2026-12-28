@@ -93,3 +93,77 @@ test("optimize rejects invalid options before allocating and keeps older ABI v1 
   assert.equal(heme.version(), 1);
   assert.throws(() => heme.optimize(input), /does not support optimize/);
 });
+
+test("phash retries counted JSON and diff snapshots both inputs, retries and owns its heatmap", () => {
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  const allocations = new Set();
+  const calls = [];
+  const hashes = { format: "png", width: 1025, height: 1024, dhash: "0000000000000001", phash: "ffffffffffffffff" };
+  const json = new TextEncoder().encode(JSON.stringify(hashes).padEnd(300));
+  const meta = new TextEncoder().encode(JSON.stringify({ ...hashes, size_mismatch: false }).padEnd(2050) + "\0");
+  const size = hashes.width * hashes.height * 4;
+  const heme = new HemeWasm({ exports: {
+    memory, heme_version: () => 1,
+    blood_alloc(len) {
+      const ptr = memory.grow(Math.ceil(len / 65536)) * 65536;
+      allocations.add(ptr);
+      return ptr;
+    },
+    blood_free: ptr => assert.ok(allocations.delete(ptr)),
+    heme_phash(ptr, len, out, capacity) {
+      assert.deepEqual([...new Uint8Array(memory.buffer, ptr, len)], [1, 2]);
+      if (capacity < json.length) {
+        new DataView(memory.buffer).setUint32(out, json.length, true);
+        return -2;
+      }
+      new Uint8Array(memory.buffer, out, capacity).set(json);
+      return json.length;
+    },
+    heme_diff(a, alen, b, blen, delta, flags, out, capacity, info, infoLen) {
+      assert.deepEqual([...new Uint8Array(memory.buffer, a, alen)], [1, 2]);
+      assert.deepEqual([...new Uint8Array(memory.buffer, b, blen)], [3, 4]);
+      calls.push([delta, flags]);
+      memory.grow(1);
+      const n = flags & 1 ? size : 0;
+      if (capacity < n || infoLen < meta.length) {
+        const view = new DataView(memory.buffer);
+        view.setUint32(out, n, true);
+        view.setUint32(info, meta.length, true);
+        return -2;
+      }
+      assert.deepEqual([capacity, infoLen], [n, meta.length]);
+      new Uint8Array(memory.buffer, out, n).fill(255);
+      new Uint8Array(memory.buffer, info, infoLen).set(meta);
+      return n;
+    },
+  } });
+  const input = new Uint8Array(memory.buffer, 40, 4);
+  input.set([1, 2, 3, 4]);
+  const result = heme.diff(input.subarray(0, 2), input.subarray(2));
+  const a = Uint8Array.of(1, 2);
+  const b = Uint8Array.of(3, 4);
+  assert.deepEqual(heme.phash(a.buffer), hashes);
+  assert.equal(heme.diff(a, b, { heatmap: false, ignoreAlpha: true, autoOrient: false,
+    resizeToMatch: true, deltaE: 0 }).heatmap, null);
+  heme.diff(a, b, { heatmap: false, deltaE: 1.236 });
+  assert.deepEqual(calls, [[200, 5], [200, 5], [0, 10], [0, 10], [124, 4], [124, 4]]);
+  assert.equal(allocations.size, 0);
+  assert.ok(result.heatmap instanceof Uint8ClampedArray);
+  assert.equal(result.heatmap.length, size);
+  assert.equal(result.heatmap.at(-1), 255);
+  assert.ok(Number.isFinite(result.elapsed_ms) && result.elapsed_ms >= 0);
+});
+
+test("diff validates options before allocation and reports missing ABI v1 exports", () => {
+  const old = new HemeWasm({ exports: { heme_version: () => 1 } });
+  const input = Uint8Array.of(1);
+  assert.throws(() => old.diff(input, input), { message: "heme.wasm does not export heme_diff" });
+  assert.throws(() => old.phash(input), { message: "heme.wasm does not export heme_phash" });
+  const heme = new HemeWasm({ exports: { heme_version: () => 1, heme_diff() {} } });
+  for (const deltaE of [-1, 100.01, Infinity, NaN, "0"]) {
+    assert.throws(() => heme.diff(input, input, { deltaE }), RangeError);
+  }
+  for (const options of [null, [], { heatmap: 1 }, { ignoreAlpha: "false" }, { autoOrient: 0 }, { resizeToMatch: null }]) {
+    assert.throws(() => heme.diff(input, input, options), TypeError);
+  }
+});

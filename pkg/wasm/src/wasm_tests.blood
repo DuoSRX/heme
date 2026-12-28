@@ -13,7 +13,7 @@ priv fn fixture() -> heme.core.RasterImage fails { heme.core.HemeError } {
     img
 }
 
-test "Wasm probe, preview and transcode use the first displayed WebP frame" {
+test "Wasm probe, preview, transcode, diff and hashes use the first displayed WebP frame" {
     // Lossless 2x1 red frame followed by blue.
     let webp = std.enc.base64_decode_vec("UklGRoQAAABXRUJQVlA4WAoAAAACAAAAAQAAAAAAQU5JTQYAAAD/////AABBTk1GKAAAAAAAAAAAAAEAAAAAAGQAAAJWUDhMDwAAAC8BAAAABxD9j/4HIqL/AQBBTk1GKAAAAAAAAAAAAAEAAAAAAGQAAABWUDhMDwAAAC8BAAAABxDR//4HIqL/AQA=", .Standard)?
     let info = std.json.Cursor.new(probe_image_json(webp)?)
@@ -23,6 +23,11 @@ test "Wasm probe, preview and transcode use the first displayed WebP frame" {
     assert run_pipeline_rgba(webp, "", 1)?.rgba == red
     let png = transcode_image(webp, "orient", "png", 85, false)?
     assert run_pipeline_rgba(png, "", 1)?.rgba == red
+    let report = std.json.Cursor.new(diff_images(webp, png, heme.ops.DiffOptions {})?.meta_json)
+    assert report.field("max_channel_diff")?.as_u64()? == 0
+    let hashes = std.json.Cursor.new(phash_image_json(webp)?)
+    assert hashes.field("dhash")?.as_str()? == "0000000000000000"
+    assert hashes.field("phash")?.as_str()? == "0000000000000001"
 }
 
 test "Wasm converts CMYK JPEG and Display P3 PNG when the encoder cannot carry the profile" {
@@ -45,6 +50,11 @@ test "Wasm converts CMYK JPEG and Display P3 PNG when the encoder cannot carry t
     let kept = transcode_image(p3, "", "png", 85, false)?
     let decoded = heme.codecs.decode_png(kept, heme.codecs.DecodeOptions {})?
     assert !decoded.metadata.icc.is_empty() && decoded.image.tile.u8_data == [128u8, 64, 32, 128, 64, 32]
+    for input in [cmyk, p3] {
+        let srgb = transcode_image(input, "", "qoi", 85, true)?
+        let result = diff_images(input, srgb, heme.ops.DiffOptions {})?
+        assert std.json.Cursor.new(result.meta_json).field("max_channel_diff")?.as_u64()? == 0
+    }
 }
 
 test "probe and trace include partial final strips and exact RGB expansion" {
@@ -444,4 +454,110 @@ test "Wasm falls back to the primary when the secondary JPEG is damaged" {
     let out = transcode_image(jpg, "orient", "avif", 85, false)?
     assert !heme.codecs.has_gain_map(out)
     assert out == transcode_image(jpg.view_of()[..second], "orient", "avif", 85, false)?
+}
+
+test "Wasm phash and identical diff return exact ABI retry sizes and stable hashes" {
+    let image = fixture()?
+    let input = heme.codecs.encode_qoi(image)?
+    let out = Vec.filled<u8>(4, 0)
+    let meta = Vec.filled<u8>(4, 0)
+    assert heme_phash(b"bad", mut out) == -1
+    assert heme_phash(input, mut out) == -2
+    let n = out.view_of().load_u32_le(0).to_u64()
+    assert n == phash_image_json(input)?.len()
+    out = Vec.filled<u8>(n, 255)
+    assert heme_phash(input, mut out) == n.to_i32()
+    let hashes = std.json.Cursor.new(out.view_of())
+    assert hashes.field("format")?.as_str()? == "qoi"
+    assert hashes.field("dhash")?.as_str()? == heme.ops.hash_hex(heme.ops.compute_dhash(image)?)
+    assert hashes.field("phash")?.as_str()? == heme.ops.hash_hex(heme.ops.compute_phash(image)?)
+    assert heme_diff(input, b"bad", 0, 5, mut out, mut meta) == -1
+    assert heme_diff(input, input, 10001, 5, mut out, mut meta) == -1
+    assert heme_diff(input, input, 0, 5, mut out, mut meta) == -2
+    assert out.view_of().load_u32_le(0) == 2048
+    let size = meta.view_of().load_u32_le(0).to_u64()
+    out = Vec.filled<u8>(2048, 0)
+    meta = Vec.filled<u8>(size - 1, 255)
+    assert heme_diff(input, input, 0, 5, mut out, mut meta) == -2
+    assert meta.view_of().load_u32_le(0).to_u64() == size
+    meta.push(255)
+    assert heme_diff(input, input, 0, 5, mut out, mut meta) == 2048
+    assert meta[size - 1] == 0
+    let report = std.json.Cursor.new(meta.view_of()[..size - 1])
+    assert report.field("total_pixels")?.as_u64()? == 512 && report.field("diff_pixels")?.as_u64()? == 0
+    assert report.field("ssim")?.as_f64()? == 1.0 && report.field("psnr_rgb")?.as_f64()? == 100.0
+    for name in ["dhash", "phash"] {
+        assert report.field("${name}_a")?.as_str()? == report.field("${name}_b")?.as_str()?
+        assert report.field("${name}_distance")?.as_u64()? == 0
+        assert report.field("${name}_similarity")?.as_f64()? == 1.0
+    }
+}
+
+test "Wasm JPEG diff expands the ops heatmap to opaque RGBA in raster order" {
+    let image = fixture()?
+    let original = heme.codecs.encode_qoi(image)?
+    let jpg = transcode_image(original, "", "jpeg", 35, false)?
+    let options = heme.ops.DiffOptions {}
+    let result = diff_images(original, jpg, options)?
+    let report = std.json.Cursor.new(result.meta_json)
+    assert report.field("diff_pixels")?.as_u64()? > 0 && report.field("ssim")?.as_f64()? < 1.0
+    assert report.field("psnr_luma")?.as_f64()? < 100.0 && report.field("mean_delta_e")?.as_f64()? > 0.0
+    let decoded = heme.codecs.decode_image(jpg, decode_options(jpg))?
+    let expected = heme.ops.compare_images(image, decoded.image, options)?
+    let .Some(rgb) = expected.heatmap else {
+        assert false
+        return
+    }
+    assert result.heatmap_rgba.len() == 2048
+    for i in 0u64..512u64 {
+        for c in 0u64..3u64 { assert result.heatmap_rgba[4 * i + c] == rgb.tile.u8_data[3 * i + c] }
+        assert result.heatmap_rgba[4 * i + 3] == 255
+    }
+}
+
+test "Wasm diff honors zero threshold, alpha and disabled heatmap" {
+    let m = heme.core.ImageMeta.rgba_u8(2, 1)?
+    let a = heme.codecs.encode_qoi(heme.core.RasterImage.from_u8(m, [100, 0, 0, 255, 0, 0, 0, 255])?)?
+    let b = heme.codecs.encode_qoi(heme.core.RasterImage.from_u8(m, [101, 0, 0, 255, 0, 0, 0, 0])?)?
+    let out = Vec.filled<u8>(4, 255)
+    let meta = Vec.filled<u8>(4, 0)
+    assert heme_diff(a, b, 0, 0, mut out, mut meta) == -2
+    assert out.view_of().load_u32_le(0) == 0
+    meta = Vec.filled<u8>(2048, 255)
+    for (threshold, flags, changed) in [(0u32, 0u32, 2u64), (0, 2, 1), (200, 0, 1), (200, 2, 0), (10000, 0, 0)] {
+        assert heme_diff(a, b, threshold, flags, mut out, mut meta) == 0
+        let end = meta.view_of().find(0, meta.len(), b"\x00")
+        let report = std.json.Cursor.new(meta.view_of()[..end])
+        assert report.field("diff_pixels")?.as_u64()? == changed
+    }
+}
+
+test "Wasm diff orients both images and preserves original dimensions and hashes when resizing B" {
+    let md = heme.codecs.ImageMetadata.empty()
+    md.orientation = .Rotate90
+    let jpg = heme.codecs.encode_jpeg(fixture()?, md, heme.codecs.EncodeOptions {})?
+    let turned = transcode_image(jpg, "orient", "png", 85, false)?
+    let options = heme.ops.DiffOptions {}
+    let hashes = std.json.Cursor.new(phash_image_json(jpg)?)
+    assert hashes.field("width")?.as_u64()? == 16 && hashes.field("height")?.as_u64()? == 32
+    let match_info = std.json.Cursor.new(diff_images(turned, jpg, options)?.meta_json)
+    assert !match_info.field("size_mismatch")?.as_bool()? && match_info.field("total_pixels")?.as_u64()? == 512
+    assert match_info.field("max_channel_diff")?.as_u64()? == 0
+    assert match_info.field("phash_a")?.as_str()? == hashes.field("phash")?.as_str()?
+    let raw = diff_images(turned, jpg, options, DiffGeometry { auto_orient: false })?
+    assert raw.heatmap_rgba.is_empty()
+    let mismatch = std.json.Cursor.new(raw.meta_json)
+    assert mismatch.field("size_mismatch")?.as_bool()? && !mismatch.field("resized_b")?.as_bool()?
+    for key in ["total_pixels", "diff_pixels", "diff_ratio", "max_channel_diff", "mae", "rmse",
+        "psnr_rgb", "psnr_luma", "ssim", "max_delta_e", "mean_delta_e"] {
+        assert mismatch.field(key)?.as_f64()? == 0.0
+    }
+    let resized = diff_images(turned, jpg, options, DiffGeometry { auto_orient: false, resize_to_match: true })?
+    assert resized.heatmap_rgba.len() == 2048
+    let info = std.json.Cursor.new(resized.meta_json)
+    assert !info.field("size_mismatch")?.as_bool()? && info.field("resized_b")?.as_bool()?
+    assert info.field("width")?.as_u64()? == 16 && info.field("height")?.as_u64()? == 32
+    assert info.field("width_b")?.as_u64()? == 32 && info.field("height_b")?.as_u64()? == 16
+    assert info.field("total_pixels")?.as_u64()? == 512
+    for key in ["dhash_b", "phash_b"] { assert info.field(key)?.as_str()? == mismatch.field(key)?.as_str()? }
 }

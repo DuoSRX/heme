@@ -100,3 +100,75 @@ test("compiled heme.wasm runs ABI v1, HDR transcoding and optimization with zero
   assert.equal(over.meets_target, false);
   assert.equal(heme.optimize(SAMPLE_SVG).candidates.length, 3);
 });
+
+test("compiled diff and phash share hashes, preserve B's original size and return optional RGBA", async () => {
+  const { instance } = await WebAssembly.instantiate(await readFile(wasmPath), {});
+  const heme = new HemeWasm(instance);
+  const a = heme.phash(SAMPLE_SVG);
+  assert.deepEqual([a.format, a.width, a.height], ["svg", 32, 32]);
+  assert.match(a.dhash, /^[0-9a-f]{16}$/);
+  assert.match(a.phash, /^[0-9a-f]{16}$/);
+  const same = heme.diff(SAMPLE_SVG, SAMPLE_SVG, { deltaE: 0, heatmap: false });
+  assert.equal(same.heatmap, null);
+  assert.deepEqual([same.diff_pixels, same.ssim, same.psnr_rgb, same.psnr_luma], [0, 1, 100, 100]);
+  assert.deepEqual([same.dhash_similarity, same.phash_similarity], [1, 1]);
+  const jpg = heme.transcode(SAMPLE_SVG, "blur:2", "jpg", 50).bytes;
+  const changed = heme.diff(SAMPLE_SVG, jpg);
+  assert.equal(changed.format_b, "jpeg");
+  assert.ok(changed.diff_pixels > 0 && changed.mean_delta_e > 0 && changed.ssim < 1);
+  assert.ok(Number.isFinite(changed.elapsed_ms) && changed.elapsed_ms >= 0);
+  assert.ok(changed.heatmap instanceof Uint8ClampedArray);
+  assert.equal(changed.heatmap.length, 32 * 32 * 4);
+  for (let i = 3; i < changed.heatmap.length; i += 4) assert.equal(changed.heatmap[i], 255);
+
+  const png = heme.transcode(SAMPLE_SVG, "resize:16x8:force,negate", "png").bytes;
+  const b = heme.phash(png);
+  const mismatch = heme.diff(SAMPLE_SVG, png);
+  assert.deepEqual([mismatch.size_mismatch, mismatch.resized_b, mismatch.heatmap], [true, false, null]);
+  for (const key of ["total_pixels", "diff_pixels", "diff_ratio", "max_channel_diff", "mae", "rmse",
+    "psnr_rgb", "psnr_luma", "ssim", "max_delta_e", "mean_delta_e"]) assert.equal(mismatch[key], 0, key);
+  const resized = heme.diff(SAMPLE_SVG, png, { resizeToMatch: true });
+  assert.deepEqual([resized.size_mismatch, resized.resized_b, resized.total_pixels], [false, true, 1024]);
+  assert.equal(resized.heatmap.length, 4096);
+  for (const result of [mismatch, resized]) {
+    assert.deepEqual([result.width, result.height, result.width_a, result.height_a, result.width_b, result.height_b],
+      [32, 32, 32, 32, 16, 8]);
+    assert.deepEqual([result.format_a, result.bytes_a, result.format_b, result.bytes_b],
+      ["svg", SAMPLE_SVG.length, "png", png.length]);
+    for (const name of ["dhash", "phash"]) {
+      const bits = (BigInt("0x" + a[name]) ^ BigInt("0x" + b[name])).toString(2);
+      const distance = bits.replaceAll("0", "").length;
+      assert.equal(result[name + "_a"], a[name]);
+      assert.equal(result[name + "_b"], b[name]);
+      assert.equal(result[name + "_distance"], distance);
+      assert.equal(result[name + "_similarity"], 1 - distance / 64);
+    }
+  }
+  assert.throws(() => heme.diff(SAMPLE_SVG, Uint8Array.of(0)), /rejected/);
+  assert.throws(() => heme.phash(Uint8Array.of(0)), /rejected/);
+});
+
+test("large heatmaps retry once and reuse the learned size on threshold edits", async () => {
+  const { instance } = await WebAssembly.instantiate(await readFile(wasmPath), {});
+  const counts = [];
+  const heme = new HemeWasm({ exports: {
+    ...instance.exports,
+    heme_diff(...args) {
+      const count = instance.exports.heme_diff(...args);
+      counts.push(count);
+      return count;
+    },
+  } });
+  const svg = new TextEncoder().encode(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="1025" height="1024">' +
+      '<rect width="1025" height="1024" fill="#ffaa00"/></svg>'
+  );
+  const size = 1025 * 1024 * 4;
+  for (const deltaE of [0, 1]) {
+    const { heatmap, diff_pixels } = heme.diff(svg, svg, { deltaE });
+    assert.equal(heatmap.length, size);
+    assert.equal(heatmap.at(-1), 255);
+    assert.equal(diff_pixels, 0);
+  }
+  assert.deepEqual(counts, [-2, size, size]);
+});
