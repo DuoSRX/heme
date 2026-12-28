@@ -56,6 +56,7 @@ priv fn decode_option(flag: str, args: Vec<str>, mut i: u64, mut job: Job) -> bo
         "--to-srgb" => job.to_srgb = true,
         "--lenient" => job.lenient = true,
         "--strip" => job.encode.strip_metadata = true,
+        "--strip-gain-map" => job.strip_gain_map = true,
         _ => return false,
     }
     true
@@ -111,7 +112,6 @@ priv fn run(args: Vec<str>) -> str needs {
         if decode_option(flag, args, mut i, mut job)? { continue }
         match flag {
             "--flatten" => flatten = .Some(heme.ops.parse_hex_color(argument(args, mut i)?)?),
-            "--strip-gain-map" => job.strip_gain_map = true,
             "--hdr-tonemap" => {
                 let exposure = if i < args.len() && !args[i].starts_with("--") {
                     real(argument(args, mut i)?)?

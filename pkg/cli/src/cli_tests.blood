@@ -1318,3 +1318,70 @@ test "CLI HDR large JPEG bypasses the primary-only streaming reader and writer" 
         assert info.present && info.gain_map_width == 175 && info.gain_map_height == 128
     }
 }
+
+test "CLI damaged gain map falls back for convert and optimize but fails explicit tone mapping" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let src = temp.join("damaged.jpg")?
+        let out = temp.join("out.jpg")?
+        let jpg = cli_hdr(2)?
+        let second = jpg.view_of().find(2, jpg.len(), b"\xff\xd8")
+        let table = jpg.view_of().find(second, jpg.len(), b"\xff\xdb")
+        assert table + 4 < jpg.len()
+        jpg[table + 4] = 255 // Break only the gain JPEG's quantization table.
+        assert heme.codecs.has_gain_map(jpg)
+        assert (try heme.codecs.decode_with_gain_map(jpg, heme.codecs.DecodeOptions {})).is_err()
+        std.sys.Fs.write(src, jpg)?
+        assert execute(["convert", src.clone(), out.clone(), "--hdr-tonemap"]) != 0 && !std.sys.Fs.exists(out)?
+        for command in ["convert", "optimize"] {
+            assert execute([command.clone(), src.clone(), out.clone()]) == 0
+            let data = std.sys.Fs.read(out)?
+            assert !heme.codecs.has_gain_map(data)
+            assert heme.codecs.decode_jpeg(data, heme.codecs.DecodeOptions {})?.image.meta.width == 48
+            std.sys.Fs.remove(out)?
+        }
+    }
+}
+
+test "CLI HDR remaps negative and wrapped right angles on both rasters" {
+    provide { std.tasks.PoolTasks } {
+        let jpg = cli_hdr(2)?
+        for (angle, canonical) in [("-90", "270"), ("-180", "180"), ("450", "90")] {
+            let actual = transform(jpg.clone(), Job { steps: parse_ops("rotate:$angle")? })?
+            let expected = transform(jpg.clone(), Job { steps: parse_ops("rotate:$canonical")? })?
+            assert heme.codecs.has_gain_map(actual.bytes) && actual.bytes == expected.bytes
+        }
+        assert !heme.codecs.has_gain_map(transform(move jpg, Job { steps: parse_ops("rotate:90.5")? })?.bytes)
+    }
+}
+
+test "CLI HDR tone mapping converts Display P3 before dropping ICC and uses the brighter headroom" {
+    provide { std.tasks.PoolTasks } {
+        let base = pattern(16)?
+        let gain = heme.core.RasterImage.from_u8(heme.core.ImageMeta.new(8, 8, .U8, .GraySrgb, .Gray)?,
+            Vec.filled<u8>(64, 255))?
+        let md = heme.codecs.ImageMetadata { exif: [], icc: cli_p3_profile() }
+        for hdr_base in [false, true] {
+            let job = Job { steps: [], format: .Some(.Png), hdr_tonemap: .Some(1.0f32) }
+            let meta = heme.codecs.GainMapMetadata {}
+            if hdr_base {
+                meta.base_hdr_headroom = 1.0f32
+                meta.alternate_hdr_headroom = 0.0f32
+            }
+            let bytes = heme.codecs.encode_ultrahdr_jpeg(base, gain, meta, md, heme.codecs.EncodeOptions { quality: 100 })?
+            let .Some(b) = heme.codecs.decode_with_gain_map(bytes, heme.codecs.DecodeOptions {})? else { assert false
+                return
+            }
+            let srgb = heme.ops.apply_icc_transform(b.base.image, srgb_transform(md.icc)?)?
+            assert srgb.tile != b.base.image.tile
+            let hdr = heme.codecs.apply_gain_map(srgb, b.gain_map, b.metadata, 1.0f32)?
+            let expected = heme.codecs.tonemap_hdr_to_srgb(hdr, 1.0f32)?
+            let product = transform(bytes.clone(), job)?
+            let actual = heme.codecs.decode_png(product.bytes, heme.codecs.DecodeOptions {})?
+            assert actual.metadata.icc.is_empty() && actual.image.tile == expected.tile
+            let explicit = Job { to_srgb: true, ..job }
+            assert transform(move bytes, explicit)?.bytes == product.bytes
+        }
+    }
+}

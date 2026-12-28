@@ -335,7 +335,7 @@ priv fn svg_measure(doc: SvgDocument, mut budget: SvgBudget, mut runs: [SvgRun],
                 else { text.push_scalar(code) }
             }
             if text != "" {
-                budget.bytes += (count-c.count)*font.family.len()
+                budget.bytes += (count - c.count) * std.num.max(1u64, font.family.len()) * std.num.max(1u64, fonts.faces.len())
                 if budget.bytes > 67108864 { fail .LimitExceeded { detail: "excessive SVG font matching" } }
                 for code in heme.ops.shape_arabic(text).chars() {
                     svg_place(mut runs, mut c, k, code, font, stack, fonts)?

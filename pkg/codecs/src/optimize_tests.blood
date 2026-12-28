@@ -156,3 +156,42 @@ test "optimizer validates all formats and numerical bounds before encoding" {
         assert (try optimize_image(image, ImageMetadata.empty(), opts)) is .Err(.InvalidParameter { .. })
     }
 }
+
+test "optimizer checks the minimum before a nonmonotonic JPEG quality search" {
+    let image = heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgb_u8(16, 16)?, Vec.filled<u8>(768, 101))?
+    let md = ImageMetadata.empty()
+    let opts = OptimizeOptions { formats: [.Jpeg], min_quality: 30, max_quality: 34, min_ssim: 1.0, max_delta_e: 0.01 }
+    let best = optimize_image(image, md, opts)?.best
+    assert best.meets_target && best.quality == 30 && best.mean_delta_e == 0.0
+    opts.min_quality = 32
+    opts.max_quality = 32
+    assert !optimize_image(image, md, opts)?.best.meets_target
+}
+
+test "optimizer skips oversized WebP before or after a valid format and propagates total failure" {
+    provide { std.tasks.PoolTasks } {
+        let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(17000, 600)?)?
+        let md = ImageMetadata.empty()
+        let opts = OptimizeOptions { formats: [.Webp], try_lossless: false }
+        assert (try optimize_image(image, md, opts)) is .Err(.LimitExceeded { .. })
+        opts.formats = [.Webp, .Qoi]
+        let r = optimize_image_parallel(image, md, opts)?
+        assert r.candidates == [r.best] && r.best.format == .Qoi && r.best.meets_target
+        opts.formats = [.Qoi, .Webp]
+        let narrow = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(17000, 1)?)?
+        let serial = optimize_image(narrow, md, opts)?
+        assert serial.best.format == .Qoi && serial.candidates == [serial.best]
+        let too_wide = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(65536, 1)?)?
+        opts.formats = [.Webp, .Avif]
+        let last = try optimize_image_parallel(too_wide, md, opts)
+        assert last is .Err(.LimitExceeded { detail }) && detail == "AVIF dimensions"
+    }
+}
+
+test "optimizer scores an oriented AVIF in source coordinates" {
+    let image = webp_pattern(7, 13, 3)?
+    let md = ImageMetadata { exif: build_exif_orientation(.Rotate90), icc: [] }
+    let r = optimize_image(image, md, OptimizeOptions { formats: [.Avif], min_ssim: 1.0 })?
+    assert r.best.meets_target && r.best.ssim == 1.0
+    assert decode_avif(r.data, DecodeOptions {})?.image.tile == turn_raster(image, .Rotate90)?.tile
+}

@@ -2407,7 +2407,8 @@ priv fn svg_decode_asset(bytes: [u8], doc: SvgDocument, mut budget: SvgBudget) -
     let limits = doc.options
     limits.shrink_factor = 1
     limits.max_pixels = std.num.min(limits.max_pixels, std.num.min(16777216u64, 67108864u64 - budget.surfaces))
-    limits.preserve_metadata = false
+    // Raster decoders read EXIF orientation only when metadata is enabled.
+    limits.preserve_metadata = true
     limits.page = .None
     // Dispatch by content, including for mislabeled data URIs. Nested SVGs
     // must retain the parent's resource limits, fonts and asset lookup.
@@ -2421,6 +2422,10 @@ priv fn svg_decode_asset(bytes: [u8], doc: SvgDocument, mut budget: SvgBudget) -
     }
     let result = decode_image(bytes, limits)?
     svg_reserve(mut budget, result.image.meta.width.to_u64() * result.image.meta.height.to_u64())?
+    if result.image.meta.orientation != .Normal {
+        result.image = turn_raster(result.image, result.image.meta.orientation)?
+        result.image.meta.orientation = .Normal
+    }
     result
 }
 

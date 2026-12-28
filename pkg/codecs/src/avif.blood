@@ -33,7 +33,7 @@ priv fn av_image_meta(a: AvItems, alpha: bool = false) -> heme.core.ImageMeta fa
     let ch = 1 + 2 * av_flag(!a.mono) + av_flag(alpha || a.alpha.len() != 0)
     let meta = heme.core.ImageMeta.new(w, h, if a.depth == 8 { .U8 } else { .U16 }, cicp_color(a.primaries, a.transfer, a.mono),
         heme.core.ChannelLayout.from_channels(ch.to_u8())?)?
-    hc_raster_info(mut meta, a.metadata, a.rotation, a.mirror, a.prem)
+    hc_raster_info(mut meta, a.metadata, a.prem)
     meta
 }
 
@@ -281,7 +281,29 @@ pub fn decode_avif(data: [u8], options: DecodeOptions) -> DecodedImage fails { h
     DecodedImage { image: move decoded.image, metadata: move decoded.metadata, format: .Avif }
 }
 
-priv fn av_encode(image: heme.core.RasterImage, metadata: ImageMetadata, options: EncodeOptions) -> Vec<u8> needs { AvExecution } fails { heme.core.HemeError } {
+priv fn av_orientation(meta: heme.core.ImageMeta, metadata: ImageMetadata) -> heme.core.ExifOrientation {
+    if meta.orientation != .Normal { return meta.orientation }
+    if metadata.orientation != .Normal { return metadata.orientation }
+    parse_exif_orientation(metadata.exif)
+}
+
+// HEIF applies counterclockwise quarter turns, then mirrors the result.
+// Mirror values 1 and 2 encode imir axes 0 (top/bottom) and 1 (left/right).
+priv fn av_item_transform(tag: heme.core.ExifOrientation) -> (u64, u64) {
+    match tag {
+        .Normal => (0, 0),
+        .FlipH => (0, 2),
+        .Rotate180 => (2, 0),
+        .FlipV => (0, 1),
+        .Transpose => (3, 2),
+        .Rotate90 => (3, 0),
+        .Transverse => (3, 1),
+        .Rotate270 => (1, 0),
+    }
+}
+
+priv fn av_encode(image: heme.core.RasterImage, metadata: ImageMetadata, options: EncodeOptions, gain_map: bool = false)
+    -> Vec<u8> needs { AvExecution } fails { heme.core.HemeError } {
     check_raster(image)?
     if !options.strip_metadata {
         metadata_limit(metadata.icc.len())?
@@ -313,9 +335,14 @@ priv fn av_encode(image: heme.core.RasterImage, metadata: ImageMetadata, options
         }
         if transparent { alpha = av_encode_obus(image, 0, true, true, false)? }
     }
+    // Gain maps inherit their primary's properties during muxing.
+    let tag = if gain_map { heme.core.ExifOrientation.Normal } else { av_orientation(image.meta, metadata) }
+    let (rotation, mirror) = av_item_transform(tag)
     let a = AvItems { width: image.meta.width, height: image.meta.height, mono, main: move main, alpha: move alpha,
+        rotation, mirror,
         primaries: av_primaries(image.meta.color_space), transfer: av_transfer(image.meta.color_space),
         matrix: if rgb { 0u64 } else { 6u64 }, metadata: if options.strip_metadata { ImageMetadata.empty() } else { metadata.clone() } }
+    if tag != .Normal { a.metadata.normalize_orientation() }
     if a.main.len() + a.alpha.len() + a.metadata.icc.len() + a.metadata.exif.len() > 4294966271 {
         fail .LimitExceeded { detail: "AVIF exceeds 32-bit file offsets" }
     }

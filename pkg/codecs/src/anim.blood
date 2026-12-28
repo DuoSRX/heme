@@ -174,7 +174,7 @@ priv fn anim_mapped(mut out: AnimatedImage, move image: heme.core.RasterImage, c
         anim_budget(out.width, out.height, count, std.u64.MAX)?
         update_exif_dimensions(mut out.metadata.exif, out.width, out.height)
         if image.meta.orientation != orientation {
-            anim_update_orientation(mut out.metadata, image.meta.orientation)
+            update_exif_orientation(mut out.metadata, image.meta.orientation)
         }
     } else if image.meta.width != out.width || image.meta.height != out.height {
         fail .InvalidDimensions { width: image.meta.width, height: image.meta.height }
@@ -197,25 +197,6 @@ pub fn map_animated_frames(anim: AnimatedImage,
         out.frames.push(move mapped)
     }
     out
-}
-
-// Auto-orientation consumes the tag. Patch it in place so another reader
-// won't rotate the transformed canvases again or lose unrelated EXIF.
-priv fn anim_update_orientation(mut metadata: ImageMetadata, orientation: heme.core.ExifOrientation) {
-    metadata.orientation = orientation
-    if parse_exif_orientation(metadata.exif.view_of()) == .Normal { return }
-    // A non-normal result above validates the TIFF header and IFD0 extent.
-    let start = exif_prefix(metadata.exif.view_of())
-    let d = metadata.exif.slice_mut(start, metadata.exif.len())
-    let little = d.starts_with(b"II")
-    let pos = exif_u32(d, 4, little).to_u64()
-    for i in 0..exif_u16(d, pos, little).to_u64() {
-        let p = pos + 2 + 12 * i
-        if exif_u16(d, p, little) == 0x0112 && exif_u16(d, p + 2, little) == 3 && exif_u32(d, p + 4, little) == 1 {
-            exif_put_u16(mut d, p + 8, little, orientation.to_tag())
-            return
-        }
-    }
 }
 
 @derive(Copy)

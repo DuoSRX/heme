@@ -33,6 +33,29 @@ pub fn parse_exif_orientation(exif_bytes: [u8]) -> heme.core.ExifOrientation {
     .Normal
 }
 
+/// Mark an applied orientation as consumed. Patch only the inline SHORT
+/// to keep maker notes, unknown tags and their offsets intact.
+pub fn ImageMetadata.normalize_orientation(mut metadata: ImageMetadata) {
+    update_exif_orientation(mut metadata, .Normal)
+}
+
+priv fn update_exif_orientation(mut metadata: ImageMetadata, orientation: heme.core.ExifOrientation) {
+    metadata.orientation = orientation
+    if parse_exif_orientation(metadata.exif.view_of()) == .Normal { return }
+    // A non-normal result above validates the TIFF header and IFD0 extent.
+    let start = exif_prefix(metadata.exif.view_of())
+    let d = metadata.exif.slice_mut(start, metadata.exif.len())
+    let little = d.starts_with(b"II")
+    let pos = exif_u32(d, 4, little).to_u64()
+    for i in 0..exif_u16(d, pos, little).to_u64() {
+        let p = pos + 2 + 12 * i
+        if exif_u16(d, p, little) == 0x0112 && exif_u16(d, p + 2, little) == 3 && exif_u32(d, p + 4, little) == 1 {
+            exif_put_u16(mut d, p + 8, little, orientation.to_tag())
+            return
+        }
+    }
+}
+
 pub fn build_exif_orientation(o: heme.core.ExifOrientation) -> Vec<u8> {
     let d: Vec<u8> = b"Exif\x00\x00II"
     d.push_u16_le(42)

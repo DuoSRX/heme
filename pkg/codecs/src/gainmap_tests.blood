@@ -184,14 +184,16 @@ test "gainmap AVIF tmap preserves both AV1 items, alpha, Exif, and per-channel p
     let d = encode_avif_with_gain_map(a, g, m, img, EncodeOptions { lossless: true })?
     assert sniff_avif(d) && has_gain_map(d)
     let expected_info = GainMapInfo { present: true, headroom_stops: 2.3f32, is_multichannel: true,
-        gain_map_width: 8, gain_map_height: 5 }
+        gain_map_width: 5, gain_map_height: 8 }
     assert probe_gain_map_info(d) == expected_info
     let sdr = decode_avif(d, DecodeOptions {})?
-    assert sdr.image.tile == a.tile && sdr.image.meta.orientation == .Rotate90 && sdr.metadata.orientation == .Rotate90
+    assert sdr.image.tile == turn_raster(a, .Rotate90)?.tile && sdr.image.meta.orientation == .Normal
+    assert sdr.metadata.orientation == .Normal && sdr.metadata.exif == build_exif_orientation(.Normal)
+    let rotated = turn_raster(g, .Rotate90)?
     let .Some(result) = decode_with_gain_map(d, DecodeOptions {})? else { assert false
         return
     }
-    assert result.base == sdr && result.gain_map == g && result.metadata == m
+    assert result.base == sdr && result.gain_map == rotated && result.metadata == m
     assert result.gain_map_bytes.len() != 0
     let info = gm_avif_meta(d)?
     let primary = av_find(d, info, b"pitm")?
@@ -204,7 +206,7 @@ test "gainmap AVIF tmap preserves both AV1 items, alpha, Exif, and per-channel p
     let .Some(derived) = extract_gain_map(d)? else { assert false
         return
     }
-    assert derived.base == sdr && derived.gain_map == g
+    assert derived.base == sdr && derived.gain_map == rotated
     exif_put_u16(mut d.view_of_mut(), ref + 10, false, 1)
     assert !has_gain_map(d)
     assert probe_gain_map_info(d) == GainMapInfo {}
