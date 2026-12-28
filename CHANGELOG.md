@@ -6,6 +6,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-27
+
+### Added
+- **Local Visual Diff & Perceptual Inspector (`https://heme.cc/diff/` & Wasm ABI v1):**
+  - Exposed `heme_diff` (SSIM, PSNR, OKLab ΔE, RGBA8888 heatmap, dHash/pHash, optional Lanczos3 size matching) and `heme_phash` in `pkg/wasm` and `HemeWasm.diff()` / `HemeWasm.phash()` with zero host imports.
+  - Built a 100% client-side visual diff studio at `https://heme.cc/diff/` supporting all 15 Heme formats with Split, Heatmap, Onion-skin, Blink, and Side-by-side views, `Fit`–`8×` zoom/pan, dual 11×11 pixel loupes, live ΔE threshold slider, size-mismatch resize toggle, heatmap PNG download, and Copy JSON / Copy CLI.
+- **1-Click Ultra HDR Sample & Upgraded Converter Samples (`https://heme.cc/convert/`):**
+  - Added a 1248×832 Ultra HDR sunrise sample (`+2.4 stops` ISO 21496-1 + XMP + MPF gain map) so visitors can verify `HDR +2.4 stops` → `HDR preserved` in one click.
+  - Replaced low-res samples with crisp, distinct high-quality JPG, 24-bit PNG, WebP, AVIF, and HDR photos.
+- **Live Browser Wasm Benchmark & Multi-Arch `Dockerfile`:**
+  - Added an interactive **"Try it on your CPU"** live WebAssembly benchmark runner to `https://heme.cc/#benchmarks` (lazy-loaded on click).
+  - Added a multi-arch `Dockerfile` (`linux/amd64` and `linux/arm64`) for `heme` + `heme-server` with non-root user and `/healthz` healthcheck.
+
+### Changed
+- **3.4× Faster Wasm AVIF & 8.7× Faster Wasm Auto-SSIM (`pkg/codecs`, `pkg/ops`):**
+  - Specialized lossy AV1 superblock transforms, chroma prediction, and entropy coding; reused reconstructed AVIF tiles during optimizer probes; deferred full OKLab ΔE calculation until each format picks a winner; and added bounded logarithmic quality interpolation.
+  - Cut single-threaded Wasm AVIF Q65 from `482 ms → 140 ms` (**3.43×**) and Wasm AVIF Auto-SSIM from `6,278 ms → 724 ms` (**8.67×**), and native serial AVIF Auto-SSIM from `3,195 ms → 483 ms` (**6.61×**) with byte-identical outputs.
+
+### Fixed
+- **Converter Drag-Over Curtain Clipping (`site/convert/`):** Bounded the drop overlay headline against both viewport width and height so `DROP TO CONVERT LOCALLY.` and the status line stay cleanly framed on laptop and mobile screens (`823/823` `--release` tests, `0` lint findings).
+
 ## [0.5.0] - 2026-12-27
 
 ### Added
