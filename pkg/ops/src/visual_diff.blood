@@ -123,6 +123,52 @@ priv struct DiffPlan {
     alpha: bool,
     rows: u64,
     strips: u64,
+    ssim_only: bool = false,
+}
+
+priv fn diff_packed(m: heme.core.ImageMeta) -> bool {
+    m.format == .U8 && m.color_space == .Srgb && m.layout is .Rgb | .Rgba && m.alpha != .Premultiplied
+}
+
+@inline
+priv fn diff_byte_luma(src: [u8], i: u64) -> f64 {
+    0.2126 * src[i].to_f64() + 0.7152 * src[i + 1].to_f64() + 0.0722 * src[i + 2].to_f64()
+}
+
+// Keep the pixel, window and strip summation order of the full comparison.
+priv fn diff_similarity(a: heme.core.RasterImage, b: heme.core.RasterImage, w: u64, top: u64, end: u64)
+    -> DiffStrip fails { heme.core.HemeError } {
+    let packed = diff_packed(a.meta) && diff_packed(b.meta)
+    let ca = a.meta.channels().to_u64()
+    let cb = b.meta.channels().to_u64()
+    let s = DiffStrip {}
+    let y0 = top
+    while y0 < end {
+        let y1 = std.num.min(y0 + 8, end)
+        let x0 = 0u64
+        while x0 < w {
+            let x1 = std.num.min(x0 + 8, w)
+            let win = LumaWindow {}
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let u = if packed { diff_byte_luma(a.tile.u8_data.view_of(), y * a.tile.stride_elems + x * ca) }
+                        else { diff_luma(diff_pixel(a, x, y)?) }
+                    let v = if packed { diff_byte_luma(b.tile.u8_data.view_of(), y * b.tile.stride_elems + x * cb) }
+                        else { diff_luma(diff_pixel(b, x, y)?) }
+                    win.a += u
+                    win.b += v
+                    win.aa += u * u
+                    win.ab += u * v
+                    win.bb += v * v
+                }
+            }
+            let n = ((x1 - x0) * (y1 - y0)).to_f64()
+            s.similarity += n * window_ssim(win, n)
+            x0 = x1
+        }
+        y0 = y1
+    }
+    move s
 }
 
 priv fn diff_strip(a: heme.core.RasterImage, b: heme.core.RasterImage, plan: DiffPlan, index: u64)
@@ -132,6 +178,7 @@ priv fn diff_strip(a: heme.core.RasterImage, b: heme.core.RasterImage, plan: Dif
     let w = a.meta.width.to_u64()
     let top = index * plan.rows
     let end = std.num.min(top + plan.rows, a.meta.height.to_u64())
+    if plan.ssim_only { return diff_similarity(a, b, w, top, end)? }
     let s = DiffStrip {}
     if options.generate_heatmap { s.pixels = Vec.filled<u8>((end - top) * w * 3, 0) }
     let y0 = top
@@ -267,7 +314,27 @@ pub fn compare_images(a: heme.core.RasterImage, b: heme.core.RasterImage, option
 /// floating-point results or the order of rows in the heatmap.
 pub fn compare_images_parallel(a: heme.core.RasterImage, b: heme.core.RasterImage, options: DiffOptions)
     -> DiffMetrics needs { std.tasks.Tasks } fails { heme.core.HemeError } {
-    let plan = diff_plan(a, b, options)?
+    diff_parallel(a, b, diff_plan(a, b, options)?)?
+}
+
+/// Windowed luma SSIM alone, for quality probes without a color threshold.
+pub fn compare_ssim(a: heme.core.RasterImage, b: heme.core.RasterImage) -> f64 fails { heme.core.HemeError } {
+    let plan = diff_plan(a, b, DiffOptions { generate_heatmap: false })?
+    plan.ssim_only = true
+    diff_serial(a, b, plan)?.ssim
+}
+
+/// Parallel equivalent of compare_ssim, with deterministic strip reduction.
+pub fn compare_ssim_parallel(a: heme.core.RasterImage, b: heme.core.RasterImage)
+    -> f64 needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let plan = diff_plan(a, b, DiffOptions { generate_heatmap: false })?
+    plan.ssim_only = true
+    diff_parallel(a, b, plan)?.ssim
+}
+
+priv fn diff_parallel(a: heme.core.RasterImage, b: heme.core.RasterImage, plan: DiffPlan)
+    -> DiffMetrics needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let options = plan.options
     let workers = std.num.clamp(std.tasks.Tasks.width(), 1u64, 16u64)
     if plan.strips == 1 || workers == 1 { return diff_serial(a, b, plan)? }
     let acc = DiffStrip {}

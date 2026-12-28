@@ -507,11 +507,11 @@ test "AVIF adversarial entropy across partition and transform sizes" (seed: u64)
 }
 
 test "AVIF forward butterflies match the cosine basis in bit-reversed order" {
-    let line = Vec.filled<i64>(32, 0)
+    let line = [0i64; 32]
     for n in [4u64, 8, 16, 32] {
         for k in 0..n {
             for i in 0..n { line[i] = if i == k { 4096i64 } else { 0i64 } }
-            av_fdct(mut line.view_of_mut(), n)
+            av_fdct(mut line, n)
             for j in 0..n {
                 let angle = ((2 * k + 1) * j * 64 / n) % 256
                 let expected = if j == 0 { 2896i64 } else { AV_COS[if angle > 128 { 256 - angle } else { angle }] }
@@ -584,5 +584,54 @@ test "AVIF correlated RGB texture stays inside both rate and squared error budge
             sse += d * d
         }
         assert sse <= entry.2 * image.meta.total_samples().to_i64()
+    }
+}
+
+test "AVIF optimizer reconstruction matches a fresh decode across tile boundaries and partial edges" {
+    provide { std.tasks.PoolTasks } {
+        let md = ImageMetadata.empty()
+        let image = webp_pattern(321, 263, 4)?
+        for i in 0..image.meta.bounds().area() { image.tile.u8_data[i * 4 + 3] = 255 }
+        for q in [50u8, 65, 80] {
+            let opts = EncodeOptions { quality: q }
+            let preview: Option<heme.core.RasterImage> = .None
+            let bytes = provide { AvParallel } { av_write_still(image, md, opts, false, true, mut preview)? }
+            assert bytes == encode_avif(image, md, opts)?
+            let decoded = decode_avif(bytes, DecodeOptions {})?
+            assert preview == .Some(decoded.image)
+        }
+    }
+}
+
+test "AVIF lossy tile writer matches the shared syntax walk and inverse transforms" {
+    let image = webp_pattern(208, 136, 3)?
+    // A flat superblock, abrupt transitions, and noisy detail followed by
+    // partial superblocks exercise both writers within the same tile.
+    for y in 0..136u64 {
+        for x in 0..208u64 {
+            if y < 64 && x >= 64 && x < 128 { continue }
+            for c in 0..3u64 {
+                let i = (y * 208 + x) * 3 + c
+                image.tile.u8_data[i] = if x < 64 && y < 64 { 81u8 }
+                    else if x < 128 { (((x / 8) ^ (y / 16) ^ c) & 1).to_u8() * 255 }
+                    else { ((i * 11939 + i * i * 41) >> 5).to_u8() }
+            }
+        }
+    }
+    for q in [2u64, 76, 116, 138, 217] {
+        let f = AvFrame { w: 208, h: 136, q, sub: av_flag(q > 136), matrix: if q > 136 { 6u64 } else { 0u64 } }
+        let seq = AvBits { enc: true, data: [] }
+        let frame = AvBits { enc: true, data: [] }
+        av_seq(mut seq, mut f)?
+        av_header(mut frame, mut f)?
+        let slow = av_tile(f, 0, true, b"")
+        av_source(mut slow, f, image, false)
+        av_walk(mut slow, f)?
+        let fast = av_encoded_tile(f, 0, image, false)?
+        for p in 0..3u64 {
+            assert fast.planes[p].pixels == slow.planes[p].pixels
+            assert fast.planes[p].edges == slow.planes[p].edges
+        }
+        assert av_finish(move fast.ec) == av_finish(move slow.ec)
     }
 }

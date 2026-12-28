@@ -304,6 +304,24 @@ priv fn av_item_transform(tag: heme.core.ExifOrientation) -> (u64, u64) {
 
 priv fn av_encode(image: heme.core.RasterImage, metadata: ImageMetadata, options: EncodeOptions, gain_map: bool = false)
     -> Vec<u8> needs { AvExecution } fails { heme.core.HemeError } {
+    let preview: Option<heme.core.RasterImage> = .None
+    av_write_still(image, metadata, options, gain_map, false, mut preview)?
+}
+
+priv fn av_transparent(image: heme.core.RasterImage) -> bool {
+    if !image.meta.layout.has_alpha() { return false }
+    if image.meta.format == .U8 { return !palette_opaque_u8(image) }
+    for y in 0..image.meta.height.to_u64() {
+        for x in 0..image.meta.width.to_u64() {
+            if raster_rgba(image.tile, x, y)[3] != 255 { return true }
+        }
+    }
+    false
+}
+
+priv fn av_write_still(image: heme.core.RasterImage, metadata: ImageMetadata, options: EncodeOptions,
+    gain_map: bool, probe: bool, mut preview: Option<heme.core.RasterImage>)
+    -> Vec<u8> needs { AvExecution } fails { heme.core.HemeError } {
     check_raster(image)?
     if !options.strip_metadata {
         metadata_limit(metadata.icc.len())?
@@ -321,20 +339,15 @@ priv fn av_encode(image: heme.core.RasterImage, metadata: ImageMetadata, options
         else if quality >= 55 { 76 + (85 - quality) * 2 }
         else if quality >= 40 && !mono { 158 - (quality - 40) * 2 }
         else { 136 + (55 - quality) * 3 / 2 }
-    let main = av_encode_obus(image, q, mono, false, rgb)?
+    let transparent = av_transparent(image)
+    // For transformed items, alpha, other color spaces and very large
+    // rasters keep the normal decoder and its working-memory checks.
+    let reconstruct = probe && !mono && !transparent && image.meta.color_space == .Srgb
+        && av_orientation(image.meta, metadata) == .Normal && av_pad(image.meta.width.to_u64(), 128)
+            * av_pad(image.meta.height.to_u64(), 128) <= AV_WORK_LIMIT / 64
+    let main = av_write_obus(image, q, mono, false, rgb, reconstruct, mut preview)?
     let alpha: Vec<u8> = []
-    if image.meta.layout.has_alpha() {
-        let transparent = false
-        for y in 0..image.meta.height.to_u64() {
-            for x in 0..image.meta.width.to_u64() {
-                if raster_rgba(image.tile, x, y)[3] != 255 { transparent = true
-                    break
-                }
-            }
-            if transparent { break }
-        }
-        if transparent { alpha = av_encode_obus(image, 0, true, true, false)? }
-    }
+    if transparent { alpha = av_encode_obus(image, 0, true, true, false)? }
     // Gain maps inherit their primary's properties during muxing.
     let tag = if gain_map { heme.core.ExifOrientation.Normal } else { av_orientation(image.meta, metadata) }
     let (rotation, mirror) = av_item_transform(tag)
@@ -352,6 +365,7 @@ priv fn av_encode(image: heme.core.RasterImage, metadata: ImageMetadata, options
 priv service AvExecution {
     fn batch_size() -> u64
     fn decode_jobs(d: [u8], plan: AvPlan, first: u64, count: u64) -> Vec<AvPicture> fails { heme.core.HemeError }
+    fn encode_batch(f: AvFrame, image: heme.core.RasterImage, first: u64, n: u64) -> Vec<AvTile> fails { heme.core.HemeError }
     fn encode_tiles(f: AvFrame, image: heme.core.RasterImage, alpha: bool) -> Vec<Vec<u8>> fails { heme.core.HemeError }
     fn decode_tiles(f: AvFrame, d: [u8], offsets: [AvBox], slots: u64, mut joined: AvTile) fails { heme.core.HemeError }
 }
@@ -362,6 +376,10 @@ priv layer AvSerial: AvExecution {
         let result: Vec<AvPicture> = []
         for i in 0..count { result.push(av_serial_job(d, plan, first + i)?) }
         result
+    }
+
+    fn encode_batch(f: AvFrame, image: heme.core.RasterImage, first: u64, n: u64) -> Vec<AvTile> fails { heme.core.HemeError } {
+        [av_encoded_tile(f, first, image, false)?]
     }
 
     fn encode_tiles(f: AvFrame, image: heme.core.RasterImage, alpha: bool) -> Vec<Vec<u8>> fails { heme.core.HemeError } {
@@ -385,6 +403,10 @@ priv layer AvParallel: AvExecution needs { std.tasks.Tasks } {
         std.tasks.all_n(count, std.tasks.Tasks.width(), { i =>
             try av_serial_job(d, plan, first + i)
         })?
+    }
+
+    fn encode_batch(f: AvFrame, image: heme.core.RasterImage, first: u64, n: u64) -> Vec<AvTile> fails { heme.core.HemeError } {
+        std.tasks.all_n(n, n, { i => try av_encoded_tile(f, first + i, image, false) })?
     }
 
     fn encode_tiles(f: AvFrame, image: heme.core.RasterImage, alpha: bool) -> Vec<Vec<u8>> fails { heme.core.HemeError } {
