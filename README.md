@@ -32,10 +32,10 @@ Resize, transcode, pipe via `stdin`/`stdout`, grade with `.cube` 3D LUTs, diff v
 
 ```sh
 heme resize photo.jpg card.avif --width 800 --height 800 --smartcrop attention --quality 65
+heme optimize photo.jpg out.auto --min-ssim 0.985 --formats avif,webp,jpg
 cat photo.png | heme pipeline - - --ops "orient,lut3d:warm_film:0.8,sharpen:1.0:0.8" --format webp > out.webp
 heme watermark page.png overlay.pdf --text "© 2026 Studio" --size 32 --shadow-blur 2 --density 216
 heme diff expected.png actual.png --out heatmap.png --threshold 0.005 --json
-heme phash photo.jpg --compare copy.jpg --json
 heme-server --root ./public --allow-origin cdn.example.com --key "$KEY" --salt "$SALT" --port 8080
 ```
 
@@ -68,7 +68,7 @@ Full 17-workload tables, PSNR/SSIM breakdowns, methodology caveats, and reproduc
 
 ## <a id="conformance"></a>Conformance & Testing
 
-**`759/759` `--release` tests · `0` `std.Unsafe` · `0` C sources · `0` lint findings · `22` `pkg/verify` differential seam proofs (`1.88M+` trials, TSan clean) · `540M+` fuzz inputs (`0` traps) · `0` crashes across ~3,500+ real-world & hostile conformance files.**
+**`815/815` `--release` tests · `0` `std.Unsafe` · `0` C sources · `0` lint findings · `22` `pkg/verify` differential seam proofs (`1.88M+` trials, TSan clean) · `540M+` fuzz inputs (`0` traps) · `0` crashes across ~3,500+ real-world & hostile conformance files.**
 
 | Corpus | Scorecard | Verification & Edge Cases Covered |
 |---|---|---|
