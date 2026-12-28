@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#090909">
+  <title>Image Diff: Compare Two Images Online (PNG, HEIC, AVIF, PSD, RAW) · Heme</title>
+  <meta name="description" content="Compare two images in your browser with zero uploads. Perceptual heatmap, SSIM, ΔE, PSNR and pHash for 15 formats, measured in WebAssembly on your machine.">
+  <link rel="canonical" href="https://heme.cc/diff/">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://heme.cc/diff/">
+  <meta property="og:title" content="Free local image diff · Heme">
+  <meta property="og:description" content="Drop two images and see every changed pixel. Heatmap, SSIM, ΔE and pHash for 15 formats. Zero uploads.">
+  <meta property="og:image" content="https://heme.cc/assets/og-home.jpg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:creator" content="@DuoSRX">
+  <meta name="twitter:title" content="Free local image diff · Heme">
+  <meta name="twitter:description" content="Drop two images and see every changed pixel. Heatmap, SSIM, ΔE and pHash for 15 formats. Zero uploads.">
+  <meta name="twitter:image" content="https://heme.cc/assets/og-home.jpg">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "WebApplication",
+    "name": "Heme Diff",
+    "url": "https://heme.cc/diff/",
+    "image": "https://heme.cc/assets/og-home.jpg",
+    "applicationCategory": "MultimediaApplication",
+    "operatingSystem": "Any",
+    "browserRequirements": "Requires JavaScript and WebAssembly",
+    "description": "Free image comparison tool that runs entirely in the browser. Reads 15 formats, paints a perceptual heatmap, measures SSIM, ΔE, PSNR and perceptual hashes, and uploads nothing.",
+    "isAccessibleForFree": true,
+    "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
+    "author": {
+      "@type": "Person",
+      "name": "Xavier Perez",
+      "url": "https://xavier-perez.com",
+      "sameAs": ["https://github.com/DuoSRX", "https://x.com/DuoSRX"]
+    }
+  }
+  </script>
+  <link rel="icon" href="../assets/favicon.png">
+  <link rel="preload" href="../assets/fonts/d-din-condensed-bold.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="../assets/fonts/openmono-regular.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="./styles.css">
+  <link rel="modulepreload" href="./jobs.js">
+  <link rel="modulepreload" href="./engine.js">
+  <link rel="modulepreload" href="./viewer.js">
+  <link rel="modulepreload" href="./pixel.js">
+  <link rel="modulepreload" href="./samples.js">
+  <script type="module" src="./app.js"></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to diff</a>
+<svg class="defs" width="0" height="0" aria-hidden="true">
+  <defs>
+    <filter id="ink" color-interpolation-filters="sRGB">
+      <feTurbulence type="fractalNoise" baseFrequency=".47" numOctaves="3" result="paper"/>
+      <feDisplacementMap in="SourceGraphic" in2="paper" scale="2.5" xChannelSelector="R" yChannelSelector="G"/>
+    </filter>
+    <filter id="stamp" color-interpolation-filters="sRGB">
+      <feTurbulence type="fractalNoise" baseFrequency=".39" numOctaves="3" seed="4" result="noise"/>
+      <feDisplacementMap in="SourceGraphic" in2="noise" scale="1.5" xChannelSelector="R" yChannelSelector="G" result="letters"/>
+      <feColorMatrix in="noise" values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  5 0 0 0 -3.50"/>
+      <feComposite in="letters" operator="out"/>
+    </filter>
+    <symbol id="i-play" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M5 2.6v18.8L21 12Z"/></symbol>
+    <symbol id="i-cross" viewBox="0 0 24 24"><path d="m5 5 14 14M19 5 5 19"/></symbol>
+    <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 3v13m-6-6 6 6 6-6M3 21h18"/></symbol>
+    <symbol id="i-swap" viewBox="0 0 24 24"><path d="M3 8h17m-5-5 5 5-5 5M21 16H4m5-5-5 5 5 5"/></symbol>
+  </defs>
+</svg>
+
+<header class="mast">
+  <nav class="wrap" aria-label="Main">
+    <a class="brand" href="../"><img src="../assets/logo-208.png" width="40" height="40" alt="">Heme</a>
+    <div class="links">
+      <a href="../">Home</a>
+      <a href="../convert/">Convert</a>
+      <a href="./" aria-current="page">Diff</a>
+      <a href="https://github.com/DuoSRX/heme">GitHub</a>
+    </div>
+    <a class="nav-play" href="../playground/"><svg aria-hidden="true"><use href="#i-play"/></svg>Workbench</a>
+  </nav>
+</header>
+
+<main id="main" class="wrap bench">
+  <section class="intake" aria-labelledby="title">
+    <div class="hero">
+      <p class="status" id="status" data-state="boot">Loading Wasm…</p>
+      <h1 id="title">Spot the <em>difference.</em></h1>
+      <p class="lede">Drop two images and see exactly which pixels changed, and whether anyone would notice. Blazing fast, 100% local in WebAssembly. Nothing is uploaded.</p>
+    </div>
+    <div class="duel">
+      <div class="slot" data-side="a">
+        <button class="pick">
+          <span class="thumb"></span><b class="letter">A</b>
+          <span class="who"><strong>Reference</strong><small>Choose, drop or paste</small></span>
+          <span class="replace">Replace</span>
+        </button>
+        <button class="icon cut" aria-label="Remove image A" hidden><svg aria-hidden="true"><use href="#i-cross"/></svg></button>
+      </div>
+      <button class="swap" id="swap" aria-label="Swap A and B" title="Swap A and B (X)" disabled><svg aria-hidden="true"><use href="#i-swap"/></svg></button>
+      <div class="slot" data-side="b">
+        <button class="pick">
+          <span class="thumb"></span><b class="letter">B</b>
+          <span class="who"><strong>Candidate</strong><small>Choose, drop or paste</small></span>
+          <span class="replace">Replace</span>
+        </button>
+        <button class="icon cut" aria-label="Remove image B" hidden><svg aria-hidden="true"><use href="#i-cross"/></svg></button>
+      </div>
+      <button class="plain" id="clear">Clear</button>
+    </div>
+    <div class="samples" role="group" aria-label="Sample pairs">
+      <span>Try a pair:</span>
+      <button data-sample="compression">JPEG compression</button>
+      <button data-sample="webp">PNG → WebP</button>
+      <button data-sample="color">Color shift</button>
+    </div>
+    <p class="reads">Inputs: JPG, PNG, WebP, AVIF, HEIC, JXL, GIF, TIFF, SVG, PSD, RAW, ICO, BMP, TGA, QOI. Mix any two.</p>
+    <input type="file" id="picker" multiple hidden accept="image/*,.avif,.heic,.heif,.jxl,.tif,.tiff,.svg,.psd,.psb,.ico,.cur,.bmp,.tga,.qoi,.dng,.cr2,.nef,.arw,.orf,.rw2">
+  </section>
+
+  <p class="alert" id="notice" role="alert" hidden></p>
+  <section class="alert mismatch" id="mismatch" aria-label="Size mismatch" hidden>
+    <p><strong id="sizes"></strong> <span id="likeness"></span></p>
+    <button class="cta" id="match">Resize B to match A</button>
+  </section>
+
+  <div class="work" id="work" hidden>
+    <section class="telemetry" id="telemetry" aria-label="Measurements">
+      <dl class="scores">
+        <div class="lead"><dt id="verdict">Measuring…</dt><dd><small>SSIM</small> <span id="ssim">–</span></dd></div>
+        <div><dt id="changed-px">changed</dt><dd id="changed">–</dd></div>
+        <div><dt id="max-de">mean ΔE</dt><dd id="mean-de">–</dd></div>
+        <div><dt id="peak">PSNR</dt><dd id="psnr">–</dd></div>
+        <div><dt>uploaded: 0 B</dt><dd id="wall">–</dd></div>
+      </dl>
+      <dl class="hashes">
+        <div><dt>pHash</dt><dd id="phash">–</dd></div>
+        <div><dt>dHash</dt><dd id="dhash">–</dd></div>
+      </dl>
+    </section>
+
+    <section class="inspector" aria-label="Inspector">
+      <div class="bar">
+        <div class="switch" id="modes" role="group" aria-label="View">
+          <button data-mode="split" aria-keyshortcuts="1">Split<kbd>1</kbd></button>
+          <button data-mode="heat" aria-keyshortcuts="2">Heatmap<kbd>2</kbd></button>
+          <button data-mode="onion" aria-keyshortcuts="3">Onion<kbd>3</kbd></button>
+          <button data-mode="blink" aria-keyshortcuts="4">Blink<kbd>4</kbd></button>
+          <button data-mode="side" aria-keyshortcuts="5">Side by side<kbd>5</kbd></button>
+        </div>
+        <div class="switch" id="zoom" role="group" aria-label="Zoom">
+          <button data-zoom="0">Fit</button>
+          <button data-zoom="1">1×</button>
+          <button data-zoom="2">2×</button>
+          <button data-zoom="4">4×</button>
+          <button data-zoom="8">8×</button>
+        </div>
+      </div>
+      <div class="stage" id="stage" tabindex="0" role="group" aria-label="Image viewer. Arrow keys pan when zoomed.">
+        <canvas role="img" aria-label="Image A compared with image B"></canvas>
+        <span class="tag a" aria-hidden="true">A</span><span class="tag b" aria-hidden="true">B</span>
+        <div class="blade" aria-hidden="true"></div>
+        <div id="handle" role="slider" tabindex="0" aria-label="Split between A and B" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">
+          <svg aria-hidden="true" viewBox="0 0 32 24"><path d="m11 5-7 7 7 7m10-14 7 7-7 7"/></svg>
+        </div>
+        <p class="wait" id="wait">Rendering…</p>
+      </div>
+      <div class="foot">
+        <div class="tools" data-for="split"><span class="tip">Drag the blade, or use ← →</span></div>
+        <div class="tools" data-for="heat">
+          <label class="fade"><span>A</span><input type="range" class="range" id="heat-opacity" min="0" max="100" value="100" aria-label="Heatmap opacity"><span>Heat</span></label>
+          <div class="ramp" id="ramp" role="img"><i></i><small class="low">0</small><small class="cut-at"></small><small class="high">ΔE 100</small></div>
+        </div>
+        <div class="tools" data-for="onion">
+          <label class="fade wide"><span>A</span><input type="range" class="range" id="onion" min="0" max="100" value="50" aria-label="Blend from A to B"><span>B</span></label>
+        </div>
+        <div class="tools" data-for="blink">
+          <button class="small" id="pause" aria-keyshortcuts="Space">Pause</button>
+          <div class="switch" id="flip" role="group" aria-label="Shown image"><button data-show="a">A</button><button data-show="b">B</button></div>
+        </div>
+        <div class="tools" data-for="side"><span class="tip">Zoom and pan stay in sync</span></div>
+        <p class="readout" id="readout"><span class="tip">Point at a pixel to read it</span></p>
+      </div>
+    </section>
+
+    <form class="panel" id="panel" autocomplete="off" aria-label="Diff settings">
+      <div class="quality-head"><label for="threshold">ΔE threshold</label><output id="level" for="threshold">2.0</output></div>
+      <input type="range" class="range" id="threshold" min="0" max="20" step="0.5" value="2">
+      <p class="note" id="note"></p>
+      <div class="options">
+        <div class="option">
+          <label for="alpha">Ignore alpha<small>Compare color only.</small></label>
+          <input type="checkbox" class="toggle" id="alpha">
+        </div>
+        <div class="option">
+          <label for="orient">Auto-orient<small>Apply EXIF rotation first.</small></label>
+          <input type="checkbox" class="toggle" id="orient" checked>
+        </div>
+        <div class="option" id="resize-option">
+          <label for="resize">Resize B to match A<small>Only when sizes differ.</small></label>
+          <input type="checkbox" class="toggle" id="resize">
+        </div>
+      </div>
+      <div class="loupes" aria-hidden="true">
+        <figure><canvas id="loupe-a" width="11" height="11"></canvas><figcaption>A</figcaption></figure>
+        <figure><canvas id="loupe-b" width="11" height="11"></canvas><figcaption>B</figcaption></figure>
+      </div>
+      <div class="exports">
+        <button type="button" class="cta" id="save"><svg aria-hidden="true"><use href="#i-down"/></svg><span>Heatmap PNG</span></button>
+        <button type="button" class="cta secondary" id="copy-json">Copy JSON</button>
+        <button type="button" class="cta secondary" id="copy-cli" title="The same diff as a terminal command">Copy CLI</button>
+      </div>
+    </form>
+  </div>
+</main>
+
+<footer class="wrap">
+  <p>100% client-side WebAssembly. Your images stay on this device, and it works offline once loaded.</p>
+  <p class="byline">Built by <a href="https://xavier-perez.com">Xavier Perez</a> · <a href="https://xavier-perez.com">Website</a> · <a href="https://github.com/DuoSRX">GitHub</a> · <a href="https://x.com/DuoSRX">X</a></p>
+</footer>
+
+<div class="curtain" id="curtain" aria-hidden="true">
+  <strong>Drop to diff.</strong>
+  <div class="halves">
+    <p data-half="a"><b>A</b>Reference</p>
+    <p data-half="b"><b>B</b>Candidate</p>
+  </div>
+</div>
+<div class="sr" role="status" id="live"></div>
+<noscript><p class="wrap">The diff runs entirely in your browser, so it needs JavaScript and WebAssembly.</p></noscript>
+</body>
+</html>
