@@ -128,3 +128,84 @@ pub fn cam_to_working_rgb(xyz_to_cam_d65: [f32; 9], space: heme.core.ColorSpace)
     }
     inv
 }
+
+// Heme's working-space conversion takes a single daylight calibration.
+// Prefer D65, then a daylight illuminant, then the second of a tied pair.
+priv fn daylight_rank(id: u64) -> u8 {
+    match id {
+        21 => 2,
+        1 | 19 | 20 | 22 | 23 => 1,
+        _ => 0,
+    }
+}
+
+priv fn matrix_values(d: [u8], f: Field) -> [f32; 9] fails { heme.core.HemeError } {
+    if f.kind != 10 || f.count != 9 { fail .MalformedInput { detail: "expected DNG 3x3 SRATIONAL matrix" } }
+    let result = [0.0f32; 9]
+    for i in 0..9u64 { result[i] = tag_number(f, d, i)?.to_f32() }
+    result
+}
+
+priv fn dng_calibration(d: [u8], root: Directory) -> ([f32; 9], [f32; 3]) fails { heme.core.HemeError } {
+    let first = checked_field(root, d, 0xc621)?
+    let second = checked_field(root, d, 0xc622)?
+    let a = daylight_rank(dng_uint(root, d, 0xc65a)?)
+    let b = daylight_rank(dng_uint(root, d, 0xc65b)?)
+    let use_second = second.count != 0 && (first.count == 0 || b >= a)
+    let color = if use_second { second } else { first }
+    // A few minimal writers omit both matrices. Use linear sRGB primaries
+    // for an unprofiled sensor rather than a vendor-specific calibration.
+    let m = if color.count == 0 { inverse(primary_xyz(.LinearSrgb)?)? } else { matrix_values(d, color)? }
+    if tag_position(root, d, 0xc6f3) == 0 || tag_position(root, d, 0xc6f4) == 0
+        || tag_ascii(root, d, 0xc6f3) == tag_ascii(root, d, 0xc6f4) {
+        let cal = checked_field(root, d, if use_second { 0xc624 } else { 0xc623 })?
+        if cal.count != 0 { m = product(matrix_values(d, cal)?, m) }
+    }
+    let ab = checked_field(root, d, 0xc627)?
+    if ab.count != 0 {
+        if ab.kind != 5 || ab.count != 3 { fail .MalformedInput { detail: "invalid DNG AnalogBalance" } }
+        for r in 0..3u64 {
+            let v = tag_number(ab, d, r)?.to_f32()
+            if v <= 0.0f32 { fail .MalformedInput { detail: "invalid DNG analog gain" } }
+            for c in 0..3u64 { m[r * 3 + c] *= v }
+        }
+    }
+    let _ = cam_to_working_rgb(m, .LinearSrgb) ?? fail .MalformedInput { detail: "invalid DNG color matrix" }
+    (m, dng_wb(d, root, m, color.count != 0)?)
+}
+
+priv fn dng_wb(d: [u8], root: Directory, matrix: [f32; 9], profiled: bool) -> [f32; 3] fails { heme.core.HemeError } {
+    let shot = checked_field(root, d, 0xc628)?
+    let neutral = [1.0f64; 3]
+    if shot.count != 0 {
+        if (shot.kind != 5 && shot.kind != 3) || shot.count != 3 {
+            fail .MalformedInput { detail: "invalid DNG AsShotNeutral" }
+        }
+        for i in 0..3u64 { neutral[i] = tag_number(shot, d, i)? }
+    } else {
+        let xy = checked_field(root, d, 0xc629)?
+        // The DNG SDK assumes D55 when a profiled camera supplies no
+        // as-shot white. Map it through the same calibrated XYZ transform.
+        let x = 0.3324f64
+        let y = 0.3474f64
+        if xy.count != 0 {
+            if xy.kind != 5 || xy.count != 2 { fail .MalformedInput { detail: "invalid DNG AsShotWhiteXY" } }
+            x = tag_number(xy, d, 0)?
+            y = tag_number(xy, d, 1)?
+        } else if !profiled { return [1.0f32; 3] }
+        if x <= 0.0 || y <= 0.0 || x + y >= 1.0 { fail .MalformedInput { detail: "invalid DNG chromaticity" } }
+        for i in 0..3u64 {
+            neutral[i] = matrix[i * 3].to_f64() * (x / y) + matrix[i * 3 + 1].to_f64()
+                + matrix[i * 3 + 2].to_f64() * ((1.0 - x - y) / y)
+        }
+    }
+    let max = std.f64.max(neutral[0], std.f64.max(neutral[1], neutral[2]))
+    let gains = [1.0f32; 3]
+    for i in 0..3u64 {
+        if neutral[i] <= 0.0 || !std.f64.is_finite(neutral[i]) || max / neutral[i] > 65535.0 {
+            fail .MalformedInput { detail: "invalid DNG camera neutral" }
+        }
+        gains[i] = (neutral[1] / neutral[i]).to_f32()
+    }
+    gains
+}

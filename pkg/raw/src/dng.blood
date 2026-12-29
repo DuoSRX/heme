@@ -1,0 +1,228 @@
+namespace heme.raw
+
+// DNG 1.7.1, chapters 3–5. Calibration fields may be absent, but never
+// recover a malformed offset, count or rational by using a default.
+priv fn dng_uint(dir: Directory, d: [u8], tag: u64, fallback: u64 = 0) -> u64 fails { heme.core.HemeError } {
+    let f = checked_field(dir, d, tag)?
+    if f.count == 0 { return fallback }
+    if f.count != 1 || (f.kind != 3 && f.kind != 4) {
+        fail .MalformedInput { detail: "expected DNG SHORT or LONG" }
+    }
+    tag_uint(f, d, 0)
+}
+
+priv fn dng_sensor(d: [u8], root: Directory) -> Directory fails { heme.core.HemeError } {
+    let dirs = directories(d, root)?
+    let best = Directory {}
+    let pixels = 0u64
+    let linear = false
+    for dir in dirs.view_of() {
+        let photo = tag_value(dir, d, 262)
+        if photo != 32803 && photo != 34892 { continue }
+        // Reduced images, transparency/semantic masks and depth maps.
+        if (dng_uint(dir, d, 254)? & 13) != 0 { continue }
+        let _ = dng_uint(dir, d, 262)?
+        if photo == 34892 {
+            linear = true
+            continue
+        }
+        let n = dng_uint(dir, d, 256)? * dng_uint(dir, d, 257)?
+        if best.at == 0 || n > pixels {
+            best = dir
+            pixels = n
+        }
+    }
+    if best.at != 0 { return best }
+    if linear { fail .UnsupportedFormat { detail: "LinearRaw DNG is not supported" } }
+    fail .UnsupportedFormat { detail: "missing full-resolution DNG CFA" }
+}
+
+priv fn dng_packing(d: [u8], sensor: Directory) -> u64 fails { heme.core.HemeError } {
+    for tag in [277u64, 284, 266, 339, 317, 0xc617, 0xc71f, 0xcd43] {
+        if dng_uint(sensor, d, tag, 1)? != 1 { fail .UnsupportedFormat { detail: "DNG sensor packing" } }
+    }
+    let block = checked_field(sensor, d, 0xc71e)?
+    if block.count != 0 && (block.count != 2 || (block.kind != 3 && block.kind != 4)
+        || tag_uint(block, d, 0) != 1 || tag_uint(block, d, 1) != 1) {
+        fail .UnsupportedFormat { detail: "DNG subtile blocks" }
+    }
+    let bits = dng_uint(sensor, d, 258)?
+    if bits != 8 && bits != 10 && bits != 12 && bits != 14 && bits != 16 {
+        fail .UnsupportedFormat { detail: "DNG sensor precision" }
+    }
+    bits
+}
+
+priv fn dng_pattern(d: [u8], root: Directory, sensor: Directory, active: heme.core.TileRect)
+    -> BayerPattern fails { heme.core.HemeError } {
+    let repeat = checked_field(sensor, d, 0x828d)?
+    let pattern = checked_field(sensor, d, 0x828e)?
+    if repeat.kind != 3 || repeat.count != 2 || tag_uint(repeat, d, 0) != 2 || tag_uint(repeat, d, 1) != 2
+        || pattern.kind != 1 || pattern.count != 4 {
+        fail .UnsupportedFormat { detail: "expected 2x2 Bayer DNG" }
+    }
+    let planes = checked_field(sensor, d, 0xc616)?
+    if planes.count == 0 && sensor.at != root.at { planes = checked_field(root, d, 0xc616)? }
+    if planes.count != 0 && (planes.kind != 1 || planes.count != 3 || tag_uint(planes, d, 0) != 0
+        || tag_uint(planes, d, 1) != 1 || tag_uint(planes, d, 2) != 2) {
+        fail .UnsupportedFormat { detail: "expected RGB DNG color planes" }
+    }
+    // PhotometricInterpretation defines CFAPattern relative to ActiveArea,
+    // just like BlackLevel. Probe indexes both from the full sensor origin.
+    bayer_pattern(d, pattern)?.shifted(active.x.to_u64(), active.y.to_u64())
+}
+
+priv fn dng_numbers(dir: Directory, d: [u8], tag: u64, count: u64) -> Field fails { heme.core.HemeError } {
+    let f = checked_field(dir, d, tag)?
+    if f.count != 0 && (f.count != count || (f.kind != 3 && f.kind != 4 && f.kind != 5)) {
+        fail .MalformedInput { detail: "invalid DNG unsigned values" }
+    }
+    f
+}
+
+priv fn crop_axis(d: [u8], origin: Field, size: Field, axis: u64, extent: u64)
+    -> (u64, u64) fails { heme.core.HemeError } {
+    let start = if origin.count == 0 { 0.0 } else { tag_number(origin, d, axis)? }
+    let length = if size.count == 0 { extent.to_f64() - start } else { tag_number(size, d, axis)? }
+    // Validate the unrounded rational coordinates before snapping the two
+    // boundaries to the sensor grid. An out-of-area fraction is still invalid.
+    if start < 0.0 || length <= 0.0 || start + length > extent.to_f64() {
+        fail .MalformedInput { detail: "invalid DNG crop bounds" }
+    }
+    let lo = std.f64.round(start).to_u64()
+    let hi = std.f64.round(start + length).to_u64()
+    if hi <= lo { fail .MalformedInput { detail: "empty DNG crop" } }
+    (lo, hi - lo)
+}
+
+priv fn dng_rects(d: [u8], sensor: Directory, w: u64, h: u64)
+    -> (heme.core.TileRect, heme.core.TileRect) fails { heme.core.HemeError } {
+    let area = checked_field(sensor, d, 0xc68d)?
+    let top = tag_uint(area, d, 0)
+    let left = tag_uint(area, d, 1)
+    let bottom = tag_uint(area, d, 2, h)
+    let right = tag_uint(area, d, 3, w)
+    if (area.count != 0 && (area.count != 4 || (area.kind != 3 && area.kind != 4)))
+        || top + 2 > bottom || left + 2 > right || bottom > h || right > w {
+        fail .MalformedInput { detail: "invalid DNG active area" }
+    }
+    let active = heme.core.TileRect { x: left.to_i64(), y: top.to_i64(), w: (right - left).to_u32(), h: (bottom - top).to_u32() }
+    let origin = dng_numbers(sensor, d, 0xc61f, 2)?
+    let size = dng_numbers(sensor, d, 0xc620, 2)?
+    let x = crop_axis(d, origin, size, 0, right - left)?
+    let y = crop_axis(d, origin, size, 1, bottom - top)?
+    let crop = heme.core.TileRect { x: (left + x.0).to_i64(), y: (top + y.0).to_i64(), w: x.1.to_u32(), h: y.1.to_u32() }
+    (active, crop)
+}
+
+priv fn dng_black(d: [u8], sensor: Directory, active: heme.core.TileRect) -> [f32; 4] fails { heme.core.HemeError } {
+    let dims = checked_field(sensor, d, 0xc619)?
+    let rows = tag_uint(dims, d, 0, 1)
+    let cols = tag_uint(dims, d, 1, 1)
+    if (dims.count != 0 && (dims.count != 2 || dims.kind != 3)) || rows < 1 || rows > 2 || cols < 1 || cols > 2 {
+        fail .UnsupportedFormat { detail: "DNG black repeat dimensions" }
+    }
+    let levels = dng_numbers(sensor, d, 0xc61a, rows * cols)?
+    let black = [0.0f32; 4]
+    if levels.count != 0 {
+        let phase = site(active.x.to_u64(), active.y.to_u64())
+        for i in 0..4u64 {
+            let index = (i / 2 % rows) * cols + i % cols
+            black[i ^ phase] = tag_number(levels, d, index)?.to_f32()
+        }
+    }
+    black
+}
+
+priv fn black_deltas(d: [u8], sensor: Directory, tag: u64, count: u32) -> Vec<f32> fails { heme.core.HemeError } {
+    let f = checked_field(sensor, d, tag)?
+    if f.count == 0 { return [] }
+    if f.kind != 10 || f.count != count.to_u64() { fail .MalformedInput { detail: "invalid DNG black deltas" } }
+    let result = Vec.with_capacity<f32>(f.count)
+    for i in 0..f.count { result.push(tag_number(f, d, i)?.to_f32()) }
+    result
+}
+
+priv fn dng_lens(d: [u8], root: Directory) -> str {
+    let f = tag_field(root, d, 0xc630)
+    if f.kind != 5 || f.count != 4 { return "" }
+    let lo = tag_number(f, d, 0) ?? return ""
+    let hi = tag_number(f, d, 1) ?? return ""
+    if lo <= 0.0 || hi < lo { return "" }
+    let lens = if lo == hi { "$lo mm" } else { "$lo–$hi mm" }
+    let a = tag_number(f, d, 2) ?? return lens
+    let b = tag_number(f, d, 3) ?? return lens
+    if a > 0.0 && b > 0.0 {
+        lens.push(if a == b { " f/$a" } else { " f/$a–$b" })
+    }
+    lens
+}
+
+priv fn dng_layout(d: [u8], root: Directory, options: DecodeOptions) -> SensorLayout fails { heme.core.HemeError } {
+    let version = tag_field(root, d, 0xc612)
+    let back = checked_field(root, d, 0xc613)?
+    if back.count != 0 && (back.kind != 1 || back.count != 4) {
+        fail .MalformedInput { detail: "invalid DNGBackwardVersion" }
+    }
+    let required = if back.count == 0 { version.at } else { back.at }
+    if d[required] != 1 || d[required + 1] > 7 { fail .UnsupportedFormat { detail: "DNG backward version" } }
+    let sensor = dng_sensor(d, root)?
+    let w = dng_uint(sensor, d, 256)?
+    let h = dng_uint(sensor, d, 257)?
+    sensor_dimensions(w, h, options)?
+    let bits = dng_packing(d, sensor)?
+    let rects = dng_rects(d, sensor, w, h)?
+    let pattern = dng_pattern(d, root, sensor, rects.0)?
+    let blocks = sensor_blocks(d, sensor, w, h, bits, .Dng)?
+    let lut = checked_field(sensor, d, 0xc618)?
+    if lut.count != 0 && (lut.kind != 3 || lut.count > 65536) {
+        fail .MalformedInput { detail: "invalid DNG linearization table" }
+    }
+    let white = dng_uint(sensor, d, 0xc61d, (1u64 << bits) - 1)?
+    if white == 0 || white > 65535 { fail .MalformedInput { detail: "invalid DNG white level" } }
+    let black = dng_black(d, sensor, rects.0)?
+    let calibration = dng_calibration(d, root)?
+    let info = metadata(d, root, exif_directory(d, root), options.preserve_exif, true)
+    if info.model == "" { info.model = tag_ascii(root, d, 0xc614) }
+    if info.lens == "" { info.lens = dng_lens(d, root) }
+    let probe = Probe {
+        width: w.to_u32(), height: h.to_u32(), active_rect: rects.0, crop_rect: rects.1,
+        pattern, bits_per_sample: if lut.count != 0 { 16u8 } else { bits.to_u8() },
+        black_level: black, white_level: [white.to_f32(); 4],
+        black_delta_h: black_deltas(d, sensor, 0xc61b, rects.0.w)?,
+        black_delta_v: black_deltas(d, sensor, 0xc61c, rects.0.h)?,
+        wb_as_shot: calibration.1, xyz_to_cam_d65: calibration.0, compression: blocks.compression, brand: .Dng, info: move info,
+    }
+    let _ = dng_max_black(probe) ?? fail .MalformedInput { detail: "invalid DNG black levels" }
+    SensorLayout { probe: move probe, blocks, linearization: lut, legacy_jpeg: d[version.at] == 1 && d[version.at + 1] == 0 }
+}
+
+// With a single CFA sample plane DNG uses ONE scale, based on its maximum
+// combined black. Separability gives the exact maximum in O(width+height)
+// without modifying or rounding any of the linearized sensor samples.
+priv fn delta_max(delta: [f32], n: u32, origin: i64) -> Option<[f32; 2]> {
+    if delta.is_empty() { return .Some([0.0f32; 2]) }
+    if delta.len() != n.to_u64() { return .None }
+    let result = [-std.f32.MAX; 2]
+    for i in 0..delta.len() {
+        if !std.f32.is_finite(delta[i]) { return .None }
+        let k = (origin.to_u64() + i) & 1
+        result[k] = std.f32.max(result[k], delta[i])
+    }
+    .Some(result)
+}
+
+priv fn dng_max_black(p: Probe) -> Option<f32> {
+    let area = p.active_rect
+    let h = delta_max(p.black_delta_h, area.w, area.x) ?? return .None
+    let v = delta_max(p.black_delta_v, area.h, area.y) ?? return .None
+    let peak = -std.f32.MAX
+    for k in 0..4u64 {
+        let base = p.black_level[k]
+        let value = base + h[k & 1] + v[k >> 1]
+        if !std.f32.is_finite(value) || base < 0.0f32 || base >= p.white_level[k] { return .None }
+        peak = std.f32.max(peak, value)
+    }
+    if p.white_level[0] - peak < 0.00001f32 { return .None }
+    .Some(peak)
+}

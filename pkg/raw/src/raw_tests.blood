@@ -339,10 +339,12 @@ test "Sony four-plane lossless tiles supersede strip tags and crop the edge tile
     assert (try probe(data, DecodeOptions {})).is_err()
 }
 
-test "SOF3 rejects corrupt trees, missing symbols, restart mismatch, invalid precision and every short prefix" {
+test "SOF3 rejects corrupt trees, missing symbols, restart mismatch, invalid precision and truncated scans" {
     let v: Vec<u16> = [1,2,3,4,5,6,7,8]
     let good = sof3(2, 4, 1, 14, 3, 0, 2, v)
-    for n in 0..good.len() { assert (try lossless_jpeg(good.view_of()[..n], 8)).is_err() }
+    for n in 0..good.len() - 2 { assert (try lossless_jpeg(good.view_of()[..n], 8)).is_err() }
+    assert lossless_jpeg(good.view_of()[..good.len() - 2], 8)?.samples == v
+    assert (try lossless_jpeg(good.view_of()[..good.len() - 1], 8)).is_err()
     let rst = good.view_of().find(0, good.len(), b"\xff\xd0")
     assert rst < good.len()
     for k in [6u64,20,36,rst + 1] {
@@ -656,6 +658,10 @@ test "TIFF big-endian sensor words, DNG dispatch and ordinary TIFF rejection" {
     assert sniff_brand(d) is .None
     d[10] = 0xc6
     d[11] = 0x12
+    assert sniff_brand(d) is .None
+    d[13] = 1
+    d[17] = 4
+    d[18] = 1
     assert sniff_brand(d) == .Some(.Dng)
     assert (try decode_frame(d, DecodeOptions {})).is_err()
 }
@@ -825,6 +831,10 @@ test "SOF3 noninterleaved scans honor frame component ids and separate point tra
     let pos = b.view_of().find(0, b.len(), b"\xff\xda")
     b[pos + 5] = 2
     data.push_bytes(b.view_of()[pos..b.len() - 2])
+    assert (try lossless_jpeg(data, 8)).is_err()
+    let incomplete = data.clone()
+    incomplete.push_bytes(b"\x00\x00\xff\xd9")
+    assert (try lossless_jpeg(incomplete, 8)).is_err()
     data.push_bytes(a.view_of()[pos..])
     let result = lossless_jpeg(data, 8)?
     for i in 0..4u64 {

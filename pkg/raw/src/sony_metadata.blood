@@ -220,6 +220,10 @@ priv fn sony_pattern(d: [u8], dir: Directory) -> BayerPattern fails { heme.core.
     }
     let f = tag_field(dir, d, 0x828e)
     if f.count == 0 { return .Rggb }
+    bayer_pattern(d, f)?
+}
+
+priv fn bayer_pattern(d: [u8], f: Field) -> BayerPattern fails { heme.core.HemeError } {
     let colors = [0u64; 4]
     for i in 0..4u64 { colors[i] = tag_uint(f, d, i) }
     if f.count == 4 {

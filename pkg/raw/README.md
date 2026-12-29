@@ -17,12 +17,30 @@ Provide `std.tasks.PoolTasks` for parallel calls. The serial functions `decode_f
 
 ## Reading a file
 
-- `sniff_brand` checks the container signature and recognizes Sony ARW and DNG. Only Sony sensor decoding is implemented.
+- `sniff_brand` recognizes Sony ARW and classic TIFF DNG. For DNG it checks the four-byte `DNGVersion` in IFD0. Use `probe` to check whether the sensor layout is supported.
 - `probe` returns a `Probe` with geometry, calibration, `Brand`, `Compression` and source metadata. It checks the sensor payload spans without decoding the samples. Damaged entropy can still fail during decoding.
 - `decode_frame` and `decode_frame_parallel` return a reusable `Frame`. Its `probe` field contains the same information returned by `probe`. Its `cfa` field holds the full row-major sensor samples, including masked borders.
-- `frame.probe.info` describes the original capture. Missing or invalid EXIF fractions return `.None`. When available, `raw_exif` holds a standalone TIFF metadata tree with sensor and preview links removed. The bytes are empty if preservation fails or `preserve_exif` is false. Parsed fields remain available.
+- `frame.probe.info` describes the original capture. Missing or invalid EXIF fractions return `.None`. When available, `raw_exif` holds a standalone TIFF metadata tree with sensor and preview links removed. To fit JPEG APP1, Heme drops the MakerNote and compacts oversized trees. The bytes are empty if the result still exceeds 65,527 bytes, preservation fails or `preserve_exif` is false. Parsed fields remain available.
 - `extract_preview_jpeg` copies the largest embedded JPEG by pixel area. The preview is independent of the rendered sensor crop.
 - Sony decoding supports unpacked words, standard TIFF MSB-first 12/14-bit rows (compression 1), ARW2 delta compression and lossless JPEG strips or tiles. For compression 32767, only ARW2 and unpacked little-endian words are supported. Legacy packed rows return `.UnsupportedFormat`. SOF3 accepts 1–4 equally sampled components and precision 8–16.
+
+## Bayer DNG
+
+The decoder selects the largest full-resolution CFA directory in the TIFF tree, ignoring reduced images and masks. It accepts a DNG backward version through 1.7, one unsigned sample per pixel and a rectangular 2×2 RGB Bayer pattern (RGGB, GRBG, GBRG or BGGR). Both strips and tiles work in either TIFF byte order. Padded tiles at the right and bottom contribute only the pixels inside the sensor bounds.
+
+| Storage | Supported layouts |
+|---|---|
+| Uncompressed (1) | 8-bit bytes, MSB-first 10/12/14-bit samples padded to bytes at each row end, or 16-bit words in TIFF byte order. Trailing padding in a strip or tile is ignored. |
+| Lossless JPEG (7 or SOF3 in 6) | One to four equally sampled components fill each strip or tile in raster order. JPEG width × height × component count must equal the block's sample count. JPEG row boundaries may differ from TIFF row boundaries. Precision can be lower than TIFF `BitsPerSample` and must agree across blocks. DNG 1.0 uses the older category-16 encoding. |
+
+- `LinearizationTable` maps stored codes to 16-bit values before black subtraction. Codes beyond the last entry use that entry. The full linearized mosaic remains available in `frame.cfa`, including masked pixels. When a table is present, `probe.bits_per_sample` is 16. The default `WhiteLevel` is `(1 << BitsPerSample) - 1` using the TIFF bit depth, even with a table. Writers using a different white point should supply it explicitly.
+- The [Adobe DNG specification](https://helpx.adobe.com/content/dam/help/en/photoshop/pdf/DNG_Spec_1_7_1_0.pdf) defines both `CFAPattern` and repeating `BlackLevel` relative to the top left of `ActiveArea`. Heme converts both to sensor coordinates. Black repeats can be 1×1, 1×2, 2×1 or 2×2. The optional `probe.black_delta_h` and `black_delta_v` arrays start at the first active column and row. Rendering and automatic white balance subtract the combined floating-point black level and scale by the difference between white and the largest combined black in the plane.
+- `DefaultCropOrigin` and `DefaultCropSize` use active-area coordinates. Heme checks rational bounds before rounding the crop edges to whole pixels. Without a crop the entire active area is used.
+- Heme prefers a D65 calibration when choosing between `ColorMatrix1` and `ColorMatrix2`, then other daylight illuminants, then the second matrix on ties. It applies the corresponding `CameraCalibration` unless both calibration signatures are present and differ. Diagonal `AnalogBalance` still applies. An unprofiled file assumes linear sRGB primaries.
+- White balance uses `AsShotNeutral`, then `AsShotWhiteXY` converted through the selected matrix. With neither tag, Heme converts D55 (x = 0.3324, y = 0.3474) through the camera matrix. Unprofiled files with neither tag use unity gains.
+- Metadata falls back to `UniqueCameraModel` and `LensInfo` when the standard model or lens name is missing. Preserved EXIF excludes DNG calibration, private data and sensor or preview links.
+
+LinearRaw (including Apple ProRAW), X-Trans, non-RGB planes, floating-point samples, non-default row/column interleaving, subtile blocks, Deflate, lossy JPEG and JPEG XL are unsupported. DNG opcode lists, profile look tables and illuminant interpolation are outside this renderer. DNG files start with an empty `LensProfile`. In particular, a warp with an off-centre origin or tangential terms cannot be represented by the current centred radial curves.
 
 ## Rendering a viewport
 
@@ -100,6 +118,16 @@ Black subtraction clamps negative sensor noise to zero before demosaicing so RCD
 The matrix and exposure operate in linear light. Choose `.LinearSrgb`, `.LinearDisplayP3` or `.LinearAdobeRgb` for linear output. For encoded output, `.Srgb` and `.DisplayP3` use the sRGB transfer curve and `.AdobeRgb` uses a power of 256/563. F32 and U16 accept all six spaces. U8 requires an encoded space. Integer outputs clip and round to the destination range.
 
 ## Verification
+
+### DNG
+
+Offline tests build TIFF and SOF3 streams in memory. They cover the storage layouts above, signed calibration, odd active origins, malformed tags and entropy, all eight orientations and bit-exact viewports for each demosaicing and highlight mode.
+
+For the [CC0 Ricoh GR III capture 3115](https://github.com/tellodaniel/revelraw-sample-raw-files/releases/tag/v1) from raw.pixls.us, all 24,839,168 samples in the two-component 14-bit SOF3 strip matched LibRaw 0.22.3 `unprocessed_raw`, including masked borders. The active area was 6020 × 4024 at (58, 28), with a 6000 × 4000 crop at (68, 40). Against `dcraw_emu -4 -w +M -q 0 -o 1 -t 0 -c 0`, the mean absolute linear sRGB channel difference was 0.000018 on a 0–1 scale. This comparison used `.Bilinear`, `.Clip`, `.LinearSrgb` and `apply_crop: false`, excluding two pixels at each edge.
+
+A Sony A7R IV mosaic repacked as a big-endian uncompressed DNG with the same calibration produced a byte-identical default F32 render to its ARW source. The four original A7R IV captures also retained identical CFAs and default F32 renders after the shared decoder changes.
+
+### Sony ARW
 
 Across 12 Sony captures with shading status 257 or 272, the decoded RAW agreed with the embedded preview within ±0.08 EV at the edges. Applying the shading curve again brightened corners by up to 0.96 EV too much. Channel alignment on the A7R IV samples supported red first and blue second in 0x7035. With all corrections enabled, full-frame and 1600 × 1000 viewport renders took roughly twice as long as uncorrected RCD on an Apple M4 with 10 workers.
 

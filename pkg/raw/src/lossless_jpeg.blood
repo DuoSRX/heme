@@ -54,7 +54,7 @@ priv fn read_sof3(s: [u8], expected: u64) -> LosslessFrame fails { heme.core.Hem
     f
 }
 
-priv fn read_dc_tables(s: [u8], mut tables: Vec<DcTable>) fails { heme.core.HemeError } {
+priv fn read_dc_tables(s: [u8], mut tables: Vec<DcTable>, dng: bool) fails { heme.core.HemeError } {
     let p = 0u64
     while p < s.len() {
         if p + 17 > s.len() || s[p] > 3 { fail .MalformedInput { detail: "invalid SOF3 DC table" } }
@@ -70,8 +70,10 @@ priv fn read_dc_tables(s: [u8], mut tables: Vec<DcTable>) fails { heme.core.Heme
             table.first[k] = code
             used += n.to_u64()
             code += n
-            // The all-ones code at every length is reserved for padding.
-            if code >= (2u32 << k.to_u32()) { fail .MalformedInput { detail: "oversubscribed SOF3 Huffman tree" } }
+            // The Ricoh GR III uses the all-ones code (complete tree)
+            // for category 14. MCU counts delimit these DNG scans.
+            let limit = 2u32 << k.to_u32()
+            if code > limit || (!dng && code == limit) { fail .MalformedInput { detail: "oversubscribed SOF3 Huffman tree" } }
             code *= 2
         }
         p += 16
@@ -104,14 +106,16 @@ priv fn entropy_bits(d: [u8], mut stream: Entropy, n: u32) -> u32 fails { heme.c
 }
 
 @inline
-priv fn difference(d: [u8], mut stream: Entropy, t: DcTable) -> i32 fails { heme.core.HemeError } {
+priv fn difference(d: [u8], mut stream: Entropy, t: DcTable, legacy: bool) -> i32 fails { heme.core.HemeError } {
     let code = 0u32
     for k in 0..16u64 {
         code = 2 * code + entropy_bits(d, mut stream, 1)?
         if code >= t.first[k] && code - t.first[k] < t.count[k] {
             let n = t.symbols[t.index[k] + (code - t.first[k]).to_u64()].to_u32()
             if n == 0 { return 0 }
-            if n == 16 { return -32768 }
+            // DNG 1.0 encoded the 16 extra bits, unlike T.81 and DNG 1.1+
+            // (DNG specification, Appendix A, compatibility issue 2).
+            if n == 16 && !legacy { return -32768 }
             let v = entropy_bits(d, mut stream, n)?.to_i32()
             if v < (1i32 << (n - 1).to_i32()) { return v + 1 - (1i32 << n.to_i32()) }
             return v
@@ -137,7 +141,7 @@ priv fn prediction(v: [u16], i: u64, step: u64, stride: u64, mode: u8) -> i32 {
 }
 
 priv fn lossless_scan(d: [u8], s: [u8], mut p: u64, mut f: LosslessFrame, tables: [DcTable],
-    restart: u64, mut done: [bool; 4]) fails { heme.core.HemeError } {
+    restart: u64, mut done: [bool; 4], legacy: bool) fails { heme.core.HemeError } {
     if s.len() < 6 { fail .MalformedInput { detail: "short SOF3 SOS" } }
     let n = s[0].to_u64()
     if n == 0 || n > f.components || s.len() != 4 + 2 * n { fail .MalformedInput { detail: "bad SOF3 SOS count" } }
@@ -181,7 +185,8 @@ priv fn lossless_scan(d: [u8], s: [u8], mut p: u64, mut f: LosslessFrame, tables
                 else if mcu % f.w == 0 { f.samples[i - stride].to_i32() }
                 else if mcu / f.w == start / f.w { f.samples[i - step].to_i32() }
                 else { prediction(f.samples, i, step, stride, mode) }
-            let diff = difference(d, mut stream, tables[selectors[k]])?
+            let diff = difference(d, mut stream, tables[selectors[k]], legacy)?
+            // T.81 lossless prediction uses modulo 65536 arithmetic.
             let value = (pred + diff).to_u16()
             if value.to_u32() >= limit { fail .MalformedInput { detail: "SOF3 sample exceeds precision" } }
             f.samples[i] = value
@@ -195,7 +200,14 @@ priv fn lossless_scan(d: [u8], s: [u8], mut p: u64, mut f: LosslessFrame, tables
     p = stream.at
 }
 
-priv fn lossless_jpeg(d: [u8], expected: u64) -> LosslessFrame fails { heme.core.HemeError } {
+@derive(Copy)
+priv struct LosslessOptions {
+    header_only: bool = false,
+    dng: bool = false,
+    legacy: bool = false,
+}
+
+priv fn lossless_jpeg(d: [u8], expected: u64, options: LosslessOptions = LosslessOptions {}) -> LosslessFrame fails { heme.core.HemeError } {
     if !d.starts_with(b"\xff\xd8") || expected > d.len() * 8 {
         fail .MalformedInput { detail: "short lossless JPEG" }
     }
@@ -205,14 +217,17 @@ priv fn lossless_jpeg(d: [u8], expected: u64) -> LosslessFrame fails { heme.core
     let tables = Vec.filled<DcTable>(4, DcTable {})
     let done = [false; 4]
     while p < d.len() {
-        let marker = jpeg_marker(d, mut p)?
-        if marker == 0xd9 {
-            for c in 0..frame.components {
-                if !done[c] { fail .MalformedInput { detail: "missing SOF3 component scan" } }
+        // Some encoders pad the completed scan with zeros or omit EOI.
+        // Padding can only lead to EOI or the end of the TIFF block.
+        if d[p] == 0 {
+            while p < d.len() && d[p] == 0 { p += 1 }
+            if p < d.len() && jpeg_marker(d, mut p)? != 0xd9 {
+                fail .MalformedInput { detail: "invalid SOF3 padding" }
             }
-            if frame.components == 0 { fail .MalformedInput { detail: "missing SOF3" } }
-            return frame
+            break
         }
+        let marker = jpeg_marker(d, mut p)?
+        if marker == 0xd9 { break }
         if p + 2 > d.len() { fail .MalformedInput { detail: "short JPEG length" } }
         let size = d.load_u16_be(p).to_u64()
         if size < 2 || p + size > d.len() { fail .MalformedInput { detail: "invalid JPEG segment length" } }
@@ -222,8 +237,9 @@ priv fn lossless_jpeg(d: [u8], expected: u64) -> LosslessFrame fails { heme.core
             0xc3 => {
                 if frame.components != 0 { fail .MalformedInput { detail: "repeated SOF3" } }
                 frame = read_sof3(segment, expected)?
+                if options.header_only { return frame }
             },
-            0xc4 => read_dc_tables(segment, mut tables)?,
+            0xc4 => read_dc_tables(segment, mut tables, options.dng)?,
             0xdd => {
                 if segment.len() != 2 { fail .MalformedInput { detail: "bad DRI" } }
                 restart = segment.load_u16_be(0).to_u64()
@@ -231,7 +247,7 @@ priv fn lossless_jpeg(d: [u8], expected: u64) -> LosslessFrame fails { heme.core
             0xda => {
                 if frame.components == 0 { fail .MalformedInput { detail: "SOS before SOF3" } }
                 if frame.samples.is_empty() { frame.samples = Vec.filled<u16>(expected, 0) }
-                lossless_scan(d, segment, mut p, mut frame, tables, restart, mut done)?
+                lossless_scan(d, segment, mut p, mut frame, tables, restart, mut done, options.legacy)?
             },
             _ => {
                 if marker != 0xfe && (marker < 0xe0 || marker > 0xef) {
@@ -240,5 +256,9 @@ priv fn lossless_jpeg(d: [u8], expected: u64) -> LosslessFrame fails { heme.core
             },
         }
     }
-    fail .MalformedInput { detail: "missing lossless JPEG EOI" }
+    if frame.components == 0 { fail .MalformedInput { detail: "missing SOF3" } }
+    for c in 0..frame.components {
+        if !done[c] { fail .MalformedInput { detail: "missing SOF3 component scan" } }
+    }
+    frame
 }

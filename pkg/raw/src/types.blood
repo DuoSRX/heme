@@ -107,6 +107,9 @@ pub struct Probe {
     pub pattern: BayerPattern,
     pub black_level: [f32; 4],
     pub white_level: [f32; 4],
+    /// Optional signed corrections indexed from the active area's left and top.
+    pub black_delta_h: Vec<f32> = [],
+    pub black_delta_v: Vec<f32> = [],
     pub wb_as_shot: [f32; 3],
     pub xyz_to_cam_d65: [f32; 9],
     pub brand: Brand,

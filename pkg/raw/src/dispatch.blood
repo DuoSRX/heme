@@ -3,7 +3,7 @@ namespace heme.raw
 // Only TIFF-backed formats carry an IFD. Other containers can be identified
 // by their own signatures here before any TIFF parsing is attempted.
 @derive(Copy)
-priv enum Source { SonyArw(Directory), Dng }
+priv enum Source { SonyArw(Directory), Dng(Directory) }
 
 priv fn identify(data: [u8]) -> Source fails { heme.core.HemeError } {
     if data.starts_with(b"II\x2a\x00") || data.starts_with(b"MM\x00\x2a") {
@@ -16,16 +16,20 @@ pub fn sniff_brand(data: [u8]) -> Option<Brand> {
     let source = identify(data) ?? return .None
     match source {
         .SonyArw(_) => .Some(.SonyArw),
-        .Dng => .Some(.Dng),
+        .Dng(_) => .Some(.Dng),
+    }
+}
+
+priv fn sensor_layout(data: [u8], options: DecodeOptions) -> SensorLayout fails { heme.core.HemeError } {
+    match identify(data)? {
+        .SonyArw(root) => sony_layout(data, root, options)?,
+        .Dng(root) => dng_layout(data, root, options)?,
     }
 }
 
 /// Read geometry and calibration without allocating or unpacking a CFA.
 pub fn probe(data: [u8], options: DecodeOptions) -> Probe fails { heme.core.HemeError } {
-    match identify(data)? {
-        .SonyArw(root) => sony_layout(data, root, options)?.probe,
-        .Dng => fail .UnsupportedFormat { detail: "DNG sensor decoder unavailable" },
-    }
+    sensor_layout(data, options)?.probe
 }
 
 pub fn decode_frame(data: [u8], options: DecodeOptions) -> Frame fails { heme.core.HemeError } {
@@ -39,12 +43,7 @@ pub fn decode_frame_parallel(data: [u8], options: DecodeOptions) -> Frame
 
 priv fn decode(data: [u8], options: DecodeOptions) -> Frame
     needs { SensorRows } fails { heme.core.HemeError } {
-    match identify(data)? {
-        .SonyArw(root) => {
-            let layout = sony_layout(data, root, options)?
-            let cfa = sony_samples(data, layout)?
-            Frame { probe: move layout.probe, cfa: move cfa }
-        },
-        .Dng => fail .UnsupportedFormat { detail: "DNG sensor decoder unavailable" },
-    }
+    let layout = sensor_layout(data, options)?
+    let cfa = sensor_samples(data, layout)?
+    Frame { probe: move layout.probe, cfa: move cfa }
 }

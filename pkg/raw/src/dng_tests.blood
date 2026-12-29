@@ -1,0 +1,592 @@
+namespace heme.raw
+
+// Leave space for 48 IFD0 entries. Tests can add, replace or corrupt a
+// particular field without rebasing any of the payload offsets.
+priv fn dng_tag(mut d: Vec<u8>, id: u16, kind: u16, count: u32, value: u32) {
+    let n = d.view_of().load_u16_le(8).to_u64()
+    let i = 0u64
+    while i < n && d.view_of().load_u16_le(10 + 12 * i) != id { i += 1 }
+    if i == n { put16(mut d, 8, (n + 1).to_u16()) }
+    let pos = 10 + 12 * i
+    put16(mut d, pos, id)
+    put16(mut d, pos + 2, kind)
+    put32(mut d, pos + 4, count)
+    put32(mut d, pos + 8, value)
+}
+
+priv fn fractions(mut d: Vec<u8>, id: u16, kind: u16, values: [i32], den: i32 = 1) {
+    dng_tag(mut d, id, kind, values.len().to_u32(), d.len().to_u32())
+    for n in values {
+        d.push_u32_le(n.to_u32())
+        d.push_u32_le(den.to_u32())
+    }
+}
+
+priv fn dng_code(x: u64, y: u64, bits: u8) -> u16 {
+    let limit = 1u64 << bits.to_u64()
+    if y == 0 && x == 1 { return (limit - 1).to_u16() }
+    (x * 3331 + y * 1957 + x * y * 37).to_u16() & (limit - 1).to_u16()
+}
+
+priv fn dng_fixture(w: u64, h: u64, bits: u8, tiled: bool = false, nc: u8 = 0, precision: u8 = 0,
+    double_width: bool = false) -> Vec<u8> {
+    let d: Vec<u8> = b"II\x2a\x00\x08\x00\x00\x00"
+    d.resize_u8(600, 0)
+    dng_tag(mut d, 0xc612, 1, 4, 0x00010701)
+    dng_tag(mut d, 256, 4, 1, w.to_u32())
+    dng_tag(mut d, 257, 4, 1, h.to_u32())
+    dng_tag(mut d, 258, 3, 1, bits.to_u32())
+    dng_tag(mut d, 259, 3, 1, if nc == 0 { 1 } else { 7 })
+    dng_tag(mut d, 262, 3, 1, 32803)
+    dng_tag(mut d, 0x828d, 3, 2, 0x00020002)
+    dng_tag(mut d, 0x828e, 1, 4, 0x02010100)
+    let bw = if tiled { 4u64 } else { w }
+    let across = (w + bw - 1) / bw
+    let n = across * ((h + 3) / 4)
+    let offsets = d.len()
+    let sizes = offsets + 4 * n
+    d.resize_u8(sizes + 4 * n, 0)
+    for i in 0..n {
+        let at = d.len()
+        let left = (i % across) * bw
+        let top = (i / across) * 4
+        let bh = if tiled { 4u64 } else { std.num.min(4u64, h - top) }
+        let values: Vec<u16> = []
+        for j in 0..bw * bh {
+            values.push(dng_code(left + j % bw, top + j / bw, if nc == 0 { bits } else { precision }))
+        }
+        if nc != 0 {
+            let jw = if double_width { 2 * bw } else if nc == 1 { bw } else { bw / 2 }
+            let jh = bw * bh / (jw * nc.to_u64())
+            d.push_bytes(sof3(jw.to_u16(), jh.to_u16(), nc, precision, 4, 0, 0, values))
+        } else if bits == 16 {
+            for v in values.view_of() { d.push_u16_le(v) }
+        } else {
+            d.push_bytes(packed_samples(values, bw, bits.to_u32()))
+        }
+        put32(mut d, offsets + 4 * i, at.to_u32())
+        put32(mut d, sizes + 4 * i, (d.len() - at).to_u32())
+    }
+    if tiled { dng_tag(mut d, 322, 4, 1, bw.to_u32()) }
+    dng_tag(mut d, if tiled { 323 } else { 278 }, 4, 1, 4)
+    dng_tag(mut d, if tiled { 324 } else { 273 }, 4, n.to_u32(),
+        if n == 1 { d.view_of().load_u32_le(offsets) } else { offsets.to_u32() })
+    dng_tag(mut d, if tiled { 325 } else { 279 }, 4, n.to_u32(),
+        if n == 1 { d.view_of().load_u32_le(sizes) } else { sizes.to_u32() })
+    d
+}
+
+priv fn check_dng(d: [u8], precision: u8) -> bool needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let p = probe(d, DecodeOptions {})?
+    let serial = decode_frame(d, DecodeOptions {})?
+    let parallel = decode_frame_parallel(d, DecodeOptions {})?
+    if sniff_brand(d) != .Some(.Dng) || p.brand != .Dng || serial.probe != p || serial != parallel { return false }
+    for y in 0..p.height.to_u64() {
+        for x in 0..p.width.to_u64() {
+            if serial.cfa[y * p.width.to_u64() + x] != dng_code(x, y, precision) { return false }
+        }
+    }
+    true
+}
+
+test "DNG uncompressed short final strips and padded right and bottom tiles at every precision" {
+    provide { std.tasks.PoolTasks } {
+        for bits in [8u8,10,12,14,16] {
+            for tiled in [false, true] {
+                let d = dng_fixture(7, 19, bits, tiled)
+                assert check_dng(d, bits)?
+                let p = probe(d, DecodeOptions {})?
+                assert p.compression == .Uncompressed && p.bits_per_sample == bits
+                assert p.white_level[0] == ((1u32 << bits.to_u32()) - 1).to_f32()
+                assert p.wb_as_shot == [1.0f32; 3] && p.black_level == [0.0f32; 4]
+                assert p.crop_rect == p.active_rect && !p.lens_profile.has_any()
+            }
+        }
+        // Two 14-bit samples still take four bytes. A DNG row must be
+        // interpreted as packed bits even if the byte count fits words.
+        assert check_dng(dng_fixture(2, 7, 14), 14)?
+    }
+}
+
+test "DNG uncompressed block padding does not increase the packed row stride" {
+    provide { std.tasks.PoolTasks } {
+        for tiled in [false,true] {
+            let d = dng_fixture(3, 4, 12, tiled)
+            let id = if tiled { 325u16 } else { 279u16 }
+            let size = tag_value(root_ifd(d)?, d, id.to_u64()).to_u32()
+            d.resize_u8(d.len() + 9, 0xa5)
+            dng_tag(mut d, id, 4, 1, size + 9)
+            assert check_dng(d, 12)?
+            dng_tag(mut d, id, 4, 1, size + 10)
+            assert (try probe(d, DecodeOptions {})).is_err()
+            dng_tag(mut d, id, 4, 1, size - 1)
+            assert (try probe(d, DecodeOptions {})).is_err()
+        }
+    }
+}
+
+test "DNG big-endian words and signed matrix with negative numerator and denominator" {
+    for tiled in [false,true] {
+        let d: Vec<u8> = b"MM\x00\x2a\x00\x00\x00\x08"
+        d.push_u16_be(if tiled { 13 } else { 12 })
+        for item in [(0xc612u16,1u16,4u32,0x01040000u32),(256,4,1,3),(257,4,1,2),(258,3,1,16 << 16),
+            (259,3,1,1 << 16),(262,3,1,32803 << 16),(0x828d,3,2,0x00020002),(0x828e,1,4,0x01020001),
+            (0xc621,10,9,180),(if tiled { 324 } else { 273 },4,1,252),
+            (if tiled { 325 } else { 279 },4,1,if tiled { 16 } else { 12 }),(if tiled { 323 } else { 278 },4,1,2)] {
+            d.push_u16_be(item.0)
+            d.push_u16_be(item.1)
+            d.push_u32_be(item.2)
+            d.push_u32_be(item.3)
+        }
+        if tiled {
+            d.push_u16_be(322)
+            d.push_u16_be(4)
+            d.push_u32_be(1)
+            d.push_u32_be(4)
+        }
+        d.resize_u8(180, 0)
+        for n in [-4i32,1,0,0,-4,0,0,0,-4] {
+            d.push_u32_be(n.to_u32())
+            d.push_u32_be((-4i32).to_u32())
+        }
+        for v in [500u16,2000,65000,4000,45000,1200,54000,123] { d.push_u16_be(v) }
+        let f = decode_frame(d, DecodeOptions {})?
+        assert f.probe.pattern == .Gbrg && f.probe.xyz_to_cam_d65[1] == -0.25f32
+        assert f.cfa[0] == 500 && f.cfa[2] == 65000 && f.cfa[5] == (if tiled { 54000u16 } else { 1200u16 })
+    }
+}
+
+test "DNG SOF3 strips and edge tiles fill in raster order with one, two or four components" {
+    provide { std.tasks.PoolTasks } {
+        for nc in [1u8,2,4] {
+            for tiled in [false,true] {
+                for precision in [12u8,14,16] {
+                    let d = dng_fixture(if tiled { 7 } else { 8 }, if tiled { 9 } else { 10 }, 16, tiled, nc, precision)
+                    if nc == 1 { dng_tag(mut d, 259, 3, 1, 6) }
+                    assert check_dng(d, precision)?
+                    assert probe(d, DecodeOptions {})?.compression == .LosslessJpeg
+                }
+            }
+        }
+        assert check_dng(dng_fixture(8, 8, 14, true, 2, 14), 14)?
+    }
+}
+
+test "DJI-style single-component SOF3 frames fill tiles at double width and half height" {
+    let d = dng_fixture(7, 5, 14, true, 1, 14, true)
+    provide { std.tasks.PoolTasks } { assert check_dng(d, 14)? }
+    // Changing only the TIFF tile height breaks the sample count.
+    dng_tag(mut d, 323, 4, 1, 3)
+    assert (try probe(d, DecodeOptions {})).is_err()
+}
+
+test "DNG SOF3 allows zero padding and omitted EOI only after a complete scan" {
+    let d = dng_fixture(4, 4, 14, false, 4, 14)
+    let n = tag_value(root_ifd(d)?, d, 279).to_u32() - 2
+    d.resize_u8(d.len() - 2, 0)
+    dng_tag(mut d, 279, 4, 1, n - 1)
+    assert (try decode_frame(d, DecodeOptions {})).is_err()
+    provide { std.tasks.PoolTasks } {
+        dng_tag(mut d, 279, 4, 1, n)
+        assert check_dng(d, 14)?
+        d.resize_u8(d.len() + 7, 0)
+        dng_tag(mut d, 279, 4, 1, n + 7)
+        assert check_dng(d, 14)?
+        d.push_bytes(b"\xff\xd9")
+        dng_tag(mut d, 279, 4, 1, n + 9)
+        assert check_dng(d, 14)?
+    }
+    d[d.len() - 1] = 0xda
+    assert (try decode_frame(d, DecodeOptions {})).is_err()
+}
+
+test "DNG linearization clamps codes in strips, edge tiles and SOF3 before black subtraction" {
+    for tiled in [false,true] {
+        for nc in [0u8,1] {
+            let d = dng_fixture(7, 5, 8, tiled, nc, 8)
+            dng_tag(mut d, 0xc618, 3, 4, d.len().to_u32())
+            let lut = [13u16,117,2700,60000]
+            for v in lut { d.push_u16_le(v) }
+            dng_tag(mut d, 0xc61d, 4, 1, 60000)
+            let f = decode_frame(d, DecodeOptions {})?
+            assert f.probe.bits_per_sample == 16 && f.probe.white_level == [60000.0f32; 4]
+            for i in 0..35u64 { assert f.cfa[i] == lut[std.num.min(dng_code(i % 7, i / 7, 8).to_u64(), 3)] }
+            provide { std.tasks.PoolTasks } { assert f == decode_frame_parallel(d, DecodeOptions {})? }
+        }
+    }
+}
+
+priv fn active_area(mut d: Vec<u8>, top: u16, left: u16, bottom: u16, right: u16) {
+    dng_tag(mut d, 0xc68d, 3, 4, d.len().to_u32())
+    for v in [top,left,bottom,right] { d.push_u16_le(v) }
+}
+
+test "DNG ActiveArea phases both Bayer sites and rational black levels independently of the crop" {
+    for pair in [(0x02010100u32,BayerPattern.Rggb),(0x00010102,.Bggr),(0x01020001,.Grbg),(0x01000201,.Gbrg)] {
+        for left in 0..2u16 {
+            for top in 0..2u16 {
+                for dims in [(1u32,1u32),(1,2),(2,1),(2,2)] {
+                    let d = dng_fixture(12, 10, 14)
+                    active_area(mut d, top, left, 10, 12)
+                    dng_tag(mut d, 0x828e, 1, 4, pair.0)
+                    dng_tag(mut d, 0xc616, 1, 3, 0x00020100)
+                    dng_tag(mut d, 0xc619, 3, 2, dims.0 + (dims.1 << 16))
+                    let values: Vec<i32> = [21,23,25,27]
+                    fractions(mut d, 0xc61a, 5, values.view_of()[..(dims.0 * dims.1).to_u64()], 2)
+                    fractions(mut d, 0xc61f, 5, [5i32,3], 4)
+                    fractions(mut d, 0xc620, 5, [15i32,13], 2)
+                    let p = probe(d, DecodeOptions {})?
+                    assert p.crop_rect == heme.core.TileRect { x: left.to_i64() + 1, y: top.to_i64() + 1, w: 8, h: 6 }
+                    for y in 0..4u64 {
+                        for x in 0..4u64 {
+                            let sx = x + left.to_u64()
+                            let sy = y + top.to_u64()
+                            let index = (y % dims.0.to_u64()) * dims.1.to_u64() + (x % dims.1.to_u64())
+                            assert p.pattern.color_at(sx, sy) == pair.1.color_at(x, y)
+                            assert p.black_level[site(sx, sy)] == 10.5f32 + index.to_f32()
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "DNG signed black deltas preserve samples and use the maximum combined plane black in render and Auto" {
+    let d = dng_fixture(5, 5, 16)
+    active_area(mut d, 1, 1, 5, 5)
+    dng_tag(mut d, 0xc619, 3, 2, 0x00020002)
+    dng_tag(mut d, 0xc61d, 4, 1, 1014)
+    fractions(mut d, 0xc61a, 5, [10i32,8,12,9])
+    fractions(mut d, 0xc61b, 10, [-3i32,8,1,4], 2)
+    fractions(mut d, 0xc61c, 10, [0i32,2,-1,1], 2)
+    // Peak at active (1, 1) = 9 + 4 + 1 = 14. The largest pedestal
+    // (12), column delta (4) and row delta (1) do not share one pixel.
+    let f = decode_frame(d, DecodeOptions {})?
+    assert f.cfa[6] == dng_code(1, 1, 16)
+    assert dng_max_black(f.probe) == .Some(14.0f32)
+    assert f.probe.black_delta_h == [-1.5f32,4.0f32,0.5f32,2.0f32]
+    assert f.probe.black_delta_v == [0.0f32,1.0f32,-0.5f32,0.5f32]
+    let opts = RenderOptions { output_space: .LinearSrgb, demosaic: .HalfSize }
+    let dev = prepare(f, opts, .None)?
+    for y in 1..5u64 {
+        for x in 1..5u64 {
+            let k = site(x, y)
+            let b = f.probe.black_level[k] + f.probe.black_delta_h[x - 1] + f.probe.black_delta_v[y - 1]
+            let i = y * 5 + x
+            f.cfa[i] = 300 + b.to_u16()
+            assert close_to(linear(f, dev, i, k, x, y), (f.cfa[i].to_f32() - b) / 1000.0f32)
+        }
+    }
+    let image = render(f, RenderOptions { wb: .Auto, ..opts })?
+    for v in image.tile.f32_data.view_of() { assert std.f32.abs(v - 0.3f32) < 0.001f32 }
+    f.probe.black_delta_h.clear()
+    f.probe.black_delta_h.push(1.0f32)
+    assert (try render(f, opts)).is_err()
+    dng_tag(mut d, 0xc61d, 3, 1, 14)
+    assert (try probe(d, DecodeOptions {})).is_err()
+}
+
+test "DNG illuminant priority, signed camera calibration, analog balance and neutral or xy gains" {
+    let d = dng_fixture(8, 6, 12)
+    let identity = [1i32,0,0,0,1,0,0,0,1]
+    fractions(mut d, 0xc621, 10, identity)
+    fractions(mut d, 0xc622, 10, [4i32,-1,0,0,4,0,0,0,4], 4)
+    fractions(mut d, 0xc624, 10, [2i32,0,0,1,2,0,0,0,2], 2)
+    fractions(mut d, 0xc627, 5, [2i32,1,3])
+    dng_tag(mut d, 0xc65a, 3, 1, 17)
+    dng_tag(mut d, 0xc65b, 3, 1, 21)
+    fractions(mut d, 0xc629, 5, [1i32,1], 3)
+    let p = probe(d, DecodeOptions {})?
+    assert p.xyz_to_cam_d65 == [2.0f32,-0.5f32,0.0f32,0.5f32,0.875f32,0.0f32,0.0f32,0.0f32,3.0f32]
+    assert close_to(p.wb_as_shot[0], 1.375f32 / 1.5f32) && close_to(p.wb_as_shot[2], 1.375f32 / 3.0f32)
+    fractions(mut d, 0xc628, 5, [3i32,6,4], 6)
+    assert probe(d, DecodeOptions {})?.wb_as_shot == [2.0f32,1.0f32,1.5f32]
+    dng_tag(mut d, 0xc65b, 3, 1, 17)
+    for illuminant in [1u32,19,20,21,22,23] {
+        dng_tag(mut d, 0xc65a, 3, 1, illuminant)
+        assert probe(d, DecodeOptions {})?.xyz_to_cam_d65 == [2.0f32,0.0f32,0.0f32,0.0f32,1.0f32,0.0f32,0.0f32,0.0f32,3.0f32]
+    }
+    dng_tag(mut d, 0xc65a, 3, 1, 0)
+    assert probe(d, DecodeOptions {})?.xyz_to_cam_d65 == p.xyz_to_cam_d65
+    fractions(mut d, 0xc628, 5, [0i32,1,1])
+    assert (try probe(d, DecodeOptions {})).is_err()
+}
+
+test "DNG without as-shot tags maps D55 through the selected ColorMatrix" {
+    let d = dng_fixture(4, 4, 12)
+    assert probe(d, DecodeOptions {})?.wb_as_shot == [1.0f32; 3]
+    fractions(mut d, 0xc621, 10, [2i32,0,0,0,4,0,0,0,1], 4)
+    let wb = probe(d, DecodeOptions {})?.wb_as_shot
+    assert close_to(wb[0], 2.0f32 * 3474.0f32 / 3324.0f32)
+    assert wb[1] == 1.0f32 && close_to(wb[2], 4.0f32 * 3474.0f32 / 3202.0f32)
+    fractions(mut d, 0xc629, 5, [3324i32,3474], 10000)
+    assert probe(d, DecodeOptions {})?.wb_as_shot == wb
+}
+
+test "DNG skips camera calibration on conflicting signatures but retains AnalogBalance" {
+    for second in [false,true] {
+        let d = dng_fixture(4, 4, 12)
+        fractions(mut d, if second { 0xc622 } else { 0xc621 }, 10, [1i32,0,0,0,1,0,0,0,1])
+        fractions(mut d, if second { 0xc624 } else { 0xc623 }, 10, [2i32,0,0,0,1,0,0,0,1])
+        fractions(mut d, 0xc627, 5, [1i32,1,3])
+        dng_tag(mut d, 0xc6f3, 2, 4, 0x00434241)
+        dng_tag(mut d, 0xc6f4, 2, 4, 0x00434241)
+        assert probe(d, DecodeOptions {})?.xyz_to_cam_d65[0] == 2.0f32
+        dng_tag(mut d, 0xc6f4, 2, 4, 0x00444241)
+        let m = probe(d, DecodeOptions {})?.xyz_to_cam_d65
+        assert m[0] == 1.0f32 && m[8] == 3.0f32
+    }
+}
+
+test "DNG metadata, independent largest JPEG preview and preserved TIFF without DNG links" {
+    let d = dng_fixture(7, 5, 12, true)
+    dng_tag(mut d, 271, 2, 4, 0x00434241)
+    dng_tag(mut d, 0xc614, 2, 7, d.len().to_u32())
+    d.push_bytes(b"Camera\x00")
+    dng_tag(mut d, 0xc613, 1, 4, 0x00000201)
+    dng_tag(mut d, 0xc634, 1, 4, 66)
+    dng_tag(mut d, 274, 3, 1, 8)
+    fractions(mut d, 0xc630, 5, [24i32,70,4,4])
+    let exif = d.len().to_u32()
+    dng_tag(mut d, 0x8769, 4, 1, exif)
+    d.push_u16_le(5)
+    entry(mut d, 0x8827, 3, 1, 320)
+    entry(mut d, 0x829a, 5, 1, exif + 66)
+    entry(mut d, 0x829d, 5, 1, exif + 74)
+    entry(mut d, 0x920a, 5, 1, exif + 82)
+    entry(mut d, 0x9003, 2, 20, exif + 90)
+    d.push_u32_le(0)
+    for v in [1u32,125,28,10,35,1] { d.push_u32_le(v) }
+    d.push_bytes(b"2020:05:06 12:34:56\x00")
+    let small = heme.codecs.encode_jpeg(heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(4, 4)?)?,
+        heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
+    let big = heme.codecs.encode_jpeg(heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(16, 12)?)?,
+        heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
+    dng_tag(mut d, 513, 4, 1, d.len().to_u32())
+    dng_tag(mut d, 514, 4, 1, small.len().to_u32())
+    d.push_bytes(small)
+    let preview = d.len().to_u32()
+    dng_tag(mut d, 330, 4, 1, preview)
+    d.push_u16_le(3)
+    entry(mut d, 254, 4, 1, 1)
+    entry(mut d, 273, 4, 1, preview + 42)
+    entry(mut d, 279, 4, 1, big.len().to_u32())
+    d.push_u32_le(0)
+    d.push_bytes(big)
+    let p = probe(d, DecodeOptions {})?
+    assert p.info.make == "ABC" && p.info.model == "Camera" && p.info.lens.contains("mm")
+    assert p.info.orientation == .Rotate270 && p.info.iso == .Some(320)
+    assert p.info.exposure_time == .Some((1,125)) && p.info.f_number == .Some((28,10))
+    assert p.info.focal_length == .Some((35,1)) && p.info.date_time_original == .Some("2020:05:06 12:34:56")
+    assert extract_preview_jpeg(d) == .Some(big.clone())
+    let doc = heme.codecs.parse_exif(p.info.raw_exif)?
+    assert doc.get_tag(.ExifIFD, 0x8827) == .Some(.Short([320]))
+    for id in [273u16,279,324,325,330,513,514,0xc612,0xc613,0xc634,0x828e] { assert doc.get_tag(.Ifd0, id) is .None }
+    assert sniff_brand(p.info.raw_exif) is .None
+    assert probe(d, DecodeOptions { preserve_exif: false })?.info.raw_exif.is_empty()
+}
+
+test "DNG oversized MakerNotes leave standard EXIF and GPS intact through JPEG APP1" {
+    let d = dng_fixture(4, 4, 12)
+    dng_tag(mut d, 271, 2, 4, 0x00434241)
+    dng_tag(mut d, 272, 2, 7, d.len().to_u32())
+    d.push_bytes(b"Camera\x00")
+    let exif = d.len().to_u32()
+    dng_tag(mut d, 0x8769, 4, 1, exif)
+    d.push_u16_le(5)
+    entry(mut d, 0x829a, 5, 1, exif + 66)
+    entry(mut d, 0x8827, 3, 1, 640)
+    entry(mut d, 0x9003, 2, 20, exif + 74)
+    entry(mut d, 0x927c, 7, 80000, exif + 100)
+    entry(mut d, 0xa434, 2, 6, exif + 94)
+    d.push_u32_le(0)
+    d.push_u32_le(1)
+    d.push_u32_le(250)
+    d.push_bytes(b"2020:05:06 12:34:56\x0035 mm\x00")
+    d.resize_u8(d.len() + 80000, 0x55)
+    let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(4, 4)?)?
+    // Exercise both the preserved tree and the fallback for a directory
+    // beyond the 16 MiB preservation budget.
+    for sparse in [false,true] {
+        if sparse { d.resize_u8(16777218, 0) }
+        dng_tag(mut d, 0x8825, 4, 1, d.len().to_u32())
+        d.push_u16_le(1)
+        entry(mut d, 1, 2, 2, 0x4e)
+        d.push_u32_le(0)
+        let p = probe(d, DecodeOptions {})?
+        assert !p.info.raw_exif.is_empty() && p.info.raw_exif.len() <= 65527
+        let meta = heme.codecs.ImageMetadata { exif: p.info.raw_exif.clone(), icc: [] }
+        let jpeg = heme.codecs.encode_jpeg(image, meta, heme.codecs.EncodeOptions {})?
+        let decoded = heme.codecs.decode_jpeg(jpeg, heme.codecs.DecodeOptions {})?
+        let doc = heme.codecs.parse_exif(decoded.metadata.exif)?
+        assert doc.camera_make() == .Some("ABC") && doc.model() == .Some("Camera")
+        assert doc.iso() == .Some(640) && doc.exposure_time() == .Some((1,250))
+        assert doc.date_time_original() == .Some("2020:05:06 12:34:56")
+        assert doc.get_ascii(.ExifIFD, 0xa434) == .Some("35 mm") && doc.get_ascii(.GpsIFD, 1) == .Some("N")
+        assert doc.get_tag(.ExifIFD, 0x927c) is .None && doc.get_tag(.Ifd0, 273) is .None
+    }
+    // An oversized second payload cannot be truncated into a valid TIFF.
+    dng_tag(mut d, 270, 2, 80000, exif + 100)
+    let p = probe(d, DecodeOptions {})?
+    assert p.info.raw_exif.is_empty() && p.info.iso == .Some(640)
+}
+
+test "DNG serial and parallel renders agree with oriented viewports across all highlight and demosaic modes" {
+    let d = dng_fixture(31, 21, 12)
+    active_area(mut d, 1, 1, 21, 31)
+    dng_tag(mut d, 0xc61f, 3, 2, 0x00010003)
+    dng_tag(mut d, 0xc620, 3, 2, 0x00110019)
+    fractions(mut d, 0xc628, 5, [3i32,6,4], 6)
+    provide { std.tasks.PoolTasks } {
+        for tag in 1..=8u32 {
+            dng_tag(mut d, 274, 3, 1, tag)
+            let f = decode_frame_parallel(d, DecodeOptions {})?
+            assert f.probe.info.orientation == heme.core.ExifOrientation.from_tag(tag.to_u16())
+            for demosaic in [DemosaicMethod.HalfSize,.Bilinear,.Rcd] {
+                for highlights in [HighlightMode.Blend,.Clip,.Unclip] {
+                    let opts = RenderOptions { auto_orient: true, highlights, demosaic }
+                    let full = render(f, opts)?
+                    assert full == render_parallel(f, opts)?
+                    let rect = heme.core.TileRect { x: 1, y: 2, w: full.meta.width - 1, h: full.meta.height - 2 }
+                    assert exact_slice(full, render_rect_parallel(f, rect, opts)?, rect)
+                }
+            }
+            let pair = decode_and_render_parallel(d, DecodeOptions {}, RenderOptions {})?
+            assert pair.0 == render(f, RenderOptions {})? && pair.1 == f.probe.info
+        }
+    }
+}
+
+// Hand-written DHT and entropy. Two leaves of length one include the
+// all-ones code used by the Ricoh GR III. Four zero samples start with
+// category 16, with the extra signed magnitude bits only for DNG 1.0.
+test "DNG complete Huffman tree and pre-1.1 category 16 compatibility" {
+    for legacy in [false,true] {
+        let d = dng_fixture(2, 2, 16)
+        let jpeg: Vec<u8> = b"\xff\xd8\xff\xc3\x00\x0b\x10\x00\x02\x00\x02\x01\x01\x11\x00"
+        jpeg.push_bytes(b"\xff\xc4\x00\x15\x00\x02")
+        jpeg.resize_u8(jpeg.len() + 15, 0)
+        jpeg.push_bytes(b"\x00\x10\xff\xda\x00\x08\x01\x01\x00\x01\x00\x00")
+        if legacy {
+            dng_tag(mut d, 0xc612, 1, 4, 1)
+            jpeg.push_bytes(b"\xbf\xff\x00\x8f")
+        } else {
+            jpeg.push(0x8f)
+        }
+        jpeg.push_bytes(b"\xff\xd9")
+        dng_tag(mut d, 259, 3, 1, 7)
+        dng_tag(mut d, 273, 4, 1, d.len().to_u32())
+        dng_tag(mut d, 279, 4, 1, jpeg.len().to_u32())
+        d.push_bytes(jpeg)
+        assert decode_frame(d, DecodeOptions {})?.cfa == [0u16; 4]
+        // Three leaves at depth one really is an oversubscribed tree.
+        d[d.len() - jpeg.len() + 20] = 3
+        assert (try decode_frame(d, DecodeOptions {})).is_err()
+    }
+}
+
+test "DNG chooses largest full-resolution CFA across SubIFDs and skips masks and previews" {
+    let d = dng_fixture(8, 4, 12)
+    let full = d.slice(8, 10 + 12 * d.view_of().load_u16_le(8).to_u64() + 4)
+    let child = d.len().to_u32()
+    d.push_bytes(full)
+    dng_tag(mut d, 330, 13, 1, child)
+    dng_tag(mut d, 256, 4, 1, 2)
+    assert probe(d, DecodeOptions {})?.width == 8
+    dng_tag(mut d, 256, 4, 1, 1000)
+    for subtype in [1u32,4,5,8,65540] {
+        dng_tag(mut d, 254, 4, 1, subtype)
+        assert decode_frame(d, DecodeOptions {})?.probe.width == 8
+    }
+    dng_tag(mut d, 254, 4, 1, 0)
+    dng_tag(mut d, 262, 3, 1, 34892)
+    assert probe(d, DecodeOptions {})?.width == 8
+    dng_tag(mut d, 330, 4, 1, 8)
+    assert (try probe(d, DecodeOptions {})).is_err()
+}
+
+test "DNG unsupported formats fail before unpacking, including interleaved and floating-point sensors" {
+    let good = dng_fixture(6, 4, 14)
+    for item in [(259u16,34892u32),(259,8),(259,32946),(259,52546),(277,2),(284,2),(266,2),(339,3),
+        (317,2),(258,9),(0xc71f,2),(0xcd43,2),(0xc617,3)] {
+        let d = good.clone()
+        dng_tag(mut d, item.0, 3, 1, item.1)
+        assert (try probe(d, DecodeOptions {})) is .Err(.UnsupportedFormat { .. })
+    }
+    for item in [(0x828du16,3u16,2u32,0x00060006u32),(0x828e,1,4,0x03020100),(0xc616,1,4,0x03020100),
+        (0xc71e,3,2,0x00010002),(0xc613,1,4,0x00000801),(0xc613,1,4,2)] {
+        let d = good.clone()
+        dng_tag(mut d, item.0, item.1, item.2, item.3)
+        assert (try decode_frame(d, DecodeOptions {})) is .Err(.UnsupportedFormat { .. })
+    }
+    let d = good.clone()
+    dng_tag(mut d, 262, 3, 1, 34892)
+    assert (try probe(d, DecodeOptions {})) is .Err(.UnsupportedFormat { detail: "LinearRaw DNG is not supported" })
+    let legal = good.clone()
+    dng_tag(mut legal, 0xc71f, 4, 1, 1)
+    dng_tag(mut legal, 0xc71e, 3, 2, 0x00010001)
+    assert decode_frame(legal, DecodeOptions {})?.cfa == decode_frame(good, DecodeOptions {})?.cfa
+}
+
+test "DNG hostile fields, out-of-bounds spans and invalid calibrations fail cleanly" {
+    let good = dng_fixture(8, 4, 12)
+    for item in [(0xc612u16,1u16,4u32,0u32),(0xc612,1,3,1),(0xc613,1,3,1),(0xc61d,4,1,65536),
+        (0xc61d,3,1,0),(0xc61a,3,1,4095),(0xc61a,5,1,0xffffffff),(0xc61b,10,2,16),
+        (0xc618,3,0,0),(0xc618,4,1,4),(0xc618,3,65537,600),(0xc618,3,4,0xfffffffe),
+        (0xc620,3,2,0x00030000),(0xc61f,3,2,0x00010008),(0xc68d,4,4,0xffffffff),
+        (273,4,1,0xffffffff),(279,4,1,47),(278,4,1,0),(330,4,1,8),(330,4,2,0xfffffffe)] {
+        let d = good.clone()
+        dng_tag(mut d, item.0, item.1, item.2, item.3)
+        assert (try decode_frame(d, DecodeOptions {})).is_err()
+    }
+    for area in [[0u16,0,1,8],[2,3,1,6],[0,0,4,9],[0,0,5,8]] {
+        let d = good.clone()
+        active_area(mut d, area[0], area[1], area[2], area[3])
+        assert (try probe(d, DecodeOptions {})).is_err()
+    }
+    for item in [(0xc61au16,5u16,1u64),(0xc61c,10,4),(0xc61f,5,2),(0xc620,5,2),(0xc621,10,9),(0xc628,5,3)] {
+        let d = good.clone()
+        let v = Vec.filled<i32>(item.2, 1)
+        fractions(mut d, item.0, item.1, v, 0)
+        assert (try probe(d, DecodeOptions {})).is_err()
+    }
+    let d = good.clone()
+    fractions(mut d, 0xc61f, 5, [1i32,0], 5)
+    fractions(mut d, 0xc620, 5, [8i32,4])
+    assert (try probe(d, DecodeOptions {})).is_err()
+    fractions(mut good, 0xc621, 10, [1i32; 9])
+    assert (try probe(good, DecodeOptions {})).is_err()
+}
+
+test "DNG SOF3 precision must fit container and agree across tiles and all headers must be lossless" {
+    let d = dng_fixture(7, 4, 16, true, 2, 14)
+    let at = d.view_of().load_u32_le(604).to_u64()
+    d[at + 6] = 12
+    assert (try probe(d, DecodeOptions {})).is_err()
+    d[at + 6] = 14
+    d[at + 3] = 0xc0
+    assert (try probe(d, DecodeOptions {})) is .Err(.UnsupportedFormat { .. })
+    let bad = dng_fixture(8, 4, 12, false, 2, 14)
+    assert (try probe(bad, DecodeOptions {})).is_err()
+    let truncated = dng_fixture(4, 4, 16, false, 1, 16)
+    truncated[truncated.len() - 1] = 0
+    provide { std.tasks.PoolTasks } {
+        assert (try decode_frame_parallel(truncated, DecodeOptions {})).is_err()
+    }
+}
+
+test "DNG truncation and single-byte mutations stay within sensor and strip budgets" {
+    let d = dng_fixture(5, 7, 12, true, 2, 12)
+    let opts = DecodeOptions { max_pixels: 35, preserve_exif: false }
+    assert (try probe(d, DecodeOptions { max_pixels: 34 })) is .Err(.LimitExceeded { .. })
+    for i in 0..d.len() {
+        assert (try probe(d.view_of()[..i], opts)).is_err()
+        d[i] ^= 255
+        if (try decode_frame(d, opts)) is .Ok(f) {
+            assert f.cfa.len() == f.probe.width.to_u64() * f.probe.height.to_u64() && f.cfa.len() <= 35
+            let _ = try render(f, RenderOptions {})
+        }
+        d[i] ^= 255
+    }
+}

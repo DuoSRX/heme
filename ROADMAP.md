@@ -14,7 +14,8 @@ Planned work for Heme in priority order. Completed milestones are documented in 
 ## Later
 
 2. **Camera RAW expansion & 3rd-party RAW test suite**
-   - Additional camera RAW formats beyond Sony ARW (DNG, Canon CR2/CR3, Nikon NEF, Fujifilm RAF / X-Trans, Olympus ORF, Panasonic RW2, Apple ProRAW).
+   - [`heme.raw`](pkg/raw/README.md) now decodes Sony ARW and uncompressed or lossless JPEG Bayer DNG. Extend DNG support to LinearRaw, Apple ProRAW, JPEG XL and embedded lens correction opcodes.
+   - Add Canon CR2/CR3, Nikon NEF, Fujifilm RAF / X-Trans, Olympus ORF and Panasonic RW2.
    - Fast bilinear lens-correction draft resampler for interactive 1:1 RAW panning.
    - Automated 3rd-party RAW conformance & quality test suite:
      - Curated CC0 [raw.pixls.us](https://raw.pixls.us/) corpus across camera bodies and compression modes validated against LibRaw / RawSpeed as a golden oracle (decoded sensor pixels, black/white levels, active/crop rects, EXIF orientation, WB, color matrices, and embedded lens profiles).

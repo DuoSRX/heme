@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Opt-in sensor decoding (`heme.raw`)** supports Sony ARW and Bayer DNG, including packed rows, lossless JPEG strips and tiles, DNG linearization and signed black-level corrections. Serial and parallel renders offer RCD, bilinear and half-size demosaicing, oriented viewports and embedded Sony lens corrections.
+- **Opt-in photo editing (`heme.develop`)** adds reusable recipes for tone, color, denoising, black-and-white mixing, grain, perspective, local masks and spot removal, with HDR Smart Previews and a white balance eyedropper.
+
+### Changed
+- Upgraded the workspace, lockfile and CI to Blood 0.0.26. Moved the CLI implementation into `heme.cli_lib` and kept `heme.cli` as the executable entry point.
+
+### Fixed
+- The JPEG decoder accepts a trailing standalone restart marker before the end of the image.
+
 ## [0.6.0] - 2026-12-27
 
 ### Added

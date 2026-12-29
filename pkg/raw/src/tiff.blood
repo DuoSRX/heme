@@ -65,12 +65,27 @@ priv fn field_at(dir: Directory, d: [u8], p: u64) -> Field {
     Field { at, count, size, kind, le }
 }
 
-priv fn tag_field(dir: Directory, d: [u8], tag: u64) -> Field {
+priv fn tag_position(dir: Directory, d: [u8], tag: u64) -> u64 {
     for i in 0..dir.count {
         let p = dir.at + i * 12
-        if short(d, p, dir.le) == tag { return field_at(dir, d, p) }
+        if short(d, p, dir.le) == tag { return p }
     }
-    Field {}
+    0
+}
+
+priv fn tag_field(dir: Directory, d: [u8], tag: u64) -> Field {
+    let p = tag_position(dir, d, tag)
+    if p == 0 { Field {} } else { field_at(dir, d, p) }
+}
+
+// Missing optional fields may have defaults. A present but empty or
+// out-of-bounds value must never silently select one of those defaults.
+priv fn checked_field(dir: Directory, d: [u8], tag: u64) -> Field fails { heme.core.HemeError } {
+    let p = tag_position(dir, d, tag)
+    if p == 0 { return Field {} }
+    let f = field_at(dir, d, p)
+    if f.count == 0 || f.at < 8 { fail .MalformedInput { detail: "invalid RAW field span" } }
+    f
 }
 
 priv fn tag_uint(f: Field, d: [u8], i: u64, fallback: u64 = 0) -> u64 {
@@ -91,11 +106,15 @@ priv fn tag_value(dir: Directory, d: [u8], tag: u64, fallback: u64 = 0) -> u64 {
 priv fn tag_number(f: Field, d: [u8], i: u64) -> f64 fails { heme.core.HemeError } {
     if i >= f.count { fail .MalformedInput { detail: "missing RAW tag value" } }
     if f.kind == 11 || f.kind == 12 { fail .UnsupportedFormat { detail: "floating-point RAW field" } }
+    if f.kind == 8 { return tag_uint(f, d, i).to_i16().to_f64() }
+    if f.kind == 9 { return tag_uint(f, d, i).to_i32().to_f64() }
     if f.size != 8 { return tag_uint(f, d, i).to_f64() }
     let p = f.at + 8 * i
     let den = long(d, p + 4, f.le)
     if den == 0 { fail .MalformedInput { detail: "zero RAW denominator" } }
-    long(d, p, f.le).to_f64() / den.to_f64()
+    let num = long(d, p, f.le)
+    if f.kind == 10 { return num.to_i32().to_f64() / den.to_i32().to_f64() }
+    num.to_f64() / den.to_f64()
 }
 
 priv fn tag_ascii(dir: Directory, d: [u8], tag: u64) -> str {
@@ -131,7 +150,7 @@ priv fn directories(d: [u8], root: Directory) -> Vec<Directory> fails { heme.cor
             todo.push(next)
         }
         for id in [330u64, 0x8769] {
-            let links = tag_field(dir, d, id)
+            let links = if id == 330 { checked_field(dir, d, id)? } else { tag_field(dir, d, id) }
             if links.count == 0 { continue }
             if links.size != 4 || links.count > 64 - todo.len() {
                 if id == 0x8769 { continue }
@@ -157,7 +176,11 @@ priv fn is_sensor(dir: Directory, d: [u8]) -> bool {
 }
 
 priv fn tiff_source(root: Directory, d: [u8]) -> Option<Source> {
-    if tag_field(root, d, 0xc612).count != 0 { return .Some(.Dng) }
+    if tag_position(root, d, 0xc612) != 0 {
+        let version = tag_field(root, d, 0xc612)
+        if version.kind != 1 || version.count != 4 || d[version.at] == 0 { return .None }
+        return .Some(.Dng(root))
+    }
     let make = tag_ascii(root, d, 271)
     if make != "SONY" && make != "Sony" && make != "sony" { return .None }
     if is_sensor(root, d) || tag_field(root, d, 330).count != 0 || tag_field(root, d, 0xc634).count != 0 {
@@ -167,11 +190,23 @@ priv fn tiff_source(root: Directory, d: [u8]) -> Option<Source> {
 }
 
 priv const MEDIA_LINKS: [u16; 11] = [273, 279, 324, 325, 330, 513, 514, 0xc634, 0x7200, 0x7201, 0x7221]
+// APP1's 16-bit length includes two length bytes and the six-byte EXIF prefix.
+priv const JPEG_EXIF_LIMIT: u64 = 65527
+
+priv fn media_tag(tag: u64, dng: bool) -> bool {
+    for id in MEDIA_LINKS { if tag == id.to_u64() { return true } }
+    if !dng { return false }
+    // Drop the raw IFD's storage, CFA, calibration, private data and
+    // extra profile pointers even when IFD0 itself contains the sensor.
+    (tag >= 0xc612 && tag <= 0xcdff) || tag == 0x828d || tag == 0x828e
+        || tag == 254 || tag == 258 || tag == 259 || tag == 262 || tag == 266
+        || tag == 277 || tag == 278 || tag == 284 || tag == 317 || tag == 322 || tag == 323 || tag == 339
+}
 
 // Sony MakerNote offsets are absolute. Preserve the original layout of
 // EXIF, GPS and interoperability data, without copying unreferenced gaps,
 // previews or the sensor. Compact only the entry list within each IFD.
-priv fn preserve_tree(d: [u8], root: Directory) -> Option<Vec<u8>> {
+priv fn preserve_tree(d: [u8], root: Directory, dng: bool) -> Option<Vec<u8>> {
     let out = std.slice.to_vec(d[..8])
     let dirs: Vec<Directory> = [root]
     let budget = 16777216u64
@@ -185,13 +220,7 @@ priv fn preserve_tree(d: [u8], root: Directory) -> Option<Vec<u8>> {
         for i in 0..dir.count {
             let p = dir.at + i * 12
             let tag = short(d, p, dir.le)
-            let media = false
-            if index == 0 {
-                for id in MEDIA_LINKS { if tag == id.to_u64() { media = true } }
-            }
-            if media {
-                continue
-            }
+            if index == 0 && media_tag(tag, dng) { continue }
             let f = field_at(dir, d, p)
             if f.kind == 0 || f.kind == 13 { continue }
             if (index == 0 && (tag == 0x8769 || tag == 0x8825)) || (index != 0 && tag == 0xa005) {
@@ -202,6 +231,9 @@ priv fn preserve_tree(d: [u8], root: Directory) -> Option<Vec<u8>> {
             let bytes = f.count * f.size
             if bytes > 4 {
                 let end = f.at + bytes
+                // Never allocate a multi-megabyte note that cannot fit at
+                // its original offset and cannot safely be relocated.
+                if tag == 0x927c && end > JPEG_EXIF_LIMIT { continue }
                 if end > 16777216 || bytes > budget || f.at < 8 { return .None }
                 budget -= bytes
                 if end > out.len() { out.resize_u8(end, 0) }
@@ -218,7 +250,32 @@ priv fn preserve_tree(d: [u8], root: Directory) -> Option<Vec<u8>> {
     .Some(move out)
 }
 
-priv fn metadata(d: [u8], root: Directory, exif: Directory, preserve: bool) -> Metadata {
+priv fn exif_directory(d: [u8], root: Directory) -> Directory {
+    let at = tag_value(root, d, 0x8769)
+    if at == 0 { root } else { directory(d, at, root.le) ?? Directory {} }
+}
+
+// Rebase sparse directories, retaining standard EXIF, GPS and interoperability
+// tags. MakerNotes may contain absolute offsets into the original TIFF.
+priv fn compact_exif(d: [u8], dng: bool) -> Vec<u8> {
+    let doc = heme.codecs.parse_exif(d) ?? return []
+    doc.tags.retain { t => t.tag != 0x927c && (t.ifd != .Ifd0 || !media_tag(t.tag.to_u64(), dng)) }
+    let bytes = heme.codecs.serialize_exif(doc, false) ?? return []
+    if bytes.len() > JPEG_EXIF_LIMIT { return [] }
+    bytes
+}
+
+priv fn preserved_exif(d: [u8], root: Directory, exif: Directory, dng: bool) -> Vec<u8> {
+    let .Some(tree) = preserve_tree(d, root, dng) else { return compact_exif(d, dng) }
+    if tree.len() > JPEG_EXIF_LIMIT { return compact_exif(tree, dng) }
+    if dng && tag_position(exif, d, 0x927c) == 0 {
+        let compact = compact_exif(tree, dng)
+        if !compact.is_empty() { return compact }
+    }
+    tree
+}
+
+priv fn metadata(d: [u8], root: Directory, exif: Directory, preserve: bool, dng: bool = false) -> Metadata {
     let iso = tag_value(exif, d, 0x8827)
     if iso == 0 || iso == 65535 { iso = tag_value(exif, d, 0x8832, iso) }
     let time = tag_ascii(exif, d, 0x9003)
@@ -230,19 +287,7 @@ priv fn metadata(d: [u8], root: Directory, exif: Directory, preserve: bool) -> M
         exposure_time: tag_fraction(exif, d, 0x829a), f_number: tag_fraction(exif, d, 0x829d),
         focal_length: tag_fraction(exif, d, 0x920a),
     }
-    if preserve {
-        if preserve_tree(d, root) is .Some(tree) {
-            info.raw_exif = move tree
-        } else if (try heme.codecs.parse_exif(d)) is .Ok(doc) {
-            // A sparse TIFF can keep a small EXIF directory far from
-            // the header. Fall back to a compact rebased document.
-            let editable = doc
-            for tag in MEDIA_LINKS {
-                let _ = editable.remove_tag(.Ifd0, tag)
-            }
-            info.raw_exif = heme.codecs.serialize_exif(editable, false) ?? []
-        }
-    }
+    if preserve { info.raw_exif = preserved_exif(d, root, exif, dng) }
     info
 }
 
@@ -280,8 +325,12 @@ pub fn extract_preview_jpeg(data: [u8]) -> Option<Vec<u8>> {
     let best = (0u64, 0u64, 0u64)
     for dir in dirs.view_of() {
         consider_preview(data, tag_value(dir, data, 513), tag_value(dir, data, 514), mut best)
-        if !is_sensor(dir, data) && tag_field(dir, data, 273).count == 1 {
+        if is_sensor(dir, data) || tag_value(dir, data, 262) == 34892 { continue }
+        if tag_field(dir, data, 273).count == 1 {
             consider_preview(data, tag_value(dir, data, 273), tag_value(dir, data, 279), mut best)
+        }
+        if tag_field(dir, data, 324).count == 1 {
+            consider_preview(data, tag_value(dir, data, 324), tag_value(dir, data, 325), mut best)
         }
     }
     if best.1 == 0 { return .None }
