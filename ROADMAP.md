@@ -13,10 +13,18 @@ Planned work for Heme in priority order. Completed milestones are documented in 
 
 ## Later
 
-2. **Specialty formats**
+2. **Camera RAW expansion & 3rd-party RAW test suite**
+   - Additional camera RAW formats beyond Sony ARW (DNG, Canon CR2/CR3, Nikon NEF, Fujifilm RAF / X-Trans, Olympus ORF, Panasonic RW2, Apple ProRAW).
+   - Fast bilinear lens-correction draft resampler for interactive 1:1 RAW panning.
+   - Automated 3rd-party RAW conformance & quality test suite:
+     - Curated CC0 [raw.pixls.us](https://raw.pixls.us/) corpus across camera bodies and compression modes validated against LibRaw / RawSpeed as a golden oracle (decoded sensor pixels, black/white levels, active/crop rects, EXIF orientation, WB, color matrices, and embedded lens profiles).
+     - Kodak (24) and McMaster (18) synthetic-Bayer demosaicing benchmark (CPSNR / SSIM regression gate for RCD and future demosaicers).
+     - Recipe-based `heme.develop` CIE ΔE 2000 integration regression harness (and optional MIT-Adobe FiveK Auto Tone/WB and SIDD/DND denoise evaluations).
+     - Malformed RAW fuzz/regression corpus (corrupt TIFF/IFD/Huffman/SOF3/ARW2/CR3 headers).
+3. **Specialty formats**
    - PDF page rasterization.
    - JPEG 2000 (`JP2`/`J2K`).
-   - HDR, Camera RAW (full Bayer demosaicing), and scientific formats (OpenEXR, Radiance HDR, FITS, NIfTI, OpenSlide).
-3. **Scientific & computer-vision operators**
+   - HDR and scientific formats (OpenEXR, Radiance HDR, FITS, NIfTI, OpenSlide).
+4. **Scientific & computer-vision operators**
    - Arbitrary N-band multispectral images (>4 channels) and `F64`/complex pixel formats.
    - FFT/iFFT, morphology (erode, dilate, median, rank), Sobel/Canny edge detection, Hough transform, connected components (`labelregions`), displacement-map warps (`mapim`), and image stitching (`mosaic`).
