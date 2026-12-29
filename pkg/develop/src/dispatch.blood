@@ -4,6 +4,9 @@ namespace heme.develop
 // parallel evaluation use the same kernels and identical strip boundaries.
 @derive(Copy)
 priv enum Pass {
+    Local { plan: view LocalBlend },
+    Alpha { plan: view AlphaPlan },
+    RangeGuide { plan: view AlphaPlan, width: u64, radius: u64 },
     Blur { src: [f32], weights: [f32], vertical: bool },
     Sharpen { src: [f32], soft: [f32], matrix: view [f32; 9], amount: f32, masking: f32 },
     Texture { fine: [f32], base: [f32], radius: u64, amount: f32 },
@@ -19,7 +22,7 @@ priv enum Pass {
     Luma { rgb: [f32], matrix: view [f32; 9] },
     Dark { rgb: [f32] },
     Minimum { src: [f32], vertical: bool, radius: u64 },
-    Haze { veil: [f32], air: [f32; 3], amount: f32 },
+    Haze { plan: view HazePlan },
     ToneMap { plan: view TonePlan },
     NoisePlanes { rgb: [f32], matrix: view [f32; 9], count: u64 },
     Impulse { src: [f32], dark_thresh: f32, bright_thresh: f32, dark_amount: f32, bright_amount: f32 },
@@ -37,6 +40,9 @@ priv enum Pass {
 
 priv fn run_strip(pass: Pass, k: u64, mut dst: [f32]) {
     match pass {
+        .Local { plan } => local_row(plan,k,mut dst),
+        .Alpha { plan } => alpha_row(plan,k,[],mut dst),
+        .RangeGuide { plan,width,radius } => range_strip(plan,width,radius,k,mut dst),
         .Blur { src, weights, vertical } => blur_row(src, weights, vertical, k, mut dst),
         .Sharpen { src, soft, matrix, amount, masking } => sharp_row(src, soft, matrix, amount, masking, k, mut dst),
         .Texture { fine, base, radius, amount } => texture_row(fine,base,radius,amount,k,mut dst),
@@ -52,7 +58,7 @@ priv fn run_strip(pass: Pass, k: u64, mut dst: [f32]) {
         .Luma { rgb, matrix } => light_row(rgb, matrix, k, mut dst),
         .Dark { rgb } => dark_row(rgb, k, mut dst),
         .Minimum { src, vertical, radius } => minimum_row(src, vertical, radius, k, mut dst),
-        .Haze { veil, air, amount } => haze_row(veil, air, amount, k, mut dst),
+        .Haze { plan } => haze_row(plan,k,mut dst),
         .ToneMap { plan } => tone_row(plan, k, mut dst),
         .NoisePlanes { rgb, matrix, count } => noise_planes(rgb, matrix, count, k, mut dst),
         .Impulse { src, dark_thresh, bright_thresh, dark_amount, bright_amount } =>

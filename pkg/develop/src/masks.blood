@@ -1,0 +1,632 @@
+namespace heme.develop
+
+// Pixel edges are the UV endpoints. Recover integral origins and extents
+// for a 1:1 subwindow, so the division at each center is exactly the same
+// as it is in the full frame, even when the UV bounds rounded to f32.
+@derive(Copy)
+priv struct LocalGrid {
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+    sx: f32,
+    sy: f32,
+}
+
+priv fn grid_axis(lo: f32, hi: f32, n: u32) -> (f32,f32) {
+    let size = std.f64.min(n.to_f64()/(hi.to_f64()-lo.to_f64()),1.0e15)
+    let rounded = std.f64.round(size)
+    let origin = std.f64.round(lo.to_f64()*rounded)
+    if (origin/rounded).to_f32() == lo && ((origin+n.to_f64())/rounded).to_f32() == hi {
+        return (origin.to_f32(),rounded.to_f32())
+    }
+    ((lo.to_f64()*size).to_f32(),size.to_f32())
+}
+
+priv fn local_grid(f: Framing, m: heme.core.ImageMeta, o: RenderOptions) -> LocalGrid {
+    let (left,width) = grid_axis(o.tile_u0,o.tile_u1,m.width)
+    let (top,height) = grid_axis(o.tile_v0,o.tile_v1,m.height)
+    let a = f.horizontal
+    let b = f.vertical
+    let aspect = std.f32.clamp(if o.full_aspect > 0.0f32 { o.full_aspect } else { width/height },1.0e-10f32,1.0e10f32)
+    // Axis.origin is in 1/target source pixels. Include filter padding
+    // and retain the exact sampling phase of a reduced, off-center crop.
+    LocalGrid { left: ((left.to_f64()*a.target.to_f64()+a.origin.to_f64())/a.source.to_f64()).to_f32(),
+        top: ((top.to_f64()*b.target.to_f64()+b.origin.to_f64())/b.source.to_f64()).to_f32(),
+        width: (width.to_f64()*a.target.to_f64()/a.source.to_f64()).to_f32(),
+        height: (height.to_f64()*b.target.to_f64()/b.source.to_f64()).to_f32(),
+        sx: std.f32.max(1.0f32,aspect),sy: std.f32.max(1.0f32,1.0f32/aspect) }
+}
+
+priv fn reference_edge(g: LocalGrid) -> f32 {
+    std.f32.min(heme.core.MAX_DIMENSION.to_f32(),std.f32.max(g.width,g.height))
+}
+
+priv fn guide_radius(g: LocalGrid) -> u64 {
+    std.num.max(1u64,(reference_edge(g)/600.0f32).to_u64())
+}
+
+@inline
+priv fn center(i: u64, origin: f32, extent: f32) -> f32 {
+    (origin+i.to_f32()+0.5f32)/extent
+}
+
+@inline
+priv fn falloff(d: f32, radius: f32, feather: f32) -> f32 {
+    if d >= radius { return 0.0f32 }
+    if feather == 0.0f32 { return 1.0f32 }
+    smooth((radius-d)/(radius*feather*0.01f32))
+}
+
+@derive(Copy)
+priv struct LayerOp {
+    op: MaskOp,
+    first: bool,
+    invert: bool,
+    final_invert: bool,
+    opacity: f32,
+}
+
+@inline
+priv fn compose(op: LayerOp, base: f32, coverage: f32) -> f32 {
+    let v = if op.invert { 1.0f32-coverage } else { coverage }
+    let m = if op.first {
+        if op.op == .Subtract { 1.0f32-v } else { v }
+    } else {
+        match op.op {
+            .Add => std.f32.min(1.0f32,base+v),
+            .Subtract => std.f32.max(0.0f32,base-v),
+            .Intersect => base*v,
+        }
+    }
+    (if op.final_invert { 1.0f32-m } else { m })*op.opacity
+}
+
+@derive(Copy)
+priv struct Segment {
+    x: f32,
+    y: f32,
+    dx: f32,
+    dy: f32,
+    inv: f32,
+    left: u64,
+    end: u64,
+    ymin: f32,
+    ymax: f32,
+}
+
+priv struct Stroke {
+    segments: Vec<Segment> = [],
+    left: u64,
+    end: u64 = 0,
+    ymin: f32 = 2.0f32,
+    ymax: f32 = -1.0f32,
+}
+
+// Build each capsule once, including a bounding box in output pixels.
+// A one-point stroke and a repeated vertex both become round caps.
+priv fn stroke_plan(points: [BrushPoint], radius: f32, grid: LocalGrid, width: u64) -> Stroke {
+    let plan = Stroke { left: width }
+    for i in 0..std.num.max(1u64,points.len()-1) {
+        let p = points[i]
+        let q = points[std.num.min(i+1,points.len()-1)]
+        let dx = (q.x-p.x)*grid.sx
+        let dy = (q.y-p.y)*grid.sy
+        let inv = 1.0f32/std.f32.max(1.0e-30f32,dx*dx+dy*dy)
+        let left = std.num.min(width,((std.f32.min(p.x,q.x)-radius/grid.sx)*grid.width-grid.left).to_u64())
+        let end = std.num.min(width,std.f32.ceil((std.f32.max(p.x,q.x)+radius/grid.sx)*grid.width-grid.left).to_u64())
+        let ymin = std.f32.min(p.y,q.y)-radius/grid.sy
+        let ymax = std.f32.max(p.y,q.y)+radius/grid.sy
+        plan.left = std.num.min(plan.left,left)
+        plan.end = std.num.max(plan.end,end)
+        plan.ymin = std.f32.min(plan.ymin,ymin)
+        plan.ymax = std.f32.max(plan.ymax,ymax)
+        plan.segments.push(Segment { x: p.x,y: p.y,dx,dy,inv,left,end,ymin,ymax })
+    }
+    move plan
+}
+
+// Restrict the inner loop to intersecting segment boxes. Take the
+// minimum squared distance before applying flow, including at joins.
+@overflow(wrap)
+priv fn brush_row(grid: LocalGrid, op: LayerOp, stroke: Stroke, radius: f32, feather: f32,
+    flow: f32, v: f32, mut row: [f32]) {
+    let left = stroke.left
+    let end = if v < stroke.ymin || v > stroke.ymax { left } else { stroke.end }
+    let outside = op.invert || op.final_invert || op.opacity != 1.0f32
+        || (if op.first { op.op == .Subtract } else { op.op == .Intersect })
+    if outside {
+        for x in 0..left { row[x] = compose(op,row[x],0.0f32) }
+        for x in end..row.len() { row[x] = compose(op,row[x],0.0f32) }
+    }
+    if left >= end { return }
+    let dist = Vec.filled<f32>(end-left,radius*radius)
+    for s in stroke.segments.view_of() {
+        if v < s.ymin || v > s.ymax { continue }
+        let dy = (v-s.y)*grid.sy
+        for x in s.left..s.end {
+            let dx = (center(x,grid.left,grid.width)-s.x)*grid.sx
+            let t = unit((dx*s.dx+dy*s.dy)*s.inv)
+            let a = dx-t*s.dx
+            let b = dy-t*s.dy
+            dist[x-left] = std.f32.min(dist[x-left],a*a+b*b)
+        }
+    }
+    for x in left..end {
+        let d = dist[x-left]
+        let coverage = if d >= radius*radius { 0.0f32 } else { falloff(std.f32.sqrt(d),radius,feather)*flow*0.01f32 }
+        row[x] = compose(op,row[x],coverage)
+    }
+}
+
+priv struct AlphaPlan {
+    grid: LocalGrid,
+    op: LayerOp,
+    shape: view MaskShape,
+    stroke: view Stroke,
+    rgb: [f32],
+    forward: [f32; 9],
+}
+
+@inline
+@overflow(wrap)
+priv fn visible_lab(plan: AlphaPlan, i: u64) -> [f32; 3] {
+    let rgb = [std.f32.max(0.0f32,plan.rgb[i]),std.f32.max(0.0f32,plan.rgb[i+1]),std.f32.max(0.0f32,plan.rgb[i+2])]
+    to_lab(plan.forward,rgb,0)
+}
+
+// Convert one scanline to Oklab once, then slide a box over it. The
+// vertical pass retains only a ring of these rows per worker.
+@overflow(wrap)
+priv fn guide_row(plan: AlphaPlan, y: u64, r: u64, mut lab: [f32], mut dst: [f32]) {
+    let w = lab.len()/3
+    for x in 0..w {
+        let p = visible_lab(plan,(y*w+x)*3)
+        for c in 0..3u64 { lab[3*x+c] = p[c] }
+    }
+    let sum = [0.0f64; 3]
+    let left = 0u64
+    let right = 0u64
+    for x in 0..w {
+        if x > r {
+            for c in 0..3u64 { sum[c] -= lab[3*left+c].to_f64() }
+            left += 1
+        }
+        while right < w && right <= x+r {
+            for c in 0..3u64 { sum[c] += lab[3*right+c].to_f64() }
+            right += 1
+        }
+        let scale = 1.0/(right-left).to_f64()
+        for c in 0..3u64 { dst[3*x+c] = (sum[c]*scale).to_f32() }
+    }
+}
+
+@overflow(wrap)
+priv fn range_strip(plan: AlphaPlan, width: u64, r: u64, k: u64, mut dst: [f32]) {
+    let y0 = k*box_rows(r)
+    let stride = width*3
+    let h = plan.rgb.len()/stride
+    let rows = std.num.min(h,2*r+1)
+    let ring = Vec.filled<f32>(stride*rows,0.0f32)
+    let lab = Vec.filled<f32>(stride,0.0f32)
+    let sum = Vec.filled<f64>(stride,0.0)
+    let top = before(y0,r)
+    let bottom = top
+    for j in 0..dst.len()/width {
+        let y = y0+j
+        if top+r < y {
+            let i = (top%rows)*stride
+            for x in 0..stride { sum[x] -= ring[i+x].to_f64() }
+            top += 1
+        }
+        while bottom < h && bottom <= y+r {
+            let i = (bottom%rows)*stride
+            guide_row(plan,bottom,r,mut lab[..],mut ring[i..i+stride])
+            for x in 0..stride { sum[x] += ring[i+x].to_f64() }
+            bottom += 1
+        }
+        let scale = 1.0/(bottom-top).to_f64()
+        for x in 0..stride { lab[x] = (sum[x]*scale).to_f32() }
+        alpha_row(plan,y,lab.view_of(),mut dst[j*width..(j+1)*width])
+    }
+}
+
+@overflow(wrap)
+priv fn alpha_row(plan: AlphaPlan, y: u64, lab: [f32], mut row: [f32]) {
+    let g = plan.grid
+    let op = plan.op
+    let v = center(y,g.top,g.height)
+    match plan.shape {
+        .Linear { x0,y0,x1,y1 } => {
+            let dx = (x1-x0)*g.sx
+            let dy = (y1-y0)*g.sy
+            let len = dx*dx+dy*dy
+            for x in 0..row.len() {
+                let u = center(x,g.left,g.width)
+                let t = if len <= 1.0e-30f32 { 1.0f32 } else { ((u-x0)*g.sx*dx+(v-y0)*g.sy*dy)/len }
+                row[x] = compose(op,row[x],1.0f32-smooth(t))
+            }
+        },
+        .Radial { cx,cy,rx,ry,angle_deg,feather } => {
+            let (sn,cs) = std.f32.sin_cos(angle_deg*std.f32.PI/180.0f32)
+            let dy = (v-cy)*g.sy
+            for x in 0..row.len() {
+                let dx = (center(x,g.left,g.width)-cx)*g.sx
+                let a = (dx*cs+dy*sn)/rx
+                let b = (dy*cs-dx*sn)/ry
+                row[x] = compose(op,row[x],falloff(std.f32.sqrt(a*a+b*b),1.0f32,feather))
+            }
+        },
+        .Brush { radius,feather,flow,.. } => brush_row(g,op,plan.stroke,radius,feather,flow,v,mut row),
+        .LumaRange { low,high,feather } => {
+            for x in 0..row.len() {
+                let l = lab[3*x]
+                let d = if high >= 1.0f32 { low-l } else { std.f32.max(low-l,l-high) }
+                let value = if d <= 0.0f32 { 1.0f32 } else { falloff(d,feather*0.01f32,100.0f32) }
+                row[x] = compose(op,row[x],value)
+            }
+        },
+        .ColorRange { hue_deg,chroma,range,feather } => {
+            let target = heme.ops.oklch_to_oklab([0.0f32,chroma,hue_deg])
+            let radius = std.f32.max(0.00001f32,range*0.02f32*std.f32.max(chroma,0.02f32))
+            let reject = smooth((chroma-0.01f32)/0.03f32)
+            for x in 0..row.len() {
+                let u = lab[3*x+1]
+                let v_lab = lab[3*x+2]
+                let a = u-target[1]
+                let b = v_lab-target[2]
+                let d = std.f32.sqrt(a*a+b*b)
+                let neutral = smooth((std.f32.sqrt(u*u+v_lab*v_lab)-0.002f32)/0.018f32)
+                let value = falloff(d,radius,feather)*mix(1.0f32,neutral,reject)
+                row[x] = compose(op,row[x],value)
+            }
+        },
+    }
+}
+
+priv fn mask_alpha(img: heme.core.RasterImage, m: Mask, g: LocalGrid, rect: heme.core.TileRect) -> Vec<f32> needs { Strips } {
+    let grid = g
+    grid.left += rect.x.to_f32()
+    grid.top += rect.y.to_f32()
+    let width = rect.w.to_u64()
+    let alpha = Vec.filled<f32>(rect.area(),0.0f32)
+    let forward = lms_matrix(img.meta.color_space)
+    for i in 0..m.components.len() {
+        let c = m.components.view_of()[i]
+        let last = i+1 == m.components.len()
+        let op = LayerOp { op: c.op,first: i == 0,invert: c.invert,final_invert: last && m.invert,
+            opacity: if last { m.opacity*0.01f32 } else { 1.0f32 } }
+        let stroke = if c.shape is .Brush { points,radius,.. } { stroke_plan(points,radius,grid,width) }
+            else { Stroke { left: 0 } }
+        let plan = AlphaPlan { grid,op,shape: c.shape,stroke,rgb: img.tile.f32_data.view_of(),forward }
+        if c.shape is .LumaRange { .. } || c.shape is .ColorRange { .. } {
+            let radius = guide_radius(grid)
+            Strips.run(.RangeGuide { plan,width,radius },mut alpha[..],width*box_rows(radius))
+        } else {
+            Strips.run(.Alpha { plan },mut alpha[..],width)
+        }
+    }
+    move alpha
+}
+
+priv fn active_mask(m: Mask) -> bool {
+    m.enabled && m.opacity > 0.0f32 && !m.components.is_empty() && (m.adjustments != MaskAdjustments {})
+}
+
+priv fn has_local_edits(recipe: Recipe) -> bool {
+    for s in recipe.spots.view_of() { if s.opacity > 0.0f32 { return true } }
+    for m in recipe.masks.view_of() { if active_mask(m) { return true } }
+    false
+}
+
+// A single positive radial or stroke has known support. Allocate even
+// the alpha plane only there. Boolean combinations can cover the frame.
+priv fn mask_window(m: Mask, g: LocalGrid, bounds: heme.core.TileRect) -> heme.core.TileRect {
+    if m.invert || m.components.len() != 1 { return bounds }
+    let c = m.components.view_of()[0]
+    if c.invert || c.op == .Subtract { return bounds }
+    let x0 = 1.0f32
+    let y0 = 1.0f32
+    let x1 = 0.0f32
+    let y1 = 0.0f32
+    let r = 0.0f32
+    match c.shape {
+        .Radial { cx,cy,rx,ry,.. } => {
+            x0 = cx
+            x1 = cx
+            y0 = cy
+            y1 = cy
+            r = std.f32.max(rx,ry)
+        },
+        .Brush { points,radius,.. } => {
+            for p in points.view_of() {
+                x0 = std.f32.min(x0,p.x)
+                x1 = std.f32.max(x1,p.x)
+                y0 = std.f32.min(y0,p.y)
+                y1 = std.f32.max(y1,p.y)
+            }
+            r = radius
+        },
+        _ => return bounds,
+    }
+    let left = std.num.min(bounds.w,((x0-r/g.sx)*g.width-g.left).to_u32())
+    let top = std.num.min(bounds.h,((y0-r/g.sy)*g.height-g.top).to_u32())
+    let right = std.num.clamp(std.f32.ceil((x1+r/g.sx)*g.width-g.left).to_u32(),left,bounds.w)
+    let bottom = std.num.clamp(std.f32.ceil((y1+r/g.sy)*g.height-g.top).to_u32(),top,bounds.h)
+    heme.core.TileRect { x: left.to_i64(),y: top.to_i64(),w: right-left,h: bottom-top }
+}
+
+@overflow(wrap)
+priv fn active_bounds(alpha: [f32], rect: heme.core.TileRect) -> heme.core.TileRect {
+    let w = rect.w.to_u64()
+    let left = w
+    let top = rect.h.to_u64()
+    let right = 0u64
+    let bottom = 0u64
+    for y in 0..rect.h.to_u64() {
+        let row = alpha[y*w..(y+1)*w]
+        let x = 0u64
+        while x < w && row[x] <= 0.0f32 { x += 1 }
+        if x == w { continue }
+        left = std.num.min(left,x)
+        top = std.num.min(top,y)
+        bottom = y+1
+        x = w
+        while row[x-1] <= 0.0f32 { x -= 1 }
+        right = std.num.max(right,x)
+    }
+    if right == 0 { return heme.core.TileRect.empty() }
+    heme.core.TileRect { x: rect.x+left.to_i64(),y: rect.y+top.to_i64(),
+        w: (right-left).to_u32(),h: (bottom-top).to_u32() }
+}
+
+priv fn copy_window(src: heme.core.RasterImage, rect: heme.core.TileRect) -> heme.core.RasterImage fails { heme.core.HemeError } {
+    let out = heme.core.RasterImage.zeros(src.meta.with_size(rect.w,rect.h)?)?
+    let stride = out.meta.row_elems()
+    for y in 0..rect.h.to_u64() {
+        let start = std.num.max(0i64,rect.y+y.to_i64()).to_u64()*src.tile.stride_elems
+        let prefix = std.num.max(0i64,-rect.x).to_u64()*3
+        for i in 0..prefix { out.tile.f32_data[y*stride+i] = src.tile.f32_data[start+i%3] }
+        let left = start+3*std.num.max(0i64,rect.x).to_u64()
+        for i in prefix..stride { out.tile.f32_data[y*stride+i] = src.tile.f32_data[left+i-prefix] }
+    }
+    move out
+}
+
+priv fn mask_filters(a: MaskAdjustments) -> Recipe {
+    Recipe { wb: WhiteBalance { temp: a.temp,tint: a.tint },
+        tone: Tone { contrast: a.contrast,highlights: a.highlights,shadows: a.shadows,whites: a.whites,blacks: a.blacks },
+        denoise: Denoise { luma: a.denoise_luma },
+        detail: Detail { clarity: a.clarity,dehaze: a.dehaze,sharpen_amount: a.sharpen,texture: a.texture } }
+}
+
+priv fn mask_margin(filters: Recipe, frame: Framing, grid: LocalGrid) -> (u64,u64) {
+    let radius = if filters.detail.texture != 0.0f32 {
+        std.num.max(2u64,(reference_edge(grid)*0.0035f32+0.5f32).to_u64())
+    } else { 0u64 }
+    let margin = filter_margin(filters,frame.tone_radius,frame.scale)
+    if radius > 0 { margin += texture_margin(radius) }
+    (margin,radius)
+}
+
+// Anchor downsampled guided-filter cells to the source, even as the
+// active rectangle or the 1:1 viewport moves by just one pixel.
+priv fn filter_window(active: heme.core.TileRect, bounds: heme.core.TileRect, pad: u64, g: LocalGrid) -> heme.core.TileRect {
+    let rect = active.expand_clamped(heme.core.Halo.uniform(pad.to_u32()),bounds)
+    // At the tile edge copy_window repeats up to three leading samples
+    // so the interior grid retains the full frame's phase.
+    let dx = (rect.x+std.f32.round(g.left).to_i64())%4
+    let dy = (rect.y+std.f32.round(g.top).to_i64())%4
+    rect.x -= dx
+    rect.y -= dy
+    rect.w += dx.to_u32()
+    rect.h += dy.to_u32()
+    rect
+}
+
+priv struct LocalBlend {
+    alpha: [f32],
+    filtered: [f32],
+    coverage: heme.core.TileRect,
+    patch: heme.core.TileRect,
+    active: heme.core.TileRect,
+    ev: f32,
+    matrix: [f32; 9],
+    forward: [f32; 9],
+    back: [f32; 9],
+    tone: Tone,
+    luma: [f32; 9],
+    point_tone: bool,
+    color: bool,
+    re: f32,
+    im: f32,
+}
+
+// Blend the non-exposure adjustments once, then interpolate exposure
+// in stops. Signed original channels must survive fractional coverage.
+@overflow(wrap)
+priv fn local_row(plan: LocalBlend, k: u64, mut row: [f32]) {
+    let y = plan.active.y.to_u64()+k
+    let start = (y-plan.coverage.y.to_u64())*plan.coverage.w.to_u64()
+    for x in plan.active.x.to_u64()..plan.active.right().to_u64() {
+        let t = plan.alpha[start+x-plan.coverage.x.to_u64()]
+        if t <= 0.0f32 { continue }
+        let i = 3*x
+        let rgb = if plan.filtered.is_empty() { transform(plan.matrix,row[i],row[i+1],row[i+2]) }
+            else {
+                let j = 3*((y.to_i64()-plan.patch.y).to_u64()*plan.patch.w.to_u64()+(x.to_i64()-plan.patch.x).to_u64())
+                [plan.filtered[j],plan.filtered[j+1],plan.filtered[j+2]]
+            }
+        if plan.point_tone {
+            let gain = global_gain(plan.tone,luminance(plan.luma,rgb,0))
+            for v in mut rgb { v *= gain }
+        }
+        if plan.color {
+            for v in mut rgb { v = std.f32.max(0.0f32,v) }
+            let p = to_lab(plan.forward,rgb,0)
+            let a = plan.re*p[1]-plan.im*p[2]
+            let b = plan.im*p[1]+plan.re*p[2]
+            rgb = from_lab(plan.back,p[0],a,b)
+        }
+        let gain = if plan.ev == 0.0f32 { 1.0f32 } else { std.f32.exp2(plan.ev*t) }
+        for c in 0..3u64 {
+            let value = std.f32.max(0.0f32,finite_sample(rgb[c]))
+            row[i+c] = gain*(if t == 1.0f32 { value } else { mix(row[i+c],value,t) })
+        }
+    }
+}
+
+priv fn apply_mask(mut img: heme.core.RasterImage, m: Mask, frame: Framing, grid: LocalGrid)
+    -> bool needs { Strips } fails { heme.core.HemeError } {
+    let coverage = mask_window(m,grid,img.meta.bounds())
+    if coverage.is_empty() { return false }
+    let alpha = mask_alpha(img,m,grid,coverage)
+    let active = active_bounds(alpha,coverage)
+    if active.is_empty() { return false }
+    let a = m.adjustments
+    let local = mask_filters(a)
+    let (pad,radius) = mask_margin(local,frame,grid)
+    let patch = filter_window(active,img.meta.bounds(),pad,grid)
+    let filtered: Vec<f32> = []
+    if pad > 0 {
+        let temp = copy_window(img,patch)?
+        denoise(mut temp,local.denoise,frame.scale)
+        // Use a fixed diffuse white for the local veil. The same patch
+        // must not change when a brighter object enters the viewport.
+        adjust_tone(mut temp,local,frame,[1.0f32; 3])?
+        if radius > 0 { texture(mut temp,radius,a.texture)? }
+        sharpen(mut temp,local.detail,frame.scale)?
+        filtered = move temp.tile.f32_data
+    }
+    let forward = lms_matrix(img.meta.color_space)
+    let rotation = heme.ops.oklch_to_oklab([0.0f32,1.0f32+a.saturation*0.01f32,a.hue_shift])
+    let plan = LocalBlend { alpha: alpha.view_of(),filtered: filtered.view_of(),coverage,active,patch,ev: a.exposure_ev,
+        matrix: adaptation(img.meta.color_space,local.wb,0.0f32),forward,back: inverse(forward),
+        tone: local.tone,luma: xyz(img.meta.color_space),
+        point_tone: pad == 0 && (a.contrast != 0.0f32 || a.whites != 0.0f32 || a.blacks != 0.0f32),
+        color: a.hue_shift != 0.0f32 || a.saturation != 0.0f32,re: rotation[1],im: rotation[2] }
+    let stride = img.meta.row_elems()
+    Strips.run(.Local { plan },mut img.tile.f32_data[active.y.to_u64()*stride..active.bottom().to_u64()*stride],stride)
+    true
+}
+
+priv fn extend_axis(mut axis: Axis, n: u32, extent: u32, low: u64, high: u64) -> (u32,u32) {
+    let left = std.num.min(low,axis.origin/axis.source)
+    let right = std.num.min(high,(extent.to_u64()*axis.target-axis.origin)/axis.source-n.to_u64())
+    axis.origin -= left*axis.source
+    (left.to_u32(),n+(left+right).to_u32())
+}
+
+// Add support in native source order, preserving the crop's sampling
+// phase. Trim this extra support before running any global filters.
+priv fn local_frame(frame: Framing, m: heme.core.ImageMeta, recipe: Recipe, o: RenderOptions,
+    selected: u64, empty: [bool]) -> (Framing,heme.core.TileRect) fails { heme.core.HemeError } {
+    let f = frame.clone()
+    let g = local_grid(f,m,o)
+    let edge = reference_edge(g)/f.scale
+    f.haze_scale = 1.0f32
+    f.tone_radius = scaled(std.num.clamp(edge.to_u64()/80,8u64,64u64),f.scale)
+    let pad = 0u64
+    for i in 0..recipe.masks.len() {
+        let mask = recipe.masks.view_of()[i]
+        if i != selected && (empty[i] || !active_mask(mask)) { continue }
+        let (margin,_) = mask_margin(mask_filters(mask.adjustments),f,g)
+        pad += margin
+        for c in mask.components.view_of() {
+            if c.shape is .LumaRange { .. } || c.shape is .ColorRange { .. } {
+                pad += guide_radius(g)
+                break
+            }
+        }
+    }
+    let rect = f.dest.bounds()
+    let full = grid_bounds(g)
+    let need = rect.expand_clamped(heme.core.Halo.uniform(pad.to_u32()),full)
+    need = required_spots(recipe.spots.view_of(),g,full,need)
+    if need.is_empty() || rect.contains_rect(need) { return (f,f.dest.bounds()) }
+    let extra = filter_margin(Recipe { denoise: recipe.denoise },f.tone_radius,f.scale)
+    let (left,w) = extend_axis(mut f.horizontal,rect.w,m.width,
+        std.num.max(0i64,rect.x-need.x).to_u64()+extra,std.num.max(0i64,need.right()-rect.right()).to_u64()+extra)
+    let (top,h) = extend_axis(mut f.vertical,rect.h,m.height,
+        std.num.max(0i64,rect.y-need.y).to_u64()+extra,std.num.max(0i64,need.bottom()-rect.bottom()).to_u64()+extra)
+    f.dest = f.dest.with_size(w,h)?
+    (f,heme.core.TileRect { x: left.to_i64(),y: top.to_i64(),w: rect.w,h: rect.h })
+}
+
+priv struct LocalImage {
+    image: heme.core.RasterImage,
+    grid: LocalGrid,
+    window: heme.core.TileRect,
+    changed: bool,
+}
+
+// Stop just before a selected overlay. Range components therefore see
+// the same healed pixels and earlier masks as the displayed render.
+priv fn local_edits(src: heme.core.RasterImage, recipe: Recipe, frame: Framing, o: RenderOptions, end: u64)
+    -> LocalImage needs { Strips } fails { heme.core.HemeError } {
+    let empty = [false; 16]
+    loop {
+        let (work,window) = local_frame(frame,src.meta,recipe,o,end,empty)?
+        let grid = local_grid(work,src.meta,o)
+        let img = denoised_input(src,recipe,work)?
+        let changed = false
+        for s in recipe.spots.view_of() {
+            if s.opacity > 0.0f32 && apply_spot(mut img,s,grid) { changed = true }
+        }
+        let removed = false
+        for i in 0..end {
+            let mask = recipe.masks.view_of()[i]
+            if empty[i] || !active_mask(mask) { continue }
+            if apply_mask(mut img,mask,work,grid)? { changed = true }
+            else {
+                empty[i] = true
+                removed = true
+            }
+        }
+        // An empty mask must not move the sampling grid of an earlier
+        // edit by requesting an unused halo. Replan only a padded crop,
+        // and only if omitting that halo actually changes the window.
+        if removed && window != img.meta.bounds() && (changed || end < recipe.masks.len()) {
+            let (next,inner) = local_frame(frame,src.meta,recipe,o,end,empty)?
+            if inner != window || next.dest != work.dest { continue }
+        }
+        return LocalImage { image: move img,grid,window,changed }
+    }
+}
+
+priv fn overlay(src: heme.core.RasterImage, recipe: Recipe, mask_index: u64, options: RenderOptions)
+    -> heme.core.RasterImage needs { Strips } fails { heme.core.HemeError } {
+    recipe.validate()?
+    check_tile(options)?
+    check_rgb(src)?
+    if mask_index >= recipe.masks.len() { fail .InvalidParameter { detail: "mask index out of range" } }
+    let frame = framing(source_meta(src.meta)?,recipe,options.max_edge)?
+    let work = local_edits(src,recipe,frame,options,mask_index)?
+    let img = move work.image
+    let alpha = mask_alpha(img,recipe.masks[mask_index],work.grid,img.meta.bounds())
+    let meta = heme.core.ImageMeta.new(frame.width,frame.height,.F32,.GrayLinear,.Gray)?
+    meta.orientation = src.meta.orientation
+    let plan = mapping(frame,recipe.crop)
+    if !plan.warp.active && (recipe.crop == Crop {}) && img.meta.bounds() == meta.bounds() {
+        return heme.core.RasterImage.from_f32(meta,move alpha)?
+    }
+    plan.channels = 1
+    let out = heme.core.RasterImage.zeros(meta)?
+    let offset = work.window.y.to_u64()*img.meta.width.to_u64()+work.window.x.to_u64()
+    plan.stride = img.meta.width.to_u64()
+    Strips.run(.Geometry { plan,src: alpha.view_of()[offset..] },mut out.tile.f32_data[..],meta.row_elems())
+    move out
+}
+
+/// F32 GrayLinear coverage after geometry, including inversion and
+/// opacity. The mask itself may be disabled or unadjusted.
+pub fn render_mask_overlay(src: heme.core.RasterImage, recipe: Recipe, mask_index: u64, max_edge: u32)
+    -> heme.core.RasterImage fails { heme.core.HemeError } {
+    provide { Serial } { overlay(src,recipe,mask_index,RenderOptions { max_edge })? }
+}
+
+/// Use the displayed render's source tile UVs, full aspect and max edge.
+pub fn render_mask_overlay_parallel(src: heme.core.RasterImage, recipe: Recipe, mask_index: u64, options: RenderOptions)
+    -> heme.core.RasterImage needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    provide { Parallel } { overlay(src,recipe,mask_index,options)? }
+}

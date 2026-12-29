@@ -10,6 +10,12 @@ pub struct RenderOptions {
     pub max_edge: u32 = 0,
     pub lut: Option<heme.ops.CubeLut> = .None,
     pub lut_space: LutSpace = .Srgb,
+    /// Uncropped oriented source UV edges represented by the supplied input tile.
+    pub tile_u0: f32 = 0.0f32,
+    pub tile_v0: f32 = 0.0f32,
+    pub tile_u1: f32 = 1.0f32,
+    pub tile_v1: f32 = 1.0f32,
+    pub full_aspect: f32 = 0.0f32,
 }
 
 pub struct Output {
@@ -198,9 +204,34 @@ priv fn neutral(r: Recipe) -> bool {
         && identity_curve(r.curves.green) && identity_curve(r.curves.blue)
 }
 
+priv fn unedited(input: heme.core.RasterImage, source: heme.core.ImageMeta, histogram: bool) -> Output needs { Strips } {
+    let copy = input.clone()
+    copy.meta = source
+    if source.format == .F32 {
+        for v in mut copy.tile.f32_data { v = finite_sample(v) }
+    }
+    finish(move copy,histogram)
+}
+
+priv fn denoised_input(input: heme.core.RasterImage, recipe: Recipe, frame: Framing)
+    -> heme.core.RasterImage needs { Strips } fails { heme.core.HemeError } {
+    let img = linear_image(input,frame)?
+    denoise(mut img,recipe.denoise,frame.scale)
+    move img
+}
+
+priv fn check_tile(options: RenderOptions) fails { heme.core.HemeError } {
+    if !(options.tile_u0 >= 0.0f32 && options.tile_u0 < options.tile_u1 && options.tile_u1 <= 1.0f32
+        && options.tile_v0 >= 0.0f32 && options.tile_v0 < options.tile_v1 && options.tile_v1 <= 1.0f32
+        && options.full_aspect >= 0.0f32 && std.f32.is_finite(options.full_aspect)) {
+        fail .InvalidParameter { detail: "invalid tile bounds or full-frame aspect" }
+    }
+}
+
 priv fn render(input: heme.core.RasterImage, recipe: Recipe, options: RenderOptions) -> Output
     needs { Strips } fails { heme.core.HemeError } {
     recipe.validate()?
+    check_tile(options)?
     check_rgb(input)?
     let space = options.output_space
     let format = options.output_format
@@ -211,30 +242,30 @@ priv fn render(input: heme.core.RasterImage, recipe: Recipe, options: RenderOpti
     let same = source.color_space == space && source.format == format
     let fits = options.max_edge == 0 || std.num.max(input.meta.width,input.meta.height) <= options.max_edge
     let cube = options.lut.is_some() && recipe.color.lut_strength > 0.0f32
-    if same && fits && !cube && neutral(recipe) {
-        let copy = input.clone()
-        copy.meta = source
-        if format == .F32 {
-            for v in mut copy.tile.f32_data { v = finite_sample(v) }
-        }
-        return finish(move copy, options.compute_histogram)
-    }
+    let local = (!recipe.spots.is_empty() || !recipe.masks.is_empty()) && has_local_edits(recipe)
+    let passthrough = same && fits && !cube && neutral(recipe)
+    if passthrough && !local { return unedited(input,source,options.compute_histogram) }
     let frame = framing(source,recipe,options.max_edge)?
-    let img = linear_image(input, frame)?
+    let img = if local {
+        let work = local_edits(input,recipe,frame,options,recipe.masks.len())?
+        if !work.changed && passthrough { return unedited(input,source,options.compute_histogram) }
+        if work.window == work.image.meta.bounds() { move work.image }
+        else if work.changed { copy_window(work.image,work.window)? }
+        else { denoised_input(input,recipe,frame)? }
+    } else { denoised_input(input,recipe,frame)? }
     // Estimate dehaze airlight from a small full-frame proxy so cropping
     // out the sky never shifts atmospheric color across the remaining frame.
-    let air: Option<[f32; 3]> = if recipe.detail.dehaze != 0.0f32 {
+    let air = if recipe.detail.dehaze != 0.0f32 {
         let full_frame = framing(source, Recipe {}, 256)?
         let proxy = linear_image(input, full_frame)?
         if (recipe.wb != WhiteBalance {}) || recipe.tone.exposure_ev != 0.0f32 {
             let matrix = adaptation(proxy.meta.color_space, recipe.wb, recipe.tone.exposure_ev)
             Strips.run(.Adapt { matrix }, mut proxy.tile.f32_data[..], 12288)
         }
-        .Some(dehaze_airlight(proxy, full_frame.scale))
-    } else { .None }
+        dehaze_airlight(proxy, full_frame.scale)
+    } else { [1.0f32; 3] }
     let maps = tables(recipe.curves)
-    denoise(mut img, recipe.denoise, frame.scale)
-    adjust_tone(mut img, recipe, frame, air)
+    adjust_tone(mut img, recipe, frame, air)?
     if frame.texture_radius > 0 { texture(mut img, frame.texture_radius, recipe.detail.texture)? }
     if active(maps) { Strips.run(.Curved { tables: maps }, mut img.tile.f32_data[..], 12288) }
     adjust_color(mut img, recipe.color, frame.fringe_radius)

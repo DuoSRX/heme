@@ -1579,3 +1579,868 @@ test "large grain has comparable axis and diagonal spectral power" {
         assert ratio > 0.75f64 && ratio < 1.3f64
     }
 }
+
+priv fn dust() -> Spot {
+    Spot { x: 0.5f32,y: 0.5f32,src_x: 0.25f32,src_y: 0.5f32,radius: 0.1f32 }
+}
+
+priv fn ramp() -> MaskShape {
+    .Linear { x0: 0.0f32,y0: 0.5f32,x1: 1.0f32,y1: 0.5f32 }
+}
+
+priv fn masked(move shape: MaskShape) -> Recipe {
+    Recipe { masks: [Mask { components: [MaskComponent { shape: move shape }],
+        adjustments: MaskAdjustments { exposure_ev: 1.0f32 } }] }
+}
+
+priv fn alpha_for(img: heme.core.RasterImage, move shape: MaskShape) -> Vec<f32> fails { heme.core.HemeError } {
+    let out = render_mask_overlay(img,masked(move shape),0,0)?
+    move out.tile.f32_data
+}
+
+test "local recipe v1 defaults, JSON round trip and inert edits preserve all bytes" {
+    let img = noisy(197,113)?
+    let legacy = std.json.decode<Recipe>("{\"version\":1,\"tone\":{\"exposure_ev\":0.5},\"crop\":{\"turns\":1}}")?
+    let r = Recipe { tone: Tone { exposure_ev: 0.5f32 },crop: Crop { turns: 1 } }
+    assert legacy == r && legacy.masks.is_empty() && legacy.spots.is_empty()
+    let ref = process(img,legacy,RenderOptions {})?
+    let m = masked(ramp())
+    let disabled = m.masks[0].clone()
+    disabled.enabled = false
+    let neutral_mask = Mask { components: [MaskComponent { shape: .LumaRange {} }] }
+    r.masks = [disabled,neutral_mask,Mask { invert: true,adjustments: MaskAdjustments { exposure_ev: 4.0f32 } }]
+    r.spots = [dust()]
+    r.spots[0].opacity = 0.0f32
+    let out = process(img,r,RenderOptions {})?
+    assert ref.image == out.image && ref.histogram == out.histogram
+    r.crop = Crop {}
+    r.tone = Tone {}
+    assert edited(img,r)? == img
+    let s = std.json.decode<Spot>("{\"x\":0.5,\"y\":0.5,\"src_x\":0.25,\"src_y\":0.5,\"radius\":0.1}")?
+    assert s == dust()
+    r.spots.push(s)
+    r.masks.push(Mask { name: "sky",components: [
+        MaskComponent { shape: .Radial { cx: 0.0f32,cy: 0.0f32,rx: 1.0f32,ry: 0.5f32 } },
+        MaskComponent { shape: .Brush { points: [BrushPoint { x: 0.1f32,y: 0.7f32 }],radius: 0.04f32 } },
+        MaskComponent { op: .Subtract,invert: true,shape: .ColorRange {} }] })
+    r.validate()?
+    assert std.json.decode<Recipe>(std.json.encode(r))? == r
+}
+
+test "local validation rejects bad numeric values in every spot, shape and adjustment" {
+    let p = BrushPoint { x: 0.5f32,y: 0.5f32 }
+    for bad in [std.f32.from_bits(0x7fc00000),std.f32.INFINITY,-std.f32.INFINITY,361.0f32,-181.0f32] {
+        for i in 0..7u64 {
+            let s = dust()
+            match i {
+                0 => s.x = bad, 1 => s.y = bad, 2 => s.src_x = bad, 3 => s.src_y = bad,
+                4 => s.radius = bad, 5 => s.feather = bad, _ => s.opacity = bad,
+            }
+            assert (try Recipe { spots: [s] }.validate()).is_err()
+        }
+        let r = masked(ramp())
+        r.masks[0].opacity = bad
+        assert (try r.validate()).is_err()
+        r.masks[0].opacity = 100.0f32
+        for i in 0..15u64 {
+            let a = MaskAdjustments {}
+            match i {
+                0 => a.exposure_ev = bad, 1 => a.contrast = bad, 2 => a.highlights = bad,
+                3 => a.shadows = bad, 4 => a.whites = bad, 5 => a.blacks = bad, 6 => a.temp = bad,
+                7 => a.tint = bad, 8 => a.saturation = bad, 9 => a.hue_shift = bad, 10 => a.clarity = bad,
+                11 => a.texture = bad, 12 => a.dehaze = bad, 13 => a.sharpen = bad, _ => a.denoise_luma = bad,
+            }
+            r.masks[0].adjustments = a
+            assert (try r.validate()).is_err()
+        }
+        let shapes: Vec<MaskShape> = [
+            .Linear { x0: bad,y0: 0.0f32,x1: 0.0f32,y1: 0.0f32 },
+            .Linear { x0: 0.0f32,y0: bad,x1: 0.0f32,y1: 0.0f32 },
+            .Linear { x0: 0.0f32,y0: 0.0f32,x1: bad,y1: 0.0f32 },
+            .Linear { x0: 0.0f32,y0: 0.0f32,x1: 0.0f32,y1: bad },
+            .Radial { cx: bad,cy: 0.0f32,rx: 0.5f32,ry: 0.5f32 },
+            .Radial { cx: 0.0f32,cy: bad,rx: 0.5f32,ry: 0.5f32 },
+            .Radial { cx: 0.0f32,cy: 0.0f32,rx: bad,ry: 0.5f32 },
+            .Radial { cx: 0.0f32,cy: 0.0f32,rx: 0.5f32,ry: bad },
+            .Radial { cx: 0.0f32,cy: 0.0f32,rx: 0.5f32,ry: 0.5f32,angle_deg: bad },
+            .Radial { cx: 0.0f32,cy: 0.0f32,rx: 0.5f32,ry: 0.5f32,feather: bad },
+            .Brush { points: [BrushPoint { x: bad,y: p.y }],radius: 0.1f32 },
+            .Brush { points: [BrushPoint { x: p.x,y: bad }],radius: 0.1f32 },
+            .Brush { points: [p],radius: bad }, .Brush { points: [p],radius: 0.1f32,feather: bad },
+            .Brush { points: [p],radius: 0.1f32,flow: bad },
+            .LumaRange { low: bad }, .LumaRange { high: bad }, .LumaRange { feather: bad },
+            .ColorRange { hue_deg: bad }, .ColorRange { chroma: bad }, .ColorRange { range: bad },
+            .ColorRange { feather: bad },
+        ]
+        for shape in shapes.view_of() {
+            assert (try masked(shape.clone()).validate()).is_err()
+        }
+    }
+}
+
+test "local validation enforces count, range, tile and overlay boundaries" {
+    let p = BrushPoint { x: 0.0f32,y: 1.0f32 }
+    let r = masked(.Brush { points: Vec.filled<BrushPoint>(512,p),radius: 0.001f32 })
+    r.spots = Vec.filled<Spot>(128,dust())
+    assert (try masked(.Linear { x0: -0.1f32,y0: 1.0f32,x1: 0.5f32,y1: 0.5f32 }).validate()).is_err()
+    assert (try masked(.Radial { cx: 1.01f32,cy: 0.5f32,rx: 0.2f32,ry: 0.4f32 }).validate()).is_err()
+    r.validate()?
+    r.spots.push(dust())
+    assert (try r.validate()).is_err()
+    r.spots = []
+    for _ in 0..16u64 { r.masks.push(Mask {}) }
+    assert (try r.validate()).is_err()
+    r.masks = [Mask {}]
+    for _ in 0..64u64 { r.masks[0].components.push(MaskComponent { shape: ramp() }) }
+    r.validate()?
+    r.masks[0].components.push(MaskComponent { shape: ramp() })
+    assert (try r.validate()).is_err()
+    r.masks = [Mask { name: "012345678901234567890123456789012345678901234567890123456789012345678901234567890" }]
+    assert (try r.validate()).is_err()
+    assert (try masked(.Brush { points: [],radius: 0.1f32 }).validate()).is_err()
+    assert (try masked(.Brush { points: Vec.filled<BrushPoint>(513,p),radius: 0.1f32 }).validate()).is_err()
+    assert (try masked(.Brush { points: [p],radius: 0.0009f32 }).validate()).is_err()
+    assert (try masked(.Radial { cx: 0.5f32,cy: 0.5f32,rx: 0.001f32,ry: 2.0f32 }).validate()).is_err()
+    assert (try masked(.LumaRange { low: 0.5f32,high: 0.4f32 }).validate()).is_err()
+    assert (try masked(.ColorRange { chroma: 0.51f32 }).validate()).is_err()
+    let img = scene(1,1,0.5f32)?
+    assert (try render_mask_overlay(img,Recipe {},0,0)).is_err()
+    assert (try suggest_spot_source(img,0.0f32,1.0f32,0.251f32,Recipe {})).is_err()
+    let opts = linear_options()
+    for v in [-0.01f32,1.1f32,std.f32.INFINITY,std.f32.from_bits(0x7fc00000)] {
+        opts.tile_u0 = v
+        assert (try process(img,Recipe {},opts)).is_err()
+        opts = linear_options()
+        opts.tile_v1 = v
+        assert (try process(img,Recipe {},opts)).is_err()
+        opts = linear_options()
+    }
+    opts.tile_u1 = 0.0f32
+    assert (try process(img,Recipe {},opts)).is_err()
+    opts = linear_options()
+    opts.tile_v0 = 1.0f32
+    assert (try process(img,Recipe {},opts)).is_err()
+    opts = linear_options()
+    opts.full_aspect = std.f32.INFINITY
+    assert (try process(img,Recipe {},opts)).is_err()
+}
+
+test "local clone rounds offsets to preserve exact grain in overlapping patches" {
+    let img = scene(120,80,0.0f32)?
+    for i in 0..img.meta.total_samples() { img.tile.f32_data[i] = (i%733).to_f32()/1024.0f32 }
+    let s = dust()
+    s.mode = .Clone
+    s.feather = 0.0f32
+    let out = edited(img,Recipe { spots: [s] })?
+    for y in 0..80u64 {
+        for x in 0..120u64 {
+            let dx = x.to_f32()-59.5f32
+            let dy = y.to_f32()-39.5f32
+            let src = if dx*dx+dy*dy < 64.0f32 { x-30 } else { x }
+            for c in 0..3u64 {
+                assert out.tile.f32_data[(y*120+x)*3+c] == img.tile.f32_data[(y*120+src)*3+c]
+            }
+        }
+    }
+    s.src_x = 0.475f32
+    let shifted = edited(img,Recipe { spots: [s] })?
+    for x in 53..67u64 {
+        let j = (40*120+x)*3
+        assert shifted.tile.f32_data[j] == img.tile.f32_data[j-9]
+    }
+    let next = s
+    next.x = 0.75f32
+    next.src_x = 0.5f32
+    let both = edited(img,Recipe { spots: [s,next] })?
+    assert both == edited(shifted,Recipe { spots: [next] })?
+    s.src_x = 0.3125f32
+    let fractional = edited(img,Recipe { spots: [s] })?
+    for x in 54..66u64 {
+        let k = (40*120+x)*3
+        assert fractional.tile.f32_data[k] == img.tile.f32_data[k-69]
+    }
+}
+
+test "local heal removes dust on a sloped HDR sky without ring error or negative pixels" {
+    let sky = scene(321,181,0.0f32)?
+    for y in 0..181u64 {
+        for x in 0..321u64 {
+            let i = (y*321+x)*3
+            let u = x.to_f32()/321.0f32
+            let v = y.to_f32()/181.0f32
+            sky.tile.f32_data[i] = 0.0001f32+0.01f32*u+0.02f32*v
+            sky.tile.f32_data[i+1] = 0.25f32+0.45f32*u-0.2f32*v
+            sky.tile.f32_data[i+2] = 6.0f32-2.5f32*u+3.5f32*v
+        }
+    }
+    let img = sky.clone()
+    for y in 85..96u64 {
+        for x in 155..166u64 {
+            for c in 0..3u64 { img.tile.f32_data[(y*321+x)*3+c] = 0.0f32 }
+        }
+    }
+    let r = Recipe { spots: [dust()] }
+    let out = edited(img,r)?
+    let error = 0.0f32
+    let original = 0.0f32
+    for i in 0..img.meta.total_samples() {
+        let v = out.tile.f32_data[i]
+        assert v >= 0.0f32 && std.f32.is_finite(v)
+        error = std.f32.max(error,std.f32.abs(v-sky.tile.f32_data[i]))
+        original = std.f32.max(original,std.f32.abs(img.tile.f32_data[i]-sky.tile.f32_data[i]))
+    }
+    assert original > 5.0f32 && error < 0.00001f32
+    let opts = linear_options()
+    opts.max_edge = 107
+    let preview = process(img,r,opts)?.image
+    let reduced = process(out,Recipe {},opts)?.image
+    for i in 0..preview.meta.total_samples() {
+        assert std.f32.abs(preview.tile.f32_data[i]-reduced.tile.f32_data[i]) < 0.00002f32
+    }
+}
+
+test "local source picker avoids high contrast branches and ignores the crop" {
+    let img = scene(240,160,0.35f32)?
+    for y in 0..160u64 {
+        for x in 0..240u64 {
+            if x >= 139 || (x >= 116 && x <= 123 && y >= 76 && y <= 83) {
+                for c in 0..3u64 { img.tile.f32_data[(y*240+x)*3+c] = if x%3 == 0 { 1.0f32 } else { 0.0f32 } }
+            }
+        }
+    }
+    let (x,y) = suggest_spot_source(img,0.5f32,0.5f32,0.08f32,Recipe {})?
+    assert x*240.0f32+12.8f32 < 139.0f32 && within(y,0.08f32,0.92f32)
+    let dx = (x-0.5f32)*240.0f32
+    let dy = (y-0.5f32)*160.0f32
+    assert dx*dx+dy*dy > 25.6f32*25.6f32
+    let crop = Recipe { crop: Crop { turns: 1,flip_v: true,top: 0.1f32 } }
+    let (u,v) = suggest_spot_source(img,0.0f32,0.0f32,0.03f32,crop)?
+    assert within(u,0.02f32,0.98f32) && within(v,0.03f32,0.97f32)
+    assert (x,y) == suggest_spot_source(img,0.5f32,0.5f32,0.08f32,crop)?
+}
+
+test "local linear and rotated radial overlays use isotropic pixel centers and smooth feather" {
+    let img = scene(201,101,0.25f32)?
+    let a = alpha_for(img,ramp())?
+    for x in 0..201u64 {
+        let u = (x.to_f32()+0.5f32)/201.0f32
+        assert std.f32.abs(a[x]-(1.0f32-smooth(u))) < 0.0000002f32
+        assert a[x] == a[201*100+x]
+        if x > 0 { assert a[x] < a[x-1] }
+    }
+    let degenerate = alpha_for(img,.Linear { x0: 0.5f32,y0: 0.5f32,x1: 0.5f32,y1: 0.5f32 })?
+    for v in degenerate { assert v == 0.0f32 }
+    let ellipse = alpha_for(img,.Radial { cx: 0.5f32,cy: 0.5f32,rx: 0.4f32,ry: 0.16f32,angle_deg: 90.0f32 })?
+    let mid = 50u64*201+100
+    assert ellipse[mid] == 1.0f32 && ellipse[mid+20] == 0.0f32
+    assert ellipse[mid+20*201] == 1.0f32 && ellipse[mid+41*201] == 0.0f32
+    assert std.f32.abs(ellipse[mid+30*201]-smooth((1.0f32-30.0f32/40.4f32)*2.0f32)) < 0.00001f32
+    let circle = alpha_for(img,.Radial { cx: 0.5f32,cy: 0.5f32,rx: 0.4f32,ry: 0.4f32 })?
+    for i in 0..50u64 { assert std.f32.abs(circle[mid+i]-circle[mid+201*i]) < 0.00001f32 }
+}
+
+test "local brush capsule joins, flow and component algebra including first subtract" {
+    let img = scene(301,101,0.25f32)?
+    let a = BrushPoint { x: 0.1f32,y: 0.5f32 }
+    let b = BrushPoint { x: 0.9f32,y: 0.5f32 }
+    let stroke = MaskShape.Brush { points: [a,a,b],radius: 0.08f32,flow: 50.0f32 }
+    let r = masked(stroke.clone())
+    let alpha = render_mask_overlay(img,r,0,0)?
+    let row = 50u64*301
+    for x in 30..271u64 { assert alpha.tile.f32_data[row+x] == 0.5f32 }
+    assert alpha.tile.f32_data[row+21] == 0.0f32
+    assert alpha.tile.f32_data[row+28] == 0.5f32
+    assert alpha.tile.f32_data[row+150+6*301] > 0.0f32 && alpha.tile.f32_data[row+150+9*301] == 0.0f32
+    r.masks[0].components[0].op = .Subtract
+    let sub = render_mask_overlay(img,r,0,0)?
+    assert sub.tile.f32_data[0] == 1.0f32 && sub.tile.f32_data[row+150] == 0.5f32
+    r.masks[0].components[0].op = .Add
+    r.masks[0].components.push(MaskComponent { shape: stroke.clone() })
+    r.masks[0].components.push(MaskComponent { op: .Subtract,shape: stroke.clone() })
+    r.masks[0].components.push(MaskComponent { op: .Intersect,invert: true,shape: move stroke })
+    r.masks[0].invert = true
+    r.masks[0].opacity = 50.0f32
+    let m = render_mask_overlay(img,r,0,0)?
+    assert m.tile.f32_data[0] == 0.5f32 && m.tile.f32_data[row+150] == 0.375f32
+    let out = edited(img,r)?
+    for i in 0..img.meta.bounds().area() {
+        assert out.tile.f32_data[3*i] == 0.25f32*std.f32.exp2(m.tile.f32_data[i])
+    }
+}
+
+test "local range overlays select perceptual brightness and sky chroma, rejecting reds and neutrals" {
+    let img = scene(35,3,0.0f32)?
+    let chips = [[0.05f32; 3],[0.8f32; 3],[0.02f32,0.22f32,0.65f32],
+        [0.9f32,0.01f32,0.02f32],[-1.0f32,-2.0f32,-3.0f32]]
+    for i in 0..105u64 {
+        for c in 0..3u64 { img.tile.f32_data[i*3+c] = chips[(i%35)/7][c] }
+    }
+    let bright = alpha_for(img,.LumaRange { low: 0.85f32,feather: 0.0f32 })?
+    let sky = alpha_for(img,.ColorRange { hue_deg: 250.0f32,chroma: 0.14f32,range: 38.0f32 })?
+    for i in 0..5u64 {
+        assert bright[i*7+3] == (if i == 1 { 1.0f32 } else { 0.0f32 })
+        assert sky[i*7+3] == (if i == 2 { 1.0f32 } else { 0.0f32 })
+    }
+    let r = masked(.LumaRange { low: 0.9f32,feather: 0.0f32 })
+    r.masks[0].adjustments.exposure_ev = -3.0f32
+    r.masks.push(Mask { components: [MaskComponent { shape: .LumaRange { low: 0.85f32,feather: 0.0f32 } }] })
+    let later = render_mask_overlay(img,r,1,0)?
+    assert later.tile.f32_data[10] == 0.0f32
+}
+
+test "local overlays and edits follow the same geometry as source pixels for every shape" {
+    let img = noisy(97,63)?
+    let shapes: Vec<MaskShape> = [ramp(),.Radial { cx: 0.5f32,cy: 0.4f32,rx: 0.35f32,ry: 0.55f32 },
+        .Brush { points: [BrushPoint { x: 0.5f32,y: 0.7f32 }],radius: 0.14f32 },
+        .LumaRange { low: 0.7f32 },.ColorRange { hue_deg: 170.0f32,chroma: 0.01f32,range: 6.0f32 } ]
+    let crop = Crop { turns: 1,flip_h: true,top: 0.15f32,right: 0.94f32,angle_deg: 7.0f32,
+        distortion: 17.0f32,horizontal: -12.0f32,vertical: 19.0f32 }
+    for shape in shapes.view_of() {
+        let r = masked(shape.clone())
+        let photo = edited(img,r)?
+        let alpha = render_mask_overlay(img,r,0,0)?
+        let rgb = scene(97,63,0.0f32)?
+        for i in 0..img.meta.bounds().area() {
+            rgb.tile.f32_data[3*i] = alpha.tile.f32_data[i]
+            assert photo.tile.f32_data[3*i] == img.tile.f32_data[3*i]*std.f32.exp2(alpha.tile.f32_data[i])
+        }
+        let ref = edited(rgb,Recipe { crop })?
+        let expected = edited(photo,Recipe { crop })?
+        r.crop = crop
+        let out = edited(img,r)?
+        let overlay = render_mask_overlay(img,r,0,0)?
+        assert overlay.meta.layout == .Gray && overlay.meta.color_space == .GrayLinear
+        assert overlay.meta.width == ref.meta.width && overlay.meta.height == ref.meta.height
+        for i in 0..ref.meta.bounds().area() {
+            assert std.f32.abs(overlay.tile.f32_data[i]-ref.tile.f32_data[3*i]) < 0.00001f32
+            assert std.f32.abs(out.tile.f32_data[3*i]-expected.tile.f32_data[3*i]) < 0.00001f32
+        }
+        provide { std.tasks.PoolTasks } {
+            assert render_mask_overlay_parallel(img,r,0,RenderOptions { max_edge: 56 })? == render_mask_overlay(img,r,0,56)?
+        }
+    }
+}
+
+test "local adjustments each act on the mask, preserve the exterior and stay finite" {
+    let img = noisy(151,91)?
+    for i in 0..img.meta.bounds().area() {
+        if i%151 < 45 { for c in 0..3u64 { img.tile.f32_data[i*3+c] *= 0.3f32 } }
+        if i%151 > 90 { for c in 0..3u64 { img.tile.f32_data[i*3+c] *= 3.0f32 } }
+    }
+    let r = masked(.Linear { x0: 0.7f32,y0: 0.5f32,x1: 0.85f32,y1: 0.5f32 })
+    for sign in [1.0f32,-1.0f32] {
+        let s = sign*100.0f32
+        for a in [MaskAdjustments { exposure_ev: sign*4.0f32 },MaskAdjustments { contrast: s },
+            MaskAdjustments { highlights: s },MaskAdjustments { shadows: s },MaskAdjustments { whites: s },
+            MaskAdjustments { blacks: s },MaskAdjustments { temp: s },MaskAdjustments { tint: s },
+            MaskAdjustments { saturation: s },MaskAdjustments { hue_shift: sign*180.0f32 },
+            MaskAdjustments { clarity: s },MaskAdjustments { texture: s },MaskAdjustments { dehaze: s },
+            MaskAdjustments { sharpen: 100.0f32 },MaskAdjustments { denoise_luma: 100.0f32 }] {
+            r.masks[0].adjustments = a
+            let out = edited(img,r)?
+            let delta = 0.0f32
+            for i in 0..img.meta.total_samples() {
+                let v = out.tile.f32_data[i]
+                assert std.f32.is_finite(v) && v >= 0.0f32
+                if (i/3)%151 > 130 { assert v == img.tile.f32_data[i] }
+                delta = std.f32.max(delta,std.f32.abs(v-img.tile.f32_data[i]))
+            }
+            assert delta > 0.00001f32
+        }
+    }
+}
+
+test "local UV subwindow matches full-frame centers bit for bit on an off-center square tile" {
+    let img = noisy(337,191)?
+    let tile = scene(83,83,0.0f32)?
+    for y in 0..83u64 {
+        for i in 0..249u64 { tile.tile.f32_data[y*249+i] = img.tile.f32_data[((y+37)*337+109)*3+i] }
+    }
+    let r = masked(.Linear { x0: 0.0f32,y0: 0.3f32,x1: 0.94f32,y1: 0.77f32 })
+    r.masks.push(Mask { components: [MaskComponent { shape: .Radial { cx: 0.42f32,cy: 0.43f32,
+        rx: 0.29f32,ry: 0.13f32,angle_deg: 37.0f32,feather: 90.0f32 } }],
+        adjustments: MaskAdjustments { temp: 13.0f32,exposure_ev: 0.5f32,contrast: 21.0f32,whites: -12.0f32,blacks: 6.0f32 } })
+    r.masks.push(Mask { components: [MaskComponent { shape: .Brush { points: [
+        BrushPoint { x: 0.2f32,y: 0.2f32 },BrushPoint { x: 0.75f32,y: 0.68f32 }],
+        radius: 0.08f32,feather: 85.0f32 } },MaskComponent { op: .Intersect,shape: .LumaRange { high: 0.8f32 } }],
+        adjustments: MaskAdjustments { saturation: 15.0f32,hue_shift: 21.0f32 } })
+    let full = edited(img,r)?
+    let opts = linear_options()
+    opts.tile_u0 = 109.0f32/337.0f32
+    opts.tile_v0 = 37.0f32/191.0f32
+    opts.tile_u1 = 192.0f32/337.0f32
+    opts.tile_v1 = 120.0f32/191.0f32
+    opts.full_aspect = 337.0f32/191.0f32
+    let part = process(tile,r,opts)?.image
+    // Omit the one-pixel guard required by the smoothed range guide.
+    for y in 1..82u64 {
+        for i in 3..246u64 {
+            assert part.tile.f32_data[y*249+i] == full.tile.f32_data[((y+37)*337+109)*3+i]
+        }
+    }
+}
+
+test "local sequential spots, guided edits, color, grain and overlays are deterministic across workers" {
+    let img = noisy(281,160)?
+    let r = full_recipe()
+    let s = dust()
+    s.mode = .Clone
+    s.src_x = 0.48f32
+    r.spots = [dust(),s]
+    r.detail.grain_amount = 18.0f32
+    r.masks = [Mask { components: [MaskComponent { shape: ramp() },MaskComponent { op: .Subtract,
+        shape: .Brush { points: [BrushPoint { x: 0.5f32,y: 0.5f32 }],radius: 0.1f32 } }],
+        adjustments: MaskAdjustments { shadows: 30.0f32,temp: -5.0f32,clarity: 40.0f32,
+            texture: 20.0f32,dehaze: 25.0f32,denoise_luma: 30.0f32,sharpen: 35.0f32 } },
+        Mask { components: [MaskComponent { shape: .ColorRange { chroma: 0.01f32 } }],
+            adjustments: MaskAdjustments { saturation: 10.0f32,hue_shift: 40.0f32 } }]
+    let out = edited(img,r)?
+    provide { std.tasks.PoolTasks } {
+        let parallel = process_parallel(img,r,linear_options())?
+        assert out == parallel.image
+    }
+}
+
+test "local component operations preserve coverage and crop centers under random subwindows" (seed: u64) {
+    verify.property(seed: seed,trials: 128u64) { mut t =>
+        let w = 100+t.pick(9000)
+        let x = t.pick(w/2)
+        let n = w/3
+        let (left,width) = grid_axis(x.to_f32()/w.to_f32(),(x+n).to_f32()/w.to_f32(),n.to_u32())
+        let j = t.pick(n)
+        if center(j,left,width) != center(x+j,0.0f32,w.to_f32()) { return false }
+        let base = t.pick(1001).to_f32()/1000.0f32
+        let val = t.pick(1001).to_f32()/1000.0f32
+        for op in [MaskOp.Add,.Subtract,.Intersect] {
+            let p = LayerOp { op,first: t.pick(2) == 0,invert: t.pick(2) == 0,
+                final_invert: t.pick(2) == 0,opacity: t.pick(101).to_f32()*0.01f32 }
+            if !within(compose(p,base,val),0.0f32,p.opacity) { return false }
+        }
+        true
+    }
+}
+
+test "local heal follows the radial falloff of an HDR light without a secondary bright rim" {
+    let img = scene(301,201,0.5f32)?
+    for y in 0..201u64 {
+        for x in 0..301u64 {
+            let dx = (x.to_f32()-150.0f32)/30.0f32
+            let dy = (y.to_f32()-100.0f32)/30.0f32
+            let d2 = dx*dx+dy*dy
+            let light = if d2 < 0.04f32 { 0.0f32 } else { std.f32.max(0.5f32,3.0f32-d2) }
+            for c in 0..3u64 { img.tile.f32_data[(y*301+x)*3+c] = light }
+        }
+    }
+    let s = dust()
+    s.radius = 30.0f32/201.0f32
+    let out = edited(img,Recipe { spots: [s] })?
+    let mid = (100u64*301+150)*3
+    assert within(out.tile.f32_data[mid],2.9f32,3.5f32)
+    for j in 1..40u64 {
+        assert out.tile.f32_data[mid+j*3] <= out.tile.f32_data[mid+(j-1)*3]
+    }
+}
+
+test "local spots precede exposure, monochrome conversion and final geometry" {
+    let img = noisy(120,180)?
+    let crop = Crop { turns: 1,flip_h: true,left: 0.1f32,right: 0.9f32,angle_deg: 3.0f32 }
+    let s = dust()
+    s.mode = .Clone
+    let r = Recipe { spots: [s],tone: Tone { exposure_ev: 1.0f32 },color: Color { bw: true } }
+    let ref = edited(edited(img,r)?,Recipe { crop })?
+    r.crop = crop
+    let direct = edited(img,r)?
+    assert ref == direct
+    for i in 0..ref.meta.bounds().area() {
+        assert ref.tile.f32_data[3*i] == ref.tile.f32_data[3*i+1]
+        assert ref.tile.f32_data[3*i] == ref.tile.f32_data[3*i+2]
+    }
+}
+
+test "local signed inputs and tiny crops stay finite at the parameter limits" {
+    let r = masked(.Radial { cx: 0.5f32,cy: 0.5f32,rx: 2.0f32,ry: 2.0f32,feather: 100.0f32 })
+    r.masks[0].adjustments = MaskAdjustments { exposure_ev: 4.0f32,temp: 100.0f32,tint: -100.0f32,
+        saturation: 100.0f32,hue_shift: 180.0f32,clarity: 100.0f32,texture: 100.0f32,
+        dehaze: 100.0f32,sharpen: 100.0f32,denoise_luma: 100.0f32 }
+    r.spots = [Spot { x: 0.0f32,y: 1.0f32,src_x: 1.0f32,src_y: 0.0f32,radius: 0.25f32 }]
+    for n in [1u32,7u32,23u32] {
+        let img = scene(n,n,0.4f32)?
+        for i in 0..img.meta.total_samples() {
+            if i%7 == 0 { img.tile.f32_data[i] = -1.0f32 }
+            if i%23 == 0 { img.tile.f32_data[i] = std.f32.INFINITY }
+        }
+        let out = edited(img,r)?
+        for v in out.tile.f32_data { assert v >= 0.0f32 && std.f32.is_finite(v) }
+    }
+}
+
+test "local source handles invert crop turns flips straighten keystone and distortion" {
+    for turns in 0..4u8 {
+        for horizontal in [false,true] {
+            for vertical in [false,true] {
+                for distortion in [-100.0f32,0.0f32,100.0f32] {
+                    let crop = Crop { left: 0.2f32,right: 0.9f32,top: 0.15f32,bottom: 0.8f32,
+                        turns,flip_h: horizontal,flip_v: vertical,angle_deg: -31.0f32,
+                        vertical: 76.0f32,horizontal: -80.0f32,distortion }
+                    let m = heme.core.ImageMeta.rgb_u8(3000,2000)?
+                    let f = framing(m,Recipe { crop },0)?
+                    let plan = mapping(f,crop)
+                    for x in [0u64,f.width.to_u64()/3,f.width.to_u64()-1] {
+                        for y in [0u64,f.height.to_u64()/4,f.height.to_u64()-1] {
+                            let u = (x.to_f32()+0.5f32)/f.width.to_f32()
+                            let v = (y.to_f32()+0.5f32)/f.height.to_f32()
+                            let (a,b) = view_to_source(crop,1.5f32,u,v)
+                            let (px,py) = source_position(plan,x,y)
+                            let gx = (f.horizontal.origin/f.horizontal.target).to_f32()+px+0.5f32
+                            let gy = (f.vertical.origin/f.vertical.target).to_f32()+py+0.5f32
+                            assert std.f32.abs(a*3000.0f32-gx) < 1.0f32 && std.f32.abs(b*2000.0f32-gy) < 1.0f32
+                            let (s,t) = source_to_view(crop,1.5f32,a,b)
+                            assert std.f32.abs(u-s) < 0.00001f32 && std.f32.abs(v-t) < 0.00001f32
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let (x,y) = source_to_view(Crop { left: 0.2f32,top: 0.2f32 },1.5f32,0.1f32,0.6f32)
+    assert x < 0.0f32 && std.f32.abs(y-0.5f32) < 0.000001f32
+}
+
+test "local Heal and radial stay on one feature when a 20 percent crop excludes the source" {
+    let img = scene(200,150,0.2f32)?
+    let x = 83.5f32/200.0f32
+    let y = 78.5f32/150.0f32
+    for c in 0..3u64 { img.tile.f32_data[3*(78*200+83)+c] = 0.0f32 }
+    let r = masked(.Radial { cx: x,cy: y,rx: 0.04f32,ry: 0.05f32 })
+    r.spots = [Spot { x,y,src_x: 0.1f32,src_y: 0.1f32,radius: 0.06f32 }]
+    let full = edited(img,r)?
+    let alpha = render_mask_overlay(img,r,0,0)?
+    r.crop = Crop { left: 0.2f32,top: 0.2f32 }
+    let crop = edited(img,r)?
+    let cut = render_mask_overlay(img,r,0,0)?
+    assert crop.tile.f32_data[(48*160+43)*3] == 0.4f32 && cut.tile.f32_data[48*160+43] == 1.0f32
+    for j in 0..120u64 {
+        for i in 0..160u64 {
+            let pixel = (j+30)*200+i+40
+            assert crop.tile.f32_data[3*(j*160+i)] == full.tile.f32_data[pixel*3]
+            assert cut.tile.f32_data[j*160+i] == alpha.tile.f32_data[pixel]
+        }
+    }
+}
+
+test "local reduced crops retain an off-view donor at fractional sampling origins" {
+    let img = scene(401,289,0.1f32)?
+    for y in 0..289u64 {
+        for x in 0..82u64 { img.tile.f32_data[(y*401+x)*3] = 0.55f32 }
+    }
+    let s = Spot { x: 0.5f32,y: 0.5f32,src_x: 0.04f32,src_y: 0.5f32,radius: 0.06f32,mode: .Clone,feather: 0.0f32 }
+    let r = Recipe { crop: Crop { left: 0.25f32,top: 0.15f32,right: 0.95f32,bottom: 0.97f32 },spots: [s] }
+    for edge in 50..181u32 {
+        let opts = linear_options()
+        opts.max_edge = edge
+        let o = process(img,r,opts)?.image
+        let (x,y) = source_to_view(r.crop,401.0f32/289.0f32,0.5f32,0.5f32)
+        let w = o.meta.width
+        let h = o.meta.height
+        let index = 3*((y*h.to_f32()).to_u64()*w.to_u64()+(x*w.to_f32()).to_u64())
+        assert o.tile.f32_data[index] > 0.54f32
+    }
+}
+
+test "local zero coverage leaves a rotated sharpened crop and histogram bit exact" {
+    let img = noisy(567,356)?
+    let r = Recipe { crop: Crop { angle_deg: 3.0f32,left: 0.2f32,top: 0.1f32,turns: 1 },
+        detail: Detail { sharpen_amount: 100.0f32,sharpen_radius: 3.0f32 },denoise: Denoise { chroma: 35.0f32 } }
+    let opts = RenderOptions { output_space: .Srgb }
+    let ref = process(img,r,opts)?
+    let linear = edited(img,r)?
+    r.masks = [Mask { components: [MaskComponent { shape: ramp() },MaskComponent { op: .Subtract,shape: ramp() }],
+        adjustments: MaskAdjustments { clarity: 65.0f32,exposure_ev: 4.0f32 } }]
+    let out = process(img,r,opts)?
+    assert ref.image == out.image && ref.histogram == out.histogram
+    assert edited(img,r)? == linear
+
+    // An unused sharpening halo would shift the chroma grid even when
+    // an earlier mask still requires a full local render.
+    r.crop = Crop { angle_deg: 3.0f32,left: 0.3f32,top: 0.31f32 }
+    let empty = r.masks[0].clone()
+    empty.adjustments = MaskAdjustments { sharpen: 65.0f32 }
+    r.masks = [Mask { components: [MaskComponent { shape: ramp() }],adjustments: MaskAdjustments { exposure_ev: 1.0f32 } }]
+    let prior = edited(img,r)?
+    r.masks.push(move empty)
+    assert edited(img,r)? == prior
+}
+
+test "local tiny mask and Heal coverage preserve signed Display P3 channels" {
+    let img = scene(97,65,0.0f32)?
+    img.meta.color_space = .LinearDisplayP3
+    for i in 0..97*65u64 {
+        img.tile.f32_data[3*i] = -0.13f32
+        img.tile.f32_data[3*i+1] = 0.035f32
+        img.tile.f32_data[3*i+2] = 1.55f32
+    }
+    let r = masked(.Radial { cx: 0.5f32,cy: 0.5f32,rx: 2.0f32,ry: 2.0f32 })
+    r.masks[0].opacity = 0.001f32
+    r.masks[0].adjustments.exposure_ev = 0.001f32
+    let s = dust()
+    s.opacity = 0.001f32
+    let opts = RenderOptions { output_space: .Srgb }
+    let ref = process(img,Recipe {},opts)?.image
+    for recipe in [r,Recipe { spots: [s] }] {
+        let out = process(img,recipe,opts)?.image
+        let p = process(img,recipe,RenderOptions { output_space: .LinearDisplayP3,output_format: .F32 })?.image
+        let mid = (97*32+48)*3u64
+        assert std.f32.abs(p.tile.f32_data[mid]+0.13f32) < 0.000002f32
+        for i in 0..ref.meta.total_samples() {
+            let delta = out.tile.u8_data[i].to_i32()-ref.tile.u8_data[i].to_i32()
+            assert delta >= -1 && delta <= 1
+        }
+    }
+}
+
+test "local robust Heal and picker reject a bright disc overlapping the boundary by eight pixels" {
+    let img = scene(401,201,0.007f32)?
+    for y in 60..141u64 {
+        for x in 122..203u64 {
+            let dx = x.to_f32()-162.0f32
+            let dy = y.to_f32()-100.0f32
+            if dx*dx+dy*dy < 1600.0f32 {
+                for c in 0..3u64 { img.tile.f32_data[3*(y*401+x)+c] = 2.0f32 }
+            }
+        }
+    }
+    for c in 0..3u64 { img.tile.f32_data[3*(100*401+100)+c] = 0.0f32 }
+    let x = 100.5f32/401.0f32
+    let radius = 30.0f32/201.0f32
+    let plane = picker_plane(img,img.meta,100.0f32,100.0f32,30.0f32)
+    assert std.f32.abs(plane.offset[1]-0.007f32) < 0.000001f32
+    let (u,v) = suggest_spot_source(img,x,0.5f32,radius,Recipe {})?
+    let s = Spot { x,y: 0.5f32,src_x: u,src_y: v,radius }
+    let out = edited(img,Recipe { spots: [s] })?
+    for y in 90..111u64 {
+        for i in 90..111u64 {
+            assert std.f32.abs(out.tile.f32_data[3*(y*401+i)]-0.007f32) < 0.000001f32
+        }
+    }
+}
+
+test "local Heal suppresses bright donor noise without suppressing equal-light grain" {
+    for donor in [0.4f32,0.004f32] {
+        let img = scene(301,161,0.004f32)?
+        for i in 0..301*161u64 {
+            if i%301 >= 150 { for c in 0..3u64 { img.tile.f32_data[3*i+c] = donor } }
+        }
+        for j in 74..87u64 {
+            for i in 219..232u64 {
+                let t = if (i+j)%2 == 0 { 1.1f32 } else { 0.9f32 }
+                img.tile.f32_data[3*(j*301+i)] = t*donor
+            }
+        }
+        let s = Spot { x: 75.5f32/301.0f32,y: 0.5f32,src_x: 225.9f32/301.0f32,src_y: 0.5f32,radius: 0.12f32 }
+        let out = edited(img,Recipe { spots: [s] })?
+        let a = out.tile.f32_data[3*(80*301+75)]
+        let b = out.tile.f32_data[3*(80*301+76)]
+        assert std.f32.abs((a+b)*0.5f32/0.004f32-1.0f32) < 0.01f32
+        assert within(std.f32.abs(a-b),0.00079f32,0.00121f32)
+    }
+}
+
+test "local Clone moves a border source inward without repeating edge pixels" {
+    let img = scene(101,101,0.0f32)?
+    for i in 0..101*101u64 { img.tile.f32_data[3*i] = i.to_f32() }
+    let s = Spot { x: 0.5f32,y: 0.5f32,src_x: 0.0f32,src_y: 1.0f32,radius: 10.0f32/101.0f32,mode: .Clone,feather: 0.0f32 }
+    let out = edited(img,Recipe { spots: [s] })?
+    for y in 44..57u64 {
+        for x in 44..57u64 { assert out.tile.f32_data[(y*101+x)*3] == ((y+40)*101+x-40).to_f32() }
+    }
+    s.src_x = s.x
+    s.src_y = s.y
+    assert edited(img,Recipe { spots: [s] })? == img
+}
+
+priv fn tile_options(rect: heme.core.TileRect, w: u32, h: u32) -> RenderOptions {
+    let o = linear_options()
+    o.tile_u0 = rect.x.to_f32()/w.to_f32()
+    o.tile_v0 = rect.y.to_f32()/h.to_f32()
+    o.tile_u1 = rect.right().to_f32()/w.to_f32()
+    o.tile_v1 = rect.bottom().to_f32()/h.to_f32()
+    o.full_aspect = w.to_f32()/h.to_f32()
+    move o
+}
+
+test "local tiles skip incomplete spots and include both rings plus earlier spot dependencies" {
+    let img = noisy(400,240)?
+    let rect = heme.core.TileRect { x: 275,y: 100,w: 50,h: 40 }
+    let a = Spot { x: 0.25f32,y: 0.5f32,src_x: 0.1f32,src_y: 0.25f32,radius: 0.06f32,mode: .Clone }
+    let b = Spot { x: 0.75f32,y: 0.5f32,src_x: a.x,src_y: a.y,radius: a.radius }
+    let spots = [a,b]
+    let need = spot_tile_bounds(spots,400,240,rect)
+    assert need.contains_rect(rect) && need.contains_point(40,60) && need.area() < 400*240
+    assert spot_tile_bounds([a],400,240,rect) == rect
+    let r = Recipe { spots: [a,b] }
+    let whole = edited(img,r)?
+    let part = process(copy_window(img,need)?,r,tile_options(need,400,240))?.image
+    let inside = rect
+    inside.x -= need.x
+    inside.y -= need.y
+    assert copy_window(part,inside)? == copy_window(whole,rect)?
+    assert copy_window(whole,rect)? != copy_window(img,rect)?
+    for cut in [rect,heme.core.TileRect { x: 100,y: 70,w: 260,h: 100 },
+        heme.core.TileRect { x: 60,y: 70,w: 240,h: 100 },
+        heme.core.TileRect { x: 60,y: 104,w: 290,h: 100 }] {
+        let tile = copy_window(img,cut)?
+        let out = process(tile,Recipe { spots: [b] },tile_options(cut,400,240))?.image
+        assert out == tile
+    }
+}
+
+test "local padded viewport has the full overlay and spatial filter response" {
+    let img = noisy(781,395)?
+    let rect = heme.core.TileRect { x: 133,y: 33,w: 486,h: 319 }
+    let tile = copy_window(img,rect)?
+    let opts = tile_options(rect,781,395)
+    let r = masked(.Radial { cx: 0.47f32,cy: 0.46f32,rx: 0.47f32,ry: 0.36f32 })
+    r.masks[0].components.push(MaskComponent { op: .Intersect,shape: .LumaRange { high: 0.64f32 } })
+    let alpha = render_mask_overlay(img,r,0,0)?
+    provide { std.tasks.PoolTasks } {
+        let overlay = render_mask_overlay_parallel(tile,r,0,opts)?
+        for y in 2..317u64 {
+            for x in 2..484u64 {
+                assert overlay.tile.f32_data[y*486+x] == alpha.tile.f32_data[(y+33)*781+x+133]
+            }
+        }
+        let bad = linear_options()
+        bad.tile_u0 = 1.0f32
+        assert (try render_mask_overlay_parallel(img,r,0,bad)).is_err()
+    }
+    // Test both guided taps and airlight against the full source. The
+    // tile has an intentionally different brightest pixel.
+    for c in 0..3u64 { img.tile.f32_data[3*1000+c] = 20.0f32 }
+    r.masks[0].adjustments = MaskAdjustments { clarity: 55.0f32,highlights: 30.0f32,dehaze: 60.0f32 }
+    let part = process(tile,r,opts)?.image
+    let full = edited(img,r)?
+    for y in 100..219u64 {
+        for x in 100..386u64 {
+            let delta = part.tile.f32_data[3*(y*486+x)]-full.tile.f32_data[3*((y+33)*781+x+133)]
+            assert std.f32.abs(delta) < 0.00005f32
+        }
+    }
+}
+
+test "local HDR luma and a low chroma multi-hue chart have selective smooth coverage" {
+    let hdr = scene(16,16,3.5f32)?
+    let a = alpha_for(hdr,.LumaRange { low: 0.8f32 })?
+    let b = alpha_for(hdr,.LumaRange { high: 0.99f32 })?
+    for i in 0..256u64 { assert a[i] == 1.0f32 && b[i] == 0.0f32 }
+    let img = scene(180,16,0.0f32)?
+    let back = inverse(lms_matrix(.LinearSrgb))
+    for i in 0..180*16u64 {
+        let hue = ((i%180)/15).to_f32()*30.0f32
+        let p = heme.ops.oklch_to_oklab([0.6f32,0.06f32,hue])
+        let rgb = from_lab(back,p[0],p[1],p[2])
+        for c in 0..3u64 { img.tile.f32_data[i*3+c] = rgb[c] }
+    }
+    let sky = alpha_for(img,.ColorRange { hue_deg: 240.0f32,chroma: 0.06f32 })?
+    for j in 0..12u64 {
+        let value = sky[15*j+7]
+        if j >= 7 && j <= 9 { assert value > 0.99f32 } else { assert value == 0.0f32 }
+    }
+    let gray = scene(3,3,0.25f32)?
+    let below = alpha_for(gray,.ColorRange { chroma: 0.0199f32,range: 90.0f32 })?
+    let above = alpha_for(gray,.ColorRange { chroma: 0.0201f32,range: 90.0f32 })?
+    assert std.f32.abs(above[4]-below[4]) < 0.02f32 && within(above[4],0.6f32,0.9f32)
+}
+
+test "local high ISO range guides reject single pixel noise and track an area-reduced preview" {
+    let img = scene(1800,90,0.0f32)?
+    let back = inverse(lms_matrix(.LinearSrgb))
+    for y in 0..90u64 {
+        for x in 0..1800u64 {
+            let n = if (x+y)%2 == 0 { 0.022f32 } else { -0.022f32 }
+            let p = if x < 900 { [0.59f32+n,0.056f32+n,0.0f32] } else { [0.62f32+n,0.028f32+n,0.0f32] }
+            let color = from_lab(back,p[0],p[1],p[2])
+            for c in 0..3u64 { img.tile.f32_data[3*(y*1800+x)+c] = color[c] }
+        }
+    }
+    for shape in [MaskShape.LumaRange { high: 0.6f32,feather: 0.0f32 },
+        MaskShape.ColorRange { hue_deg: 0.0f32,chroma: 0.056f32,range: 10.0f32 }] {
+        let r = masked(shape.clone())
+        let full = render_mask_overlay(img,r,0,0)?
+        let preview = render_mask_overlay(img,r,0,600)?
+        for y in 2..28u64 {
+            for x in 2..598u64 {
+                if x >= 297 && x <= 302 { continue }
+                let a = preview.tile.f32_data[y*600+x]
+                assert a == (if x < 300 { 1.0f32 } else { 0.0f32 })
+                for j in 0..3u64 {
+                    for i in 0..3u64 { assert full.tile.f32_data[(3*y+j)*1800+3*x+i] == a }
+                }
+            }
+        }
+    }
+}
+
+test "local tiny radial spatial work stays within the active mask and summed filter margin" {
+    let img = noisy(853,523)?
+    let r = masked(.Radial { cx: 0.44f32,cy: 0.55f32,rx: 0.025f32,ry: 0.04f32 })
+    let adj = MaskAdjustments { shadows: 15.0f32,highlights: -35.0f32,clarity: 25.0f32,
+        dehaze: 25.0f32,texture: 13.0f32,sharpen: 55.0f32,denoise_luma: 37.0f32 }
+    r.masks[0].adjustments = adj
+    let f = framing(img.meta,r,0)?
+    let g = local_grid(f,img.meta,linear_options())
+    let window = mask_window(r.masks[0],g,img.meta.bounds())
+    let (pad,_) = mask_margin(mask_filters(adj),f,g)
+    let patch = filter_window(window,img.meta.bounds(),pad,g)
+    assert window.area() < 2500 && patch.area() < img.meta.bounds().area()/4
+    let out = edited(img,r)?
+    let full = masked(.Radial { cx: 0.5f32,cy: 0.5f32,rx: 2.0f32,ry: 2.0f32,feather: 0.0f32 })
+    full.masks[0].adjustments = adj
+    let ref = edited(img,full)?
+    let alpha = render_mask_overlay(img,r,0,0)?
+    for i in 0..img.meta.bounds().area() {
+        let a = alpha.tile.f32_data[i]
+        let expected = mix(img.tile.f32_data[3*i],ref.tile.f32_data[3*i],a)
+        assert std.f32.abs(out.tile.f32_data[3*i]-expected) < 0.00005f32
+    }
+}
+
+test "local recipe brush budget includes other masks and disabled strokes" {
+    let p = BrushPoint { x: 0.3f32,y: 0.7f32 }
+    let r = Recipe {}
+    for _ in 0..4u64 {
+        let m = Mask {}
+        for _ in 0..2u64 {
+            m.components.push(MaskComponent { shape: .Brush { points: Vec.filled<BrushPoint>(512,p),radius: 0.02f32 } })
+        }
+        r.masks.push(move m)
+    }
+    r.validate()?
+    r.masks.push(Mask { enabled: false,components: [MaskComponent { shape: .Brush { points: [p],radius: 0.01f32 } }] })
+    assert (try r.validate()).is_err()
+}
+
+test "local half coverage interpolates both signs in stops with or without spatial adjustments" {
+    let img = scene(65,33,0.125f32)?
+    let r = masked(ramp())
+    for ev in [-4.0f32,4.0f32] {
+        for clarity in [0.0f32,50.0f32] {
+            r.masks[0].adjustments = MaskAdjustments { exposure_ev: ev,clarity }
+            let out = edited(img,r)?
+            assert std.f32.abs(out.tile.f32_data[3*32]-0.125f32*std.f32.exp2(ev*0.5f32)) < 0.000001f32
+        }
+    }
+}
+
+test "global dehaze uses the same veil on noisy full resolution and preview inputs" {
+    let img = scene(3200,64,0.36f32)?
+    for i in 0..img.meta.bounds().area() {
+        let v = if i%3200 >= 2600 { 0.78f32 } else if i%2 == 0 { 0.21f32 } else { 0.39f32 }
+        for c in 0..3u64 { img.tile.f32_data[3*i+c] = v }
+    }
+    let r = Recipe { detail: Detail { dehaze: 60.0f32 } }
+    let opts = linear_options()
+    opts.max_edge = 1600
+    let preview = process(img,r,opts)?.image
+    let reduced = process(edited(img,r)?,Recipe {},opts)?.image
+    assert std.f32.abs(preview.tile.f32_data[900]-reduced.tile.f32_data[900]) < 0.0001f32
+}

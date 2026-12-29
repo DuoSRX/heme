@@ -120,12 +120,42 @@ priv fn airlight(rgb: [f32], dark: [f32]) -> [f32; 3] {
     air
 }
 
+@derive(Copy)
+priv struct HazePlan {
+    veil: [f32],
+    width: u64,
+    height: u64,
+    rows: u64,
+    air: [f32; 3],
+    amount: f32,
+}
+
+@inline
 @overflow(wrap)
-priv fn haze_row(veil: [f32], air: [f32; 3], amount: f32, y: u64, mut row: [f32]) {
+priv fn veil_sample(plan: HazePlan, x: u64, y: u64, w: u64) -> f32 {
+    let n = plan.width
+    let h = plan.height
+    let v = plan.veil
+    if n == w && h == plan.rows { return v[y*w+x] }
+    let u = std.f32.max(0.0f32,(x.to_f32()+0.5f32)*n.to_f32()/w.to_f32()-0.5f32)
+    let t = std.f32.max(0.0f32,(y.to_f32()+0.5f32)*h.to_f32()/plan.rows.to_f32()-0.5f32)
+    let i = u.to_u64()
+    let j = t.to_u64()
+    let a = u-i.to_f32()
+    let b = t-j.to_f32()
+    let right = after(i,1,n)
+    let bottom = after(j,1,h)*n
+    mix(mix(v[j*n+i],v[j*n+right],a),mix(v[bottom+i],v[bottom+right],a),b)
+}
+
+@overflow(wrap)
+priv fn haze_row(plan: HazePlan, y: u64, mut row: [f32]) {
     let w = row.len()/3
+    let air = plan.air
+    let amount = plan.amount
     let level = std.f32.min(air[0],std.f32.min(air[1],air[2]))
     for x in 0..w {
-        let fog = unit(veil[y*w+x]/level)
+        let fog = unit(veil_sample(plan,x,y,w)/level)
         let loss = amount * 0.9f32 * fog * (1.0f32 - 0.85f32*smooth((fog-0.6f32)*2.5f32))
         for c in 0..3u64 {
             let i = 3*x+c
@@ -141,7 +171,7 @@ priv fn haze_row(veil: [f32], air: [f32; 3], amount: f32, y: u64, mut row: [f32]
     }
 }
 
-priv fn dehaze_airlight(img: heme.core.RasterImage, scale: f32) -> [f32; 3] needs { Strips } {
+priv fn dark_channel(img: heme.core.RasterImage, scale: f32) -> Vec<f32> needs { Strips } {
     let w = img.meta.width.to_u64()
     let radius = scaled(3,scale)
     let dark = Vec.filled<f32>(img.meta.bounds().area(), 0.0f32)
@@ -151,23 +181,37 @@ priv fn dehaze_airlight(img: heme.core.RasterImage, scale: f32) -> [f32; 3] need
         Strips.run(.Minimum { src: dark.view_of(), vertical: false, radius }, mut temp[..], w)
         Strips.run(.Minimum { src: temp.view_of(), vertical: true, radius }, mut dark[..], w)
     }
-    airlight(img.tile.f32_data.view_of(),dark)
+    move dark
 }
 
-priv fn dehaze(mut img: heme.core.RasterImage, amount: f32, scale: f32, air_override: Option<[f32; 3]>) needs { Strips } {
-    let w = img.meta.width.to_u64()
-    let radius = scaled(3,scale)
-    let dark = Vec.filled<f32>(img.meta.bounds().area(), 0.0f32)
-    Strips.run(.Dark { rgb: img.tile.f32_data.view_of() }, mut dark[..], w)
-    {
-        let temp = Vec.filled<f32>(dark.len(), 0.0f32)
-        Strips.run(.Minimum { src: dark.view_of(), vertical: false, radius }, mut temp[..], w)
-        Strips.run(.Minimum { src: temp.view_of(), vertical: true, radius }, mut dark[..], w)
-    }
-    let air = air_override ?? airlight(img.tile.f32_data.view_of(),dark)
+priv fn dehaze_airlight(img: heme.core.RasterImage, scale: f32) -> [f32; 3] needs { Strips } {
+    airlight(img.tile.f32_data.view_of(),dark_channel(img,scale))
+}
+
+priv fn haze_veil(img: heme.core.RasterImage, scale: f32) -> Vec<f32> needs { Strips } {
+    let dark = dark_channel(img,scale)
     let l = light_plane(img)
-    let veil = guided(l,dark,w,scaled(16,scale),0.05f32)
-    Strips.run(.Haze { veil: veil.view_of(), air, amount: amount*0.01f32 }, mut img.tile.f32_data[..], w*3)
+    guided(l,dark,img.meta.width.to_u64(),scaled(16,scale),0.05f32)
+}
+
+// Full-resolution sensor noise biases an eroded minimum down relative
+// to the preview. Estimate the global veil at a common working scale
+// and apply it to the original RGB, retaining full-resolution detail.
+priv fn dehaze(mut img: heme.core.RasterImage, amount: f32, frame: Framing, air: [f32; 3])
+    needs { Strips } fails { heme.core.HemeError } {
+    let width = img.meta.width
+    let height = img.meta.height
+    let veil = if frame.haze_scale < 1.0f32 {
+        let edge = std.num.max(1u32,(std.num.max(width,height).to_f32()*frame.haze_scale+0.5f32).to_u32())
+        let proxy = linear_image(img,framing(img.meta,Recipe {},edge)?)?
+        width = proxy.meta.width
+        height = proxy.meta.height
+        haze_veil(proxy,frame.scale*frame.haze_scale)
+    } else { haze_veil(img,frame.scale) }
+    let plan = HazePlan { veil: veil.view_of(),width: width.to_u64(),height: height.to_u64(),
+        rows: img.meta.height.to_u64(),air,amount: amount*0.01f32 }
+    let stride = img.meta.row_elems()
+    Strips.run(.Haze { plan },mut img.tile.f32_data[..],stride)
 }
 
 priv struct TonePlan {
@@ -245,14 +289,15 @@ priv fn tone_row(plan: TonePlan, y: u64, mut row: [f32]) {
     }
 }
 
-priv fn adjust_tone(mut img: heme.core.RasterImage, recipe: Recipe, frame: Framing, air: Option<[f32; 3]>) needs { Strips } {
+priv fn adjust_tone(mut img: heme.core.RasterImage, recipe: Recipe, frame: Framing, air: [f32; 3])
+    needs { Strips } fails { heme.core.HemeError } {
     let t = recipe.tone
     let d = recipe.detail
     if (recipe.wb != WhiteBalance {}) || t.exposure_ev != 0.0f32 {
         let matrix = adaptation(img.meta.color_space, recipe.wb, t.exposure_ev)
         Strips.run(.Adapt { matrix }, mut img.tile.f32_data[..], 12288)
     }
-    if d.dehaze != 0.0f32 { dehaze(mut img, d.dehaze, frame.scale, air) }
+    if d.dehaze != 0.0f32 { dehaze(mut img,d.dehaze,frame,air)? }
     let local = t.shadows != 0.0f32 || t.highlights != 0.0f32 || d.clarity != 0.0f32
     let global = t.contrast != 0.0f32 || t.whites != 0.0f32 || t.blacks != 0.0f32
     if !local && !global { return }
