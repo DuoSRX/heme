@@ -440,7 +440,7 @@ priv fn convolve_rows<T: FilterSample>(
             for i in 0..k.len() {
                 sum = std.f32.fma(src[start + x + i * step].normalized(), k[i], sum)
             }
-            dst[out + x] = FilterSample.quantized(sum)
+            FilterSample.set(mut dst, out + x, FilterSample.quantized(sum))
             x += 1u64
         }
     }

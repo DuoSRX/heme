@@ -5,6 +5,7 @@ namespace heme.core
 pub trait FilterSample {
     fn normalized(v: Self) -> f32;
     fn quantized(v: f32) -> Self;
+    fn set(mut dst: [Self], i: u64, v: Self);
     fn load4(src: [Self], i: u64) -> simd<f32, 4> {
         std.simd.f32x4.from_array([
             src[i].normalized(), src[i + 1].normalized(), src[i + 2].normalized(), src[i + 3].normalized(),
@@ -29,6 +30,8 @@ impl FilterSample for f32 {
     @inline
     fn quantized(v: f32) -> f32 { v }
     @inline
+    fn set(mut dst: [f32], i: u64, v: f32) { dst[i] = v }
+    @inline
     fn load8(src: [f32], i: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(src, i) }
     @inline
     fn store8(mut dst: [f32], i: u64, v: simd<f32, 8>) { std.simd.f32x8.store_slice(v, mut dst, i) }
@@ -43,6 +46,8 @@ impl FilterSample for u8 {
     fn normalized(v: u8) -> f32 { v.to_f32() * (1.0f32 / 255.0f32) }
     @inline
     fn quantized(v: f32) -> u8 { f32_to_u8_round(v) }
+    @inline
+    fn set(mut dst: [u8], i: u64, v: u8) { dst[i] = v }
     @inline
     @overflow(wrap)
     fn load8(src: [u8], i: u64) -> simd<f32, 8> {
@@ -68,6 +73,8 @@ impl FilterSample for u16 {
     fn normalized(v: u16) -> f32 { v.to_f32() * (1.0f32 / 65535.0f32) }
     @inline
     fn quantized(v: f32) -> u16 { f32_to_u16_round(v) }
+    @inline
+    fn set(mut dst: [u16], i: u64, v: u16) { dst[i] = v }
     @inline
     @overflow(wrap)
     fn store4(mut dst: [u16], i: u64, v: simd<f32, 4>) {

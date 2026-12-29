@@ -1,0 +1,8 @@
+Package {
+    name: "heme.cli_lib"
+    deps: [
+        Dep { name: "heme.core", caps: [.Fs, .Scheduler] }
+        Dep { name: "heme.ops", caps: [.Fs, .Scheduler] }
+        Dep { name: "heme.codecs", caps: [.Fs, .Scheduler] }
+    ]
+}

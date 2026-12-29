@@ -19,7 +19,7 @@ priv struct CacheStats {
 priv const NO_SLOT: u64 = std.u64.MAX
 
 priv struct CachedProduct {
-    product: heme.cli.Product,
+    product: heme.cli_lib.Product,
     tag: str,
 }
 
@@ -128,13 +128,13 @@ priv fn cache_lookup(cache: ResponseCache, key: CacheKey, max_age: u64 = std.u64
 // the budget on slots. Evictions keep the backing buffers for subsequent use.
 priv const SLOT_BYTES: u64 = 512
 
-priv fn cache_insert(cache: ResponseCache, key: CacheKey, product: heme.cli.Product, tag: str = "") -> bool {
+priv fn cache_insert(cache: ResponseCache, key: CacheKey, product: heme.cli_lib.Product, tag: str = "") -> bool {
     let size = product.bytes.len()
     let budget = cache.max_bytes
     let max_slots = budget / (2 * SLOT_BYTES)
     if max_slots < 4 || size > budget / 4 { return false }
     // Keep only the encoded length, never an encoder's unused scratch capacity.
-    let copy = std.sync.Shared.new(CachedProduct { tag: tag.clone(), product: heme.cli.Product {
+    let copy = std.sync.Shared.new(CachedProduct { tag: tag.clone(), product: heme.cli_lib.Product {
         bytes: product.bytes.view_of().to_vec(), format: product.format,
         width: product.width, height: product.height, measured: product.measured,
     } })

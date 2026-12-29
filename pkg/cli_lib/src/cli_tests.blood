@@ -1,4 +1,4 @@
-namespace heme.cli
+namespace heme.cli_lib
 
 priv fn sample_jpeg() -> Vec<u8> fails { heme.core.HemeError } {
     heme.codecs.encode_jpeg(pattern(96)?, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?

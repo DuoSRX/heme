@@ -1,4 +1,4 @@
-namespace heme.cli
+namespace heme.cli_lib
 
 test "CLI vips multicall uses the invoked basename and preserves arguments" {
     assert vips_argv("/usr/local/bin/vips", ["copy", "a", "b"]) == ["vips", "copy", "a", "b"]

@@ -1,4 +1,4 @@
-namespace heme.cli
+namespace heme.cli_lib
 
 test "CLI optimize parses decimal byte budgets exactly and rejects invalid options" {
     for s in ["150000", "150kb", "150K", "0.15Mb", "0.150000M"] { assert byte_budget(s)? == 150000 }

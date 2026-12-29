@@ -1,4 +1,4 @@
-namespace heme.cli
+namespace heme.cli_lib
 
 // Decimal kB and MB. Accumulate whole bytes exactly, even above 2^53.
 priv fn byte_budget(raw: str) -> u64 fails { heme.core.HemeError } {

@@ -125,9 +125,9 @@ priv fn resize_horizontal<T: heme.core.FilterSample>(
                 // The fourth lane belongs to the next pixel. Never read
                 // across a row boundary and only store the three RGB lanes.
                 let rgb = std.simd.f32x4.to_array(resize4(src, pos, ch, span, weights))
-                for c in 0u64..3u64 { dst[d + c] = heme.core.FilterSample.quantized(rgb[c]) }
+                for c in 0u64..3u64 { heme.core.FilterSample.set(mut dst, d + c, heme.core.FilterSample.quantized(rgb[c])) }
             } else {
-                for c in 0..ch { dst[d + c] = resize1(src, pos + c, ch, span, weights) }
+                for c in 0..ch { heme.core.FilterSample.set(mut dst, d + c, resize1(src, pos + c, ch, span, weights)) }
             }
         }
     }
@@ -212,7 +212,7 @@ priv fn resize_vertical<T: heme.core.FilterSample>(
             x += 4u64
         }
         while x < stride {
-            dst[out + x] = resize1(src, pos + x, stride, span, weights)
+            heme.core.FilterSample.set(mut dst, out + x, resize1(src, pos + x, stride, span, weights))
             x += 1u64
         }
     }

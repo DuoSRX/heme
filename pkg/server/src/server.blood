@@ -14,7 +14,7 @@ priv fn ipv4(host: str) -> u32 fails { heme.core.HemeError } {
     let octets = host.split(".")
     if octets.len() != 4 { fail .InvalidParameter { detail: "expected IPv4 address" } }
     let addr = 0u32
-    for part in octets { addr = addr * 256 + heme.cli.number(part, 0, 255)?.to_u32() }
+    for part in octets { addr = addr * 256 + heme.cli_lib.number(part, 0, 255)?.to_u32() }
     addr
 }
 
@@ -34,14 +34,14 @@ priv fn serve(args: Vec<str>) needs {
     while i < args.len() {
         let flag = args[i]
         i += 1
-        let value = heme.cli.argument(args, mut i)?
+        let value = heme.cli_lib.argument(args, mut i)?
         match flag {
             "--root" => config.root = value,
             "--host" => addr = ipv4(value)?,
-            "--port" => port = heme.cli.number(value, 1, 65535)?.to_u16(),
-            "--max-pixels" => config.pixels = heme.cli.number(value, 1, std.u64.MAX)?,
-            "--cache-max-age" => config.age = heme.cli.number(value, 0, std.u64.MAX)?,
-            "--cache-mb" => config.cache_bytes = heme.cli.number(value, 0, 16384)? * 1024u64 * 1024u64,
+            "--port" => port = heme.cli_lib.number(value, 1, 65535)?.to_u16(),
+            "--max-pixels" => config.pixels = heme.cli_lib.number(value, 1, std.u64.MAX)?,
+            "--cache-max-age" => config.age = heme.cli_lib.number(value, 0, std.u64.MAX)?,
+            "--cache-mb" => config.cache_bytes = heme.cli_lib.number(value, 0, 16384)? * 1024u64 * 1024u64,
             "--key" => {
                 has_key = true
                 key = decode_hex_key(value)?
@@ -50,14 +50,14 @@ priv fn serve(args: Vec<str>) needs {
                 has_salt = true
                 salt = decode_hex_key(value)?
             },
-            "--signature-size" => sig_size = heme.cli.number(value, 1, 32)?,
+            "--signature-size" => sig_size = heme.cli_lib.number(value, 1, 32)?,
             "--allow-origin" => {
                 for item in value.split(",") {
                     let rule = item.trim()
                     if rule != "" { config.proxy.allowed_origins.push(rule) }
                 }
             },
-            "--max-remote-bytes" => config.proxy.max_bytes = heme.cli.number(value, 1, 536870912)?,
+            "--max-remote-bytes" => config.proxy.max_bytes = heme.cli_lib.number(value, 1, 536870912)?,
             _ => fail .InvalidParameter { detail: "invalid serve option '$flag'" },
         }
     }
@@ -152,7 +152,7 @@ priv layer ImageRoutes(workers: u64, capacity: u64): http.App, http.HeadGate nee
     fn handle(mut req: http.Request) -> http.Response {
         if req.method() != .Get && req.method() != .Head { return http.Response.wrong_method_json("GET, HEAD") }
         if req.route_id() == 1 {
-            return http.Response.text(200, "{\"status\":\"ok\",\"engine\":\"heme\",\"version\":\"${heme.cli.VERSION}\"}").with_content_type("application/json")
+            return http.Response.text(200, "{\"status\":\"ok\",\"engine\":\"heme\",\"version\":\"${heme.cli_lib.VERSION}\"}").with_content_type("application/json")
         }
         if req.route_id() != 2 { return http.Response.status_json(400) }
         ImageService.get(req, !http.WorkerLane.is_active())
@@ -248,7 +248,7 @@ priv fn accepted_formats(accept: str, measured: bool) -> Vec<heme.codecs.CodecFo
 priv const MAX_SERVER_SIGMA: f32 = 50.0f32
 priv const MAX_SERVER_HALO: u32 = 256
 
-priv fn check_server_steps(steps: Vec<heme.cli.Step>) fails { heme.core.HemeError } {
+priv fn check_server_steps(steps: Vec<heme.cli_lib.Step>) fails { heme.core.HemeError } {
     if steps.len() > 32 { fail .LimitExceeded { detail: "too many operations" } }
     let radius = 0u32
     for step in steps {
@@ -263,11 +263,11 @@ priv fn check_server_steps(steps: Vec<heme.cli.Step>) fails { heme.core.HemeErro
     }
 }
 
-priv fn request_quality(mut job: heme.cli.Job, value: str) fails { heme.core.HemeError } {
+priv fn request_quality(mut job: heme.cli_lib.Job, value: str) fails { heme.core.HemeError } {
     if value == "auto" {
         if job.min_ssim is .None { job.min_ssim = .Some(heme.codecs.OptimizeOptions {}.min_ssim) }
     } else {
-        job.encode.quality = heme.cli.quality(value)?
+        job.encode.quality = heme.cli_lib.quality(value)?
     }
 }
 
@@ -281,22 +281,22 @@ priv fn auto_quality_format(format: heme.codecs.CodecFormat) -> bool {
     format is .Jpeg | .Webp | .Avif | .Jxl | .Png
 }
 
-priv fn url_options(mut job: heme.cli.Job, prefix: str, query: str) -> bool fails { heme.core.HemeError } {
+priv fn url_options(mut job: heme.cli_lib.Job, prefix: str, query: str) -> bool fails { heme.core.HemeError } {
     let format = "source"
     if prefix != "" {
         for token in prefix.split("/") {
             if token.starts_with("f:") { format = token[2..].clone() }
             else if token.starts_with("q:") { request_quality(mut job, token[2..])? }
             else if token.starts_with("ssim:") { job.min_ssim = .Some(request_ssim(token[5..])?) }
-            else if token.starts_with("sgm:") { job.strip_gain_map = heme.cli.number(token[4..], 0, 1)? == 1 }
+            else if token.starts_with("sgm:") { job.strip_gain_map = heme.cli_lib.number(token[4..], 0, 1)? == 1 }
             else if token == "pal:1" { job.encode.palette = true }
             else if token.starts_with("pal:") {
                 job.encode.palette = true
-                job.encode.palette_colors = heme.cli.number(token[4..], 2, 256)?.to_u16()
+                job.encode.palette_colors = heme.cli_lib.number(token[4..], 2, 256)?.to_u16()
             } else if token == "trellis:1" { job.encode.trellis = true }
             else if token == "dering:1" { job.encode.overshoot_deringing = true }
-            else if token.starts_with("sub:") { job.encode.subsampling = .Some(heme.cli.subsampling_name(token[4..])?) }
-            else { job.steps.push(heme.cli.parse_step(token)?) }
+            else if token.starts_with("sub:") { job.encode.subsampling = .Some(heme.cli_lib.subsampling_name(token[4..])?) }
+            else { job.steps.push(heme.cli_lib.parse_step(token)?) }
         }
     }
     let w = 0u32
@@ -306,18 +306,18 @@ priv fn url_options(mut job: heme.cli.Job, prefix: str, query: str) -> bool fail
             let p = pair.split("=")
             if p.len() != 2 { fail .InvalidParameter { detail: "expected key=value" } }
             match p[0] {
-                "w" => w = heme.cli.number(p[1], 1, heme.core.MAX_DIMENSION.to_u64())?.to_u32(),
-                "h" => h = heme.cli.number(p[1], 1, heme.core.MAX_DIMENSION.to_u64())?.to_u32(),
+                "w" => w = heme.cli_lib.number(p[1], 1, heme.core.MAX_DIMENSION.to_u64())?.to_u32(),
+                "h" => h = heme.cli_lib.number(p[1], 1, heme.core.MAX_DIMENSION.to_u64())?.to_u32(),
                 "q" => request_quality(mut job, p[1])?,
                 "min_ssim" => job.min_ssim = .Some(request_ssim(p[1])?),
-                "strip_gain_map" => job.strip_gain_map = heme.cli.number(p[1], 0, 1)? == 1,
+                "strip_gain_map" => job.strip_gain_map = heme.cli_lib.number(p[1], 0, 1)? == 1,
                 "f" => format = p[1].clone(),
                 _ => fail .InvalidParameter { detail: "unknown query parameter" },
             }
         }
     }
-    if w > 0 || h > 0 { job.steps.push(.Scale(heme.cli.resize_spec(w, h, "fit", "lanczos3")?)) }
-    if format != "auto" && format != "source" { job.format = .Some(heme.cli.format_name(format)?) }
+    if w > 0 || h > 0 { job.steps.push(.Scale(heme.cli_lib.resize_spec(w, h, "fit", "lanczos3")?)) }
+    if format != "auto" && format != "source" { job.format = .Some(heme.cli_lib.format_name(format)?) }
     if job.min_ssim is .Some { job.max_pixels = std.num.min(job.max_pixels, 4000000u64) }
     check_server_steps(job.steps)?
     format == "auto"
@@ -353,7 +353,7 @@ priv fn source_path(root: str, rel: str) -> (str, str) needs { std.sys.Fs }
 
 // Include both identity and nanosecond timestamps so replacement and edits
 // invalidate the entry. Length framing keeps delimiters in URLs unambiguous.
-priv fn response_key(local: Option<std.sys.Stat>, rel: str, prefix: str, query: str, job: heme.cli.Job,
+priv fn response_key(local: Option<std.sys.Stat>, rel: str, prefix: str, query: str, job: heme.cli_lib.Job,
     choices: Vec<heme.codecs.CodecFormat>) -> CacheKey {
     let source = match local {
         .Some(stat) => "${stat.dev}|${stat.inode_hi}|${stat.inode}|${stat.modified.ns}|${stat.changed.ns}|${stat.len}",
@@ -363,7 +363,7 @@ priv fn response_key(local: Option<std.sys.Stat>, rel: str, prefix: str, query: 
         .Some(f) => f.extension(),
         .None => "src",
     }
-    let key = "${heme.cli.VERSION}|$source|$fmt|${job.encode.quality}|${job.strip_gain_map}|${job.min_ssim}|"
+    let key = "${heme.cli_lib.VERSION}|$source|$fmt|${job.encode.quality}|${job.strip_gain_map}|${job.min_ssim}|"
     key.push("${rel.len()}:$rel${prefix.len()}:$prefix${query.len()}:$query")
     for choice in choices { key.push("|${choice.extension()}") }
     CacheKey { digest: std.hash.blake3(key) }
@@ -378,7 +378,7 @@ priv fn response_headers(move response: http.Response, config: Server, tag: str,
         .with_header("X-Heme-Elapsed-Us", "$us")
 }
 
-priv fn product_response(move product: heme.cli.Product) -> http.Response {
+priv fn product_response(move product: heme.cli_lib.Product) -> http.Response {
     let response = http.Response.bytes(200, move product.bytes)
         .with_content_type(product.format.mime_type())
         .with_header("X-Heme-Dims", "${product.width}x${product.height}")
@@ -404,8 +404,8 @@ priv fn multiple_frames(data: [u8], source: heme.codecs.CodecFormat) -> bool {
 
 // Resolve source-dependent choices only after a cache miss, for both
 // confined files and remote origins. Reject animation before frame decode.
-priv fn render_product(move data: Vec<u8>, move job: heme.cli.Job, choices: Vec<heme.codecs.CodecFormat>)
-    -> heme.cli.Product needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+priv fn render_product(move data: Vec<u8>, move job: heme.cli_lib.Job, choices: Vec<heme.codecs.CodecFormat>)
+    -> heme.cli_lib.Product needs { std.tasks.Tasks } fails { heme.core.HemeError } {
     if !choices.is_empty() || job.min_ssim is .Some {
         let source = heme.codecs.sniff_format(data) ?? fail .UnsupportedFormat { detail: "unknown image format" }
         if !choices.is_empty() {
@@ -420,7 +420,7 @@ priv fn render_product(move data: Vec<u8>, move job: heme.cli.Job, choices: Vec<
             }
         }
     }
-    heme.cli.transform(move data, job)?
+    heme.cli_lib.transform(move data, job)?
 }
 
 priv fn respond(config: Server, cache: ResponseCache, req: http.Request, allow_transform: bool)
@@ -450,7 +450,7 @@ priv fn respond(config: Server, cache: ResponseCache, req: http.Request, allow_t
     }
     let url = url_decode(path_for_decode)?
     let query = url_decode(req.query())?
-    let job = heme.cli.Job { steps: [], max_pixels: config.pixels }
+    let job = heme.cli_lib.Job { steps: [], max_pixels: config.pixels }
     let rel = ""
     let prefix = ""
     if url.starts_with("/img/") {

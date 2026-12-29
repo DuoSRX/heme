@@ -1,15 +1,15 @@
 namespace heme.server
 
 priv fn sample_jpeg() -> Vec<u8> fails { heme.core.HemeError } {
-    heme.codecs.encode_jpeg(heme.cli.pattern(96)?, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
+    heme.codecs.encode_jpeg(heme.cli_lib.pattern(96)?, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
 }
 
 priv fn test_key(id: u64) -> CacheKey {
     CacheKey { digest: std.hash.blake3("response-$id") }
 }
 
-priv fn test_product(id: u64, size: u64) -> heme.cli.Product {
-    heme.cli.Product { bytes: Vec.filled<u8>(size, id.to_u8()), format: .Png, width: id.to_u32(), height: 1 }
+priv fn test_product(id: u64, size: u64) -> heme.cli_lib.Product {
+    heme.cli_lib.Product { bytes: Vec.filled<u8>(size, id.to_u8()), format: .Png, width: id.to_u32(), height: 1 }
 }
 
 priv fn lookup_width(cache: ResponseCache, id: u64) -> Option<u32> {
@@ -97,7 +97,7 @@ test "HTTP server AVIF, JXL, SmartCrop and palette routes" {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let root = std.sys.Fs.resolve(temp.path())?
-        let png = heme.codecs.encode_png(heme.cli.pattern(64)?, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
+        let png = heme.codecs.encode_png(heme.cli_lib.pattern(64)?, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
         std.sys.Fs.write("$root/scene.png", png)?
         let config = Server { root, pixels: 100000, age: 600, cache_bytes: 4194304 }
         provide { Images(move config), http.WorkerLane.None, ImageRoutes(2, MAX_IN_FLIGHT) } {
@@ -206,7 +206,7 @@ test "response cache cold 304, file timestamps, replacement and bypass" {
             let touched = http.call(.Get, url, "If-None-Match: $tag")
             assert touched.status == 200 && touched.header("X-Heme-Cache") == .Some("MISS")
             assert touched.header("ETag") != .Some(tag)
-            let png = heme.codecs.encode_png(heme.cli.pattern(32)?, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
+            let png = heme.codecs.encode_png(heme.cli_lib.pattern(32)?, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
             std.sys.Fs.write_atomic(file, png)?
             let changed = http.call(.Get, url)
             assert changed.status == 200 && changed.content_type == "image/png"
@@ -262,7 +262,7 @@ test "HTTP filters have individual and cumulative budgets and auto negotiates th
             for op in ["blur:51", "sh:50.1", "sharpen_lab:99", "blur:50/sharpen:35/shlab:0.34"] {
                 assert http.call(.Get, "/$op/plain/mislabeled.png").status == 422
             }
-            check_server_steps(heme.cli.parse_ops("blur:50,sharpen:35,shlab:0.3")?)?
+            check_server_steps(heme.cli_lib.parse_ops("blur:50,sharpen:35,shlab:0.3")?)?
             assert http.call(.Get, "/shlab:0/plain/mislabeled.png").status == 400
             let url = "/img/mislabeled.png?f=auto"
             let src = http.call(.Get, url, "Accept: image/*")
@@ -327,12 +327,12 @@ test "heme-server CLI version, sign-url, lut3d route and signed HTTP enforcement
         let root = temp.join("public")?
         std.sys.Fs.create_dir(root)?
         let a = "$root/a.png"
-        let png = heme.codecs.encode_png(heme.cli.pattern(32)?, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
+        let png = heme.codecs.encode_png(heme.cli_lib.pattern(32)?, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
         std.sys.Fs.write(a, png)?
 
         std.sys.Stdio.Capture.clear_stdout()
         assert execute(["--version"]) == 0
-        assert std.sys.Stdio.Capture.stdout_text()?.trim() == "heme-server ${heme.cli.VERSION}"
+        assert std.sys.Stdio.Capture.stdout_text()?.trim() == "heme-server ${heme.cli_lib.VERSION}"
 
         let key_hex = "943b421c9eb07c830af81030552c86009268de4e532ba2ee2eab8247c6da0881"
         let salt_hex = "520f986b998545b4785e0defbc4f3c1203f22de2374a3d53cb7a7fe9fea309c5"
@@ -403,7 +403,7 @@ test "HTTP animation budget charges all resized frames" {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let root = std.sys.Fs.resolve(temp.path())?
-        let frame = heme.codecs.AnimatedFrame { image: heme.cli.pattern(8)?, delay_ms: 100, offset_x: 0, offset_y: 0 }
+        let frame = heme.codecs.AnimatedFrame { image: heme.cli_lib.pattern(8)?, delay_ms: 100, offset_x: 0, offset_y: 0 }
         let frames = [frame.clone(), move frame]
         std.sys.Fs.write("$root/two.gif", heme.codecs.encode_gif_animated(frames, 0)?)?
         let config = Server { root, pixels: 512 }
@@ -423,7 +423,7 @@ test "HTTP HDR preserves a resized gain map, separates opt-outs and supports mea
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let root = std.sys.Fs.resolve(temp.path())?
-        let image = heme.cli.pattern(96)?
+        let image = heme.cli_lib.pattern(96)?
         let gain = heme.core.RasterImage.zeros(heme.core.ImageMeta.new(48, 48, .U8, .GraySrgb, .Gray)?)?
         for v in mut gain.tile.u8_data { v = 180 }
         let hdr = heme.codecs.encode_ultrahdr_jpeg(image, gain,
@@ -465,10 +465,10 @@ test "HTTP auto quality optimizes the rendered image and caches its measured hea
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let root = std.sys.Fs.resolve(temp.path())?
-        let src = heme.codecs.encode_qoi(heme.cli.pattern(40)?)?
+        let src = heme.codecs.encode_qoi(heme.cli_lib.pattern(40)?)?
         std.sys.Fs.write("$root/source.qoi", src)?
-        let job = heme.cli.Job { steps: heme.cli.parse_ops("resize:20x20")?, format: .Some(.Qoi) }
-        let resized = heme.cli.transform(move src, job)?
+        let job = heme.cli_lib.Job { steps: heme.cli_lib.parse_ops("resize:20x20")?, format: .Some(.Qoi) }
+        let resized = heme.cli_lib.transform(move src, job)?
         let target = heme.codecs.decode_qoi(resized.bytes, heme.codecs.DecodeOptions {})?
         let expected = heme.codecs.optimize_image_parallel(target.image, target.metadata,
             heme.codecs.OptimizeOptions { formats: [.Webp] })?
@@ -511,16 +511,16 @@ test "HTTP auto quality enforces finite SSIM, frame, input and output pixel limi
         defer temp.close_quiet()
         let root = std.sys.Fs.resolve(temp.path())?
         std.sys.Fs.write("$root/small.jpg", sample_jpeg()?)?
-        let frame = heme.codecs.AnimatedFrame { image: heme.cli.pattern(8)?, delay_ms: 100, offset_x: 0, offset_y: 0 }
+        let frame = heme.codecs.AnimatedFrame { image: heme.cli_lib.pattern(8)?, delay_ms: 100, offset_x: 0, offset_y: 0 }
         std.sys.Fs.write("$root/two.gif", heme.codecs.encode_gif_animated([frame.clone(), move frame], 0)?)?
-        let pages = heme.codecs.encode_tiff(heme.cli.pattern(8)?, heme.codecs.ImageMetadata.empty(),
+        let pages = heme.codecs.encode_tiff(heme.cli_lib.pattern(8)?, heme.codecs.ImageMetadata.empty(),
             heme.codecs.EncodeOptions { compression_level: 0 })?
         assert !multiple_frames(pages, .Tiff)
         let copy = pages.slice(pages.view_of().load_u32_le(4).to_u64(), pages.len())
         pages.put_u32_le(pages.len() - 4, pages.len().to_u32())
         pages.append_copy(copy)
         std.sys.Fs.write("$root/two.tif", pages)?
-        let oversized = heme.codecs.encode_qoi(heme.cli.pattern(4)?)?
+        let oversized = heme.codecs.encode_qoi(heme.cli_lib.pattern(4)?)?
         oversized.put_u32_be(4, 2001)
         oversized.put_u32_be(8, 2000)
         std.sys.Fs.write("$root/big.qoi", oversized)?
@@ -538,7 +538,7 @@ test "HTTP auto quality enforces finite SSIM, frame, input and output pixel limi
             assert http.call(.Get, "/img/small.jpg?q=auto&w=2001").status == 413
             assert http.call(.Get, "/img/big.qoi?min_ssim=0.9&w=10&f=webp").status == 413
         }
-        let job = heme.cli.Job { steps: [], max_pixels: 50 }
+        let job = heme.cli_lib.Job { steps: [], max_pixels: 50 }
         assert !url_options(mut job, "ssim:0.95/q:auto", "")? && job.max_pixels == 50 && job.min_ssim == .Some(0.95)
     }
 }

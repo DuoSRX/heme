@@ -1,7 +1,7 @@
 namespace heme.server
 
 priv fn usage() -> str {
-    let v = heme.cli.VERSION
+    let v = heme.cli_lib.VERSION
     let s = "heme-server $v  |  imgproxy-style HTTP image CDN\n\n"
     s.push("  heme-server [--root DIR] [--allow-origin ORIGINS] [--key HEX --salt HEX] [--host 127.0.0.1] [--port 8080]\n")
     s.push("  heme-server sign-url --key HEX --salt HEX [--signature-size N] /PATH\n\n")
@@ -33,7 +33,7 @@ priv fn run_server(args: Vec<str>) -> str needs {
     if args.len() == 0 { return usage() }
     let first = args[0]
     if first == "--help" || first == "-h" || (args.len() == 2 && args[1] == "--help") { return usage() }
-    if first == "--version" && args.len() == 1 { return "heme-server ${heme.cli.VERSION}" }
+    if first == "--version" && args.len() == 1 { return "heme-server ${heme.cli_lib.VERSION}" }
     if first == "sign-url" { return sign_url_command(args)? }
     // Accept both `heme-server --root ...` and `heme-server serve --root ...`.
     let serve_args: Vec<str> = if first == "serve" {

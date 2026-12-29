@@ -1,4 +1,4 @@
-namespace heme.cli
+namespace heme.cli_lib
 
 priv fn stamp_png(path: str, w: u32, h: u32, color: heme.ops.RgbaColor)
     needs { std.sys.Fs } fails { std.sys.IoError, heme.core.HemeError } {

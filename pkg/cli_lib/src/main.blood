@@ -1,0 +1,86 @@
+namespace heme.cli_lib
+
+pub const VERSION: str = "0.6.0"
+
+priv fn usage() -> str {
+    let s = "heme $VERSION  |  Streaming image processing engine\n\n"
+    s.push("  heme info INPUT [--json]\n")
+    s.push("  heme stats INPUT [--json] [--palette N] [--thumbhash] [--blurhash [X,Y]] [--histogram]\n")
+    s.push("  heme diff A B [--out HEATMAP.png] [--delta-e N] [--threshold RATIO] [--ignore-alpha] [--json]\n")
+    s.push("  heme phash INPUT [--compare OTHER] [--json]\n")
+    s.push("  heme optimize INPUT OUTPUT [options]  |  heme optimize --batch IN_DIR OUT_DIR [options]\n")
+    s.push("    --formats webp,avif,jpg,jxl,png,gif,qoi  --min-q 30  --max-q 95  --strip  --json\n")
+    s.push("    --min-ssim 0.985  --max-delta-e N  --max-bytes SIZE (bytes, 150k or 1.5mb)\n")
+    s.push("    Select animated input with --first-frame or --page N. Candidates compare primary images.\n")
+    s.push("    JPEG and AVIF winners retain HDR gain maps unless --strip or --strip-gain-map is set.\n")
+    s.push("    Use .auto to select the smallest passing format, or '-' for pipes (reports go to stderr with binary stdout).\n")
+    s.push("  heme convert INPUT OUTPUT [encoding options]   (use '-' for stdin/stdout piping)\n")
+    s.push("  heme resize INPUT OUTPUT --width W [--height H] [--fit contain|cover|fill] [--smartcrop attention|entropy|centre] [--kernel K]\n")
+    s.push("  heme pipeline INPUT OUTPUT --ops STEPS [--strips H]\n")
+    s.push("  heme pipeline --batch IN_DIR OUT_DIR --ops STEPS [--strips H]\n")
+    s.push("  heme composite BASE OVERLAY OUTPUT [--gravity G] [--x N] [--y N] [--blend MODE] [--opacity F] [--tile]\n")
+    s.push("  heme watermark INPUT OUTPUT (--text STR | --image LOGO) [--font PATH] [--size PX | --fit-width W] [--shadow-blur S] [--gravity G]\n")
+    s.push("  heme vips OP ...  |  heme vipsthumbnail ...  |  heme vipsheader ...   (also via symlinked argv[0])\n")
+    s.push("  heme bench [--size 1024] [--iters 5] [--format jpg|tiff|png] [--json]\n\n")
+    s.push("Options for convert, resize and pipeline (including --batch)\n")
+    s.push("  --strip-gain-map     Drop HDR gain maps (preserved for geometric JPEG/AVIF edits by default)\n")
+    s.push("  --hdr-tonemap [N]    Reconstruct HDR and tone-map to sRGB at exposure N (default 1)\n")
+    s.push("  --flatten COLOR      Composite alpha before encoding, e.g. '#fff', FFFFFF, white or black\n")
+    s.push("  --first-frame        Output only the first GIF/WebP frame or TIFF page\n")
+    s.push("  --page N             Output a single GIF/WebP frame or TIFF page, numbered from zero\n")
+    s.push("  --max-pixels N       Set the pixel limit (default 268435456)\n")
+    s.push("  --to-srgb            Convert embedded ICC or CMYK colors to sRGB and remove the source profile\n")
+    s.push("  --lenient            Recover available pixels from truncated JPEG and PNG files\n")
+    s.push("  --lut3d FILE         Apply an Adobe/Resolve .cube 1D or 3D LUT (--lut3d-intensity 0..1)\n")
+    s.push("Encoding options\n")
+    s.push("  --format png|jpg|webp|avif|jxl|gif|tiff|qoi|bmp|ico|tga|pdf  --quality 1..100  --lossless  --progressive  --strip\n")
+    s.push("  --density DPI        Set PDF page size from pixels per inch (1..10000, default 72)\n")
+    s.push("  --palette [--colors 2..256]  --trellis  --deringing  --subsampling 420|422|444|gray\n")
+    s.push("Kernels  lanczos3 (default), lanczos2, mitchell, bicubic, bilinear, nearest, box\n\n")
+    s.push("Comma-separated steps, e.g. --ops 'orient,smartcrop:800x600:attention,lut3d:warm_film:0.8,sharpen:1:0.8'\n")
+    s.push("  resize:WxH[:fit|fill|force][:K], smartcrop:WxH[:attention|entropy|centre][:K], crop:X,Y,W,H, rotate:DEG, flip, flop, orient,\n")
+    s.push("  extend:L,T,R,B[:clamp|mirror|wrap|const], blur:S, sharpen:S[:AMOUNT[:THRESH]], sharpen_lab:S[:AMOUNT[:THRESH]],\n")
+    s.push("  gamma:G, modulate:BRIGHT,SAT,HUE, grayscale, flatten:COLOR, negate, threshold:T, normalize, trim[:T], levels:LO,HI,\n")
+    s.push("  lut3d:warm_film|teal_orange|bleach_bypass|noir|vintage_fade[:INTENSITY]\n\n")
+    s.push("HTTP CDN server ships as the standalone 'heme-server' binary.")
+    s
+}
+
+priv fn execute(args: Vec<str>) -> u8 needs {
+    std.sys.Stdio, std.sys.Fs, std.tasks.Tasks,
+} {
+    try {
+        if args.len() > 0 && args[0] == "diff" {
+            let (report, code) = diff_command_with_exit(args)?
+            if report.len() > 0 { std.sys.Stdio.write_out("$report\n")? }
+            return code
+        }
+        let report = run(args)?
+        if report.len() > 0 { std.sys.Stdio.write_out("$report\n")? }
+        0u8
+    } catch {
+        heme.core.HemeError.InvalidParameter { detail } => {
+            std.sys.Stdio.eprintln("heme: $detail (see heme --help)")
+            2u8
+        },
+        std.sys.IoError { kind, path } => {
+            let what = match kind {
+                .NotFound => "not found",
+                .Denied => "permission denied",
+                .NotDir => "not a directory",
+                .IsDir => "is a directory",
+                _ => "I/O error",
+            }
+            std.sys.Stdio.eprintln("heme: $what: $path")
+            1u8
+        },
+        err => {
+            std.sys.Stdio.eprintln("heme: ${std.text.show(err)}")
+            1u8
+        },
+    }
+}
+
+pub fn run_cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+    execute(vips_multicall_args())
+}

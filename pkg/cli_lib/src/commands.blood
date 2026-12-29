@@ -1,4 +1,4 @@
-namespace heme.cli
+namespace heme.cli_lib
 
 pub fn format_name(s: str) -> heme.codecs.CodecFormat fails { heme.core.HemeError } {
     let .Some(f) = heme.codecs.format_from_name(s) else {
