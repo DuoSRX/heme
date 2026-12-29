@@ -3,6 +3,8 @@ namespace heme.develop
 priv struct Mapping {
     crop: Crop,
     warp: Projection,
+    channels: u64 = 3,
+    stride: u64,
     w: u64,
     h: u64,
     left: u64,
@@ -60,7 +62,7 @@ priv fn mapping(f: Framing, c: Crop) -> Mapping {
     let warp = f.warp
     warp.x += f.left.to_f32()
     warp.y += f.top.to_f32()
-    Mapping { crop: c, warp, w: f.dest.width.to_u64(), h: f.dest.height.to_u64(),
+    Mapping { crop: c, warp, stride: f.dest.width.to_u64(), w: f.dest.width.to_u64(), h: f.dest.height.to_u64(),
         left: f.left.to_u64(), top: f.top.to_u64(), sine: sine*warp.fit, cosine: cosine*warp.fit,
         cx: f.left.to_f32()+(f.width-1).to_f32()*0.5f32, cy: f.top.to_f32()+(f.height-1).to_f32()*0.5f32 }
 }
@@ -82,12 +84,9 @@ priv fn source_position(plan: Mapping, x: u64, y: u64) -> (f32,f32) {
     }
     let p = plan.warp
     if p.active {
-        let dx = u-p.x
-        let dy = v-p.y
-        let z = 1.0f32/std.f32.max(1.0f32,p.denominator-p.px*dx-p.py*dy)
-        let gain = z*p.scale*(1.0f32+p.radial*(dx*dx+dy*dy)*z*z)
-        u = p.x+dx*gain
-        v = p.y+dy*gain
+        let (px,py) = project(p,u,v)
+        u = px
+        v = py
     }
     if c.flip_h { u = (if odd { ymax } else { xmax }) - u }
     if c.flip_v { v = (if odd { xmax } else { ymax }) - v }
@@ -104,21 +103,22 @@ priv fn source_position(plan: Mapping, x: u64, y: u64) -> (f32,f32) {
 priv fn remap(plan: Mapping, src: [f32], y: u64, mut row: [f32]) {
     let w = plan.w
     let h = plan.h
-    for x in 0..row.len()/3 {
+    let channels = plan.channels
+    for x in 0..row.len()/channels {
         let (xx,yy) = source_position(plan,x,y)
         let x0 = xx.to_u64()
         let y0 = yy.to_u64()
-        let i = (y0*w+x0)*3
+        let i = (y0*plan.stride+x0)*channels
         if plan.crop.angle_deg == 0.0f32 && !plan.warp.active {
-            for ch in 0..3u64 { row[3*x+ch] = src[i+ch] }
+            for ch in 0..channels { row[channels*x+ch] = src[i+ch] }
         } else {
-            let dx = if x0+1 < w { 3u64 } else { 0u64 }
-            let dy = if y0+1 < h { w*3 } else { 0u64 }
+            let dx = if x0+1 < w { channels } else { 0u64 }
+            let dy = if y0+1 < h { plan.stride*channels } else { 0u64 }
             let a = xx-x0.to_f32()
             let b = yy-y0.to_f32()
-            for ch in 0..3u64 {
+            for ch in 0..channels {
                 let j = i+ch
-                row[3*x+ch] = mix(mix(src[j],src[j+dx],a),mix(src[j+dy],src[j+dy+dx],a),b)
+                row[channels*x+ch] = mix(mix(src[j],src[j+dx],a),mix(src[j+dy],src[j+dy+dx],a),b)
             }
         }
     }
@@ -170,6 +170,7 @@ priv struct Framing {
     height: u32,
     scale: f32,
     tone_radius: u64,
+    haze_scale: f32,
     fringe_radius: u64,
     texture_radius: u64,
 }
@@ -229,7 +230,13 @@ priv fn framing(m: heme.core.ImageMeta, r: Recipe, edge: u32) -> Framing fails {
         std.num.max(2u64,(edge_px*0.0035f32+0.5f32).to_u64())
     } else { 0u64 }
     let texture_pad = if texture_radius > 0 { texture_margin(texture_radius) } else { 0u64 }
+    let haze_scale = std.f32.min(1.0f32,1600.0f32/edge_px)
     let pad = (filter_margin(r,tone_radius,scale)+2*fringe_radius+texture_pad).to_f32()
+    if r.detail.dehaze != 0.0f32 && haze_scale < 1.0f32 {
+        // Cover the proxy's minimum, guided filter and bilinear taps.
+        let support = scaled(3,scale*haze_scale)+2*scaled(16,scale*haze_scale)+10
+        pad += support.to_f32()/haze_scale-(scaled(3,scale)+2*scaled(16,scale)+8).to_f32()
+    }
     let sine = std.f32.sin(std.f32.abs(c.angle_deg)*std.f32.PI/180.0f32)
     let dx = if c.angle_deg == 0.0f32 { 0.0f32 } else { 1.0f32+0.5f32*sine*out.height.to_f32() }
     let dy = if c.angle_deg == 0.0f32 { 0.0f32 } else { 1.0f32+0.5f32*sine*out.width.to_f32() }
@@ -252,7 +259,7 @@ priv fn framing(m: heme.core.ImageMeta, r: Recipe, edge: u32) -> Framing fails {
     let dh = out.height+v.leading+v.trailing
     let dest = if odd { out.with_size(dh,dw)? } else { out.with_size(dw,dh)? }
     Framing { warp, space: m.color_space, horizontal: if odd { v } else { u }, vertical: if odd { u } else { v },
-        dest, left: u.leading, top: v.leading, width: out.width, height: out.height, scale, tone_radius, fringe_radius, texture_radius }
+        dest, left: u.leading, top: v.leading, width: out.width, height: out.height, scale, tone_radius, haze_scale, fringe_radius, texture_radius }
 }
 
 priv fn geometry(mut img: heme.core.RasterImage, f: Framing, c: Crop, amount: f32) needs { Strips } fails { heme.core.HemeError } {
@@ -263,7 +270,116 @@ priv fn geometry(mut img: heme.core.RasterImage, f: Framing, c: Crop, amount: f3
         Strips.run(.Geometry { plan, src: img.tile.f32_data.view_of() }, mut out.tile.f32_data[..], out.meta.row_elems())
         img = move out
     }
+    apply_vignette(mut img,amount)
+}
+
+priv fn apply_vignette(mut img: heme.core.RasterImage, amount: f32) needs { Strips } {
     if amount != 0.0f32 {
         Strips.run(.Vignette { height: img.meta.height.to_u64(), amount }, mut img.tile.f32_data[..], img.meta.row_elems())
     }
+}
+
+@inline
+priv fn project(p: Projection, u: f32, v: f32) -> (f32,f32) {
+    let dx = u-p.x
+    let dy = v-p.y
+    let z = 1.0f32/std.f32.max(1.0f32,p.denominator-p.px*dx-p.py*dy)
+    let gain = z*p.scale*(1.0f32+p.radial*(dx*dx+dy*dy)*z*z)
+    (p.x+dx*gain,p.y+dy*gain)
+}
+
+// The radial polynomial is monotone on the visible disc. Outside it,
+// extend its tangent so handles beyond the view stay beyond the edge.
+priv fn unproject(p: Projection, u: f32, v: f32, diagonal: f32) -> (f32,f32) {
+    let dx = u-p.x
+    let dy = v-p.y
+    let r = std.f32.sqrt(dx*dx+dy*dy)
+    if r == 0.0f32 { return (u,v) }
+    let target = r/p.scale
+    let k = p.radial*diagonal*diagonal
+    let radius = std.f32.min(target,diagonal)
+    if target > diagonal*(1.0f32+k) {
+        radius = diagonal+(target-diagonal*(1.0f32+k))/(1.0f32+3.0f32*k)
+    } else {
+        for _ in 0..6u64 {
+            let a = p.radial*radius*radius
+            radius -= (radius*(1.0f32+a)-target)/(1.0f32+3.0f32*a)
+        }
+    }
+    let gain = radius/r
+    let z = (1.0f32+gain*(p.px*dx+p.py*dy))/p.denominator
+    gain /= std.f32.clamp(z,0.000001f32,1.0f32)
+    (p.x+dx*gain,p.y+dy*gain)
+}
+
+// Use continuous image edges for UI handles. In the renderer the same
+// projection uses the actual rounded crop and first/last pixel centers.
+priv fn view_projection(c: Crop, aspect: f32) -> (f32,f32,Projection) {
+    let ratio = std.f32.clamp(aspect,0.000001f32,1.0e6f32)
+    let a = if c.turns%2 == 1 { 1.0f32/ratio } else { ratio }
+    let w = 2.0f32*std.f32.max(1.0f32,a)
+    let h = 2.0f32*std.f32.max(1.0f32,1.0f32/a)
+    let p = Projection {}
+    if c.horizontal != 0.0f32 || c.vertical != 0.0f32 || c.distortion != 0.0f32 {
+        p = projection(c,w*0.5f32,h*0.5f32,w*c.left,h*c.top,
+            1.0f32+w*(c.right-c.left),1.0f32+h*(c.bottom-c.top))
+    }
+    (w,h,p)
+}
+
+/// Map normalized displayed-crop coordinates to oriented source UV.
+/// src_aspect is source width / height before any recipe transforms.
+pub fn view_to_source(crop: Crop, src_aspect: f32, vx: f32, vy: f32) -> (f32,f32) {
+    let c = crop
+    let (w,h,p) = view_projection(c,src_aspect)
+    let (sn,cs) = std.f32.sin_cos(c.angle_deg*std.f32.PI/180.0f32)
+    let a = w*(c.right-c.left)
+    let b = h*(c.bottom-c.top)
+    let x = (vx-0.5f32)*a*p.fit
+    let y = (vy-0.5f32)*b*p.fit
+    let u = 0.5f32*a+cs*x+sn*y
+    let v = 0.5f32*b-sn*x+cs*y
+    if p.active {
+        let (px,py) = project(p,u,v)
+        u = px
+        v = py
+    }
+    u = unit(c.left+u/w)
+    v = unit(c.top+v/h)
+    if c.flip_h { u = 1.0f32-u }
+    if c.flip_v { v = 1.0f32-v }
+    match c.turns {
+        1 => (v,1.0f32-u),
+        2 => (1.0f32-u,1.0f32-v),
+        3 => (1.0f32-v,u),
+        _ => (u,v),
+    }
+}
+
+/// Map an oriented source UV to a handle position. Off-crop handles
+/// deliberately return values outside [0,1] so the UI can hide them.
+pub fn source_to_view(crop: Crop, src_aspect: f32, sx: f32, sy: f32) -> (f32,f32) {
+    let c = crop
+    let (w,h,p) = view_projection(c,src_aspect)
+    let (u,v) = match c.turns {
+        1 => (1.0f32-sy,sx),
+        2 => (1.0f32-sx,1.0f32-sy),
+        3 => (sy,1.0f32-sx),
+        _ => (sx,sy),
+    }
+    if c.flip_h { u = 1.0f32-u }
+    if c.flip_v { v = 1.0f32-v }
+    u = (u-c.left)*w
+    v = (v-c.top)*h
+    if p.active {
+        let (px,py) = unproject(p,u,v,0.5f32*std.f32.sqrt(w*w+h*h))
+        u = px
+        v = py
+    }
+    let (sn,cs) = std.f32.sin_cos(c.angle_deg*std.f32.PI/180.0f32)
+    let a = w*(c.right-c.left)
+    let b = h*(c.bottom-c.top)
+    let x = u-0.5f32*a
+    let y = v-0.5f32*b
+    (0.5f32+(cs*x-sn*y)/(a*p.fit),0.5f32+(sn*x+cs*y)/(b*p.fit))
 }
