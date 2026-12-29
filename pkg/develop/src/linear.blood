@@ -179,3 +179,144 @@ priv fn display_rgb(r: f32, g: f32, b: f32) -> [f32; 3] {
     let k = std.f32.sqrt(clipped/std.f32.max(1.0e-20f32,chroma2(r,g,b)))
     [mix(mean,r,k),mix(mean,g,k),mix(mean,b,k)]
 }
+
+// Reject the entire source pixel before interpolation. A clipped tap
+// must not tint its neighbors and zero-weight NaNs must have no effect.
+priv fn patch_sample(src: heme.core.RasterImage, space: heme.core.ColorSpace, x: u64, y: u64,
+    weight: f32, mut sums: [f64; 4]) {
+    if weight == 0.0f32 { return }
+    let rgb = [0.0f32; 3]
+    for c in 0..3u8 {
+        let v = src.tile.sample_f32(x.to_i64(),y.to_i64(),c)
+        if !std.f32.is_finite(v) || v >= 0.98f32 || v < -1.0f32 { return }
+        rgb[c.to_u64()] = transfer(v,space,true)
+    }
+    for c in 0..3u64 { sums[c] += weight.to_f64()*rgb[c].to_f64() }
+    sums[3] += weight.to_f64()
+}
+
+// At the temperature limit the requested xy is unreachable. Apply
+// the renderer's Bradford gains directly in cone space and minimize
+// squared Oklab chroma along the remaining tint interval.
+priv fn tint_chroma(m: [f32; 9], cones: [f32; 3], temp: f32, tint: f32) -> f32 {
+    let w = daylight(temp,tint)
+    let v = transform(bradford_matrix(),w[0],w[1],w[2])
+    for i in 0..3u64 { v[i] *= cones[i] }
+    let lab = to_lab(m,v,0)
+    lab[1]*lab[1]+lab[2]*lab[2]
+}
+
+priv fn best_tint(m: [f32; 9], cones: [f32; 3], temp: f32) -> f32 {
+    let lo = -100.0f32
+    let hi = 100.0f32
+    let fraction = 0.381966f32
+    let x = mix(lo,hi,fraction)
+    let y = mix(hi,lo,fraction)
+    let a = tint_chroma(m,cones,temp,x)
+    let b = tint_chroma(m,cones,temp,y)
+    for _ in 0..19u64 {
+        if a < b {
+            hi = y
+            y = x
+            b = a
+            x = mix(lo,hi,fraction)
+            a = tint_chroma(m,cones,temp,x)
+        } else {
+            lo = x
+            x = y
+            a = b
+            y = mix(hi,lo,fraction)
+            b = tint_chroma(m,cones,temp,y)
+        }
+    }
+    if a < b { x } else { y }
+}
+
+// The forward matrix multiplies each cone response by target/D65.
+// Solve for the target that gives the sampled patch the cone ratios
+// of equal working RGB, then invert the same daylight locus in xy.
+priv fn neutral_balance(space: heme.core.ColorSpace, rgb: [f32; 3]) -> WhiteBalance fails { heme.core.HemeError } {
+    let matrix = xyz(space)
+    if luminance(matrix,rgb,0) < 0.001f32 {
+        fail .InvalidParameter { detail: "white balance patch is too dark" }
+    }
+    let peak = std.f32.max(rgb[0],std.f32.max(rgb[1],rgb[2]))
+    let usable = 0u64
+    for v in rgb { if v > peak*0.05f32 { usable += 1 } }
+    if usable < 2 { fail .InvalidParameter { detail: "white balance patch is dominated by a single primary" } }
+    let b = bradford_matrix()
+    let m = product(b,matrix)
+    let patch = transform(m,rgb[0],rgb[1],rgb[2])
+    let gray = transform(m,1.0f32,1.0f32,1.0f32)
+    let white = daylight(0.0f32,0.0f32)
+    let target = transform(b,white[0],white[1],white[2])
+    for i in 0..3u64 {
+        if patch[i] <= 1.0e-10f32 { fail .InvalidParameter { detail: "patch has no usable white point" } }
+        target[i] *= gray[i]/patch[i]
+    }
+    if rgb[0] == rgb[1] && rgb[1] == rgb[2] { return WhiteBalance {} }
+    let point = transform(inverse(b),target[0],target[1],target[2])
+    let sum = point[0]+point[1]+point[2]
+    let x = point[0]/sum
+    let y = point[1]/sum
+    let lo = -100.0f32
+    let hi = 100.0f32
+    if x <= daylight_x(lo) || x >= daylight_x(hi) {
+        let temp = if x <= daylight_x(lo) { lo } else { hi }
+        let base = transform(b,white[0],white[1],white[2])
+        for i in 0..3u64 { patch[i] /= base[i] }
+        let tint = best_tint(product(lms_matrix(space),inverse(m)),patch,temp)
+        return WhiteBalance { temp, tint }
+    }
+    for _ in 0..26u64 {
+        let mid = (lo+hi)*0.5f32
+        if daylight_x(mid) < x { lo = mid } else { hi = mid }
+    }
+    let temp = (lo+hi)*0.5f32
+    let tint = (daylight_y(daylight_x(temp))-y)/0.0004f32
+    WhiteBalance { temp, tint: std.f32.clamp(tint,-100.0f32,100.0f32) }
+}
+
+/// Return a replacement for base.wb. Coordinates are in [0,1] on the
+/// turned, corrected crop. Sample the original in linear light, before
+/// the existing white balance, tone, color and detail adjustments.
+pub fn wb_from_patch(src: heme.core.RasterImage, x_norm: f32, y_norm: f32, base: Recipe)
+    -> WhiteBalance fails { heme.core.HemeError } {
+    base.validate()?
+    check_rgb(src)?
+    if !within(x_norm,0.0f32,1.0f32) || !within(y_norm,0.0f32,1.0f32) {
+        fail .InvalidParameter { detail: "patch coordinates must be in [0,1]" }
+    }
+    let source = source_meta(src.meta)?
+    let f = framing(source,Recipe { crop: base.crop },0)?
+    let plan = mapping(f,base.crop)
+    let w = f.width.to_u64()
+    let h = f.height.to_u64()
+    let cx = std.num.min(w-1,(x_norm*w.to_f32()).to_u64())
+    let cy = std.num.min(h-1,(y_norm*h.to_f32()).to_u64())
+    let r = std.num.min(32u64,(std.num.max(w,h).to_f32()*0.003f32+0.5f32).to_u64())
+    let sums = [0.0f64; 4]
+    let count = 0u64
+    for y in before(cy,r)..=after(cy,r,h) {
+        for x in before(cx,r)..=after(cx,r,w) {
+            let (u,v) = source_position(plan,x,y)
+            let x0 = u.to_u64()+f.horizontal.origin/f.horizontal.target
+            let y0 = v.to_u64()+f.vertical.origin/f.vertical.target
+            let x1 = after(x0,1,source.width.to_u64())
+            let y1 = after(y0,1,source.height.to_u64())
+            let a = u-u.to_u64().to_f32()
+            let b = v-v.to_u64().to_f32()
+            patch_sample(src,f.space,x0,y0,(1.0f32-a)*(1.0f32-b),mut sums)
+            patch_sample(src,f.space,x1,y0,a*(1.0f32-b),mut sums)
+            patch_sample(src,f.space,x0,y1,(1.0f32-a)*b,mut sums)
+            patch_sample(src,f.space,x1,y1,a*b,mut sums)
+            count += 1
+        }
+    }
+    if sums[3] < count.to_f64()*0.25f64 {
+        fail .InvalidParameter { detail: "white balance needs more finite, unclipped pixels" }
+    }
+    let rgb = [0.0f32; 3]
+    for c in 0..3u64 { rgb[c] = (sums[c]/sums[3]).to_f32() }
+    neutral_balance(source.color_space,rgb)?
+}

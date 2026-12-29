@@ -50,7 +50,10 @@ priv fn from_lab(m: [f32; 9], light: f32, a: f32, b: f32) -> [f32; 3] {
 priv struct ColorPlan {
     forward: [f32; 9],
     back: [f32; 9],
-    angular: Vec<[f32; 4]>,
+    angular: Vec<[f32; 5]>,
+    bw: bool,
+    fringe: Vec<f32>,
+    fringe_only: bool,
     saturation: f32,
     vibrance: f32,
     grade: bool,
@@ -62,9 +65,10 @@ priv struct ColorPlan {
 // Oklch hue angles for red through magenta. Neighboring raised cosines
 // sum to one, including the interval crossing zero. Store unit rotations
 // to avoid taking sine and cosine per sample.
-priv fn angular_table(h: Hsl) -> Vec<[f32; 4]> {
+priv fn angular_table(h: Hsl, mono: BwMix) -> Vec<[f32; 5]> {
     let stops = [29.0f32, 56.0f32, 106.0f32, 145.0f32, 195.0f32, 264.0f32, 304.0f32, 336.0f32, 389.0f32]
     let b = bands(h)
+    let levels = mixer(mono)
     let shifts = [0.0f32; 8]
     for i in 0..8u64 { shifts[i] = b[i].hue*0.25f32 }
     // Opposing edits on neighboring bands can close even a 27° gap.
@@ -78,7 +82,7 @@ priv fn angular_table(h: Hsl) -> Vec<[f32; 4]> {
             shifts[j] *= gap/closing
         }
     }
-    let out = Vec.with_capacity<[f32; 4]>(1025)
+    let out = Vec.with_capacity<[f32; 5]>(1025)
     for j in 0..=1024u64 {
         // Sample by octant slope, so interpolation needs no per-pixel atan2.
         let offset = (j%128).to_f32()/128.0f32
@@ -97,7 +101,8 @@ priv fn angular_table(h: Hsl) -> Vec<[f32; 4]> {
         let rotate = heme.ops.oklch_to_oklab([0.0f32,gain,shift])
         let dist = std.f32.min(std.f32.abs(angle-50.0f32),std.f32.abs(angle-410.0f32))
         let skin = smooth((dist-12.0f32)/30.0f32)
-        out.push([rotate[1],rotate[2],mix(a.luminance,z.luminance,w)*0.003f32,0.18f32+0.82f32*skin])
+        out.push([rotate[1],rotate[2],mix(a.luminance,z.luminance,w)*0.003f32,0.18f32+0.82f32*skin,
+            mix(levels[i],levels[(i+1)%8],w)/150.0f32])
     }
     move out
 }
@@ -107,9 +112,20 @@ priv fn wheel(w: GradeWheel) -> [f32; 3] {
 }
 
 @overflow(wrap)
-priv fn grade_strip(plan: ColorPlan, mut rgb: [f32]) {
+priv fn grade_strip(plan: ColorPlan, k: u64, mut rgb: [f32]) {
     for j in 0..rgb.len()/3 {
         let i = 3*j
+        let remove = if plan.fringe.is_empty() { 0.0f32 } else { plan.fringe[k*4096+j] }
+        if plan.fringe_only && remove == 0.0f32 { continue }
+        // Signed camera RGB can yield negative cone responses even for
+        // a bright LED. Derive gray and the defringed color from visible
+        // components only, retaining any highlight headroom above one.
+        let mono = plan.bw || plan.saturation == 0.0f32
+        if mono || remove > 0.0f32 {
+            for c in 0..3u64 { rgb[i+c] = std.f32.max(0.0f32,rgb[i+c]) }
+        }
+        let neutral = rgb[i] == rgb[i+1] && rgb[i] == rgb[i+2]
+        if plan.bw && !plan.grade && neutral { continue }
         let p = to_lab(plan.forward, rgb, i)
         let light = p[0]
         let a = p[1]
@@ -127,17 +143,26 @@ priv fn grade_strip(plan: ColorPlan, mut rgb: [f32]) {
             let f = x-idx.to_f32()
             let u = plan.angular[idx]
             let v = plan.angular[idx+1]
-            let re = mix(u[0],v[0],f)
-            let im = mix(u[1],v[1],f)
-            let lum = mix(u[2],v[2],f)
-            if !plan.grade && plan.saturation == 1.0f32 && plan.vibrance == 0.0f32
-                && re == 1.0f32 && im == 0.0f32 && lum == 0.0f32 { continue }
-            a = re*p[1] - im*p[2]
-            b = im*p[1] + re*p[2]
-            light *= 1.0f32 + lum*smooth(chroma*40.0f32)
-            vibrance += plan.vibrance * mix(u[3],v[3],f) * (1.0f32-smooth(chroma/0.25f32))
+            if plan.bw {
+                // Two stops either way in linear gray. Taper both signs
+                // into white so a colored rim cannot darken a blown core.
+                let weight = smooth(chroma*8.0f32)*(1.0f32-remove)
+                let lift = std.f32.exp2(mix(u[4],v[4],f)*weight)
+                let headroom = 1.0f32-unit(light*light*light)
+                light *= 1.0f32+(lift-1.0f32)*headroom*headroom
+            } else {
+                let re = mix(u[0],v[0],f)
+                let im = mix(u[1],v[1],f)
+                let lum = mix(u[2],v[2],f)
+                if remove == 0.0f32 && !plan.grade && plan.saturation == 1.0f32 && plan.vibrance == 0.0f32
+                    && re == 1.0f32 && im == 0.0f32 && lum == 0.0f32 { continue }
+                a = re*p[1] - im*p[2]
+                b = im*p[1] + re*p[2]
+                light *= 1.0f32 + lum*smooth(chroma*40.0f32)
+                vibrance += plan.vibrance * mix(u[3],v[3],f) * (1.0f32-smooth(chroma/0.25f32))
+            }
         }
-        let gain = vibrance*plan.saturation
+        let gain = if plan.bw { 0.0f32 } else { vibrance*plan.saturation*(1.0f32-remove) }
         a *= gain
         b *= gain
         if plan.grade {
@@ -154,20 +179,107 @@ priv fn grade_strip(plan: ColorPlan, mut rgb: [f32]) {
             a += delta[1]
             b += delta[2]
         }
+        if (mono || remove == 1.0f32) && a == 0.0f32 && b == 0.0f32 {
+            let gray = std.f32.max(0.0f32,light*light*light)
+            for c in 0..3u64 { rgb[i+c] = gray }
+            continue
+        }
         let q = from_lab(plan.back, light, a, b)
-        for c in 0..3u64 { rgb[i+c] = q[c] }
+        for c in 0..3u64 { rgb[i+c] = if plan.fringe_only { std.f32.max(0.0f32,q[c]) } else { q[c] } }
     }
 }
 
-priv fn adjust_color(mut img: heme.core.RasterImage, color: Color) needs { Strips } {
+// A fringe is a narrow peak in the green-magenta opponent channel.
+// Both ends must carry less of that cast, and straddle a strong edge.
+// This rejects even the boundary of a uniformly colored object.
+@inline
+@overflow(wrap)
+priv fn cast_strength(p: [f32], i: u64) -> f32 {
+    (p[i]+p[i+2])*0.5f32-p[i+1]
+}
+
+// A neutral highlight or pale sky must actually border the fringe.
+// Bright, saturated lights against a dark field lack this reference.
+@inline
+@overflow(wrap)
+priv fn fringe_highlight(src: [f32], i: u64) -> f32 {
+    let lo = std.f32.min(src[i],std.f32.min(src[i+1],src[i+2]))
+    let hi = std.f32.max(src[i],std.f32.max(src[i+1],src[i+2]))
+    smooth((hi-0.12f32)*5.0f32)*smooth((lo/std.f32.max(hi,0.01f32)-0.45f32)*4.0f32)
+}
+
+@inline
+@overflow(wrap)
+priv fn fringe_pair(src: [f32], i: u64, j: u64, center: f32) -> f32 {
+    let a = cast_strength(src,i)/center
+    let b = cast_strength(src,j)/center
+    let peak = smooth((0.85f32-std.f32.max(a,b))*2.0f32)
+    if peak == 0.0f32 { return 0.0f32 }
+    let highlight = std.f32.max(fringe_highlight(src,i),fringe_highlight(src,j))
+    if highlight == 0.0f32 { return 0.0f32 }
+    let delta = 0.0f32
+    let level = 0.0f32
+    for c in 0..3u64 {
+        delta = std.f32.max(delta,std.f32.abs(src[i+c]-src[j+c]))
+        level = std.f32.max(level,std.f32.max(src[i+c],src[j+c]))
+    }
+    highlight*peak*smooth((delta/(0.08f32+level)-0.22f32)*2.2f32)
+}
+
+@overflow(wrap)
+priv fn fringe_row(src: [f32], forward: [f32; 9], radius: u64, purple: f32, green: f32, y: u64, mut row: [f32]) {
+    let w = row.len()
+    let h = src.len()/(w*3)
+    let radii = [radius/2,radius,2*radius]
+    for x in 0..w {
+        let i = 3*(y*w+x)
+        let cast = cast_strength(src,i)
+        let amount = if cast > 0.0f32 { purple } else { green }
+        if amount == 0.0f32 || std.f32.abs(cast) < 0.00001f32 { continue }
+        let edge = 0.0f32
+        for d in radii {
+            let left = y*w+before(x,d)
+            let right = y*w+after(x,d,w)
+            let top = before(y,d)*w+x
+            let bottom = after(y,d,h)*w+x
+            edge = std.f32.max(edge,fringe_pair(src,3*left,3*right,cast))
+            edge = std.f32.max(edge,fringe_pair(src,3*top,3*bottom,cast))
+            if edge == 1.0f32 { break }
+        }
+        if edge == 0.0f32 { continue }
+        let lab = to_lab(forward,src,i)
+        let chroma = std.f32.sqrt(lab[1]*lab[1]+lab[2]*lab[2])
+        // Cosine distance from purple (317°) or green (142°).
+        let projected = if cast > 0.0f32 { 0.73135f32*lab[1]-0.68200f32*lab[2] }
+            else { -0.78801f32*lab[1]+0.61566f32*lab[2] }
+        let hue = smooth((projected/std.f32.max(chroma,1.0e-8f32)-0.73f32)/0.18f32)
+        // Signed camera blues can cross zero in the cone transform.
+        // Use the green deficit relative to the opponent peak there,
+        // avoiding a hue discontinuity as the LED intensity changes.
+        if cast > 0.0f32 && src[i+2] > std.f32.max(0.0f32,src[i]) {
+            hue = std.f32.max(hue,smooth((-src[i+1]/cast-0.1f32)*8.0f32))
+        }
+        row[x] = amount*edge*hue*smooth(chroma*60.0f32)
+    }
+}
+
+priv fn adjust_color(mut img: heme.core.RasterImage, color: Color, radius: u64) needs { Strips } {
     let g = color.grade
     let wheels = [wheel(g.shadows),wheel(g.midtones),wheel(g.highlights)]
     let grade = wheels != [[0.0f32; 3]; 3]
-    let angular = (color.hsl != Hsl {}) || color.vibrance != 0.0f32
-    if !grade && !angular && color.saturation == 0.0f32 { return }
+    let angular = if color.bw { color.bw_mix != BwMix {} } else { (color.hsl != Hsl {}) || color.vibrance != 0.0f32 }
+    let fringe_only = !color.bw && !grade && !angular && color.saturation == 0.0f32
+    if fringe_only && radius == 0 { return }
     let forward = lms_matrix(img.meta.color_space)
-    let plan = ColorPlan { forward, back: inverse(forward), wheels, grade,
-        angular: if angular { angular_table(color.hsl) } else { [] },
+    let fringe: Vec<f32> = []
+    if radius > 0 {
+        fringe = Vec.filled<f32>(img.meta.bounds().area(),0.0f32)
+        Strips.run(.Fringe { src: img.tile.f32_data.view_of(), forward, radius,
+            purple: color.defringe_purple*0.01f32, green: color.defringe_green*0.01f32 },
+            mut fringe[..], img.meta.width.to_u64())
+    }
+    let plan = ColorPlan { forward, back: inverse(forward), wheels, grade, bw: color.bw, fringe: move fringe, fringe_only,
+        angular: if angular { angular_table(color.hsl,color.bw_mix) } else { [] },
         saturation: 1.0f32 + color.saturation*0.01f32, vibrance: color.vibrance*0.01f32,
         balance: g.balance*0.0025f32, width: 0.08f32+g.blending*0.006f32 }
     Strips.run(.Grade { plan }, mut img.tile.f32_data[..], 4096*3)

@@ -822,3 +822,760 @@ test "preview scales a source-radius sharpening kernel with the crop" {
     r.detail.sharpen_radius = 0.5f32
     assert preview.image == edited(reduced.image,r)?
 }
+
+test "legacy v1 nested recipe fields use their neutral defaults" {
+    let old = std.json.decode<Recipe>("{\"version\":1,\"color\":{},\"detail\":{},\"crop\":{}}")?
+    assert old == Recipe {}
+}
+
+test "legacy edited v1 JSON matches the pre-extension render byte for byte" {
+    let old = "{\"version\":1,\"tone\":{\"contrast\":20},\"color\":{\"hsl\":{\"blue\":{\"saturation\":-28}},\"grade\":{\"shadows\":{\"hue_deg\":231,\"saturation\":12}}},\"detail\":{\"clarity\":18,\"vignette\":-20},\"crop\":{\"turns\":1,\"angle_deg\":9}}"
+    let r = std.json.decode<Recipe>(old)?
+    let img = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(63,39)?)?
+    for i in 0..img.meta.total_samples() { img.tile.u8_data[i] = (i*71+i/13).to_u8() }
+    let out = process(img,r,RenderOptions {})?
+    // Captured from the original developer at 137bed99.
+    assert std.hash.crc32(out.image.tile.u8_data.view_of()) == 2911447571u32
+    r.color.bw_mix.green = 75.0f32
+    r.detail.grain_size = 100.0f32
+    r.detail.grain_roughness = 0.0f32
+    assert process(img,r,RenderOptions {})?.image == out.image
+}
+
+priv fn set_slider(mut r: Recipe, i: u64, x: f32) {
+    match i {
+        0 => r.color.bw_mix.red = x,
+        1 => r.color.bw_mix.orange = x,
+        2 => r.color.bw_mix.yellow = x,
+        3 => r.color.bw_mix.green = x,
+        4 => r.color.bw_mix.aqua = x,
+        5 => r.color.bw_mix.blue = x,
+        6 => r.color.bw_mix.purple = x,
+        7 => r.color.bw_mix.magenta = x,
+        8 => r.crop.horizontal = x,
+        9 => r.crop.vertical = x,
+        10 => r.crop.distortion = x,
+        11 => r.detail.texture = x,
+        12 => r.color.defringe_purple = x,
+        13 => r.color.defringe_green = x,
+        14 => r.detail.grain_amount = x,
+        15 => r.detail.grain_size = x,
+        _ => r.detail.grain_roughness = x,
+    }
+}
+
+test "every new slider rejects nonfinite and out of range values including when disabled" {
+    let all = Recipe {}
+    all.color.bw = true
+    for i in 0..17u64 {
+        let r = Recipe {}
+        let lo = if i < 12 { -100.0f32 } else { 0.0f32 }
+        for x in [std.f32.NAN,std.f32.INFINITY,-std.f32.INFINITY,lo-0.01f32,100.01f32] {
+            set_slider(mut r,i,x)
+            assert (try r.validate()).is_err()
+        }
+        for x in [lo,100.0f32] {
+            set_slider(mut r,i,x)
+            r.validate()?
+        }
+        set_slider(mut all,i,7.0f32+i.to_f32())
+    }
+    assert std.json.decode<Recipe>(std.json.encode(all))? == all
+}
+
+test "black and white mixer isolates every hue, keeps neutral gray and precedes grading" {
+    let img = scene(9,1,0.18f32)?
+    let m = inverse(lms_matrix(.LinearSrgb))
+    let stops = [29.0f32,56.0f32,106.0f32,145.0f32,195.0f32,264.0f32,304.0f32,336.0f32]
+    for j in 0..8u64 {
+        let lab = heme.ops.oklch_to_oklab([0.65f32,0.1f32,stops[j]])
+        let p = from_lab(m,lab[0],lab[1],lab[2])
+        for c in 0..3u64 { img.tile.f32_data[3*j+c] = p[c] }
+    }
+    let mono = Recipe { color: Color { bw: true } }
+    let gray = edited(img,mono)?
+    for j in 0..8u64 {
+        let x = if j == 5 { -60.0f32 } else { 30.0f32 }
+        set_slider(mut mono,j,x)
+        let out = process(img,mono,RenderOptions { output_space: .LinearDisplayP3, output_format: .F32 })?
+        let p = out.image.tile.f32_data.view_of()
+        for i in 0..9u64 {
+            assert p[i*3] == p[i*3+1] && p[i*3] == p[i*3+2] && p[i*3] > 0.0f32
+            let diff = p[3*i]-gray.tile.f32_data[3*i]
+            if i == j { assert diff*x > 1.0f32 } else { assert std.f32.abs(diff) < 0.0001f32 }
+        }
+        assert p[24] == 0.18f32
+        set_slider(mut mono,j,0.0f32)
+    }
+    mono.color.grade.shadows = GradeWheel { hue_deg: 250.0f32, saturation: 40.0f32 }
+    mono.color.grade.highlights = GradeWheel { hue_deg: 40.0f32, saturation: 40.0f32 }
+    let shades = scene(2,1,0.03f32)?
+    for c in 3..6u64 { shades.tile.f32_data[c] = 0.75f32 }
+    let split = edited(shades,mono)?
+    let p = split.tile.f32_data.view_of()
+    assert p[2] > p[0]+0.02f32 && p[3] > p[5]+0.1f32
+}
+
+test "axial defringe targets thin casts at edges while preserving solid objects and low contrast areas" {
+    for green in [false,true] {
+        let img = scene(128,96,0.0f32)?
+        let cast = if green { [0.06f32,0.8f32,0.08f32] } else { [0.7f32,0.04f32,0.95f32] }
+        for y in 0..96u64 {
+            for x in 0..128u64 {
+                let square = x >= 10 && x < 58 && y >= 15 && y < 63
+                let fringe = x == 91 || x == 92
+                let isolated = x == 75
+                let i = (y*128+x)*3
+                for c in 0..3u64 {
+                    if square || fringe || isolated { img.tile.f32_data[i+c] = cast[c] }
+                    if x > 92 { img.tile.f32_data[i+c] = 1.0f32 }
+                }
+            }
+        }
+        let r = Recipe {}
+        if green { r.color.defringe_purple = 100.0f32 } else { r.color.defringe_green = 100.0f32 }
+        assert edited(img,r)? == img
+        r.color.defringe_green = 100.0f32
+        r.color.defringe_purple = 100.0f32
+        let out = edited(img,r)?
+        for y in 0..96u64 {
+            for x in 0..128u64 {
+                let i = (y*128+x)*3
+                let p = out.tile.f32_data.view_of()
+                if x == 91 || x == 92 {
+                    assert chroma2(p[i],p[i+1],p[i+2]) < 0.001f32 && p[i] > 0.05f32
+                } else {
+                    for c in 0..3u64 { assert p[i+c] == img.tile.f32_data[i+c] }
+                }
+            }
+        }
+    }
+}
+
+priv fn pattern_energy(img: heme.core.RasterImage, mean: f32) -> f64 {
+    let energy = 0.0f64
+    for j in 0..img.meta.bounds().area() {
+        let d = (img.tile.f32_data[3*j]-mean).to_f64()
+        energy += d*d
+    }
+    energy/img.meta.bounds().area().to_f64()
+}
+
+test "texture changes mid-frequency contrast at preview and export scales and protects a sharp step" {
+    let img = scene(1600,48,0.25f32)?
+    let step = scene(1600,48,0.018f32)?
+    for i in 0..img.meta.bounds().area() {
+        let x = i%1600
+        let v = 0.25f32+0.022f32*std.f32.sin(x.to_f32()*std.f32.TAU/20.0f32)
+        for c in 0..3u64 {
+            img.tile.f32_data[3*i+c] = v
+            if x >= 797 { step.tile.f32_data[3*i+c] = 0.85f32 }
+        }
+    }
+    let energy = pattern_energy(img,0.25f32)
+    let opts = linear_options()
+    opts.max_edge = 800
+    for strength in [-100.0f32,100.0f32] {
+        let r = Recipe { detail: Detail { texture: strength } }
+        let out = edited(img,r)?
+        let ratio = pattern_energy(out,0.25f32)/energy
+        if strength > 0.0f32 { assert ratio > 1.5f64 } else { assert ratio < 0.5f64 }
+        let preview = process(img,r,opts)?.image
+        let reduced = process(out,Recipe {},opts)?.image
+        let error = 0.0f64
+        for i in 0..preview.meta.total_samples() {
+            let delta = preview.tile.f32_data[i]-reduced.tile.f32_data[i]
+            error += std.f32.abs(delta).to_f64()
+        }
+        assert error/preview.meta.total_samples().to_f64() < 0.003f64
+        let protected = edited(step,r)?
+        let peak = 0.0f32
+        for i in 0..step.meta.total_samples() {
+            peak = std.f32.max(peak,std.f32.abs(step.tile.f32_data[i]-protected.tile.f32_data[i]))
+        }
+        assert peak < 0.00001f32
+    }
+    // Noise at the pixel Nyquist frequency should see little gain.
+    for i in 0..img.meta.total_samples() {
+        img.tile.f32_data[i] = if (i/3)%2 == 0 { 0.21f32 } else { 0.29f32 }
+    }
+    let out = edited(img,Recipe { detail: Detail { texture: 100.0f32 } })?
+    assert pattern_energy(out,0.25f32) < pattern_energy(img,0.25f32)*1.1f64
+    let colors = noisy(217,55)?
+    for j in 0..colors.meta.bounds().area() { colors.tile.f32_data[j*3] = 0.00001f32 }
+    let crisp = edited(colors,Recipe { detail: Detail { texture: 100.0f32 } })?
+    for v in crisp.tile.f32_data { assert v > 0.0f32 }
+}
+
+priv fn grain_gradient(img: heme.core.RasterImage) -> f64 {
+    let delta = 0.0f64
+    for x in 1..img.meta.bounds().area() {
+        let d = (img.tile.f32_data[x*3]-img.tile.f32_data[x*3-3]).to_f64()
+        delta += d*d
+    }
+    delta/img.meta.bounds().area().to_f64()
+}
+
+test "grain is monochrome, reproducible, tone weighted and fixed to normalized pixel centers" {
+    let img = scene(1200,48,0.25f32)?
+    let r = Recipe { detail: Detail { grain_amount: 70.0f32, grain_size: 55.0f32, grain_roughness: 65.0f32 } }
+    let full = edited(img,r)?
+    assert full != img && full == edited(img,r)?
+    provide { std.tasks.PoolTasks } {
+        assert full == process_parallel(img,r,linear_options())?.image
+    }
+    for v in [0.0f32,1.0f32,2.0f32] {
+        let ends = scene(97,15,v)?
+        assert edited(ends,r)? == ends
+    }
+    let opts = linear_options()
+    opts.max_edge = 400
+    let preview = process(img,r,opts)?.image
+    // Center coordinates coincide under 3:1 reduction. The octaves
+    // keep their phase but have different bandwidths in the preview.
+    let samples = [0.0f64; 3]
+    for y in 0..16u64 {
+        for x in 0..400u64 {
+            let i = 3*(y*400+x)
+            let j = 3*((3*y+1)*1200+3*x+1)
+            let v = preview.tile.f32_data[i]
+            let a = (v-0.25f32).to_f64()
+            let b = (full.tile.f32_data[j]-0.25f32).to_f64()
+            samples[0] += a*a
+            samples[1] += b*b
+            samples[2] += a*b
+            assert v == preview.tile.f32_data[i+1] && v == preview.tile.f32_data[i+2]
+        }
+    }
+    assert samples[2]/std.f64.sqrt(samples[0]*samples[1]) > 0.94f64
+    r.detail.grain_roughness = 0.0f32
+    r.detail.grain_size = 30.0f32
+    let fine = grain_gradient(edited(img,r)?)
+    r.detail.grain_roughness = 100.0f32
+    assert grain_gradient(edited(img,r)?) < 0.75f64*fine
+    r.detail.grain_size = 100.0f32
+    assert grain_gradient(edited(img,r)?) < 0.15f64*fine
+    r.detail.grain_amount = 0.0f32
+    assert edited(img,r)? == img
+}
+
+// Draw the source by forward-projecting an axis-aligned square. For
+// lens distortion solve the radial cubic independently by bisection.
+priv fn skewed_square(c: Crop) -> heme.core.RasterImage fails { heme.core.HemeError } {
+    let img = scene(201,201,0.0f32)?
+    let a = c.horizontal*0.003f32
+    let b = c.vertical*0.003f32
+    let k = -c.distortion*0.0025f32
+    for y in 0..201u64 {
+        for x in 0..201u64 {
+            let u = x.to_f32()*0.01f32-1.0f32
+            let v = y.to_f32()*0.01f32-1.0f32
+            let scale = (1.0f32+std.f32.abs(a)+std.f32.abs(b))/(1.0f32+a*u+b*v)
+            if k != 0.0f32 {
+                let d2 = (u*u+v*v)*0.5f32
+                let lo = 0.0f32
+                let hi = 1.5f32
+                for _ in 0..18u64 {
+                    let s = (lo+hi)*0.5f32
+                    if s*(1.0f32+k*d2*s*s) < 1.0f32+std.f32.max(k,0.0f32) { lo = s } else { hi = s }
+                }
+                scale = (lo+hi)*0.5f32
+            }
+            if std.f32.max(std.f32.abs(u),std.f32.abs(v))*scale < 0.67f32 {
+                for ch in 0..3u64 { img.tile.f32_data[3*(y*201+x)+ch] = 1.0f32 }
+            }
+        }
+    }
+    move img
+}
+
+test "both keystone axes and both radial signs restore straight square edges" {
+    for c in [Crop { horizontal: 82.0f32 },Crop { vertical: -94.0f32 },Crop { vertical: 68.0f32, horizontal: -46.0f32 },
+        Crop { distortion: -100.0f32 },Crop { distortion: 100.0f32 }] {
+        let img = skewed_square(c)?
+        let corrected = edited(img,Recipe { crop: c })?
+        let displaced = 0u64
+        for y in 0..201u64 {
+            for x in 0..201u64 {
+                let d = std.num.max(std.i64.abs(x.to_i64()-100),std.i64.abs(y.to_i64()-100))
+                if d > 64 && d < 70 { continue }
+                let idx = (201*y+x)*3
+                let expected = if d <= 64 { 1.0f32 } else { 0.0f32 }
+                if img.tile.f32_data[idx] != expected { displaced += 1 }
+                assert std.f32.abs(corrected.tile.f32_data[idx]-expected) < 0.05f32
+            }
+        }
+        assert displaced > 200
+    }
+}
+
+test "composed crop, flips, turns, tilt and optics use exactly one bilinear sample" {
+    let img = scene(91,77,0.0f32)?
+    for y in 0..77u64 {
+        for x in 0..91u64 {
+            let i = 3*(y*91+x)
+            img.tile.f32_data[i] = x.to_f32()
+            img.tile.f32_data[i+1] = y.to_f32()
+            img.tile.f32_data[i+2] = ((x+y)%2).to_f32()
+        }
+    }
+    for turns in 0..4u8 {
+        let c = Crop { left: 0.39f32, top: 0.34f32, right: 0.96f32, bottom: 0.92f32,
+            angle_deg: 17.0f32, turns, flip_h: true, flip_v: turns%2 == 0, vertical: 63.0f32,
+            horizontal: -89.0f32, distortion: -70.0f32 }
+        let out = edited(img,Recipe { crop: c })?
+        let p = out.tile.f32_data.view_of()
+        for j in 0..out.meta.bounds().area() {
+            let x = p[3*j]
+            let y = p[3*j+1]
+            assert within(x,0.0f32,90.0f32) && within(y,0.0f32,76.0f32)
+            // A second resampling of the checkerboard would break this
+            // identity even if it reproduced the coordinate ramps.
+            let a = x-x.to_u64().to_f32()
+            let b = y-y.to_u64().to_f32()
+            let even = (x.to_u64()+y.to_u64())%2 == 0
+            let v = mix(a,1.0f32-a,b)
+            let expected = if even { v } else { 1.0f32-v }
+            assert std.f32.abs(p[3*j+2]-expected) < 0.00003f32
+        }
+        c.angle_deg = 0.0f32
+        let full = edited(img,Recipe { crop: Crop { turns, flip_h: c.flip_h, flip_v: c.flip_v,
+            vertical: c.vertical, horizontal: c.horizontal, distortion: c.distortion } })?
+        let part = edited(img,Recipe { crop: c })?
+        let reference = edited(full,Recipe { crop: Crop { left: c.left, top: c.top, right: c.right, bottom: c.bottom } })?
+        for i in 0..part.meta.total_samples() {
+            assert std.f32.abs(part.tile.f32_data[i]-reference.tile.f32_data[i]) < 0.00003f32
+        }
+    }
+}
+
+test "projective mapping is bounded and finite for arbitrary slider combinations" (seed: u64) {
+    verify.property(seed: seed, trials: 80u64) { mut t =>
+        let c = Crop { angle_deg: t.pick(91).to_f32()-45.0f32, turns: t.pick(4).to_u8(),
+            flip_h: t.pick(2) == 1, flip_v: t.pick(2) == 1,
+            vertical: t.pick(201).to_f32()-100.0f32, horizontal: t.pick(201).to_f32()-100.0f32,
+            distortion: t.pick(201).to_f32()-100.0f32 }
+        let w = 1+t.pick(2000).to_u32()
+        let h = 1+t.pick(2000).to_u32()
+        let m = heme.core.ImageMeta.rgb_u8(w,h) ?? return false
+        let f = framing(m,Recipe { crop: c },0) ?? return false
+        let plan = mapping(f,c)
+        for x in [0u64,f.width.to_u64()/2,f.width.to_u64()-1] {
+            for y in [0u64,f.height.to_u64()/2,f.height.to_u64()-1] {
+                let (u,v) = source_position(plan,x,y)
+                if !within(u,0.0f32,(w-1).to_f32()) || !within(v,0.0f32,(h-1).to_f32()) { return false }
+            }
+        }
+        true
+    }
+}
+
+test "eyedropper inverts Bradford for tinted neutrals in every working space" {
+    for space in [heme.core.ColorSpace.LinearSrgb,.LinearDisplayP3,.LinearAdobeRgb] {
+        for wb in [WhiteBalance { temp: 32.0f32, tint: -24.0f32 },WhiteBalance { temp: -46.0f32, tint: 41.0f32 }] {
+            let img = scene(31,13,0.18f32)?
+            img.meta.color_space = space
+            let opts = RenderOptions { output_space: space, output_format: .F32 }
+            let tinted = process(img,Recipe { wb },opts)?.image
+            let solved = wb_from_patch(tinted,0.5f32,0.5f32,Recipe { wb })?
+            let neutral = process(tinted,Recipe { wb: solved },opts)?.image
+            let p = neutral.tile.f32_data.view_of()
+            assert std.f32.abs(p[0]-p[1]) < 0.00001f32 && std.f32.abs(p[0]-p[2]) < 0.00001f32
+        }
+    }
+    let gray = scene(1,1,0.5f32)?
+    assert wb_from_patch(gray,1.0f32,0.0f32,Recipe {})? == WhiteBalance {}
+    assert (try wb_from_patch(gray,std.f32.NAN,0.0f32,Recipe {})).is_err()
+    assert (try wb_from_patch(gray,0.0f32,-0.01f32,Recipe {})).is_err()
+    let black = scene(1,1,0.0f32)?
+    assert (try wb_from_patch(black,0.0f32,1.0f32,Recipe {})).is_err()
+    gray.tile.f32_data[0] = 0.001f32
+    let bounds = wb_from_patch(gray,0.0f32,0.0f32,Recipe {})?
+    assert within(bounds.temp,-100.0f32,100.0f32) && within(bounds.tint,-100.0f32,100.0f32)
+    assert std.f32.abs(bounds.temp) > 99.9f32 || std.f32.abs(bounds.tint) > 99.9f32
+}
+
+test "eyedropper averages linear RGB in the turned, warped and cropped source" {
+    let img = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(600,400)?)?
+    for y in 0..400u64 {
+        for x in 0..600u64 {
+            let i = (y*600+x)*3
+            img.tile.u8_data[i] = (92+x/10).to_u8()
+            img.tile.u8_data[i+1] = 120
+            img.tile.u8_data[i+2] = (102+y/8).to_u8()
+        }
+    }
+    for turns in 0..4u8 {
+        let r = Recipe { crop: Crop { turns, flip_h: true, flip_v: turns%2 == 1, left: 0.11f32, right: 0.57f32,
+            top: 0.38f32, bottom: 0.99f32, vertical: 63.0f32, horizontal: -71.0f32, distortion: 57.0f32, angle_deg: 11.0f32 } }
+        let rendered = edited(img,r)?
+        let pick = wb_from_patch(img,0.28f32,0.68f32,r)?
+        let reference = wb_from_patch(rendered,0.28f32,0.68f32,Recipe {})?
+        assert std.f32.abs(pick.temp-reference.temp) < 0.001f32 && std.f32.abs(pick.tint-reference.tint) < 0.001f32
+    }
+}
+
+test "B&W shifts wrap smoothly, protect highlights and do not lift uncolored samples" {
+    let img = scene(361,1,0.0f32)?
+    let back = inverse(lms_matrix(.LinearSrgb))
+    for j in 0..361u64 {
+        let lab = heme.ops.oklch_to_oklab([0.92f32,0.13f32,j.to_f32()])
+        let p = from_lab(back,lab[0],lab[1],lab[2])
+        for c in 0..3u64 { img.tile.f32_data[3*j+c] = p[c] }
+    }
+    let r = Recipe { color: Color { bw: true, bw_mix: BwMix { red: -100.0f32, orange: 100.0f32,
+        blue: -100.0f32, magenta: 100.0f32 } } }
+    let out = edited(img,r)?
+    let p = out.tile.f32_data.view_of()
+    for j in 1..361u64 {
+        assert p[j*3] > 0.0f32 && p[j*3] < 1.0f32
+        assert std.f32.abs(p[j*3]-p[j*3-3]) < 0.13f32
+    }
+    assert std.f32.abs(p[0]-p[360*3]) < 0.00001f32
+    for v in [0.0f32,0.01f32,0.18f32,0.95f32,1.0f32,3.0f32] {
+        let neutral = scene(5,1,v)?
+        assert edited(neutral,r)? == neutral
+    }
+}
+
+test "fringe support scales with reduction and combined edits agree across workers" {
+    let img = scene(4000,60,0.0f32)?
+    for j in 0..img.meta.bounds().area() {
+        let x = j%4000
+        if x >= 1998 && x < 2002 {
+            img.tile.f32_data[3*j] = 0.7f32
+            img.tile.f32_data[3*j+2] = 0.85f32
+        }
+        if x >= 2002 { for c in 0..3u64 { img.tile.f32_data[3*j+c] = 1.0f32 } }
+    }
+    let r = Recipe { color: Color { defringe_purple: 100.0f32 } }
+    let opts = linear_options()
+    opts.max_edge = 2000
+    let full = edited(img,r)?
+    let preview = process(img,r,opts)?.image
+    assert preview == process(full,Recipe {},opts)?.image
+    for j in 999..1001u64 {
+        let p = preview.tile.f32_data.view_of()
+        assert p[j*3] > 0.0f32 && p[j*3] == p[j*3+1] && p[j*3] == p[j*3+2]
+    }
+    r = full_recipe()
+    r.color.bw = true
+    r.color.bw_mix.blue = -60.0f32
+    r.color.bw_mix.orange = 30.0f32
+    r.color.defringe_purple = 73.0f32
+    r.color.defringe_green = 86.0f32
+    r.detail.texture = -50.0f32
+    r.detail.grain_amount = 38.0f32
+    r.crop.horizontal = 21.0f32
+    r.crop.vertical = 17.0f32
+    r.crop.distortion = -8.0f32
+    let fixture = noisy(311,187)?
+    let config = RenderOptions { max_edge: 201 }
+    let a = process(fixture,r,config)?
+    provide { std.tasks.PoolTasks } {
+        let b = process_parallel(fixture,r,config)?
+        assert a.image == b.image && a.histogram == b.histogram
+    }
+}
+
+test "brightening a saturated band is monotone into white without a clipped plateau" {
+    let img = scene(501,1,0.0f32)?
+    let m = inverse(lms_matrix(.LinearSrgb))
+    let ab = heme.ops.oklch_to_oklab([0.0f32,0.13f32,56.0f32])
+    for j in 0..501u64 {
+        let l = 0.5f32+j.to_f32()*0.001f32
+        let p = from_lab(m,l,ab[1],ab[2])
+        for c in 0..3u64 { img.tile.f32_data[3*j+c] = p[c] }
+    }
+    let r = Recipe { color: Color { bw: true, bw_mix: BwMix { orange: 100.0f32 } } }
+    let out = edited(img,r)?
+    let p = out.tile.f32_data.view_of()
+    for j in 1..501u64 { assert p[3*j] > p[3*j-3] }
+    assert std.f32.abs(p[1500]-1.0f32) < 0.00001f32
+}
+
+test "B&W ignores color sliders and retains the mixer and split toning" {
+    let img = scene(3,1,0.18f32)?
+    img.tile.f32_data[0] = 0.75f32
+    img.tile.f32_data[5] = 0.6f32
+    let r = Recipe { color: Color { bw: true, bw_mix: BwMix { red: -50.0f32, blue: 75.0f32 } } }
+    let plain = edited(img,r)?
+    r.color.saturation = -100.0f32
+    r.color.vibrance = 100.0f32
+    r.color.hsl.red = HslBand { hue: -100.0f32, saturation: 100.0f32, luminance: 65.0f32 }
+    r.color.hsl.blue.luminance = -100.0f32
+    assert edited(img,r)? == plain
+    r.color.grade.midtones = GradeWheel { saturation: 55.0f32, hue_deg: 42.0f32 }
+    let split = edited(img,r)?
+    assert split.tile.f32_data[0] > split.tile.f32_data[2]
+    r.color.saturation = 0.0f32
+    r.color.vibrance = 0.0f32
+    r.color.hsl = Hsl {}
+    assert edited(img,r)? == split
+}
+
+test "negative B&W shifts stay monotone through a colored highlight into a blown core" {
+    let img = scene(301,1,0.0f32)?
+    let back = inverse(lms_matrix(.LinearSrgb))
+    for j in 0..301u64 {
+        let l = 0.94f32+j.to_f32()*0.0005f32
+        let t = smooth((l-0.94f32)/0.075f32)
+        let lab = heme.ops.oklch_to_oklab([l,0.015f32+t*0.13f32,56.0f32-t*27.0f32])
+        let p = from_lab(back,lab[0],lab[1],lab[2])
+        for c in 0..3u64 { img.tile.f32_data[3*j+c] = p[c] }
+    }
+    let r = Recipe { color: Color { bw: true } }
+    let gray = edited(img,r)?
+    r.color.bw_mix = BwMix { red: -100.0f32, orange: 100.0f32 }
+    for all in [false,true] {
+        if all { for i in 0..8u64 { set_slider(mut r,i,-100.0f32) } }
+        let out = edited(img,r)?
+        for j in 1..301u64 {
+            let i = 3*j
+            assert out.tile.f32_data[i] > out.tile.f32_data[i-3]
+            if j >= 120 { assert std.f32.abs(out.tile.f32_data[i]-gray.tile.f32_data[i]) < 0.00001f32 }
+        }
+    }
+}
+
+test "signed LED blue stays bright through B&W, full desaturation and purple defringe" {
+    let img = scene(64,32,0.03f32)?
+    img.meta.color_space = .LinearDisplayP3
+    for y in 0..32u64 {
+        let i = (64*y+31)*3
+        img.tile.f32_data[i] = -0.07f32
+        img.tile.f32_data[i+1] = -0.19f32
+        img.tile.f32_data[i+2] = 1.18f32+(y.to_f32()-16.0f32)*0.001f32
+        for j in i+3..(64*y+64)*3 { img.tile.f32_data[j] = 1.0f32 }
+    }
+    let opts = RenderOptions { output_space: .LinearDisplayP3, output_format: .F32 }
+    for color in [Color { bw: true },Color { saturation: -100.0f32 },Color { defringe_purple: 100.0f32 }] {
+        let out = process(img,Recipe { color },opts)?.image
+        let p = out.tile.f32_data.view_of()
+        for v in p { assert v >= 0.0f32 }
+        for y in 0..32u64 {
+            let i = (64*y+31)*3
+            assert p[i] > 0.09f32 && p[i] == p[i+1] && p[i+1] == p[i+2]
+            if y > 0 {
+                let diff = p[i]-p[i-64*3]
+                assert diff > 0.0f32 && diff < 0.001f32
+            }
+        }
+    }
+}
+
+test "defringe reaches a twelve pixel band at export and preserves magenta bokeh" {
+    let img = scene(4000,40,0.01f32)?
+    let purple = [0.81f32,0.04f32,0.95f32]
+    for j in 0..img.meta.bounds().area() {
+        let x = j%4000
+        if x >= 1994 {
+            for c in 0..3u64 { img.tile.f32_data[j*3+c] = if x < 2006 { purple[c] } else { 0.9f32 } }
+        }
+    }
+    let r = Recipe { color: Color { defringe_purple: 100.0f32 } }
+    let out = edited(img,r)?
+    for x in 1994..2006u64 {
+        let p = out.tile.f32_data.view_of()
+        assert p[3*x] > 0.1f32 && p[3*x] == p[3*x+1] && p[3*x] == p[3*x+2]
+    }
+    let opts = linear_options()
+    opts.max_edge = 2000
+    assert process(img,r,opts)?.image == process(out,Recipe {},opts)?.image
+    let disc = scene(4000,48,0.01f32)?
+    for j in 0..disc.meta.bounds().area() {
+        let x = (j%4000).to_f32()-1999.5f32
+        let y = (j/4000).to_f32()-23.5f32
+        let d = std.f32.sqrt(x*x+y*y)
+        let alpha = 1.0f32-smooth((d-16.0f32)*0.5f32)
+        for c in 0..3u64 { disc.tile.f32_data[3*j+c] = mix(0.01f32,purple[c],alpha) }
+    }
+    assert edited(disc,r)? == disc
+}
+
+priv fn residual_chroma(img: heme.core.RasterImage, wb: WhiteBalance) -> f32 fails { heme.core.HemeError } {
+    let out = edited(img,Recipe { wb })?
+    let lab = to_lab(lms_matrix(.LinearSrgb),out.tile.f32_data.view_of(),0)
+    std.f32.sqrt(lab[1]*lab[1]+lab[2]*lab[2])
+}
+
+test "eyedropper optimizes residual Oklab cast at the temperature limit" {
+    // Planckian 3200 K and illuminant A (2856 K), scaled to Y = 0.18.
+    for xy in [[0.4234f32,0.3990f32],[0.44757f32,0.40745f32]] {
+        let p = transform(inverse(xyz(.LinearSrgb)),xy[0],xy[1],1.0f32-xy[0]-xy[1])
+        let patch = scene(1,1,0.0f32)?
+        for c in 0..3u64 { patch.tile.f32_data[c] = p[c]*0.18f32/xy[1] }
+        let wb = wb_from_patch(patch,0.5f32,0.5f32,Recipe {})?
+        assert wb.temp == -100.0f32 && wb.tint < 80.0f32
+        let best = residual_chroma(patch,wb)?
+        assert best < residual_chroma(patch,WhiteBalance { temp: wb.temp })?
+        for i in 0..=20u64 {
+            let other = WhiteBalance { temp: wb.temp, tint: i.to_f32()*10.0f32-100.0f32 }
+            assert best <= residual_chroma(patch,other)?+0.000001f32
+        }
+    }
+}
+
+test "eyedropper rejects unusable patches and skips entire invalid source pixels" {
+    let img = scene(1,1,0.2f32)?
+    for v in [std.f32.NAN,std.f32.INFINITY,-std.f32.INFINITY,0.98f32,1.2f32] {
+        img.tile.f32_data[1] = v
+        let result = try wb_from_patch(img,0.5f32,0.5f32,Recipe {})
+        assert result is .Err(.InvalidParameter { .. })
+    }
+    for v in [0.0f32,0.0005f32] {
+        let patch = scene(7,7,v)?
+        assert (try wb_from_patch(patch,0.5f32,0.5f32,Recipe {})) is .Err(.InvalidParameter { .. })
+    }
+    for c in 0..3u64 {
+        let patch = scene(1,1,0.002f32)?
+        patch.tile.f32_data[c] = 0.7f32
+        assert (try wb_from_patch(patch,0.5f32,0.5f32,Recipe {})) is .Err(.InvalidParameter { .. })
+    }
+    // A 3x3 patch with one valid sample cannot establish white balance.
+    let mixed = scene(320,3,1.0f32)?
+    for c in 0..3u64 { mixed.tile.f32_data[480*3+c] = 0.2f32 }
+    assert (try wb_from_patch(mixed,0.5f32,0.5f32,Recipe {})) is .Err(.InvalidParameter { .. })
+    for i in 479..482u64 { for c in 0..3u64 { mixed.tile.f32_data[i*3+c] = 0.2f32 } }
+    mixed.tile.f32_data[159*3] = std.f32.NAN
+    mixed.tile.f32_data[800*3] = std.f32.INFINITY
+    assert wb_from_patch(mixed,0.5f32,0.5f32,Recipe {})? == WhiteBalance {}
+}
+
+test "a bright dot cannot erase four distant points of a textured field" {
+    let img = scene(1600,97,0.25f32)?
+    let center = 48u64*1600+800
+    for j in 0..img.meta.bounds().area() {
+        let x = (j%1600).to_f32()-800.0f32
+        let y = (j/1600).to_f32()-48.0f32
+        let phase = std.f32.TAU/23.0f32
+        let v = 0.25f32+0.02f32*(std.f32.cos(phase*x)+std.f32.cos(phase*y))
+        for c in 0..3u64 { img.tile.f32_data[3*j+c] = v }
+    }
+    let r = Recipe { detail: Detail { texture: 100.0f32 } }
+    let clear = edited(img,r)?
+    for c in 0..3u64 { img.tile.f32_data[3*center+c] = 2.0f32 }
+    let dot = edited(img,r)?
+    // 23 pixels was the former look-ahead at a 1600-pixel long edge.
+    for offset in [23u64,23u64*1600] {
+        for j in [center-offset,center+offset] {
+            let i = 3*j
+            assert clear.tile.f32_data[i] > img.tile.f32_data[i]+0.005f32
+            assert std.f32.abs(clear.tile.f32_data[i]-dot.tile.f32_data[i]) < 0.00001f32
+        }
+    }
+}
+
+test "texture gain correlates between a 1600 preview and a reduced full render" {
+    let img = scene(4800,96,0.25f32)?
+    for j in 0..img.meta.bounds().area() {
+        let x = (j%4800).to_f32()
+        let y = (j/4800).to_f32()
+        let v = 0.3f32+0.13f32*std.f32.sin(x*0.021f32)+0.05f32*std.f32.cos(x*0.19f32+y*0.11f32)
+            +0.03f32*std.f32.sin(x*0.47f32-y*0.36f32)+0.012f32*std.f32.sin(2.8f32*x)
+        for c in 0..3u64 { img.tile.f32_data[3*j+c] = v }
+    }
+    let r = Recipe { detail: Detail { texture: 100.0f32 } }
+    let opts = linear_options()
+    opts.max_edge = 1600
+    let ref = process(img,Recipe {},opts)?.image
+    let preview = process(img,r,opts)?.image
+    let reduced = process(edited(img,r)?,Recipe {},opts)?.image
+    let sums = [0.0f64; 5]
+    let n = ref.meta.bounds().area()
+    for j in 0..n {
+        let v = ref.tile.f32_data[j*3]
+        let a = std.f32.log2(preview.tile.f32_data[j*3]/v).to_f64()
+        let b = std.f32.log2(reduced.tile.f32_data[j*3]/v).to_f64()
+        sums[0] += a
+        sums[1] += b
+        sums[2] += a*a
+        sums[3] += b*b
+        sums[4] += a*b
+    }
+    let var_a = sums[2]-sums[0]*sums[0]/n.to_f64()
+    let var_b = sums[3]-sums[1]*sums[1]/n.to_f64()
+    let cov = sums[4]-sums[0]*sums[1]/n.to_f64()
+    assert var_a/n.to_f64() > 0.001f64
+    assert cov/std.f64.sqrt(var_a*var_b) >= 0.90f64
+}
+
+test "grain RMS follows the downscaled export through the preview Nyquist limit" {
+    let img = scene(4800,128,0.25f32)?
+    for size in [0.0f32,25.0f32] {
+        let r = Recipe { detail: Detail { grain_amount: 50.0f32, grain_size: size, grain_roughness: 2.0f32*size } }
+        let full = edited(img,r)?
+        for width in [600u32,1200u32] {
+            let opts = linear_options()
+            opts.max_edge = width
+            let preview = process(img,r,opts)?.image
+            let reduced = process(full,Recipe {},opts)?.image
+            let rms = std.f64.sqrt(pattern_energy(preview,0.25f32)/pattern_energy(reduced,0.25f32))
+            assert rms > 0.85f64 && rms < 1.15f64
+        }
+    }
+}
+
+test "saturated blue and gray have comparable grain in their strongest display channel" {
+    let img = scene(1200,64,0.18f32)?
+    for j in 0..38400u64 {
+        img.tile.f32_data[3*j] = 0.0f32
+        img.tile.f32_data[3*j+1] = 0.0f32
+        img.tile.f32_data[3*j+2] = 0.8f32
+    }
+    let r = Recipe { detail: Detail { grain_amount: 50.0f32 } }
+    let opts = RenderOptions { output_space: .Srgb, compute_histogram: false }
+    let out = process(img,r,opts)?.image
+    let energy = [0.0f64; 2]
+    for j in 0..76800u64 {
+        let i = j/38400
+        let mean = transfer(if i == 0 { 0.8f32 } else { 0.18f32 },.Srgb,false)
+        let delta = out.tile.u8_data[3*j+2].to_f64()-mean.to_f64()*255.0f64
+        energy[i] += delta*delta
+    }
+    let ratio = std.f64.sqrt(energy[0]/energy[1])
+    assert ratio > 0.8f64 && ratio < 1.2f64
+}
+
+// Compare Fourier power at the same radial frequency in 32x32 tiles.
+// (7,0) and (5,5) differ in magnitude by only 1%, as do (10,0) and (7,7).
+priv fn directional_power(img: heme.core.RasterImage, axis: u64, diagonal: u64) -> f64 {
+    let w = img.meta.width.to_u64()
+    let cos = [0.0f64; 32]
+    let sin = [0.0f64; 32]
+    for i in 0..32u64 {
+        let angle = i.to_f32()*std.f32.TAU/32.0f32
+        cos[i] = std.f32.cos(angle).to_f64()
+        sin[i] = std.f32.sin(angle).to_f64()
+    }
+    // Taper the tile boundaries to prevent axis-aligned spectral
+    // leakage from the seams of a rectangular window.
+    let power = [0.0f64; 4]
+    for tile in 0..img.meta.bounds().area()/1024 {
+        let start = (tile/(w/32))*32*w+tile%(w/32)*32
+        let re = [0.0f64; 4]
+        let im = [0.0f64; 4]
+        for y in 0..32u64 {
+            for x in 0..32u64 {
+                let window = (1.0f64-cos[x])*(1.0f64-cos[y])
+                let v = (img.tile.f32_data[3*(start+y*w+x)]-0.25f32).to_f64()*window
+                let phase = [x*axis,y*axis,(x+y)*diagonal,(x+32-y)*diagonal]
+                for i in 0..4u64 {
+                    re[i] += v*cos[phase[i]%32]
+                    im[i] += v*sin[phase[i]%32]
+                }
+            }
+        }
+        for i in 0..4u64 { power[i] += re[i]*re[i]+im[i]*im[i] }
+    }
+    (power[0]+power[1])/(power[2]+power[3])
+}
+
+test "large grain has comparable axis and diagonal spectral power" {
+    let img = scene(1024,256,0.25f32)?
+    let r = Recipe { detail: Detail { grain_amount: 65.0f32, grain_size: 80.0f32, grain_roughness: 50.0f32 } }
+    let grain = edited(img,r)?
+    for ratio in [directional_power(grain,7,5),directional_power(grain,10,7)] {
+        assert ratio > 0.75f64 && ratio < 1.3f64
+    }
+}
