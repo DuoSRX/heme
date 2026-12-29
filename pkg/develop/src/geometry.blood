@@ -2,6 +2,7 @@ namespace heme.develop
 
 priv struct Mapping {
     crop: Crop,
+    warp: Projection,
     w: u64,
     h: u64,
     left: u64,
@@ -12,38 +13,103 @@ priv struct Mapping {
     cosine: f32,
 }
 
+// Inverse homography followed by radial correction about the optical
+// center of the turned frame. The crop only selects a window on it.
+@derive(Copy)
+priv struct Projection {
+    active: bool = false,
+    x: f32 = 0.0f32,
+    y: f32 = 0.0f32,
+    px: f32 = 0.0f32,
+    py: f32 = 0.0f32,
+    denominator: f32 = 1.0f32,
+    radial: f32 = 0.0f32,
+    scale: f32 = 1.0f32,
+    fit: f32 = 1.0f32,
+}
+
+// Centers and half extents are in preview pixels, before filter padding.
+// The denominator is at least one everywhere in the frame. Radial gain
+// is also at most one, with positive derivative even at maximum barrel.
+priv fn projection(c: Crop, hw: f32, hh: f32, left: f32, top: f32, w: f32, h: f32) -> Projection {
+    let a = c.horizontal*0.003f32
+    let b = c.vertical*0.003f32
+    let k = -c.distortion*0.0025f32
+    let cx = hw-left
+    let cy = hh-top
+    let fit_scale = 1.0f32
+    if c.angle_deg != 0.0f32 {
+        let (sn,cs) = std.f32.sin_cos(std.f32.abs(c.angle_deg)*std.f32.PI/180.0f32)
+        let rx = 0.5f32*(w-1.0f32)
+        let ry = 0.5f32*(h-1.0f32)
+        if hw > 0.0f32 && rx*cs+ry*sn > 0.0f32 {
+            fit_scale = std.f32.min(fit_scale,(hw-std.f32.abs(cx-rx))/(rx*cs+ry*sn))
+        }
+        if hh > 0.0f32 && ry*cs+rx*sn > 0.0f32 {
+            fit_scale = std.f32.min(fit_scale,(hh-std.f32.abs(cy-ry))/(ry*cs+rx*sn))
+        }
+    }
+    Projection { active: true, x: cx, y: cy, px: a/std.f32.max(hw,0.5f32), py: b/std.f32.max(hh,0.5f32),
+        denominator: 1.0f32+std.f32.abs(a)+std.f32.abs(b),
+        radial: k/std.f32.max(hw*hw+hh*hh,0.25f32), scale: 1.0f32/(1.0f32+std.f32.max(0.0f32,k)),
+        fit: unit(fit_scale) }
+}
+
+priv fn mapping(f: Framing, c: Crop) -> Mapping {
+    let (sine,cosine) = std.f32.sin_cos(c.angle_deg*std.f32.PI/180.0f32)
+    let warp = f.warp
+    warp.x += f.left.to_f32()
+    warp.y += f.top.to_f32()
+    Mapping { crop: c, warp, w: f.dest.width.to_u64(), h: f.dest.height.to_u64(),
+        left: f.left.to_u64(), top: f.top.to_u64(), sine: sine*warp.fit, cosine: cosine*warp.fit,
+        cx: f.left.to_f32()+(f.width-1).to_f32()*0.5f32, cy: f.top.to_f32()+(f.height-1).to_f32()*0.5f32 }
+}
+
+@inline
+@overflow(wrap)
+priv fn source_position(plan: Mapping, x: u64, y: u64) -> (f32,f32) {
+    let c = plan.crop
+    let xmax = (plan.w-1).to_f32()
+    let ymax = (plan.h-1).to_f32()
+    let odd = c.turns%2 == 1
+    let u = (x+plan.left).to_f32()
+    let v = (y+plan.top).to_f32()
+    if c.angle_deg != 0.0f32 {
+        let dx = u-plan.cx
+        let dy = v-plan.cy
+        u = plan.cx + plan.cosine*dx + plan.sine*dy
+        v = plan.cy - plan.sine*dx + plan.cosine*dy
+    }
+    let p = plan.warp
+    if p.active {
+        let dx = u-p.x
+        let dy = v-p.y
+        let z = 1.0f32/std.f32.max(1.0f32,p.denominator-p.px*dx-p.py*dy)
+        let gain = z*p.scale*(1.0f32+p.radial*(dx*dx+dy*dy)*z*z)
+        u = p.x+dx*gain
+        v = p.y+dy*gain
+    }
+    if c.flip_h { u = (if odd { ymax } else { xmax }) - u }
+    if c.flip_v { v = (if odd { xmax } else { ymax }) - v }
+    let (sx,sy) = match c.turns {
+        1 => (v,ymax-u),
+        2 => (xmax-u,ymax-v),
+        3 => (xmax-v,u),
+        _ => (u,v),
+    }
+    (std.f32.clamp(sx,0.0f32,xmax),std.f32.clamp(sy,0.0f32,ymax))
+}
+
 @overflow(wrap)
 priv fn remap(plan: Mapping, src: [f32], y: u64, mut row: [f32]) {
-    let c = plan.crop
     let w = plan.w
     let h = plan.h
-    let xmax = (w-1).to_f32()
-    let ymax = (h-1).to_f32()
-    let odd = c.turns%2 == 1
-    let top = (y + plan.top).to_f32()
     for x in 0..row.len()/3 {
-        let u = (x + plan.left).to_f32()
-        let v = top
-        if c.angle_deg != 0.0f32 {
-            let dx = u-plan.cx
-            let dy = v-plan.cy
-            u = plan.cx + plan.cosine*dx + plan.sine*dy
-            v = plan.cy - plan.sine*dx + plan.cosine*dy
-        }
-        if c.flip_h { u = (if odd { ymax } else { xmax }) - u }
-        if c.flip_v { v = (if odd { xmax } else { ymax }) - v }
-        let (sx,sy) = match c.turns {
-            1 => (v,ymax-u),
-            2 => (xmax-u,ymax-v),
-            3 => (xmax-v,u),
-            _ => (u,v),
-        }
-        let xx = std.f32.clamp(sx,0.0f32,xmax)
-        let yy = std.f32.clamp(sy,0.0f32,ymax)
+        let (xx,yy) = source_position(plan,x,y)
         let x0 = xx.to_u64()
         let y0 = yy.to_u64()
         let i = (y0*w+x0)*3
-        if c.angle_deg == 0.0f32 {
+        if plan.crop.angle_deg == 0.0f32 && !plan.warp.active {
             for ch in 0..3u64 { row[3*x+ch] = src[i+ch] }
         } else {
             let dx = if x0+1 < w { 3u64 } else { 0u64 }
@@ -93,6 +159,7 @@ priv struct Axis {
 }
 
 priv struct Framing {
+    warp: Projection,
     space: heme.core.ColorSpace,
     horizontal: Axis,
     vertical: Axis,
@@ -103,6 +170,8 @@ priv struct Framing {
     height: u32,
     scale: f32,
     tone_radius: u64,
+    fringe_radius: u64,
+    texture_radius: u64,
 }
 
 priv fn scaled(radius: u64, scale: f32) -> u64 {
@@ -152,27 +221,45 @@ priv fn framing(m: heme.core.ImageMeta, r: Recipe, edge: u32) -> Framing fails {
     let out = fit(m.with_size(w,h)?,edge)
     let scale = std.num.max(out.width,out.height).to_f32()/std.num.max(w,h).to_f32()
     let tone_radius = scaled(std.num.clamp(std.num.max(ow,oh).to_u64()/80,8u64,64u64),scale)
-    let pad = filter_margin(r,tone_radius,scale).to_f32()
+    let edge_px = std.num.max(ow,oh).to_f32()*scale
+    let fringe_radius = if r.color.defringe_purple > 0.0f32 || r.color.defringe_green > 0.0f32 {
+        std.num.max(2u64,(edge_px*0.0015f32+0.5f32).to_u64())
+    } else { 0u64 }
+    let texture_radius = if r.detail.texture != 0.0f32 {
+        std.num.max(2u64,(edge_px*0.0035f32+0.5f32).to_u64())
+    } else { 0u64 }
+    let texture_pad = if texture_radius > 0 { texture_margin(texture_radius) } else { 0u64 }
+    let pad = (filter_margin(r,tone_radius,scale)+2*fringe_radius+texture_pad).to_f32()
     let sine = std.f32.sin(std.f32.abs(c.angle_deg)*std.f32.PI/180.0f32)
     let dx = if c.angle_deg == 0.0f32 { 0.0f32 } else { 1.0f32+0.5f32*sine*out.height.to_f32() }
     let dy = if c.angle_deg == 0.0f32 { 0.0f32 } else { 1.0f32+0.5f32*sine*out.width.to_f32() }
+    let warp = Projection {}
+    if c.vertical != 0.0f32 || c.horizontal != 0.0f32 || c.distortion != 0.0f32 {
+        let sx = out.width.to_f32()/w.to_f32()
+        let sy = out.height.to_f32()/h.to_f32()
+        let hw = (ow.to_f32()*sx-1.0f32)*0.5f32
+        let hh = (oh.to_f32()*sy-1.0f32)*0.5f32
+        warp = projection(c,hw,hh,x.to_f32()*sx,y.to_f32()*sy,out.width.to_f32(),out.height.to_f32())
+        // The largest possible inward displacement of the nearer crop
+        // edge bounds the extra source needed for an off-center window.
+        let pull = 1.0f32-(1.0f32-std.f32.abs(c.distortion)*0.0025f32)/(2.0f32*warp.denominator-1.0f32)
+        dx += 1.0f32+pull*std.f32.max(0.0f32,std.f32.max(-warp.x,warp.x-(out.width-1).to_f32()))
+        dy += 1.0f32+pull*std.f32.max(0.0f32,std.f32.max(-warp.y,warp.y-(out.height-1).to_f32()))
+    }
     let u = padded_axis(x,w,ow,out.width,pad+dx,c.flip_h != (c.turns == 1 || c.turns == 2))
     let v = padded_axis(y,h,oh,out.height,pad+dy,c.flip_v != (c.turns == 2 || c.turns == 3))
     let dw = out.width+u.leading+u.trailing
     let dh = out.height+v.leading+v.trailing
     let dest = if odd { out.with_size(dh,dw)? } else { out.with_size(dw,dh)? }
-    Framing { space: m.color_space, horizontal: if odd { v } else { u }, vertical: if odd { u } else { v },
-        dest, left: u.leading, top: v.leading, width: out.width, height: out.height, scale, tone_radius }
+    Framing { warp, space: m.color_space, horizontal: if odd { v } else { u }, vertical: if odd { u } else { v },
+        dest, left: u.leading, top: v.leading, width: out.width, height: out.height, scale, tone_radius, fringe_radius, texture_radius }
 }
 
 priv fn geometry(mut img: heme.core.RasterImage, f: Framing, c: Crop, amount: f32) needs { Strips } fails { heme.core.HemeError } {
-    if c.turns != 0 || c.flip_h || c.flip_v || c.angle_deg != 0.0f32 || f.width != img.meta.width || f.height != img.meta.height {
+    if f.warp.active || c.turns != 0 || c.flip_h || c.flip_v || c.angle_deg != 0.0f32 || f.width != img.meta.width || f.height != img.meta.height {
         let m = img.meta
         let out = heme.core.RasterImage.zeros(m.with_size(f.width,f.height)?)?
-        let (sine,cosine) = std.f32.sin_cos(c.angle_deg*std.f32.PI/180.0f32)
-        let plan = Mapping { crop: c, w: m.width.to_u64(), h: m.height.to_u64(),
-            left: f.left.to_u64(), top: f.top.to_u64(), sine, cosine,
-            cx: f.left.to_f32()+(f.width-1).to_f32()*0.5f32, cy: f.top.to_f32()+(f.height-1).to_f32()*0.5f32 }
+        let plan = mapping(f,c)
         Strips.run(.Geometry { plan, src: img.tile.f32_data.view_of() }, mut out.tile.f32_data[..], out.meta.row_elems())
         img = move out
     }

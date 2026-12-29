@@ -2,15 +2,26 @@ namespace heme.develop
 
 // CIE daylight locus, anchored to the working D65 white. Shift by one
 // reciprocal megakelvin per temperature unit. Tint moves off the locus.
-priv fn daylight(temp: f32, tint: f32) -> [f32; 3] {
+priv fn daylight_x(temp: f32) -> f32 {
     let u = 1.0f32/6504.0f32 + temp*0.000001f32
-    let x = if u >= 1.0f32/7000.0f32 {
+    if u >= 1.0f32/7000.0f32 {
         0.244063f32 + u*(99.11f32 + u*(2967800.0f32 - 4607000000.0f32*u))
     } else {
         0.23704f32 + u*(247.48f32 + u*(1901800.0f32 - 2006400000.0f32*u))
     }
-    let y = -3.0f32*x*x + 2.87f32*x - 0.275f32 - tint*0.0004f32
+}
+
+priv fn daylight_y(x: f32) -> f32 { -3.0f32*x*x + 2.87f32*x - 0.275f32 }
+
+priv fn daylight(temp: f32, tint: f32) -> [f32; 3] {
+    let x = daylight_x(temp)
+    let y = daylight_y(x) - tint*0.0004f32
     [x/y, 1.0f32, (1.0f32-x-y)/y]
+}
+
+priv fn bradford_matrix() -> [f32; 9] {
+    [0.8951f32,0.2664f32,-0.1614f32, -0.7502f32,1.7135f32,0.0367f32,
+        0.0389f32,-0.0685f32,1.0296f32]
 }
 
 priv fn adaptation(space: heme.core.ColorSpace, wb: WhiteBalance, ev: f32) -> [f32; 9] {
@@ -18,8 +29,7 @@ priv fn adaptation(space: heme.core.ColorSpace, wb: WhiteBalance, ev: f32) -> [f
     if (wb == WhiteBalance {}) {
         return [exposure,0.0f32,0.0f32,0.0f32,exposure,0.0f32,0.0f32,0.0f32,exposure]
     }
-    let bradford = [0.8951f32,0.2664f32,-0.1614f32, -0.7502f32,1.7135f32,0.0367f32,
-        0.0389f32,-0.0685f32,1.0296f32]
+    let bradford = bradford_matrix()
     let white = daylight(0.0f32, 0.0f32)
     let target = daylight(wb.temp, wb.tint)
     let base = transform(bradford, white[0], white[1], white[2])

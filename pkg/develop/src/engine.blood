@@ -191,6 +191,8 @@ priv fn neutral(r: Recipe) -> bool {
     (r.wb == WhiteBalance {}) && (r.tone == Tone {}) && (r.crop == Crop {}) && (c.hsl == Hsl {})
         && r.denoise.luma == 0.0f32 && r.denoise.chroma == 0.0f32
         && d.clarity == 0.0f32 && d.dehaze == 0.0f32 && d.vignette == 0.0f32 && d.sharpen_amount == 0.0f32
+        && d.texture == 0.0f32 && d.grain_amount == 0.0f32
+        && !c.bw && c.defringe_purple == 0.0f32 && c.defringe_green == 0.0f32
         && c.saturation == 0.0f32 && c.vibrance == 0.0f32
         && identity_curve(r.curves.master) && identity_curve(r.curves.red)
         && identity_curve(r.curves.green) && identity_curve(r.curves.blue)
@@ -233,20 +235,26 @@ priv fn render(input: heme.core.RasterImage, recipe: Recipe, options: RenderOpti
     let maps = tables(recipe.curves)
     denoise(mut img, recipe.denoise, frame.scale)
     adjust_tone(mut img, recipe, frame, air)
+    if frame.texture_radius > 0 { texture(mut img, frame.texture_radius, recipe.detail.texture)? }
     if active(maps) { Strips.run(.Curved { tables: maps }, mut img.tile.f32_data[..], 12288) }
-    adjust_color(mut img, recipe.color)
+    adjust_color(mut img, recipe.color, frame.fringe_radius)
     let display_out = !space.is_linear() || format != .F32
     if cube && options.lut is .Some(lut) {
         apply_lut(mut img,lut,options.lut_space,display_out,recipe.color.lut_strength)?
     }
     sharpen(mut img, recipe.detail, frame.scale)?
     geometry(mut img, frame, recipe.crop, recipe.detail.vignette)?
+    if recipe.detail.grain_amount > 0.0f32 { add_grain(mut img, recipe.detail) }
     if img.meta.color_space == space && format == .F32 {
         img.meta.icc = .None
         return finish(move img, options.compute_histogram)
     }
     let m = img.meta.with_format(format).with_color_space(space)
-    let convert = img.meta.color_space != space.to_linear()
+    // D65 gray has identical coordinates in all supported RGB spaces.
+    let g = recipe.color.grade
+    let mono = recipe.color.bw && !cube && g.shadows.saturation == 0.0f32
+        && g.midtones.saturation == 0.0f32 && g.highlights.saturation == 0.0f32
+    let convert = !mono && img.meta.color_space != space.to_linear()
     m.icc = .None
     let out = heme.core.RasterImage.zeros(m)?
     let plan = Conversion { matrix: product(inverse(xyz(space)),xyz(img.meta.color_space)), convert, space }

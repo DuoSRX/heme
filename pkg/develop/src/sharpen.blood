@@ -91,3 +91,54 @@ priv fn sharpen(mut img: heme.core.RasterImage, d: Detail, scale: f32) needs { S
     Strips.run(.Sharpen { src: light.view_of(), soft: soft.view_of(), matrix, amount: d.sharpen_amount,
         masking: d.sharpen_masking }, mut img.tile.f32_data[..], w*3)
 }
+
+// The difference between a lightly blurred signal and its guided base
+// excludes fine sensor noise. Work in stops so either sign of the edit
+// scales all channels together and never drives a positive channel negative.
+@overflow(wrap)
+priv fn texture_row(fine: [f32], base: [f32], radius: u64, amount: f32, y: u64, mut row: [f32]) {
+    let w = row.len()/3
+    let d = std.num.max(1u64,(radius+2)/4)
+    let top = before(y,d)*w
+    let bottom = after(y,d,fine.len()/w)*w
+    for x in 0..w {
+        let i = y*w+x
+        let mid = fine[i]
+        let left = fine[y*w+before(x,d)]
+        let right = fine[y*w+after(x,d,w)]
+        let up = fine[top+x]
+        let down = fine[bottom+x]
+        let dx = left-right
+        let dy = up-down
+        // Measure the gradient at the band we edit. A distant raw pixel
+        // (e.g. a hot pixel) must never suppress unrelated detail.
+        let edge = smooth((dx*dx+dy*dy-0.16f32)*1.8f32)
+        // The guided base can still slope out onto a flat plateau.
+        // Bound this tail by detail supported on both sides of the pixel.
+        let horizontal = std.f32.min(std.f32.abs(mid-left),std.f32.abs(mid-right))
+        let vertical = std.f32.min(std.f32.abs(mid-up),std.f32.abs(mid-down))
+        let limit = std.f32.min(0.35f32,4.0f32*std.f32.max(horizontal,vertical))
+        let band = std.f32.clamp(mid-base[i],-limit,limit)
+        let gain = std.f32.exp2(amount*band*(1.0f32-edge))
+        for c in 0..3u64 { row[x*3+c] *= gain }
+    }
+}
+
+priv fn texture(mut img: heme.core.RasterImage, radius: u64, amount: f32) needs { Strips } fails { heme.core.HemeError } {
+    let w = img.meta.width.to_u64()
+    let fine = Vec.filled<f32>(img.meta.bounds().area(),0.0f32)
+    {
+        let light = light_plane(img)
+        let kernel = heme.core.build_gaussian_kernel_1d(std.f32.max(0.65f32,radius.to_f32()*0.16f32))?
+        let weights = kernel.view_of()
+        let tmp = Vec.filled<f32>(light.len(),0.0f32)
+        Strips.run(.Blur { src: light.view_of(), weights, vertical: false }, mut tmp[..], w)
+        Strips.run(.Blur { src: tmp.view_of(), weights, vertical: true }, mut fine[..], w)
+    }
+    let base = guided(fine,fine,w,radius,0.055f32)
+    Strips.run(.Texture { fine: fine.view_of(), base: base.view_of(),
+        radius, amount: amount*0.01f32 }, mut img.tile.f32_data[..], w*3)
+}
+
+// Both box windows, interpolation support and the Gaussian prefilter.
+priv fn texture_margin(radius: u64) -> u64 { 2*radius+8+(radius+1)/2 }

@@ -1,0 +1,80 @@
+namespace heme.develop
+
+// Each simplex vertex contributes a radial kernel times the projection
+// onto one of eight hashed unit gradients. No tables or shared RNG state.
+@inline
+@overflow(wrap)
+priv fn grain_vertex(x: u32, y: u32, dx: f32, dy: f32) -> f32 {
+    let t = 0.5f32-dx*dx-dy*dy
+    if t <= 0.0f32 { return 0.0f32 }
+    let v = x*0x9e3779b1u32 + y*0x85ebca77u32 + 0x632be59bu32
+    v = (v ^ (v>>16))*0x7feb352du32
+    v = (v ^ (v>>15))*0x846ca68bu32
+    let a = if (v & 0x80000000u32) == 0 { dx } else { -dx }
+    let b = if (v & 0x40000000u32) == 0 { dy } else { -dy }
+    let dot = if (v & 0x20000000u32) == 0 { 0.92387953f32*a+0.38268343f32*b }
+        else { 0.38268343f32*a+0.92387953f32*b }
+    let t2 = t*t
+    t2*t2*dot
+}
+
+@inline
+@overflow(wrap)
+priv fn grain_noise(u: f32, v: f32) -> f32 {
+    // Skew the triangular lattice to find the containing rhombus,
+    // then unskew and choose the triangle across its short diagonal.
+    let skew = (u+v)*0.36602540f32
+    let x = (u+skew).to_u32()
+    let y = (v+skew).to_u32()
+    let g = 0.21132487f32
+    let origin = (x+y).to_f32()*g
+    let a = u-(x.to_f32()-origin)
+    let b = v-(y.to_f32()-origin)
+    let i = if a > b { 1u32 } else { 0u32 }
+    let j = 1u32-i
+    let first = grain_vertex(x,y,a,b)
+    let mid = grain_vertex(x+i,y+j,a-i.to_f32()+g,b-j.to_f32()+g)
+    let last = grain_vertex(x+1,y+1,a-1.0f32+2.0f32*g,b-1.0f32+2.0f32*g)
+    100.0f32*(first+mid+last)
+}
+
+// Approximate the RMS retained by a one-pixel box over the radial
+// gradient kernel at 0.45 lattice units per grain. Near Nyquist the
+// unresolved octave fades, tending to cell_px^1.5 for tiny grains.
+priv fn grain_bandwidth(cell_px: f32) -> f32 {
+    let q = 1.0f32/(cell_px*cell_px)
+    1.0f32/std.f32.sqrt(1.0f32+q*std.f32.sqrt(0.60f32+0.72f32*q))
+}
+
+@overflow(wrap)
+priv fn grain_row(matrix: [f32; 9], scale: f32, fine_gain: f32, coarse_gain: f32, y: u64, mut row: [f32]) {
+    let v = (y.to_f32()+0.5f32)*scale
+    for x in 0..row.len()/3 {
+        let i = x*3
+        let light = to_lab(matrix,row,i)[0]
+        if light <= 0.0f32 || light >= 1.0f32 { continue }
+        let u = (x.to_f32()+0.5f32)*scale
+        let noise = fine_gain*grain_noise(u,v)
+        if coarse_gain > 0.0f32 {
+            noise += coarse_gain*grain_noise(512.0f32+0.36f32*u-0.27f32*v,0.27f32*u+0.36f32*v)
+        }
+        // RGB scales with the cube of Oklab L at fixed chromaticity.
+        // Normalize the displacement by the strongest channel so the
+        // same midtone envelope also holds for saturated colors.
+        let peak = std.f32.max(row[i],std.f32.max(row[i+1],row[i+2]))
+        let ratio = 1.0f32+noise*light*(1.0f32-light)/root(peak)
+        for c in 0..3u64 { row[i+c] *= ratio*ratio*ratio }
+    }
+}
+
+priv fn add_grain(mut img: heme.core.RasterImage, d: Detail) needs { Strips } {
+    let size = 0.65f32+d.grain_size*(0.024f32+0.0003f32*d.grain_size)
+    let cell_px = std.num.max(img.meta.width,img.meta.height).to_f32()*size/1600.0f32
+    let scale = 0.45f32/cell_px
+    let rough = d.grain_roughness*0.008f32
+    let strength = d.grain_amount*0.002f32/std.f32.sqrt(1.0f32-2.0f32*rough*(1.0f32-rough))
+    let fine_gain = strength*(1.0f32-rough)*grain_bandwidth(cell_px)
+    let coarse_gain = strength*rough*grain_bandwidth(cell_px/0.45f32)
+    let matrix = lms_matrix(img.meta.color_space)
+    Strips.run(.Grain { matrix, scale, fine_gain, coarse_gain }, mut img.tile.f32_data[..], img.meta.row_elems())
+}

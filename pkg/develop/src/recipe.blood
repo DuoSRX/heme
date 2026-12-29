@@ -65,6 +65,18 @@ pub struct ColorGrade {
     pub blending: f32 = 50.0f32,
 }
 
+@derive(Copy, Eq, Show, std.Json)
+pub struct BwMix {
+    pub red: f32 = 0.0f32,
+    pub orange: f32 = 0.0f32,
+    pub yellow: f32 = 0.0f32,
+    pub green: f32 = 0.0f32,
+    pub aqua: f32 = 0.0f32,
+    pub blue: f32 = 0.0f32,
+    pub purple: f32 = 0.0f32,
+    pub magenta: f32 = 0.0f32,
+}
+
 @derive(Eq, Show, std.Json)
 pub struct Color {
     pub vibrance: f32 = 0.0f32,
@@ -72,6 +84,10 @@ pub struct Color {
     pub hsl: Hsl = Hsl {},
     pub grade: ColorGrade = ColorGrade {},
     pub lut_strength: f32 = 1.0f32,
+    pub bw: bool = false,
+    pub bw_mix: BwMix = BwMix {},
+    pub defringe_purple: f32 = 0.0f32,
+    pub defringe_green: f32 = 0.0f32,
 }
 
 @derive(Copy, Eq, Show, std.Json)
@@ -89,6 +105,10 @@ pub struct Detail {
     pub sharpen_radius: f32 = 1.0f32,
     pub sharpen_masking: f32 = 0.0f32,
     pub vignette: f32 = 0.0f32,
+    pub texture: f32 = 0.0f32,
+    pub grain_amount: f32 = 0.0f32,
+    pub grain_size: f32 = 25.0f32,
+    pub grain_roughness: f32 = 50.0f32,
 }
 
 @derive(Copy, Eq, Show, std.Json)
@@ -101,6 +121,9 @@ pub struct Crop {
     pub turns: u8 = 0u8,
     pub flip_h: bool = false,
     pub flip_v: bool = false,
+    pub vertical: f32 = 0.0f32,
+    pub horizontal: f32 = 0.0f32,
+    pub distortion: f32 = 0.0f32,
 }
 
 /// All edits are relative to the source. The external Cube is a render resource.
@@ -141,6 +164,10 @@ priv fn bands(h: Hsl) -> [HslBand; 8] {
     [h.red, h.orange, h.yellow, h.green, h.aqua, h.blue, h.purple, h.magenta]
 }
 
+priv fn mixer(b: BwMix) -> [f32; 8] {
+    [b.red, b.orange, b.yellow, b.green, b.aqua, b.blue, b.purple, b.magenta]
+}
+
 pub fn Recipe.validate(r: Recipe) fails { heme.core.HemeError } {
     let c = r.crop
     if !(c.left >= 0.0f32 && c.left < c.right && c.right <= 1.0f32
@@ -156,8 +183,11 @@ pub fn Recipe.validate(r: Recipe) fails { heme.core.HemeError } {
         fail .InvalidParameter { detail: "invalid exposure, LUT intensity or sharpening" }
     }
     sliders([r.wb.temp, r.wb.tint, t.contrast, t.highlights, t.shadows, t.whites, t.blacks,
-        r.color.vibrance, r.color.saturation, g.balance, d.clarity, d.dehaze, d.vignette])?
-    for v in [r.denoise.chroma, r.denoise.luma, r.denoise.luma_detail, d.sharpen_masking, g.blending] {
+        r.color.vibrance, r.color.saturation, g.balance, d.clarity, d.dehaze, d.vignette,
+        d.texture, c.vertical, c.horizontal, c.distortion])?
+    sliders(mixer(r.color.bw_mix))?
+    for v in [r.denoise.chroma, r.denoise.luma, r.denoise.luma_detail, d.sharpen_masking, g.blending,
+        r.color.defringe_purple, r.color.defringe_green, d.grain_amount, d.grain_size, d.grain_roughness] {
         if !within(v, 0.0f32, 100.0f32) { fail .InvalidParameter { detail: "strength outside [0,100]" } }
     }
     for b in bands(r.color.hsl) { sliders([b.hue, b.saturation, b.luminance])? }
