@@ -4,7 +4,7 @@ All notable changes to Heme are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Heme adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.7.0] - 2026-12-30
 
 ### Added
 - **Opt-in sensor decoding (`heme.raw`)** supports Sony ARW and Bayer DNG, including packed rows, lossless JPEG strips and tiles, DNG linearization and signed black-level corrections. Serial and parallel renders offer RCD, bilinear and half-size demosaicing, oriented viewports and embedded Sony lens corrections.
