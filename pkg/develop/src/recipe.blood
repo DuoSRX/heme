@@ -201,6 +201,67 @@ pub struct Mask {
     pub adjustments: MaskAdjustments = MaskAdjustments {},
 }
 
+@derive(Copy, Eq, Show, std.Json)
+pub enum FilmStock { Portrait400, Daylight200, Cinema500T, Halation800T, VividSlide50, NeutralSlide100, ClassicMono400, FineMono100 }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum FilmProcess { LabScanWarm, LabScanNeutral, PrintWarm, PrintCool, Theater23, SilverGelatin, DirectSlide }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum FilmFormat { Cine16, Mm35, Medium120, Large4x5 }
+
+/// Scene-linear emulsion and positive output medium. Spatial effects are
+/// opt-in even on fast stocks. Changing the stock never moves a slider.
+@derive(Eq, Show, std.Json)
+pub struct Film {
+    pub enabled: bool = false,
+    pub stock: FilmStock = .Portrait400,
+    pub process: FilmProcess = .LabScanWarm,
+    pub format: FilmFormat = .Mm35,
+    pub push_ev: f32 = 0.0f32,
+    pub print_exposure: f32 = 0.0f32,
+    pub printer_c: f32 = 0.0f32,
+    pub printer_m: f32 = 0.0f32,
+    pub printer_y: f32 = 0.0f32,
+    pub halation: f32 = 0.0f32,
+    pub halation_radius: f32 = 1.5f32,
+    pub halation_threshold: f32 = 0.8f32,
+    pub bloom: f32 = 0.0f32,
+    pub grain: f32 = 0.0f32,
+    pub grain_size: f32 = 50.0f32,
+    pub grain_color: f32 = 50.0f32,
+    pub paper_grade: f32 = 2.0f32,
+    pub preflash: f32 = 0.0f32,
+    pub dir_strength: f32 = 50.0f32,
+    pub glare: f32 = 15.0f32,
+    pub acutance: f32 = 0.0f32,
+    pub tone_warmth: f32 = 0.0f32,
+}
+
+/// Shared by the CPU and GPU before deriving keys or physical parameters.
+pub fn Film.clamped(f: Film) -> Film {
+    let a = f.clone()
+    a.push_ev = std.f32.clamp(finite_sample(f.push_ev),-2.0f32,3.0f32)
+    a.print_exposure = std.f32.clamp(finite_sample(f.print_exposure),-2.0f32,2.0f32)
+    a.printer_c = std.f32.clamp(finite_sample(f.printer_c),-1.0f32,1.0f32)
+    a.printer_m = std.f32.clamp(finite_sample(f.printer_m),-1.0f32,1.0f32)
+    a.printer_y = std.f32.clamp(finite_sample(f.printer_y),-1.0f32,1.0f32)
+    a.halation = std.f32.clamp(finite_sample(f.halation),0.0f32,100.0f32)
+    a.halation_radius = std.f32.clamp(finite_sample(f.halation_radius),0.5f32,4.0f32)
+    a.halation_threshold = std.f32.clamp(finite_sample(f.halation_threshold),0.0f32,4.0f32)
+    a.bloom = std.f32.clamp(finite_sample(f.bloom),0.0f32,100.0f32)
+    a.grain = std.f32.clamp(finite_sample(f.grain),0.0f32,100.0f32)
+    a.grain_size = std.f32.clamp(finite_sample(f.grain_size),0.0f32,100.0f32)
+    a.grain_color = std.f32.clamp(finite_sample(f.grain_color),0.0f32,100.0f32)
+    a.paper_grade = std.f32.clamp(finite_sample(f.paper_grade),0.0f32,5.0f32)
+    a.preflash = std.f32.clamp(finite_sample(f.preflash),0.0f32,100.0f32)
+    a.dir_strength = std.f32.clamp(finite_sample(f.dir_strength),0.0f32,100.0f32)
+    a.glare = std.f32.clamp(finite_sample(f.glare),0.0f32,100.0f32)
+    a.acutance = std.f32.clamp(finite_sample(f.acutance),0.0f32,100.0f32)
+    a.tone_warmth = std.f32.clamp(finite_sample(f.tone_warmth),-100.0f32,100.0f32)
+    a
+}
+
 /// All edits are relative to the source. The external Cube is a render resource.
 @derive(Eq, Show, std.Json)
 pub struct Recipe {
@@ -211,6 +272,7 @@ pub struct Recipe {
     pub color: Color = Color {},
     pub denoise: Denoise = Denoise {},
     pub detail: Detail = Detail {},
+    pub film: Film = Film {},
     pub crop: Crop = Crop {},
     pub spots: Vec<Spot> = [],
     pub masks: Vec<Mask> = [],

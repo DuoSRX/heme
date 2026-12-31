@@ -2,6 +2,7 @@ namespace heme.develop.gpu
 
 @derive(Copy, Eq, Show)
 pub struct Stats {
+    pub film_bakes: u64 = 0,
     pub uploads: u64 = 0,
     pub guide_hits: u64 = 0,
     pub tiles: u64 = 0,
@@ -14,6 +15,15 @@ pub struct Stats {
 priv struct Storage { id: u64 = 0, size: u64 = 0 }
 priv struct Pipeline { name: str, id: u64 }
 
+@derive(Copy, Eq)
+priv struct ScatterKey {
+    haze: [u32; 5],
+    format: heme.develop.FilmFormat,
+    radius: f32,
+    threshold: f32,
+    cropped: bool,
+}
+
 /// One session per immutable source stream and ComputeBackend provider.
 /// Call close before leaving the provider. GPU budget covers all storage
 /// buffers, including cached checkpoints, tables and scratch allocations.
@@ -22,7 +32,10 @@ pub struct GpuDevelopSession {
     budget: u64,
     stats: Stats = Stats {},
     used: u64 = 0,
-    buffers: [Storage; 20] = [Storage {}; 20],
+    buffers: [Storage; 24] = [Storage {}; 24],
+    film_key: Option<heme.develop.Film> = .None,
+    scatter_key: Option<ScatterKey> = .None,
+    scatter: heme.develop.FilmMap = heme.develop.FilmMap {},
     pipes: Vec<Pipeline> = [],
     generation: u64 = 0,
     haze: Option<[u32; 5]> = .None,
@@ -45,8 +58,13 @@ priv fn release(mut s: GpuDevelopSession, slot: u64) needs { ComputeBackend } {
     }
 }
 
-priv fn clear_buffers(mut s: GpuDevelopSession) needs { ComputeBackend } {
-    for i in 0..20u64 { release(mut s,i) }
+priv fn clear_buffers(mut s: GpuDevelopSession, keep_lut: bool = false) needs { ComputeBackend } {
+    for i in 0..24u64 {
+        if !keep_lut || i != FILM { release(mut s,i) }
+    }
+    if !keep_lut { s.film_key = .None }
+    s.scatter_key = .None
+    s.scatter = heme.develop.FilmMap {}
     s.generation = 0
     s.haze = .None
     s.radius = 0
@@ -78,7 +96,9 @@ priv fn storage(mut s: GpuDevelopSession, slot: u64, bytes: u64) -> u64 needs { 
 priv fn pipeline(mut s: GpuDevelopSession, name: str) -> u64 needs { ComputeBackend } fails { ComputeError } {
     for p in s.pipes.view_of() { if p.name == name { return p.id } }
     let row = name == "k_box_y"
-    let id = ComputeBackend.create_pipeline(kernels(),name,if row { 64 } else { 16 },if row { 1 } else { 16 },1)?
+    let source = kernels()
+    if s.film_key.is_some() { source.push(film_kernels()) }
+    let id = ComputeBackend.create_pipeline(source,name,if row { 64 } else { 16 },if row { 1 } else { 16 },1)?
     s.pipes.push(Pipeline { name: name.clone(), id })
     id
 }

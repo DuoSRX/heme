@@ -93,8 +93,16 @@ priv fn encode_tile(mut s: GpuDevelopSession, p: heme.develop.PreparedPostLocal,
     let edit = heme.develop.local_tone(r) || heme.develop.global_tone(r.tone) || f.texture_radius > 0
         || (r.curves != heme.develop.Curves {}) || (r.color != heme.develop.Color {})
         || has_cube(r,o) || r.detail.sharpen_amount != 0.0f32
-    let rgb = if edit { storage(mut s,WORK,n)? } else { adapted }
-    if edit { tone(mut s,cmd,rect,f,r,adapted,rgb)? }
+    let rgb = if edit || r.film.enabled { storage(mut s,WORK,n)? } else { adapted }
+    if r.film.enabled {
+        let gate = heme.develop.film_gate(r.film.clamped(),f,p.source_meta,o)
+        film_pass(mut s,cmd,rect,gate,adapted,rgb)?
+        // The guide is image-dependent. Never reuse a pre-film guide or
+        // retain one for the next film/amount/disabled render.
+        s.radius = 0
+        if heme.develop.local_tone(r) || heme.develop.global_tone(r.tone) { tone(mut s,cmd,rect,f,r,rgb,rgb)? }
+        s.radius = 0
+    } else if edit { tone(mut s,cmd,rect,f,r,adapted,rgb)? }
     if f.texture_radius > 0 { detail(mut s,cmd,rect,f,r.detail,rgb,true)? }
     color(mut s,cmd,rect,f,r,o,rgb)?
     if r.detail.sharpen_amount != 0.0f32 { detail(mut s,cmd,rect,f,r.detail,rgb,false)? }
@@ -130,7 +138,7 @@ priv fn encode_tile(mut s: GpuDevelopSession, p: heme.develop.PreparedPostLocal,
     id
 }
 
-priv fn execute(mut s: GpuDevelopSession, p: heme.develop.PreparedPostLocal, r: heme.develop.Recipe,
+priv fn execute(mut s: GpuDevelopSession, input: heme.core.RasterImage, p: heme.develop.PreparedPostLocal, r: heme.develop.Recipe,
     o: heme.develop.RenderOptions, surface: u64, bgra: bool, mut pixels: heme.core.TileBuffer)
     -> Option<heme.develop.Histogram> needs { ComputeBackend, std.tasks.Tasks } fails { ComputeError, SurfaceError, heme.core.HemeError } {
     let f = p.frame
@@ -140,9 +148,14 @@ priv fn execute(mut s: GpuDevelopSession, p: heme.develop.PreparedPostLocal, r: 
     // two decimated guided grids, and output buffer when not writing an IOSurface.
     let out_bytes = if surface != 0 { 0u64 } else { bounds.area()*(if bgra { 4 } else { 3 })*o.output_format.bytes_per_sample() }
     let needed = 98304u64+(if o.compute_histogram { 4104 } else { 0 })+out_bytes+68*src.area()+2*tile_grid(src,f,r)
+    if r.film.enabled {
+        needed += heme.develop.FILM_LUT_BYTES
+        if r.film.scatter() { needed += 8*1024*1024 }
+    }
     let tiled = src.area() > 6291456 || needed > s.budget
     if bgra && (tiled || o.output_format != .U8) { fail SurfaceError.Unsupported }
-    if tiled || p.generation == 0 || p.generation != s.generation { clear_buffers(mut s) }
+    if tiled || p.generation == 0 || p.generation != s.generation { clear_buffers(mut s,r.film.enabled) }
+    if r.film.enabled { prepare_film(mut s,p,input,r,o)? }
     let proxy = heme.core.TileRect.empty()
     if r.detail.dehaze != 0.0f32 && (tiled || f.haze_scale < 1.0f32) && s.haze != .Some(p.haze_key) {
         let small = heme.develop.haze_proxy(p,r)?
@@ -166,7 +179,7 @@ priv fn execute(mut s: GpuDevelopSession, p: heme.develop.PreparedPostLocal, r: 
         }
     }
     let result: Option<heme.develop.Histogram> = if o.compute_histogram { .Some(histogram(s.buffers[HIST].id)?) } else { .None }
-    if tiled { clear_buffers(mut s) }
+    if tiled { clear_buffers(mut s,r.film.enabled) }
     move result
 }
 
@@ -174,6 +187,7 @@ priv fn render(mut s: GpuDevelopSession, key: str, input: heme.core.RasterImage,
     o: heme.develop.RenderOptions, surface: u64, bgra: bool) -> DisplayResult
     needs { ComputeBackend, std.tasks.Tasks } fails { heme.core.HemeError } {
     s.stats.last_error = .None
+    if !r.film.enabled && s.film_key.is_some() { discard_film(mut s) }
     let prep = heme.develop.prepare_post_local_cached_parallel(mut s.cpu,key,input,r,o)?
     let p = match move prep {
         .Passthrough(out) => { return .Pixels(move out) },
@@ -184,7 +198,7 @@ priv fn render(mut s: GpuDevelopSession, key: str, input: heme.core.RasterImage,
     let pixels = if surface == 0 { heme.core.TileBuffer.zeros(m.bounds(),m.format,if bgra { 4 } else { 3 })? }
         else { heme.core.TileBuffer.zeros(heme.core.TileRect.from_size(1,1),.U8,3)? }
     try {
-        let h = execute(mut s,p,r,o,surface,bgra,mut pixels)?
+        let h = execute(mut s,input,p,r,o,surface,bgra,mut pixels)?
         if surface != 0 { return .Surface(move h) }
         if bgra { return .Bgra8 { bytes: move pixels.u8_data,histogram: move h } }
         let image = heme.core.RasterImage { meta: m,tile: move pixels }

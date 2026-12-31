@@ -1,0 +1,182 @@
+namespace heme.gpu.metal
+
+priv fn darkroom() -> heme.develop.Recipe {
+    heme.develop.Recipe {
+        wb: heme.develop.WhiteBalance { temp: 9.0f32,tint: -5.0f32 },
+        tone: heme.develop.Tone { exposure_ev: 0.45f32 },
+        film: heme.develop.Film { enabled: true,stock: .Halation800T,process: .PrintWarm,
+            push_ev: 0.5f32,halation: 61.0f32,bloom: 32.0f32,grain: 55.0f32,grain_color: 72.0f32,acutance: 37.0f32 },
+    }
+}
+
+test "Film Metal warm LUT, padded tiles, grain, off-tile halo and guide invalidation" {
+    provide { Native, Metal, std.tasks.PoolTasks, std.sys.SystemStdio } {
+        try { smoke()? } catch {
+            heme.develop.gpu.ComputeError.Unsupported | heme.develop.gpu.ComputeError.DeviceUnavailable => return,
+            _ => ?,
+        }
+        let img = ramp(1103,123)?
+        for y in 0..123u64 {
+            for c in 0..3u64 { img.tile.f32_data[3*(y*1103+1025)+c] = 8.0f32 }
+        }
+        let r = darkroom()
+        let cpu = heme.develop.DevelopCache.new()
+        for budget in [402653184u64,8500000u64] {
+            let s = heme.develop.gpu.GpuDevelopSession.new(budget)
+            for fmt in [heme.core.PixelFormat.U8,.U16] {
+                let o = heme.develop.RenderOptions { output_format: fmt }
+                r.film.grain += 2.0f32
+                let a = heme.develop.process_cached_parallel(mut cpu,"film",img,r,o)?
+                let b = s.process("film",img,r,o)?
+                let peak = diff(a.image,b.image)
+                std.sys.Stdio.eprintln("Film $fmt peak=$peak stats=${s.stats()}")
+                assert peak <= 1.0f32
+                assert s.stats().fallbacks == 0 && s.stats().film_bakes == 1 && s.stats().peak_bytes <= budget
+                assert b.histogram == .Some(heme.develop.compute_histogram(b.image)?)
+            }
+            if budget < 402653184 { assert s.stats().tiles > 2 }
+            else {
+                r.tone.shadows = 20.0f32
+                for enabled in [false,true,false] {
+                    r.film.enabled = enabled
+                    let o = heme.develop.RenderOptions {}
+                    let a = heme.develop.process_cached_parallel(mut cpu,"film",img,r,o)?
+                    let b = s.process("film",img,r,o)?
+                    assert diff(a.image,b.image) <= 1.0f32 && s.stats().fallbacks == 0
+                }
+                r = darkroom()
+            }
+            s.close()
+            assert heme.develop.gpu.ComputeBackend.live() == heme.develop.gpu.Live {}
+        }
+    }
+}
+
+priv fn film_measure(img: heme.core.RasterImage, key: str, full: bool)
+    needs { heme.develop.gpu.ComputeBackend,std.tasks.Tasks,std.sys.Clock,std.sys.Stdio } fails { heme.core.HemeError } {
+    let r = darkroom()
+    if key == "DSC06767" {
+        r = heme.develop.Recipe { film: heme.develop.Film { enabled: true,stock: .Halation800T,process: .Theater23,
+            halation: 75.0f32,bloom: 25.0f32,grain: 45.0f32 } }
+    }
+    let s = heme.develop.gpu.GpuDevelopSession.new()
+    let cache = heme.develop.DevelopCache.new()
+    let ct = Vec.new<u64>()
+    let gt = Vec.new<u64>()
+    let count = if full { 2u64 } else { 11u64 }
+    for j in 0..count {
+        let fmt = if j == 1 { heme.core.PixelFormat.U16 } else { heme.core.PixelFormat.U8 }
+        let o = heme.develop.RenderOptions { output_format: fmt }
+        if !full && j > 1 { r.film.halation += 1.0f32 }
+        let start = std.sys.Clock.now()
+        let a = heme.develop.process_cached_parallel(mut cache,key,img,r,o)?
+        let mid = std.sys.Clock.now()
+        let b = s.process(key,img,r,o)?
+        let end = std.sys.Clock.now()
+        let peak = diff(a.image,b.image)
+        if full || j <= 1 {
+            std.sys.Stdio.eprintln("$key ${img.meta.width}x${img.meta.height} $fmt CPU_ns=${mid-start} GPU_ns=${end-mid} peak=$peak stats=${s.stats()}")
+        } else { ct.push(mid-start); gt.push(end-mid) }
+        assert s.stats().fallbacks == 0 && s.stats().peak_bytes <= 402653184
+        assert peak <= 1.0f32
+        if full { assert s.stats().tiles > 1 }
+        else if j == 0 && key == "DSC06767" {
+            // Hold bloom and grain fixed. At least 1% of pixels should
+            // show a strong red lift while the face stays unaffected.
+            let baseline = r.clone()
+            baseline.film.halation = 0.0f32
+            let off = heme.develop.process_cached_parallel(mut cache,key,img,baseline,o)?.image
+            let count_red = 0u64
+            for i in 0..img.meta.bounds().area() {
+                let red = a.image.tile.u8_data[i*3].to_f32()-off.tile.u8_data[i*3].to_f32()
+                let green = a.image.tile.u8_data[i*3+1].to_f32()-off.tile.u8_data[i*3+1].to_f32()
+                if red >= 40.0f32 && red > 2.0f32*green { count_red += 1 }
+                let x = i%img.meta.width.to_u64()
+                let y = i/img.meta.width.to_u64()
+                if x >= 500 && x < 700 && y >= 350 && y < 550 { assert std.f32.abs(red) <= 2.0f32 }
+            }
+            assert count_red*100 >= img.meta.bounds().area()
+        }
+    }
+    if !full {
+        ct.sort()
+        gt.sort()
+        std.sys.Stdio.eprintln("$key warm 1600 CPU_ns=${ct[4]} GPU_ns=${gt[4]} stats=${s.stats()}")
+    }
+    assert s.stats().film_bakes == 1 && cache.stats().film_bakes == 1
+    s.close()
+}
+
+test "Film Sony native export and warm preview" {
+    provide { Native, Metal, std.tasks.PoolTasks, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        assert heme.develop.gpu.ComputeBackend.live() == heme.develop.gpu.Live {}
+        let .Some(dir) = std.sys.Env.var_non_empty("HEME_FILM_SONY_DIR") else { return }
+        for key in ["DSC07311","DSC06767"] {
+            let img = load_raw("$dir/$key.ARW",true)?
+            film_measure(preview(img)?,key,false)?
+            film_measure(img,key,true)?
+            assert heme.develop.gpu.ComputeBackend.live() == heme.develop.gpu.Live {}
+        }
+    }
+}
+
+test "Film 102 MP tile seams and memory ceiling" {
+    provide { Native, Metal, std.tasks.PoolTasks, std.sys.SystemStdio, std.sys.SystemEnv } {
+        assert heme.develop.gpu.ComputeBackend.live() == heme.develop.gpu.Live {}
+        if std.sys.Env.var_non_empty("HEME_FILM_102MP").is_none() { return }
+        let img = ramp(11648,8736)?
+        // HDR lines on opposite sides of export boundaries.
+        for y in 0..8736u64 {
+            for x in [1023u64,4097,8193] {
+                for c in 0..3u64 { img.tile.f32_data[(y*11648+x)*3+c] = 8.0f32 }
+            }
+        }
+        let r = darkroom()
+        r.film.format = .Cine16
+        r.film.halation_radius = 4.0f32
+        let s = heme.develop.gpu.GpuDevelopSession.new()
+        let o = heme.develop.RenderOptions { output_format: .U16 }
+        let b = s.process("102mp",img,r,o)?
+        let stats = s.stats()
+        s.close()
+        assert heme.develop.gpu.ComputeBackend.live() == heme.develop.gpu.Live {}
+        let a = heme.develop.process_parallel(img,r,o)?
+        let peak = diff(a.image,b.image)
+        std.sys.Stdio.eprintln("102 MP U16 peak=$peak $stats")
+        assert peak <= 1.0f32 && stats.tiles > 1 && stats.fallbacks == 0 && stats.peak_bytes <= 402653184
+    }
+}
+
+test "Film external proxy and process sweep" {
+    provide { Native, Metal, std.tasks.PoolTasks, std.sys.SystemStdio } {
+        try { smoke()? } catch {
+            heme.develop.gpu.ComputeError.Unsupported | heme.develop.gpu.ComputeError.DeviceUnavailable => return,
+            _ => ?,
+        }
+        let s = heme.develop.gpu.GpuDevelopSession.new()
+        let r = darkroom()
+        let img = ramp(259,57)?
+        img.meta.color_space = .LinearSrgb
+        let proxy = ramp(518,114)?
+        let o = heme.develop.RenderOptions { output_format: .U16,film_proxy: .Some(move proxy),
+            tile_u0: 0.25f32,tile_v0: 0.25f32,tile_u1: 0.75f32,tile_v1: 0.75f32 }
+        r.crop = heme.develop.Crop { left: 0.1f32,right: 0.9f32,turns: 1,angle_deg: 6.0f32 }
+        r.detail.dehaze = 20.0f32
+        let worst = 0.0f32
+        for stock in [heme.develop.FilmStock.Portrait400,.Daylight200,.Cinema500T,.Halation800T,.VividSlide50,.NeutralSlide100,.ClassicMono400,.FineMono100] {
+            for process in [heme.develop.FilmProcess.LabScanWarm,.LabScanNeutral,.PrintWarm,.PrintCool,.Theater23,.SilverGelatin,.DirectSlide] {
+                r.film.stock = stock
+                r.film.process = process
+                let a = heme.develop.process_parallel(img,r,o)?
+                let b = s.process("test",img,r,o)?
+                let peak = diff(a.image,b.image)
+                if peak > worst { std.sys.Stdio.eprintln("$stock $process U16 peak=$peak") }
+                worst = std.f32.max(worst,peak)
+            }
+        }
+        std.sys.Stdio.eprintln("stats=${s.stats()}")
+        assert worst <= 1.0f32 && s.stats().fallbacks == 0 && s.stats().film_bakes == 56
+        s.close()
+        assert heme.develop.gpu.ComputeBackend.live() == heme.develop.gpu.Live {}
+    }
+}

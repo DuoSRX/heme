@@ -10,6 +10,10 @@ priv fn extra_rows(radius: u64) -> u64 {
 
 priv fn margin(f: heme.develop.Framing, r: heme.develop.Recipe) -> u64 {
     let pad = 2u64
+    if r.film.enabled {
+        if r.film.scatter() { pad += 36 }
+        else if r.film.acutance > 0.0f32 { pad += 12 }
+    }
     if r.detail.sharpen_amount != 0.0f32 {
         pad += std.f32.ceil(3.0f32*r.detail.sharpen_radius*f.scale).to_u64()
     }
@@ -65,6 +69,7 @@ priv fn export_tiles(s: GpuDevelopSession, f: heme.develop.Framing, r: heme.deve
     // Reserve 96 KiB for gain, curve, angular and Gaussian tables, plus
     // the actual LUT. The histogram and veil persist for the whole export.
     let fixed = s.buffers[HIST].size+s.buffers[VEIL].size+98304
+    if r.film.enabled { fixed += s.buffers[FILM].size+s.buffers[MID].size+s.buffers[FAR].size+292 }
     if has_cube(r,o) && o.lut is .Some(lut) { fixed += lut.table.len()*4 }
     let tiles = Vec.new<ExportTile>()
     for edge in [1024u32,768,512,384,256] {

@@ -36,6 +36,12 @@ input. The GPU estimates the veil once and uses global coordinates during
 reconstruction. A compute failure drops the GPU resources, reruns the CPU
 renderer and records `stats().last_error`. Input errors propagate to callers.
 
+## Film
+
+With Film enabled, the CPU bakes the spectral table and reduces the full scene to two scalar scatter planes. The GPU caches the table independently of the source and reuses the planes across amount edits. An external `film_proxy` has no generation key, so the session refreshes those planes on each render. Metal computes the local Gaussian core, reconstructs the two wide scales in global coordinates, and applies acutance, tetrahedral lookup and grain before the tone pass. The export planner includes the retained table, scatter planes and core weights in its budget.
+
+Set `HEME_FILM_SONY_DIR` to a directory with DSC07311.ARW and DSC06767.ARW for the optional parity and timing test. Set `HEME_FILM_102MP=1` separately for the synthetic 11648×8736 stress test. Run with `BLOOD_NO_VERDICT_CACHE=1 blood test pkg/gpu_metal -k Film --release --show-output --timeout 600`. Use `MTL_DEBUG_LAYER=1` for validation and omit it for timing.
+
 ## Display
 
 Request U8 sRGB or Display P3 with the same encoding used by the destination.

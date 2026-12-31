@@ -9,6 +9,9 @@ pub struct RenderOptions {
     pub compute_histogram: bool = true,
     pub max_edge: u32 = 0,
     pub lut: Option<heme.ops.CubeLut> = .None,
+    /// Optional full oriented frame before global WB/exposure, in linear RGB.
+    /// Used for off-tile light scatter. Supply the tile UV edges below.
+    pub film_proxy: Option<heme.core.RasterImage> = .None,
     pub lut_space: LutSpace = .Srgb,
     /// Uncropped oriented source UV edges represented by the supplied input tile.
     pub tile_u0: f32 = 0.0f32,
@@ -194,7 +197,7 @@ priv fn neutral(r: Recipe) -> bool {
     for w in [g.shadows, g.midtones, g.highlights] {
         if w.saturation != 0.0f32 || w.luminance != 0.0f32 { return false }
     }
-    (r.wb == WhiteBalance {}) && (r.tone == Tone {}) && (r.crop == Crop {}) && (c.hsl == Hsl {})
+    !r.film.enabled && (r.wb == WhiteBalance {}) && (r.tone == Tone {}) && (r.crop == Crop {}) && (c.hsl == Hsl {})
         && r.denoise.luma == 0.0f32 && r.denoise.chroma == 0.0f32
         && d.clarity == 0.0f32 && d.dehaze == 0.0f32 && d.vignette == 0.0f32 && d.sharpen_amount == 0.0f32
         && d.texture == 0.0f32 && d.grain_amount == 0.0f32
@@ -247,6 +250,10 @@ pub enum Preparation { Passthrough(Output), Ready(PreparedPostLocal) }
 priv fn prepare(stop_local: bool, mut cache: DevelopCache, source_key: str, input: heme.core.RasterImage, recipe: Recipe, options: RenderOptions) -> Preparation
     needs { Strips } fails { heme.core.HemeError } {
     recipe.validate()?
+    if !recipe.film.enabled && cache.film_key.is_some() {
+        cache.film_key = .None
+        cache.film_lut = []
+    }
     check_tile(options)?
     check_rgb(input)?
     let space = options.output_space
@@ -267,9 +274,10 @@ priv fn prepare(stop_local: bool, mut cache: DevelopCache, source_key: str, inpu
     let keep = checkpoints(source,frame,recipe,local)
     if stop_local { keep.local = true }
     let useful = keep.local || keep.haze || keep.texture
-    let cached = useful && bytes+source_key.len() <= cache.max_bytes/2
+    let limit = (cache.max_bytes-cache.film_lut.len()*4)/2
+    let cached = useful && bytes+source_key.len() <= limit
     let edits = if cached { local_key(recipe,options) } else { Vec.new<u8>() }
-    cached = cached && bytes+source_key.len()+edits.len() <= cache.max_bytes/2
+    cached = cached && bytes+source_key.len()+edits.len() <= limit
     if useful && !cached { cache.counters.bypasses += 1 }
     let resume = if cached { cache_lookup(mut cache,source_key,source,frame,edits,recipe,options,local,keep,stop_local)? }
         else { Resume.Source }
@@ -294,6 +302,11 @@ priv fn prepare(stop_local: bool, mut cache: DevelopCache, source_key: str, inpu
         } else { denoised_input(input,recipe,frame)? }
         if cached {
             let image: Option<heme.core.RasterImage> = if keep.local { .Some(base.clone()) } else { .None }
+            // A source-independent film LUT may outlive the previous
+            // image. Evict an old airlight proxy before installing C2.
+            if source_key.len()+edits.len()+(if keep.local { bytes } else { 0u64 }) > cache.max_bytes-cache.used_bytes() {
+                drop_air(mut cache)
+            }
             cache.generation += 1
             cache.c2 = .Some(LocalEntry { source_key: source_key.clone(), source, samples: sampling(frame),
                 edits: move edits, plan: move plan, changed, image: move image })
@@ -314,7 +327,7 @@ priv fn prepare(stop_local: bool, mut cache: DevelopCache, source_key: str, inpu
             }
             dehaze_airlight(proxy, full_frame.scale)
         } else { [1.0f32; 3] }
-    } else { [1.0f32; 3] }
+    } else if cache.c3 is .Some(h) { h.air } else { [1.0f32; 3] }
     .Ready(PreparedPostLocal { image: move img, source_meta: source, airlight,
         generation: if cached { cache.generation } else { 0 }, haze_key: haze_key(recipe,frame),
         frame: move frame, resume, cached, keep })
@@ -356,11 +369,28 @@ priv fn render(mut cache: DevelopCache, source_key: str, input: heme.core.Raster
             // priority over a proxy retained from another render.
             if keep.haze && bytes > cache.max_bytes-cache.used_bytes() { drop_air(mut cache) }
             let image: Option<heme.core.RasterImage> = if keep.haze { .Some(img.clone()) } else { .None }
-            cache.c3 = .Some(HazeEntry { key: haze_key(recipe,frame), image: move image })
+            cache.c3 = .Some(HazeEntry { air,key: haze_key(recipe,frame), image: move image })
         }
     }
     if resume != .Texture {
-        if cached { cache_tone(mut cache,mut img,recipe,frame) }
+        if recipe.film.enabled {
+            let film = recipe.film.clamped()
+            let gate = film_gate(film,frame,p.source_meta,options)
+            let scatter = scatter_source(img,input,frame,air,recipe,options,gate,true)?
+            let key = film.color_key()
+            if cache.film_key is .Some(k) && k == key {
+                apply_film(mut img,gate,scatter,cache.film_lut)?
+            } else {
+                let lut = bake_film(film)
+                cache.counters.film_bakes += 1
+                apply_film(mut img,gate,scatter,lut)?
+                if FILM_LUT_BYTES <= cache.max_bytes-cache.used_bytes()+cache.film_lut.len()*4 {
+                    cache.film_key = .Some(move key)
+                    cache.film_lut = move lut
+                }
+            }
+            apply_tone(mut img,recipe,frame)
+        } else if cached { cache_tone(mut cache,mut img,recipe,frame) }
         else { apply_tone(mut img,recipe,frame) }
         if frame.texture_radius > 0 { texture(mut img, frame.texture_radius, recipe.detail.texture)? }
         if cached && keep.texture {

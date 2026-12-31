@@ -4,6 +4,10 @@ namespace heme.develop
 // parallel evaluation use the same kernels and identical strip boundaries.
 @derive(Copy)
 priv enum Pass {
+    Flux { plan: view Flux },
+    FilmLight { src: [f32],gate: view FilmGate },
+    FilmRender { plan: view FilmPass },
+    BakeFilm { plan: view Spectra, axis: [f32] },
     Local { plan: view LocalBlend },
     MatteGuide { rgb: [f32], matrix: view [f32; 9] },
     MatteBlend { src: [f32], amount: f32 },
@@ -43,6 +47,10 @@ priv enum Pass {
 
 priv fn run_strip(pass: Pass, k: u64, mut dst: [f32]) {
     match pass {
+        .Flux { plan } => flux_row(plan,k,mut dst),
+        .FilmLight { src,gate } => film_light(src,gate,k,mut dst),
+        .FilmRender { plan } => film_row(plan,k,mut dst),
+        .BakeFilm { plan,axis } => bake_slice(plan,axis,k,mut dst),
         .Local { plan } => local_row(plan,k,mut dst),
         .MatteGuide { rgb,matrix } => {
             for i in 0..dst.len() {

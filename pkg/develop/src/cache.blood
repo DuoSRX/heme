@@ -2,6 +2,7 @@ namespace heme.develop
 
 @derive(Eq, Show)
 pub struct CacheStats {
+    pub film_bakes: u64 = 0,
     pub c2_hits: u64 = 0,
     pub c2_misses: u64 = 0,
     pub c3_hits: u64 = 0,
@@ -33,6 +34,7 @@ priv struct LocalEntry {
 }
 
 priv struct HazeEntry {
+    air: [f32; 3],
     key: [u32; 5],
     image: Option<heme.core.RasterImage>,
 }
@@ -45,6 +47,8 @@ priv struct TextureEntry {
 /// One mutable cache per independent render stream. Each checkpoint shares
 /// its parent's key. Replacing a parent also discards all its descendants.
 pub struct DevelopCache {
+    film_key: Option<Film> = .None,
+    film_lut: Vec<f32> = [],
     max_bytes: u64,
     generation: u64 = 0,
     counters: CacheStats = CacheStats {},
@@ -72,7 +76,7 @@ priv fn rgb_bytes(img: heme.core.RasterImage) -> u64 { img.tile.f32_data.len()*4
 /// Retained sample and variable-length key bytes, excluding the fixed
 /// cache struct and transient working storage owned by the renderer.
 pub fn DevelopCache.used_bytes(c: DevelopCache) -> u64 {
-    let n = 0u64
+    let n = c.film_lut.len()*4
     if c.air is .Some(a) { n += rgb_bytes(a.image)+a.source_key.len() }
     if c.c2 is .Some(p) {
         n += p.source_key.len()+p.edits.len()
@@ -133,7 +137,7 @@ priv fn checkpoints(source: heme.core.ImageMeta, f: Framing, r: Recipe, local: b
             || f.scale != 1.0f32 || source.format != .F32 || source.color_space != f.dest.color_space
             || source.width != f.dest.width || source.height != f.dest.height,
         haze: (r.wb != WhiteBalance {}) || t.exposure_ev != 0.0f32 || r.detail.dehaze != 0.0f32,
-        texture: local_tone(r) || global_tone(t) || f.texture_radius > 0,
+        texture: !r.film.enabled && (local_tone(r) || global_tone(t) || f.texture_radius > 0),
     }
 }
 
@@ -149,7 +153,7 @@ priv fn cache_lookup(mut c: DevelopCache, source_key: str, source: heme.core.Ima
             return .Local
         }
         if !stop_local && c.c3 is .Some(h) && h.key == haze_key(r,frame) {
-            if c.c4 is .Some(t) && t.key == texture_key(r,frame) {
+            if !r.film.enabled && c.c4 is .Some(t) && t.key == texture_key(r,frame) {
                 c.counters.c4_hits += 1
                 return .Texture
             }

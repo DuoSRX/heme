@@ -1,0 +1,420 @@
+namespace heme.develop
+
+// Original parametric families. These are descriptive fits to the shape
+// and approximate gradients of photographic materials, not measured LUTs.
+// All density arithmetic uses base 10. Spectral quadrature is uniform in nm.
+@derive(Copy)
+priv struct Emulsion {
+    gamma: f32,
+    ceiling: f32,
+    shoulder: f32,
+    peaks: [f32; 3],
+    separation: f32,
+    tungsten: bool = false,
+    reversal: bool = false,
+    silver: bool = false,
+}
+
+priv fn emulsion(stock: FilmStock) -> Emulsion {
+    match stock {
+        .Portrait400 => Emulsion { gamma: 0.56f32, ceiling: 2.55f32, shoulder: 0.52f32, peaks: [620.0f32,540.0f32,452.0f32], separation: 0.88f32 },
+        .Daylight200 => Emulsion { gamma: 0.65f32, ceiling: 2.4f32, shoulder: 0.36f32, peaks: [610.0f32,548.0f32,448.0f32], separation: 1.16f32 },
+        .Cinema500T => Emulsion { gamma: 0.54f32, ceiling: 2.8f32, shoulder: 0.45f32, peaks: [628.0f32,539.0f32,455.0f32], separation: 0.96f32, tungsten: true },
+        .Halation800T => Emulsion { gamma: 0.64f32, ceiling: 2.6f32, shoulder: 0.34f32, peaks: [635.0f32,536.0f32,448.0f32], separation: 1.22f32, tungsten: true },
+        .VividSlide50 => Emulsion { gamma: 1.48f32, ceiling: 3.9f32, shoulder: 0.22f32, peaks: [635.0f32,535.0f32,445.0f32], separation: 1.42f32, reversal: true },
+        .NeutralSlide100 => Emulsion { gamma: 1.18f32, ceiling: 3.55f32, shoulder: 0.28f32, peaks: [621.0f32,541.0f32,451.0f32], separation: 0.97f32, reversal: true },
+        .ClassicMono400 => Emulsion { gamma: 0.69f32, ceiling: 2.15f32, shoulder: 0.48f32, peaks: [625.0f32,542.0f32,455.0f32], separation: 1.0f32, silver: true },
+        .FineMono100 => Emulsion { gamma: 0.62f32, ceiling: 2.45f32, shoulder: 0.26f32, peaks: [595.0f32,535.0f32,450.0f32], separation: 1.0f32, silver: true },
+    }
+}
+
+pub fn Film.monochrome(f: Film) -> bool {
+    f.stock == .ClassicMono400 || f.stock == .FineMono100 || f.process == .SilverGelatin
+}
+
+/// The cached transform is independent of image dimensions and all spatial edits.
+pub fn Film.color_key(f: Film) -> Film {
+    Film { enabled: true,stock: f.stock,process: f.process,push_ev: f.push_ev,print_exposure: f.print_exposure,
+        printer_c: f.printer_c,printer_m: f.printer_m,printer_y: f.printer_y,paper_grade: f.paper_grade,
+        preflash: f.preflash,dir_strength: f.dir_strength,glare: f.glare,tone_warmth: f.tone_warmth }
+}
+
+@inline
+priv fn transmission(d: f32) -> f32 { std.f32.exp2(-3.321928095f32*d) }
+
+priv fn bell(x: f32, center: f32, width: f32) -> f32 {
+    let t = (x-center)/width
+    std.f32.exp2(-0.72134752f32*t*t)
+}
+
+priv fn asymmetric(x: f32, center: f32, left: f32, right: f32) -> f32 {
+    bell(x,center,if x < center { left } else { right })
+}
+
+// Analytic fits to the CIE 1931 two-degree observer (Wyman et al.).
+priv fn observer(x: f32) -> [f32; 3] {
+    [1.056f32*asymmetric(x,599.8f32,37.9f32,31.0f32)+0.362f32*asymmetric(x,442.0f32,16.0f32,26.7f32)-0.065f32*asymmetric(x,501.1f32,20.4f32,26.2f32),
+     0.821f32*asymmetric(x,568.8f32,46.9f32,40.5f32)+0.286f32*asymmetric(x,530.9f32,16.3f32,31.1f32),
+     1.217f32*asymmetric(x,437.0f32,11.8f32,36.0f32)+0.681f32*asymmetric(x,459.0f32,26.0f32,13.8f32)]
+}
+
+// Relative Planck radiance, normalized at 560 nm. Daylight viewing uses
+// a smooth continuum approximation with the actual integrated white for CAT16.
+priv fn lamp(x: f32, kelvin: f32) -> f32 {
+    let u = 560.0f32/x
+    let k = 37066.0f32/kelvin
+    u*u*u*u*u*(std.f32.exp2(k)-1.0f32)/(std.f32.exp2(k*u)-1.0f32)
+}
+
+priv fn view_matrix(white: [f32; 3]) -> [f32; 9] {
+    let cone = [0.401288f32,0.650173f32,-0.051461f32,-0.250268f32,1.204414f32,0.045854f32,-0.002079f32,0.048952f32,0.953127f32]
+    let src = transform(cone,white[0],white[1],white[2])
+    let dst = transform(cone,0.95045593f32,1.0f32,1.08905775f32)
+    let scaled_cone = cone
+    for i in 0..9u64 { scaled_cone[i] *= dst[i/3]/src[i/3] }
+    product(inverse(xyz(.LinearDisplayP3)),product(inverse(cone),scaled_cone))
+}
+
+// Positive smooth partition of unity. The primary weights stay in [0,1]
+// and sum to a flat D65 reflector for neutral P3 input. Project the bases
+// through the stock sensitivities once, by linearity of the integral.
+priv fn primaries(x: f32) -> [f32; 3] {
+    let r = smooth((x-547.0f32)/61.0f32)
+    let b = 1.0f32-smooth((x-460.0f32)/61.0f32)
+    [r,1.0f32-r-b,b]
+}
+
+@derive(Copy)
+priv struct Band {
+    dye: [f32; 3],
+    reader: [f32; 3],
+    view: [f32; 3],
+    paper: f32,
+    base: f32,
+}
+
+priv struct Spectra {
+    film: Film,
+    stock: Emulsion,
+    layers: [f32; 9],
+    bands: Vec<Band>,
+    scan: bool,
+    direct: bool,
+    theater: bool,
+    surface: f32,
+    white: [f32; 3] = [1.0f32; 3],
+}
+
+priv fn spectra(f: Film) -> Spectra {
+    let s = emulsion(f.stock)
+    let scan = f.process == .LabScanWarm || f.process == .LabScanNeutral
+    let direct = f.process == .DirectSlide
+    let theater = f.process == .Theater23
+    let warm = f.process == .PrintWarm || f.process == .SilverGelatin
+    let filters = [f.printer_c,f.printer_m,f.printer_y]
+    let common = std.f32.min(filters[0],std.f32.min(filters[1],filters[2]))
+    let layers = [0.0f32; 9]
+    let reference = [0.0f32; 3]
+    let white = [0.0f32; 3]
+    let norm = [0.0f32; 3]
+    let bands = Vec.with_capacity<Band>(41)
+    for i in 0..41u64 {
+        let x = 380.0f32+i.to_f32()*10.0f32
+        let basis = primaries(x)
+        let daylight = lamp(x,6504.0f32)
+        let tungsten = lamp(x,3200.0f32)
+        let widths = [30.0f32,25.0f32,29.0f32]
+        let dye = [bell(x,645.0f32,47.0f32),bell(x,538.0f32,36.0f32),bell(x,442.0f32,43.0f32)]
+        let sum = dye[0]+dye[1]+dye[2]
+        let filter = 0.0f32
+        for j in 0..3u64 {
+            dye[j] /= sum
+            let sens = bell(x,s.peaks[j],widths[j]/std.f32.sqrt(s.separation))
+            for c in 0..3u64 { layers[3*j+c] += sens*daylight*basis[c] }
+            // The input has already been balanced to the working D65 white.
+            reference[j] += sens*daylight
+            filter += (filters[j]-common)*basis[j]
+        }
+        let illuminant = if warm { lamp(x,5003.0f32) } else { daylight }
+        let view = observer(x)
+        for j in 0..3u64 { view[j] *= illuminant; white[j] += view[j] }
+        let mask = if s.silver || s.reversal { 0.04f32 } else { 0.14f32+0.29f32*dye[1]+0.61f32*dye[2] }
+        let fog = 0.016f32*std.f32.max(f.push_ev,0.0f32)
+        let light = if scan { 1.0f32 } else { tungsten }
+        let peaks = if scan { [630.0f32,530.0f32,465.0f32] } else { [640.0f32,540.0f32,450.0f32] }
+        let width = if scan { 11.0f32 } else { 22.0f32 }
+        let reader = [0.0f32; 3]
+        let points = if theater { 0.025f32*12.0f32 } else { 0.25f32 }
+        for j in 0..3u64 {
+            let response = light*bell(x,peaks[j],width)
+            reader[j] = response*transmission(points*filter)
+            norm[j] += response*transmission(mask+0.8f32)
+        }
+        let paper = if warm { 0.969f32-0.035f32*basis[2] } else { 0.973f32-0.018f32*basis[0] }
+        bands.push(Band { dye,reader,view,paper,base: mask+fog })
+    }
+    // Normalize to unfiltered mid-gray transmission, including base + mask.
+    let cat = view_matrix(white)
+    for band in mut bands {
+        for j in 0..3u64 { band.reader[j] /= norm[j] }
+        band.view = transform(cat,band.view[0],band.view[1],band.view[2])
+    }
+    for i in 0..9u64 { layers[i] /= reference[i/3] }
+    let fresnel = (0.53f32/2.53f32)*(0.53f32/2.53f32)
+    let glare = f.glare*0.01f32
+    let surface = fresnel*(if f.process == .SilverGelatin { glare*glare } else { glare })
+    let p = Spectra { film: f.clone(),stock: s,layers,bands: move bands,scan,direct,theater,surface }
+    if !direct {
+        // Unfiltered clear slide (D_min) or fully developed negative,
+        // relative to the same 0.8 D mid-gray reference as the reader.
+        // Calibrate before applying user filtration, exposure and flash.
+        let light = transmission(if s.reversal { 0.4f32 } else { s.ceiling-0.8f32 })
+        p.white = receive(p,[light; 3],0.0f32)
+    }
+    move p
+}
+
+// Smoothed positive part at each end of a straight D-logE line.
+// Anchor the middle exactly even with different toe and shoulder widths.
+@inline
+priv fn soft_end(v: f32, width: f32) -> f32 {
+    0.5f32*(v+std.f32.sqrt(v*v+width*width))
+}
+
+@inline
+priv fn characteristic(delta: f32, mid: f32, ceiling: f32, toe: f32, shoulder: f32) -> f32 {
+    let x = mid+delta
+    let z = soft_end(x,toe)-soft_end(x-ceiling,shoulder)
+    std.f32.clamp(z+mid-soft_end(mid,toe)+soft_end(mid-ceiling,shoulder),0.0f32,ceiling)
+}
+
+@inline
+priv fn log_exposure(v: f32) -> f32 { 0.301029996f32*std.f32.log2(std.f32.max(0.0000001f32,v)) }
+
+priv fn expose(p: Spectra, rgb: [f32; 3]) -> [f32; 3] {
+    let scale = std.f32.max(0.0000001f32,std.f32.max(rgb[0],std.f32.max(rgb[1],rgb[2])))
+    let e = transform(p.layers,rgb[0]/scale,rgb[1]/scale,rgb[2]/scale)
+    let s = p.stock
+    let f = p.film
+    if s.silver {
+        let v = if f.stock == .FineMono100 { 0.065f32*e[0]+0.735f32*e[1]+0.2f32*e[2] }
+            else { 0.315f32*e[0]+0.49f32*e[1]+0.195f32*e[2] }
+        e = [v; 3]
+    }
+    let gradient = s.gamma*(1.0f32+0.13f32*f.push_ev)*(if s.reversal { -1.0f32 } else { 1.0f32 })
+    for i in 0..3u64 {
+        // Push development recovers most of the speed in the straight
+        // line. It cannot recover the lost shadow exposure in the toe.
+        let v = log_exposure(e[i]*scale/0.18f32)-0.30103f32*f.push_ev
+        e[i] = v+0.255f32*f.push_ev*smooth((v+2.4f32)*0.65f32)
+    }
+    let dir = f.dir_strength*0.01f32*s.separation
+    let d = [0.0f32; 3]
+    for i in 0..3u64 {
+        let j = (i+1)%3
+        let k = (i+2)%3
+        // Inhibition matrix rows sum to zero. Limit the contribution
+        // of a completely unexposed layer to its available density range.
+        let a = std.f32.clamp(e[i]-e[j],-1.0f32,1.0f32)
+        let b = std.f32.clamp(e[i]-e[k],-1.0f32,1.0f32)
+        let shift = if s.silver { 0.0f32 } else { dir*(0.31f32*a+0.22f32*b) }
+        let roll = if i == 0 && f.stock == .Portrait400 { 0.64f32 } else { s.shoulder }
+        d[i] = characteristic(gradient*(e[i]+shift),0.8f32,s.ceiling,0.27f32,roll)
+    }
+    d
+}
+
+@inline
+priv fn optical_density(d: [f32; 3], dye: [f32; 3]) -> f32 {
+    d[0]*dye[0]+d[1]*dye[1]+d[2]*dye[2]
+}
+
+priv fn paper_density(p: Spectra, light: [f32; 3], flash: f32) -> [f32; 3] {
+    let f = p.film
+    let grade = f.paper_grade
+    let d = [0.0f32; 3]
+    for j in 0..3u64 {
+        let v = log_exposure(light[j]+flash)
+        if p.theater {
+            // Time the cinema negatives for a gentler shadow gradient.
+            let gamma = if p.stock.tungsten { 2.7f32 } else { 3.4f32 }
+            d[j] = characteristic(gamma*v,0.78f32,3.65f32,0.32f32,0.49f32)
+        } else if f.process == .SilverGelatin {
+            let soft = characteristic(1.36f32*log_exposure(light[1]+flash),0.49f32,2.05f32,0.34f32,0.4f32)
+            let hard = characteristic(3.68f32*log_exposure(light[2]+flash),0.49f32,2.42f32,0.28f32,0.31f32)
+            let density = mix(soft,hard,smooth(grade*0.2f32))
+            // Retain mid-gray while extending the reflective black density.
+            let deep = std.f32.max(0.0f32,density-0.49f32)
+            return [density+0.44f32*deep*smooth(deep); 3]
+        } else {
+            let gamma = (if f.process == .PrintWarm { 2.28f32 } else { 2.48f32 })+0.1f32*(grade-2.0f32)
+            d[j] = characteristic(gamma*v,0.49f32,2.24f32,0.38f32,0.43f32)
+        }
+    }
+    d
+}
+
+priv fn view_print(p: Spectra, d: [f32; 3]) -> [f32; 3] {
+    let rgb = [0.0f32; 3]
+    for band in p.bands.view_of() {
+        let density = optical_density(d,band.dye)
+        // Reflection density covers two traversals of the dye layer.
+        let t = transmission(density)
+        let value = if p.direct || p.theater { t } else {
+            let rt = t*band.paper
+            p.surface+(1.0f32-p.surface)*0.4f32*rt/(1.0f32-0.6f32*rt)
+        }
+        for j in 0..3u64 { rgb[j] += value*band.view[j] }
+    }
+    rgb
+}
+
+priv fn positive(p: Spectra, d: [f32; 3]) -> [f32; 3] {
+    let f = p.film
+    let gain = std.f32.exp2(f.print_exposure)
+    if p.direct {
+        let slide = [0.0f32; 3]
+        for j in 0..3u64 {
+            // A negative needs a positive interduplicate for projection.
+            slide[j] = if p.stock.reversal { d[j] }
+                else { characteristic(1.7f32*(0.8f32-d[j]),0.8f32,3.6f32,0.31f32,0.42f32) }
+        }
+        let v = view_print(p,slide)
+        // Project relative to clear film. A brighter lamp increases
+        // shadow exposure while rolling smoothly into screen white.
+        for j in 0..3u64 {
+            v[j] /= gain+std.f32.max(0.0f32,1.0f32-gain)*std.f32.max(0.0f32,v[j])
+        }
+        return v
+    }
+    let light = [0.0f32; 3]
+    for band in p.bands.view_of() {
+        let t = transmission(band.base+optical_density(d,band.dye))
+        for j in 0..3u64 { light[j] += t*band.reader[j] }
+    }
+    for j in 0..3u64 {
+        // Reverse the polarity only once for E-6. Compress the higher
+        // reversal density range for the receiving paper or scanner.
+        if p.stock.reversal { light[j] = 1.0f32/std.f32.sqrt(light[j]) }
+        light[j] *= gain
+    }
+    let v = receive(p,light,f.preflash*0.00055f32)
+    for j in 0..3u64 {
+        // Ease in the white correction to preserve the calibrated toe.
+        let relative = v[j]/p.white[j]
+        v[j] = mix(v[j],relative,smooth(relative))
+    }
+    v
+}
+
+priv fn receive(p: Spectra, incident: [f32; 3], flash: f32) -> [f32; 3] {
+    let light = incident
+    if p.scan {
+        let warm = p.film.process == .LabScanWarm
+        for j in 0..3u64 {
+            let linear = 1.0f32/light[j]
+            let signal = std.f32.pow(linear,if warm { 2.43f32 } else { 2.1f32 })
+            light[j] = signal/(4.55f32+signal*(if warm { 1.04f32 } else { 1.0f32 }))
+        }
+        return light
+    }
+    view_print(p,paper_density(p,light,flash))
+}
+
+priv fn spectral_sample(p: Spectra, rgb: [f32; 3]) -> [f32; 3] {
+    let v = positive(p,expose(p,rgb))
+    let f = p.film
+    let y = unit(0.22897456f32*v[0]+0.69173852f32*v[1]+0.07928691f32*v[2])
+    // Exposure fog is additive above. Compensate at the black point for
+    // preflashed paper so the displayed toe opens up instead of plugging.
+    let fog = if p.direct || p.scan { 0.0f32 } else { 0.00016f32*f.preflash*(1.0f32-y)*(1.0f32-y) }
+    if f.monochrome() {
+        let tone = f.tone_warmth*0.01f32
+        let black = 1.0f32-y
+        let depth = std.f32.max(0.0f32,-tone)*black*black
+        let value = (y+fog)*transmission(0.15f32*depth)
+        let amber = std.f32.max(0.0f32,tone)*smooth(y*7.0f32)*(1.0f32-0.65f32*y)
+        return [value*(1.0f32+0.23f32*amber+0.035f32*depth),value*(1.0f32-0.02f32*amber-0.055f32*depth),
+            value*(1.0f32-0.34f32*amber+0.14f32*depth)]
+    }
+    let shadow = 1.0f32-smooth(3.0f32*y)
+    let warm = if f.process == .LabScanWarm { 0.057f32 } else if p.theater { 0.081f32 } else { 0.0f32 }
+    // Keep the illuminant character in the shadows, with clear whites.
+    let tint = 1.0f32-smooth((y-0.6f32)*2.5f32)
+    let cool = if p.stock.tungsten { (0.09f32-0.75f32*warm)*shadow } else { 0.0f32 }
+    let split = warm*(1.0f32-1.75f32*shadow)*tint-cool
+    v[0] *= 1.0f32+split
+    v[1] *= 1.0f32+0.27f32*warm*shadow
+    v[2] *= 1.0f32-split
+    if f.stock == .Daylight200 { v[0] *= 1.0f32+0.045f32*tint; v[2] *= 1.0f32-0.049f32*tint }
+    for j in 0..3u64 { v[j] = std.f32.max(0.0f32,v[j]+fog) }
+    v
+}
+
+// ACEScct S-2016-001. Store linear Display P3, red varying fastest.
+// Align zero and diffuse white to vertices 2 and 17. Keep negative
+// samples in the linear toe so interpolation never straddles a clamp.
+priv const FILM_SCALE: f32 = 15.0f32/(9.72f32/17.52f32-0.07290553f32)
+
+priv fn unshape(t: f32) -> f32 {
+    let code = (32.0f32*t-2.0f32)/FILM_SCALE+0.07290553f32
+    if code <= 0.15525114f32 { (code-0.07290553f32)/10.54023774f32 }
+    else { std.f32.exp2(code*17.52f32-9.72f32) }
+}
+
+@inline
+priv fn shape(x: f32) -> f32 {
+    let v = if x <= 0.0078125f32 { 10.54023774f32*x+0.07290553f32 } else { (std.f32.log2(x)+9.72f32)/17.52f32 }
+    std.f32.clamp(2.0f32+FILM_SCALE*(v-0.07290553f32),0.0f32,32.0f32)
+}
+
+pub const FILM_LUT_BYTES: u64 = 33*33*33*3*4
+
+@overflow(wrap)
+priv fn bake_slice(p: Spectra, axis: [f32], z: u64, mut dst: [f32]) {
+    for y in 0..33u64 {
+        for x in 0..33u64 {
+            let v = spectral_sample(p,[axis[x],axis[y],axis[z]])
+            for j in 0..3u64 { dst[(y*33+x)*3+j] = v[j] }
+        }
+    }
+}
+
+priv fn bake_film(f: Film) -> Vec<f32> needs { Strips } {
+    let plan = spectra(f)
+    let axis = [unshape(i.to_f32()/32.0f32) for i in 0..33u64]
+    let data = Vec.filled<f32>(FILM_LUT_BYTES/4,0.0f32)
+    Strips.run(.BakeFilm { plan, axis: axis.view_of() },mut data[..],33*33*3)
+    move data
+}
+
+pub fn film_lut_parallel(f: Film) -> Vec<f32> needs { std.tasks.Tasks } {
+    provide { Parallel } { bake_film(f.clamped()) }
+}
+
+@inline
+@overflow(wrap)
+priv fn film_lookup(data: [f32], value: [f32; 3]) -> [f32; 3] {
+    let f = [shape(value[0]),shape(value[1]),shape(value[2])]
+    let step = [3u64,99,3267]
+    let base = 0u64
+    for j in 0..3u64 {
+        let i = std.num.min(f[j].to_u64(),31u64)
+        base += step[j]*i
+        f[j] -= i.to_f32()
+    }
+    let a = 0u64
+    let b = 1u64
+    let c = 2u64
+    if f[a] < f[b] { let t = a; a = b; b = t }
+    if f[b] < f[c] { let t = b; b = c; c = t }
+    if f[a] < f[b] { let t = a; a = b; b = t }
+    let j = base+step[a]
+    let k = j+step[b]
+    let end = k+step[c]
+    let q = [0.0f32; 3]
+    for t in 0..3u64 {
+        q[t] = (1.0f32-f[a])*data[base+t]+(f[a]-f[b])*data[j+t]+(f[b]-f[c])*data[k+t]+f[c]*data[end+t]
+    }
+    q
+}

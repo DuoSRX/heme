@@ -183,6 +183,10 @@ pub fn scaled(radius: u64, scale: f32) -> u64 {
 // and interpolate coefficients from grid cells up to four pixels apart.
 priv fn filter_margin(r: Recipe, radius: u64, scale: f32) -> u64 {
     let pad = 0u64
+    if r.film.enabled {
+        if r.film.scatter() { pad = 36 }
+        if r.film.acutance > 0.0f32 { pad = std.num.max(12u64,pad) }
+    }
     if r.denoise.luma > 0.0f32 {
         // A one-pixel impulse neighborhood, two taps each way per
         // wavelet level and one final stride for the edge gradient.

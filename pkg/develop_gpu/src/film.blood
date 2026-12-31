@@ -1,0 +1,157 @@
+namespace heme.develop.gpu
+
+priv const FILM: u64 = 20
+priv const MID: u64 = 21
+priv const FAR: u64 = 22
+priv const CORE_WEIGHTS: u64 = 23
+
+priv fn discard_film(mut s: GpuDevelopSession) needs { ComputeBackend } {
+    for i in FILM..24u64 { release(mut s,i) }
+    s.film_key = .None
+    s.scatter_key = .None
+    s.scatter = heme.develop.FilmMap {}
+}
+
+// Keep the two scalar PSF planes resident across grain and amount drags.
+// External proxies have no immutable generation, so always refresh those.
+priv fn prepare_film(mut s: GpuDevelopSession, p: heme.develop.PreparedPostLocal, input: heme.core.RasterImage,
+    r: heme.develop.Recipe, o: heme.develop.RenderOptions) needs { ComputeBackend,std.tasks.Tasks }
+    fails { ComputeError,heme.core.HemeError } {
+    let f = r.film.clamped()
+    let key = f.color_key()
+    let cached = s.film_key is .Some(k) && k == key
+    if !cached {
+        let lut = heme.develop.film_lut_parallel(f)
+        let _ = upload(mut s,FILM,lut)?
+        s.film_key = .Some(move key)
+        s.stats.film_bakes += 1
+    }
+    if !f.scatter() {
+        release(mut s,MID)
+        release(mut s,FAR)
+        release(mut s,CORE_WEIGHTS)
+        s.scatter_key = .None
+        s.scatter = heme.develop.FilmMap {}
+        return
+    }
+    let gate = heme.develop.film_gate(f,p.frame,p.source_meta,o)
+    let k = ScatterKey { haze: p.haze_key,format: f.format,radius: f.halation_radius,threshold: f.halation_threshold,
+        cropped: r.crop.left > 0.0f32 || r.crop.top > 0.0f32 || r.crop.right < 1.0f32 || r.crop.bottom < 1.0f32 }
+    if o.film_proxy.is_none() && s.scatter_key == .Some(k) { return }
+    let proxy = heme.develop.film_scatter_parallel(p,input,r,o,gate)?
+    let _ = upload(mut s,MID,proxy.mid)?
+    let _ = upload(mut s,FAR,proxy.far)?
+    s.scatter = proxy.map
+    s.scatter_key = if o.film_proxy.is_none() { .Some(k) } else { .None }
+}
+
+priv fn film_pass(mut s: GpuDevelopSession, cmd: u64, rect: heme.core.TileRect, g: heme.develop.FilmGate,
+    src: u64, dst: u64) needs { ComputeBackend } fails { ComputeError,heme.core.HemeError } {
+    let w = rect.w.to_f32()
+    let h = rect.h.to_f32()
+    let map = s.scatter
+    let lut = s.buffers[FILM].id
+    let core = lut
+    let mid = lut
+    let far = lut
+    if map.w != 0 {
+        let n = rect.area()*4
+        let flux = storage(mut s,A,n)?
+        let temp = storage(mut s,B,n)?
+        core = storage(mut s,C,n)?
+        mid = s.buffers[MID].id
+        far = s.buffers[FAR].id
+        run(mut s,cmd,"k_film_flux",[src,flux],[w,h,g.light[3],g.light[4],g.light[5],g.threshold],rect.w,rect.h)?
+        blur(mut s,cmd,rect,heme.core.build_gaussian_kernel_1d(g.sigma)?,CORE_WEIGHTS,flux,temp,core)?
+    }
+    let params: Vec<f32> = [w,h,rect.x.to_f32(),rect.y.to_f32(),g.x,g.y,g.dx,g.dy,g.fine,g.coarse,
+        g.fine_gain,g.coarse_gain,g.color,g.halo,g.bloom,g.edge,g.neighbor.to_f32(),
+        map.w.to_f32(),map.h.to_f32(),map.x,map.y,map.dx,map.dy,g.light[3],g.light[4],g.light[5]]
+    append(mut params,g.forward)
+    append(mut params,g.back)
+    run(mut s,cmd,"k_film",[src,lut,core,mid,far,dst],params,rect.w,rect.h)?
+}
+
+// Append only when Film is active. Disabled renders compile the ordinary library.
+priv fn film_kernels() -> str {
+    r#"struct FilmLight { float w,h,m[3],threshold; };
+kernel void k_film_flux(IN(float4,src,0),OUT(float,dst,1),PARAM(FilmLight,2),XY) {
+    INDEX;
+    float l=max(0.f,lum(p.m,src[i].rgb)),d=l-p.threshold,knee=.25f*p.threshold;
+    float base=d>=knee?d:(d<=-knee?0.f:quotient((d+knee)*(d+knee),p.threshold));
+    dst[i]=base+3.f*ease((l-.65f)*3.f)*ease((d+knee)*2.5f);
+}
+
+struct Film {
+    float w,h,tx,ty,x,y,dx,dy,fine,coarse,fineGain,coarseGain,color,halo,bloom,edge,neighbor;
+    float pw,ph,px,py,pdx,pdy,light[3],forward[9],back[9];
+};
+
+float filmPcg(uint x,uint y,uint seed) {
+    uint state=(x+y*0x9e3779b9u+seed)*747796405u+2891336453u;
+    uint word=((state>>((state>>28)+4))^state)*277803737u;
+    return float(((word>>22)^word)>>8)*(1.f/16777216.f)-.5f;
+}
+float clumps(float2 pos,uint seed) {
+    uint x=uint(pos.x),y=uint(pos.y);
+    float a=ease(pos.x-float(x)),b=ease(pos.y-float(y));
+    float u=LERP(filmPcg(x,y,seed),filmPcg(x+1,y,seed),a);
+    float v=LERP(filmPcg(x,y+1,seed),filmPcg(x+1,y+1,seed),a);
+    return LERP(u,v,b);
+}
+float population(constant Film &p,float2 pos,uint seed) {
+    return p.fineGain*clumps(pos*p.fine,seed)+p.coarseGain*clumps(pos*p.coarse,seed^0x713af91bu);
+}
+float filmScatter(constant Film &p,device const float *plane,float2 pos) {
+    float2 q=clamp(float2(p.px,p.py)+pos*float2(p.pdx,p.pdy)-.5f,0.f,float2(p.pw,p.ph)-1);
+    uint2 a=uint2(q),b=min(a+1,uint2(p.pw,p.ph)-1);
+    float2 t=q-float2(a);
+    uint w=uint(p.pw);
+    float u=LERP(plane[a.y*w+a.x],plane[a.y*w+b.x],t.x);
+    float v=LERP(plane[b.y*w+a.x],plane[b.y*w+b.x],t.x);
+    return LERP(u,v,t.y);
+}
+float filmShape(float v) {
+    float code=v<=.0078125f?10.54023774f*v+.07290553f:quotient(logRN(v)+9.72f,17.52f);
+    return clamp(2.f+(15.f/(9.72f/17.52f-.07290553f))*(code-.07290553f),0.f,32.f);
+}
+kernel void k_film(IN(float4,src,0),IN(float,lut,1),IN(float,core,2),IN(float,mid,3),
+                   IN(float,farPlane,4),OUT(float4,dst,5),PARAM(Film,6),XY) {
+    INDEX;
+    float2 pos=float2(xy)+float2(p.tx,p.ty)+.5f;
+    float3 v=matrix3(p.forward,src[i].rgb);
+    if(p.edge>0) {
+        uint a=uint(p.neighbor);
+        float center=max(0.f,lum(p.light,src[i].rgb));
+        float mean=.25f*(max(0.f,lum(p.light,src[y*w+before(x,a)].rgb))
+            +max(0.f,lum(p.light,src[y*w+min(w-1,x+a)].rgb))
+            +max(0.f,lum(p.light,src[before(y,a)*w+x].rgb))
+            +max(0.f,lum(p.light,src[min(h-1,y+a)*w+x].rgb)));
+        float d=quotient(center-mean,.04f+center+mean);
+        v*=1+p.edge*d*(1-d*d);
+    }
+    if(p.pw>0) {
+        float m=filmScatter(p,mid,pos),f=filmScatter(p,farPlane,pos),c=core[i];
+        float glow=p.bloom*(.18f*m+.82f*f);
+        v.x+=p.halo*(.36f*c+.48f*m+.16f*f)+glow;
+        v.y+=p.halo*(.012f*c-.040f*m-.012f*f)+glow;
+        v.z+=glow;
+    }
+    float3 q=float3(filmShape(v.x),filmShape(v.y),filmShape(v.z));
+    uint3 idx=min(uint3(q),31u);
+    float3 rgb=tetrahedron(lut,33,idx,q-float3(idx));
+    if(p.fineGain>0) {
+        float2 uv=float2(p.x,p.y)+pos*float2(p.dx,p.dy);
+        float common=population(p,uv,0);
+        for(uint j=0;j<3;j++) {
+            float n=common;
+            if(p.color>0 && j) n=LERP(common,population(p,uv,j*0x617bb41du),p.color);
+            float a=saturate((rgb[j]-.008f)*1.025f);
+            float slope=4*a*(1-a);
+            rgb[j]=max(0.f,rgb[j]+n*slope*sqrt(slope));
+        }
+    }
+    dst[i]=float4(matrix3(p.back,rgb),1);
+}
+"#
+}

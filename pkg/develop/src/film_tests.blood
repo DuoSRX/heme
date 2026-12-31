@@ -1,0 +1,377 @@
+namespace heme.develop
+
+priv fn film_gray(p: Spectra, v: f32) -> f32 {
+    let q = spectral_sample(p,[v; 3])
+    0.22897456f32*q[0]+0.69173852f32*q[1]+0.07928691f32*q[2]
+}
+
+test "Film all 56 positive media have monotone gray axes and finite HDR colors" {
+    for stock in [FilmStock.Portrait400,.Daylight200,.Cinema500T,.Halation800T,.VividSlide50,.NeutralSlide100,.ClassicMono400,.FineMono100] {
+        for process in [FilmProcess.LabScanWarm,.LabScanNeutral,.PrintWarm,.PrintCool,.Theater23,.SilverGelatin,.DirectSlide] {
+            let f = Film { enabled: true,stock,process }
+            let p = spectra(f)
+            let last = 0.0f32
+            for i in 0..257u64 {
+                let x = unshape(i.to_f32()/256.0f32)
+                let y = film_gray(p,x)
+                assert std.f32.is_finite(y) && y >= 0.0f32 && y+0.00001f32 >= last
+                assert y-last < 0.13f32
+                last = y
+            }
+            let mid = film_gray(p,0.18f32)
+            assert mid > 0.06f32 && mid < 0.46f32 && last > mid+0.3f32
+            for v in [[0.18f32; 3],[0.8f32,0.07f32,0.12f32],[0.0f32,8.0f32,0.0f32],[0.0f32,0.0f32,64.0f32]] {
+                let q = spectral_sample(p,v)
+                for c in q { assert std.f32.is_finite(c) && c >= 0.0f32 }
+                if f.monochrome() { assert q[0] == q[1] && q[1] == q[2] }
+            }
+        }
+    }
+}
+
+test "Film stock separation, push, flash, filtration and density toning" {
+    let f = Film { enabled: true,process: .LabScanNeutral }
+    let portrait = spectra(f)
+    let red = [0.63f32,0.13f32,0.08f32]
+    let a = spectral_sample(portrait,red)
+    f.stock = .VividSlide50
+    let b = spectral_sample(spectra(f),red)
+    assert b[0]-b[2] > a[0]-a[2]
+    f.stock = .ClassicMono400
+    let classic = spectral_sample(spectra(f),[1.0f32,0.0f32,0.0f32])
+    f.stock = .FineMono100
+    let fine = spectral_sample(spectra(f),[1.0f32,0.0f32,0.0f32])
+    assert fine[0] < classic[0]
+    f.stock = .Portrait400
+    f.push_ev = 1.0f32
+    let pushed = spectra(f)
+    assert film_gray(pushed,0.36f32)-film_gray(pushed,0.09f32) > film_gray(portrait,0.36f32)-film_gray(portrait,0.09f32)
+    f.push_ev = 0.0f32
+    f.process = .PrintWarm
+    let paper = spectra(f)
+    f.printer_c = 0.6f32
+    f.printer_m = 0.6f32
+    f.printer_y = 0.6f32
+    assert spectral_sample(paper,red) == spectral_sample(spectra(f),red)
+    f.preflash = 80.0f32
+    assert film_gray(spectra(f),0.002f32) > film_gray(paper,0.002f32)
+    f = Film { enabled: true,process: .SilverGelatin }
+    let silver = spectra(f)
+    f.tone_warmth = -80.0f32
+    let selenium = spectral_sample(spectra(f),[0.018f32; 3])
+    assert selenium[2] > selenium[0] && selenium[1] < film_gray(silver,0.018f32)
+    f.tone_warmth = 80.0f32
+    let amber = spectral_sample(spectra(f),[0.34f32; 3])
+    assert amber[0] > amber[1] && amber[1] > amber[2]
+}
+
+priv fn film_input(w: u32, h: u32, v: f32) -> heme.core.RasterImage fails { heme.core.HemeError } {
+    let m = heme.core.ImageMeta.new(w,h,.F32,.LinearDisplayP3,.Rgb)?
+    heme.core.RasterImage.from_f32(m,Vec.filled<f32>(m.total_samples(),v))?
+}
+
+test "Film disabled passthrough, recipe migration and independently cached LUT" {
+    let img = film_input(32,9,8.0f32)?
+    let o = RenderOptions { output_space: .LinearDisplayP3,output_format: .F32 }
+    let r = std.json.decode<Recipe>("{}")?
+    assert r.film == Film {}
+    r.film.grain = 100.0f32
+    r.film.bloom = 90.0f32
+    let c = DevelopCache.new()
+    assert process_cached(mut c,"img",img,r,o)?.image == img
+    assert c.used_bytes() == 0 && c.stats().film_bakes == 0
+    r.film.enabled = true
+    r.film.push_ev = 8.0f32
+    let a = process_cached(mut c,"img",img,r,o)?
+    r.film.push_ev = 3.0f32
+    assert process_cached(mut c,"img",img,r,o)?.image == a.image
+    r.film.acutance = 50.0f32
+    r.film.bloom = 0.0f32
+    r.film.halation = 16.0f32
+    r.tone.contrast = 22.0f32
+    let _ = process_cached(mut c,"img",img,r,o)?
+    assert c.stats().film_bakes == 1
+    r.film.dir_strength = 25.0f32
+    let _ = process_cached(mut c,"img",img,r,o)?
+    assert c.stats().film_bakes == 2
+    assert std.json.decode<Recipe>(std.json.encode(r))? == r
+}
+
+test "Film halation is red, format dependent and reaches a subrect from an external frame" {
+    let img = film_input(512,16,0.05f32)?
+    for y in 0..16u64 {
+        for x in 0..256u64 {
+            for k in 0..3u64 { img.tile.f32_data[(y*512+x)*3+k] = 8.0f32 }
+        }
+    }
+    let o = RenderOptions { output_space: .LinearDisplayP3,output_format: .F32 }
+    let c = DevelopCache.new()
+    let r = Recipe { film: Film { enabled: true,process: .LabScanNeutral,halation: 90.0f32 } }
+    let previous = 10.0f32
+    for format in [FilmFormat.Cine16,.Mm35,.Medium120,.Large4x5] {
+        r.film.format = format
+        let out = process_cached(mut c,"step",img,r,o)?
+        let v = out.image.tile.f32_data.view_of()
+        let j = 257u64*3
+        assert v[j] > v[j+1] && v[j+1] > v[j+2]
+        assert v[260*3] < previous
+        previous = v[260*3]
+    }
+    r.film.format = .Mm35
+    let full = process_cached(mut c,"step",img,r,o)?
+    let tile = film_input(256,16,0.05f32)?
+    o.tile_u0 = 0.5f32
+    let dark = process_cached(mut c,"tile",tile,r,o)?
+    o.film_proxy = .Some(move img)
+    let lit = process_cached(mut c,"tile",tile,r,o)?
+    assert lit.image.tile.f32_data[12] > dark.image.tile.f32_data[12]
+    assert lit.image.tile.f32_data[12] == full.image.tile.f32_data[260*3]
+}
+
+test "Film grain physical coordinates survive crop, rotation and subrect" {
+    let img = film_input(1600,8,0.18f32)?
+    let o = RenderOptions { output_space: .LinearDisplayP3,output_format: .F32 }
+    let c = DevelopCache.new()
+    let r = Recipe { film: Film { enabled: true,grain: 75.0f32 } }
+    let full = process_cached(mut c,"full",img,r,o)?
+    r.crop.left = 0.25f32
+    r.crop.right = 0.75f32
+    let crop = process_cached(mut c,"full",img,r,o)?
+    r.crop = Crop { turns: 2 }
+    let rotated = process_cached(mut c,"full",img,r,o)?
+    r.crop = Crop {}
+    o.tile_u0 = 0.25f32
+    o.tile_u1 = 0.75f32
+    let tile = process_cached(mut c,"tile",film_input(800,8,0.18f32)?,r,o)?
+    assert crop.image == tile.image
+    for x in 0..800u64 {
+        let expected = full.image.tile.f32_data[(x+400)*3]
+        assert tile.image.tile.f32_data[x*3] == expected
+        assert rotated.image.tile.f32_data[(1600*8-401-x)*3] == expected
+    }
+}
+
+priv fn grain_variance(width: u32, value: f32) -> f32 fails { heme.core.HemeError } {
+    let m = heme.core.ImageMeta.new(width,8,.F32,.LinearDisplayP3,.Rgb)?
+    let f = Film { enabled: true,grain: 75.0f32,grain_color: 100.0f32 }
+    let gate = film_gate(f,framing(m,Recipe {},0)?,m,RenderOptions {})
+    let energy = 0.0f32
+    for i in 0..width.to_u64() {
+        let rgb = [value; 3]
+        grain_film(gate,i.to_f32()+0.5f32,0.5f32,mut rgb)
+        let d = rgb[0]-value
+        energy += d*d
+    }
+    energy/width.to_f32()
+}
+
+test "Film measured grain variance rolls off at both density limits and across apertures" {
+    let preview = grain_variance(1600,0.4f32)?
+    let native = grain_variance(9504,0.4f32)?
+    assert preview > 0.0f32 && preview < native
+    assert grain_variance(9504,0.002f32)? == 0.0f32
+    assert grain_variance(9504,1.0f32)? == 0.0f32
+}
+
+test "Film ACEScct tetrahedra preserve the diagonal through six highlight stops" {
+    let f = Film { enabled: true,stock: .VividSlide50,process: .DirectSlide }
+    let data = provide { Serial } { bake_film(f) }
+    assert data.len()*4 == FILM_LUT_BYTES
+    let last = 0.0f32
+    for i in 0..1025u64 {
+        let x = std.f32.exp2(i.to_f32()/64.0f32-10.0f32)
+        let q = film_lookup(data,[x; 3])
+        for v in q { assert std.f32.is_finite(v) && v >= 0.0f32 }
+        assert q[1]+0.00001f32 >= last && q[1]-last < 0.012f32
+        last = q[1]
+    }
+    assert shape(64.0f32) < 32.0f32 && shape(8.0f32) > shape(1.0f32)
+}
+
+test "Film all 56 LUTs preserve gray ramps, white reach and saturated P3 primaries" {
+    provide { std.tasks.PoolTasks } {
+        for stock in [FilmStock.Portrait400,.Daylight200,.Cinema500T,.Halation800T,.VividSlide50,.NeutralSlide100,.ClassicMono400,.FineMono100] {
+            for process in [FilmProcess.LabScanWarm,.LabScanNeutral,.PrintWarm,.PrintCool,.Theater23,.SilverGelatin,.DirectSlide] {
+                let f = Film { enabled: true,stock,process }
+                let data = film_lut_parallel(f)
+                for v in data.view_of() { assert std.f32.is_finite(v) && v >= 0.0f32 }
+                let white = film_lookup(data,[0.18f32*1024.0f32; 3])
+                let srgb = transform(product(inverse(xyz(.LinearSrgb)),xyz(.LinearDisplayP3)),white[0],white[1],white[2])
+                for v in srgb { assert transfer(v,.Srgb,false)*255.0f32 >= 245.0f32 }
+                let p = spectra(f)
+                for primary in [[1.0f32,0.0f32,0.0f32],[0.0f32,1.0f32,0.0f32],[0.0f32,0.0f32,1.0f32]] {
+                    let exact = spectral_sample(p,primary)
+                    let lut = film_lookup(data,primary)
+                    for j in 0..3u64 {
+                        assert std.f32.abs(transfer(lut[j],.DisplayP3,false)-transfer(exact[j],.DisplayP3,false))*255.0f32 <= 1.0f32
+                    }
+                }
+                let prev = 0.0f32
+                for i in 0..2049u64 {
+                    let value = std.f32.exp2(i.to_f32()/128.0f32-10.0f32)
+                    let v = film_lookup(data,[value; 3])
+                    let y = 0.22897456f32*v[0]+0.69173852f32*v[1]+0.07928691f32*v[2]
+                    assert std.f32.is_finite(y) && y+0.00001f32 >= prev && y-prev < 0.02f32
+                    prev = y
+                }
+            }
+        }
+    }
+}
+
+// Measure display-referred noise on a flat field in 8-bit code values.
+priv fn film_deviation(img: heme.core.RasterImage) -> f32 {
+    let data = img.tile.f32_data.view_of()
+    let n = img.meta.bounds().area()
+    let sum = 0.0f64
+    let energy = 0.0f64
+    for i in 0..n {
+        let v = transfer(data[i*3],.Srgb,false).to_f64()*255.0f64
+        sum += v
+        energy += v*v
+    }
+    let mean = sum/n.to_f64()
+    std.f64.sqrt(energy/n.to_f64()-mean*mean).to_f32()
+}
+
+test "Film midtone grain survives native sampling and matches a 1600 px area reduction" {
+    provide { std.tasks.PoolTasks } {
+        // A full-width strip keeps the 61 MP pixel pitch and reduction ratio.
+        let img = film_input(9504,95,0.18f32)?
+        let o = RenderOptions { output_space: .LinearDisplayP3,output_format: .F32,compute_histogram: false }
+        for film in [Film { enabled: true,grain: 45.0f32 },Film { enabled: true,grain: 45.0f32,grain_size: 0.0f32 },
+            Film { enabled: true,grain: 100.0f32,grain_size: 100.0f32 },
+            Film { enabled: true,stock: .Halation800T,grain: 45.0f32 },
+            Film { enabled: true,stock: .ClassicMono400,grain: 45.0f32 }] {
+            let r = Recipe { film: film.clone() }
+            let cache = DevelopCache.new()
+            o.max_edge = 0
+            let native = process_cached_parallel(mut cache,"gray",img,r,o)?.image
+            o.max_edge = 1600
+            let reduced = process_parallel(native,Recipe {},o)?.image
+            let preview = process_cached_parallel(mut cache,"gray",img,r,o)?.image
+            let ratio = film_deviation(preview)/film_deviation(reduced)
+            let minimum = if film.grain == 100.0f32 { 10.0f32 } else if film.grain_size == 0.0f32 { 3.0f32 } else { 4.5f32 }
+            assert film_deviation(native) > minimum
+            assert ratio > 0.85f32 && ratio < 1.15f32
+        }
+    }
+}
+
+test "Film tungsten negatives keep D65 gray neutral with a slight cool shadow" {
+    for stock in [FilmStock.Cinema500T,.Halation800T] {
+        for process in [FilmProcess.LabScanWarm,.LabScanNeutral,.Theater23] {
+            let p = spectra(Film { enabled: true,stock,process })
+            let mid = heme.ops.scrgb_to_srgb(spectral_sample(p,[0.18f32; 3]))
+            assert mid[2] >= mid[0] && mid[2]-mid[0] < 0.035f32
+            for v in mid { assert v > 0.4f32 && v < 0.52f32 }
+            let shadow = spectral_sample(p,[0.05f32; 3])
+            assert shadow[2] > shadow[0] && shadow[2] < 1.25f32*shadow[0]
+            let skin = spectral_sample(p,[0.42f32,0.22f32,0.13f32])
+            assert skin[0] > skin[1] && skin[1] > skin[2]
+        }
+    }
+}
+
+test "Film silver paper holds deep blacks and responds to glare and preflash" {
+    let f = Film { enabled: true,stock: .ClassicMono400,process: .SilverGelatin }
+    let black = film_gray(spectra(f),0.0f32)
+    assert transfer(black,.Srgb,false)*255.0f32 <= 12.0f32
+    f.glare = 80.0f32
+    assert film_gray(spectra(f),0.0f32) > black+0.01f32
+    f.glare = 15.0f32
+    f.preflash = 80.0f32
+    assert film_gray(spectra(f),0.0f32) > black+0.01f32
+}
+
+test "Film brighter DirectSlide projection retains highlight gradation" {
+    for stock in [FilmStock.Portrait400,.VividSlide50] {
+        let f = Film { enabled: true,stock,process: .DirectSlide }
+        let mid = film_gray(spectra(f),0.18f32)
+        f.print_exposure = -2.0f32
+        let p = spectra(f)
+        assert film_gray(p,0.18f32) > mid
+        let a = film_gray(p,0.36f32)
+        let b = film_gray(p,0.72f32)
+        let c = film_gray(p,1.44f32)
+        assert a < b && b < c && c-b < b-a
+        assert film_gray(p,184.32f32) <= 1.00001f32
+    }
+}
+
+test "Film near-clipped RAW lights scatter red while midtones and raised thresholds stay clean" {
+    assert excess(0.5f32,0.8f32) == 0.0f32
+    assert excess(0.85f32,0.8f32) > 0.5f32
+    assert excess(1.0f32,0.8f32) > excess(0.85f32,0.8f32)
+    assert excess(1.0f32,1.6f32) == 0.0f32
+    assert excess(0.0f32,0.0f32) == 0.0f32
+    let img = film_input(1600,8,0.04f32)?
+    for y in 0..8u64 {
+        for x in 750..790u64 {
+            for j in 0..3u64 { img.tile.f32_data[3*(1600*y+x)+j] = 0.95f32 }
+        }
+    }
+    let r = Recipe { film: Film { enabled: true,stock: .Halation800T,process: .Theater23,bloom: 25.0f32 } }
+    let c = DevelopCache.new()
+    let o = RenderOptions {}
+    let off = process_cached(mut c,"light",img,r,o)?.image
+    r.film.halation = 75.0f32
+    let on = process_cached(mut c,"light",img,r,o)?.image
+    let i = 800u64*3
+    let red = on.tile.u8_data[i].to_f32()-off.tile.u8_data[i].to_f32()
+    let green = on.tile.u8_data[i+1].to_f32()-off.tile.u8_data[i+1].to_f32()
+    assert red > 40.0f32 && red > 3.0f32*green
+    assert on.tile.u8_data[0] == off.tile.u8_data[0]
+}
+
+// Estimate lag-two correlation along the long axis. Rotating a frame
+// changes the PCG realization, but must preserve the clump statistics.
+priv fn grain_correlation(g: FilmGate) -> f32 {
+    let power = 0.0f32
+    let cross = 0.0f32
+    for j in 0..16u64 {
+        for i in 0..9502u64 {
+            let x = i.to_f32()+0.5f32
+            let y = j.to_f32()+0.5f32
+            let a = if g.width > g.height { population(g,x,y,0) } else { population(g,y,x,0) }
+            let b = if g.width > g.height { population(g,x+2.0f32,y,0) } else { population(g,y,x+2.0f32,0) }
+            power += a*a
+            cross += a*b
+        }
+    }
+    cross/power
+}
+
+test "Film transposed gates preserve halo profiles and grain autocorrelation" {
+    let wide = film_input(512,32,0.04f32)?
+    let tall = film_input(32,512,0.04f32)?
+    for i in 0..32u64 {
+        for j in 238..258u64 {
+            for c in 0..3u64 {
+                wide.tile.f32_data[3*(512*i+j)+c] = 1.0f32
+                tall.tile.f32_data[3*(32*j+i)+c] = 1.0f32
+            }
+        }
+    }
+    let o = RenderOptions { output_space: .LinearDisplayP3,output_format: .F32 }
+    let cache = DevelopCache.new()
+    let r = Recipe { film: Film { enabled: true,halation: 75.0f32 } }
+    let landscape = wide.meta.with_size(9504,6336)?
+    let portrait = tall.meta.with_size(6336,9504)?
+    for format in [FilmFormat.Cine16,.Mm35,.Medium120,.Large4x5] {
+        r.film.format = format
+        let a = process_cached(mut cache,"wide",wide,r,o)?.image
+        let b = process_cached(mut cache,"tall",tall,r,o)?.image
+        for i in 258..310u64 {
+            assert std.f32.abs(a.tile.f32_data[3*(512*16+i)]-b.tile.f32_data[3*(32*i+16)]) < 0.00001f32
+        }
+        let f = r.film.clone()
+        f.grain = 45.0f32
+        let g = film_gate(f,framing(landscape,r,0)?,landscape,o)
+        let h = film_gate(f,framing(portrait,r,0)?,portrait,o)
+        assert g.fine == h.fine && g.coarse == h.coarse && g.sigma == h.sigma
+        assert std.f32.abs(grain_correlation(g)-grain_correlation(h)) < 0.03f32
+        let preview = film_gate(f,framing(portrait,r,1600)?,portrait,o)
+        assert std.f32.abs(preview.sigma*9504.0f32/1600.0f32-h.sigma) < 0.001f32
+    }
+}

@@ -379,6 +379,20 @@ float3 grade(constant Color &p,float3 rgb,float remove,device const float *table
     float3 v=unlab(p.back,light,a,b);
     return p.fringeOnly?max(v,0.f):v;
 }
+float3 tetrahedron(device const float *data,uint n,uint3 idx,float3 f) {
+    float3 q;
+    uint3 step=uint3(3,3*n,3*n*n);
+    uint base=3*(idx.x+n*(idx.y+n*idx.z));
+    // Stable descending order selects the two interior vertices.
+    uint a=0,b=1,c=2;
+    if(f[a]<f[b]) { uint t=a;a=b;b=t; }
+    if(f[b]<f[c]) { uint t=b;b=c;c=t; }
+    if(f[a]<f[b]) { uint t=a;a=b;b=t; }
+    uint j=base+step[a],k=j+step[b],end=k+step[c];
+    for(uint t=0;t<3;t++)
+        q[t]=(1-f[a])*data[base+t]+(f[a]-f[b])*data[j+t]+(f[b]-f[c])*data[k+t]+f[c]*data[end+t];
+    return q;
+}
 float3 lookupCube(constant Color &p,device const float *data,float3 value) {
     if(!p.dim) return saturate(value);
     uint n=uint(p.size);
@@ -392,17 +406,7 @@ float3 lookupCube(constant Color &p,device const float *data,float3 value) {
         }
         return q;
     }
-    uint3 step=uint3(3,3*n,3*n*n);
-    uint base=3*(idx.x+n*(idx.y+n*idx.z));
-    // Stable descending order selects the two interior vertices.
-    uint a=0,b=1,c=2;
-    if(f[a]<f[b]) { uint t=a;a=b;b=t; }
-    if(f[b]<f[c]) { uint t=b;b=c;c=t; }
-    if(f[a]<f[b]) { uint t=a;a=b;b=t; }
-    uint j=base+step[a],k=j+step[b],end=k+step[c];
-    for(uint t=0;t<3;t++)
-        q[t]=(1-f[a])*data[base+t]+(f[a]-f[b])*data[j+t]+(f[b]-f[c])*data[k+t]+f[c]*data[end+t];
-    return q;
+    return tetrahedron(data,n,idx,f);
 }
 kernel void k_color_lut(OUT(float4,rgb,0),IN(float,fringe,1),IN(float,angular,2),IN(float,cube,3),PARAM(Color,4),XY) {
     INDEX;

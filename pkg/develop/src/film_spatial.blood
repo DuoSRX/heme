@@ -1,0 +1,352 @@
+namespace heme.develop
+
+// Before geometry, a working pixel is already in inverse-mapped source
+// coordinates. Axis.origin includes reversed crops and filter padding.
+pub struct FilmGate {
+    pub x: f32,
+    pub y: f32,
+    pub dx: f32,
+    pub dy: f32,
+    pub width: f32,
+    pub height: f32,
+    pub sigma: f32,
+    pub neighbor: u64,
+    pub fine: f32,
+    pub coarse: f32,
+    pub fine_gain: f32,
+    pub coarse_gain: f32,
+    pub color: f32,
+    pub halo: f32,
+    pub bloom: f32,
+    pub edge: f32,
+    pub threshold: f32,
+    pub forward: [f32; 9],
+    pub back: [f32; 9],
+    pub light: [f32; 9],
+}
+
+priv fn scatter_scale(format: FilmFormat) -> f32 {
+    match format { .Cine16 => 2.35f32, .Mm35 => 1.0f32, .Medium120 => 0.55f32, .Large4x5 => 0.4f32 }
+}
+
+priv fn selwyn(radius: f32, delta: f32) -> f32 {
+    // A smoothstep lattice has mean square weight 26/35 per axis.
+    // Transition to independent-area averaging (gain radius/delta)
+    // as the pixel footprint spans several whole lattice intervals.
+    let aperture = delta*mix(26.0f32/35.0f32,1.0f32,smooth((delta/radius-1.5f32)*0.25f32))
+    radius/std.f32.sqrt(radius*radius+aperture*aperture)
+}
+
+pub fn film_gate(f: Film, frame: Framing, source: heme.core.ImageMeta, o: RenderOptions) -> FilmGate {
+    let a = frame.horizontal
+    let b = frame.vertical
+    // UV bounds encode integer sensor edges. Round out their float
+    // representation error before a subpixel phase reaches the PCG grid.
+    let width = std.f32.round(source.width.to_f32()/(o.tile_u1-o.tile_u0))
+    let height = std.f32.round(source.height.to_f32()/(o.tile_v1-o.tile_v0))
+    let sx = a.source.to_f32()/a.target.to_f32()
+    let sy = b.source.to_f32()/b.target.to_f32()
+    let x = std.f32.round(width*o.tile_u0)+a.origin.to_f32()/a.target.to_f32()
+    let y = std.f32.round(height*o.tile_v0)+b.origin.to_f32()/b.target.to_f32()
+    let microns = match f.format { .Cine16 => 10260.0f32, .Mm35 => 36000.0f32, .Medium120 => 56000.0f32, .Large4x5 => 120000.0f32 }
+    let pitch = microns/std.f32.max(width,height)
+    let delta = std.f32.sqrt(sx*sy)*pitch
+    let size = match f.stock {
+        .FineMono100 => 0.56f32, .VividSlide50 => 0.61f32, .NeutralSlide100 => 0.72f32,
+        .Portrait400 => 0.9f32, .Daylight200 => 0.94f32, .Cinema500T => 1.04f32,
+        .Halation800T => 1.28f32, .ClassicMono400 => 1.39f32,
+    }
+    let fine = size*(2.5f32+0.11f32*f.grain_size)
+    let coarse = fine*(if f.stock == .ClassicMono400 { 3.1f32 } else { 2.26f32 })
+    let strength = 0.0064f32*f.grain*size*(1.0f32+0.14f32*f.push_ev)
+    let rough = if f.stock == .ClassicMono400 || f.stock == .Halation800T { 0.56f32 } else { 0.34f32 }
+    let edge = std.f32.max(width/sx,height/sy)
+    let format_edge = edge*scatter_scale(f.format)
+    // Limit the core in gate units first. Even Cine16 at maximum
+    // radius then fits the 36 px tile margin up to a 12000 px edge.
+    let fraction = std.f32.min(0.001f32,0.00065f32*scatter_scale(f.format)*f.halation_radius)
+    let sigma = std.f32.clamp(edge*fraction,0.48f32,12.0f32)
+    let space = frame.dest.color_space
+    let light = xyz(space)
+    let identity = [1.0f32,0.0f32,0.0f32,0.0f32,1.0f32,0.0f32,0.0f32,0.0f32,1.0f32]
+    let forward = if space == .LinearDisplayP3 { identity } else { product(inverse(xyz(.LinearDisplayP3)),light) }
+    FilmGate { x,y,dx: sx,dy: sy,width,height,sigma,neighbor: std.num.clamp((format_edge*0.00065f32+0.5f32).to_u64(),1u64,12u64),
+        fine: pitch/fine,coarse: pitch/coarse,
+        fine_gain: strength*(1.0f32-rough)*selwyn(fine,delta),coarse_gain: strength*rough*selwyn(coarse,delta),
+        color: if f.monochrome() { 0.0f32 } else { f.grain_color*0.01f32 },
+        halo: f.halation*(if f.stock == .Halation800T { 0.0048f32 } else { 0.0024f32 }),
+        bloom: f.bloom*0.00028f32,edge: f.acutance*0.003f32,threshold: f.halation_threshold,
+        forward,back: inverse(forward),light }
+}
+
+pub fn Film.scatter(f: Film) -> bool { f.halation > 0.0f32 || f.bloom > 0.0f32 }
+
+@inline
+priv fn excess(l: f32, threshold: f32) -> f32 {
+    let knee = 0.25f32*threshold
+    let d = l-threshold
+    if d <= -knee { return 0.0f32 }
+    let base = if d >= knee { d } else { (d+knee)*(d+knee)/threshold }
+    // A clipped light may be many stops brighter than its recorded
+    // value. Restore a bounded contribution near sensor white, gated
+    // by the threshold, and retain the linear tail for true HDR.
+    let clip = smooth((l-0.65f32)*3.0f32)
+    base+3.0f32*clip*smooth((d+knee)*2.5f32)
+}
+
+priv struct Flux {
+    src: [f32],
+    stride: u64,
+    w: u64,
+    h: u64,
+    rows: u64,
+    light: [f32; 9],
+    adapt: [f32; 9],
+    threshold: f32,
+}
+
+// Threshold before integrating each footprint so a single hot pixel
+// survives reduction even when its neighborhood averages below the knee.
+@overflow(wrap)
+priv fn flux_row(p: Flux, y: u64, mut row: [f32]) {
+    let dw = row.len()
+    let dh = p.rows
+    let top = y*p.h
+    let bottom = top+p.h
+    let norm = 1.0f64/(p.w*p.h).to_f64()
+    for x in 0..dw {
+        let left = x*p.w
+        let right = left+p.w
+        let sum = 0.0f64
+        for j in top/dh..(bottom+dh-1)/dh {
+            let wy = std.num.min(bottom,(j+1)*dh)-std.num.max(top,j*dh)
+            for i in left/dw..(right+dw-1)/dw {
+                let wx = std.num.min(right,(i+1)*dw)-std.num.max(left,i*dw)
+                let k = j*p.stride+3*i
+                let v = transform(p.adapt,finite_sample(p.src[k]),finite_sample(p.src[k+1]),finite_sample(p.src[k+2]))
+                let lum = p.light[3]*v[0]+p.light[4]*v[1]+p.light[5]*v[2]
+                sum += (wx*wy).to_f64()*excess(lum,p.threshold).to_f64()
+            }
+        }
+        row[x] = (sum*norm).to_f32()
+    }
+}
+
+priv fn gaussian_plane(src: [f32], w: u64, sigma: f32) -> Vec<f32> needs { Strips } fails { heme.core.HemeError } {
+    let weights = heme.core.build_gaussian_kernel_1d(sigma)?
+    let temp = Vec.filled<f32>(src.len(),0.0f32)
+    let out = Vec.filled<f32>(src.len(),0.0f32)
+    Strips.run(.Blur { src,weights: weights.view_of(),vertical: false },mut temp[..],w)
+    Strips.run(.Blur { src: temp.view_of(),weights: weights.view_of(),vertical: true },mut out[..],w)
+    move out
+}
+
+@derive(Copy)
+pub struct FilmMap {
+    pub w: u64 = 0,
+    pub h: u64 = 0,
+    pub x: f32 = 0.0f32,
+    pub y: f32 = 0.0f32,
+    pub dx: f32 = 0.0f32,
+    pub dy: f32 = 0.0f32,
+}
+
+pub struct FilmScatter {
+    pub map: FilmMap = FilmMap {},
+    pub mid: Vec<f32> = [],
+    pub far: Vec<f32> = [],
+}
+
+priv fn scatter_planes(img: heme.core.RasterImage, f: Film, gate: FilmGate, matrix: [f32; 9], full: bool)
+    -> FilmScatter needs { Strips } fails { heme.core.HemeError } {
+    let m = fit(img.meta,1024)
+    let w = m.width.to_u64()
+    let h = m.height.to_u64()
+    let plan = Flux { src: img.tile.f32_data.view_of(),stride: img.tile.stride_elems,
+        w: img.meta.width.to_u64(),h: img.meta.height.to_u64(),rows: h,light: xyz(img.meta.color_space),
+        adapt: matrix,threshold: f.halation_threshold }
+    let src = Vec.filled<f32>(w*h,0.0f32)
+    Strips.run(.Flux { plan },mut src[..],w)
+    let sx = w.to_f32()/gate.width
+    let sy = h.to_f32()/gate.height
+    let map = if full { FilmMap { w,h,x: gate.x*sx,y: gate.y*sy,dx: gate.dx*sx,dy: gate.dy*sy } }
+        else { FilmMap { w,h,dx: w.to_f32()/plan.w.to_f32(),dy: h.to_f32()/plan.h.to_f32() } }
+    let scale = if full { std.f32.max(w.to_f32(),h.to_f32()) }
+        else { std.f32.max(gate.width/gate.dx*map.dx,gate.height/gate.dy*map.dy) }
+    let radius = std.f32.min(400.0f32,scale*0.01f32*f.halation_radius*scatter_scale(f.format))
+    let mid = gaussian_plane(src,w,std.f32.max(0.5f32,radius*0.46f32))?
+    let far = gaussian_plane(src,w,std.f32.max(0.8f32,radius*1.65f32))?
+    FilmScatter { map,mid: move mid,far: move far }
+}
+
+priv fn scatter_source(img: heme.core.RasterImage, input: heme.core.RasterImage, frame: Framing,
+    air: [f32; 3], r: Recipe, o: RenderOptions, gate: FilmGate, adapted: bool)
+    -> FilmScatter needs { Strips } fails { heme.core.HemeError } {
+    let f = r.film.clamped()
+    if !f.scatter() { return FilmScatter {} }
+    let identity = adaptation(img.meta.color_space,WhiteBalance {},0.0f32)
+    if o.film_proxy is .Some(proxy) {
+        check_rgb(proxy)?
+        if !proxy.meta.color_space.is_linear() || proxy.meta.format != .F32 {
+            fail .InvalidParameter { detail: "film proxy requires full-frame linear F32 RGB" }
+        }
+        let pf = framing(proxy.meta,Recipe {},1024)?
+        let full = linear_image(proxy,pf)?
+        adapt_haze(mut full,r,pf,air)?
+        return scatter_planes(full,f,gate,identity,true)?
+    }
+    // A recipe crop can omit all of a distant light. Recover the full
+    // source when the caller supplied it, using a low-res post-local pass.
+    if (r.crop.left > 0.0f32 || r.crop.top > 0.0f32 || r.crop.right < 1.0f32 || r.crop.bottom < 1.0f32)
+        && o.tile_u0 == 0.0f32 && o.tile_v0 == 0.0f32 && o.tile_u1 == 1.0f32 && o.tile_v1 == 1.0f32 {
+        if input.meta.format == .F32 && input.meta.color_space.is_linear() && !has_local_edits(r)
+            && r.denoise.chroma == 0.0f32 && r.denoise.luma == 0.0f32 && r.detail.dehaze == 0.0f32 {
+            return scatter_planes(input,f,gate,adaptation(input.meta.color_space,r.wb,r.tone.exposure_ev),true)?
+        }
+        let all = r.clone()
+        all.crop = Crop {}
+        all.film.enabled = false
+        let pf = framing(source_meta(input.meta)?,all,1024)?
+        let full = if has_local_edits(all) {
+            let work = local_edits(input,all,pf,o,all.masks.len())?
+            copy_window(work.image,work.window)?
+        } else { denoised_input(input,all,pf)? }
+        adapt_haze(mut full,all,pf,air)?
+        return scatter_planes(full,f,gate,identity,true)?
+    }
+    if adapted { return scatter_planes(img,f,gate,identity,false)? }
+    if r.detail.dehaze != 0.0f32 {
+        let full = img.clone()
+        adapt_haze(mut full,r,frame,air)?
+        return scatter_planes(full,f,gate,identity,false)?
+    }
+    scatter_planes(img,f,gate,adaptation(img.meta.color_space,r.wb,r.tone.exposure_ev),false)?
+}
+
+pub fn film_scatter_parallel(p: PreparedPostLocal, input: heme.core.RasterImage, r: Recipe, o: RenderOptions, gate: FilmGate)
+    -> FilmScatter needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    provide { Parallel } { scatter_source(p.image,input,p.frame,p.airlight,r,o,gate,false)? }
+}
+
+@inline
+@overflow(wrap)
+priv fn pcg(x: u32, y: u32, seed: u32) -> f32 {
+    let state = (x+y*0x9e3779b9u32+seed)*747796405u32+2891336453u32
+    let word = ((state>>((state>>28)+4))^state)*277803737u32
+    let h = (word>>22)^word
+    (h>>8).to_f32()*(1.0f32/16777216.0f32)-0.5f32
+}
+
+@inline
+@overflow(wrap)
+priv fn clumps(u: f32, v: f32, seed: u32) -> f32 {
+    let x = u.to_u32()
+    let y = v.to_u32()
+    let a = smooth(u-x.to_f32())
+    let b = smooth(v-y.to_f32())
+    mix(mix(pcg(x,y,seed),pcg(x+1,y,seed),a),mix(pcg(x,y+1,seed),pcg(x+1,y+1,seed),a),b)
+}
+
+@inline
+priv fn population(g: FilmGate, u: f32, v: f32, seed: u32) -> f32 {
+    g.fine_gain*clumps(u*g.fine,v*g.fine,seed)+g.coarse_gain*clumps(u*g.coarse,v*g.coarse,seed^0x713af91bu32)
+}
+
+@inline
+priv fn grain_film(g: FilmGate, u: f32, v: f32, mut rgb: [f32; 3]) {
+    let shared = population(g,u,v,0)
+    for j in 0..3u64 {
+        let n = if g.color == 0.0f32 || j == 0 { shared }
+            else { mix(shared,population(g,u,v,j.to_u32()*0x617bb41du32),g.color) }
+        // Siedentopf occupancy times the slope of a sigmoid positive.
+        let p = unit((rgb[j]-0.008f32)*1.025f32)
+        let slope = 4.0f32*p*(1.0f32-p)
+        rgb[j] = std.f32.max(0.0f32,rgb[j]+n*slope*std.f32.sqrt(slope))
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn scatter_at(map: FilmMap, plane: [f32], x: u64, y: u64) -> f32 {
+    let u = std.f32.clamp(map.x+(x.to_f32()+0.5f32)*map.dx-0.5f32,0.0f32,(map.w-1).to_f32())
+    let v = std.f32.clamp(map.y+(y.to_f32()+0.5f32)*map.dy-0.5f32,0.0f32,(map.h-1).to_f32())
+    let i = u.to_u64()
+    let j = v.to_u64()
+    let a = j*map.w
+    let b = after(j,1,map.h)*map.w
+    let k = after(i,1,map.w)
+    let t = u-i.to_f32()
+    mix(mix(plane[a+i],plane[a+k],t),mix(plane[b+i],plane[b+k],t),v-j.to_f32())
+}
+
+@derive(Copy)
+priv struct FilmPass {
+    gate: view FilmGate,
+    scatter: view FilmScatter,
+    lut: [f32],
+    core: [f32],
+    light: [f32],
+}
+
+@overflow(wrap)
+priv fn film_row(p: FilmPass, y: u64, mut row: [f32]) {
+    let g = p.gate
+    let w = row.len()/3
+    let s = p.scatter
+    for x in 0..w {
+        let i = y*w+x
+        let j = x*3
+        let v = transform(g.forward,row[j],row[j+1],row[j+2])
+        if g.edge > 0.0f32 {
+            let a = g.neighbor
+            let h = p.light.len()/w
+            let local = p.light[i]
+            let mean = 0.25f32*(p.light[y*w+before(x,a)]+p.light[y*w+after(x,a,w)]
+                +p.light[before(y,a)*w+x]+p.light[after(y,a,h)*w+x])
+            let d = (local-mean)/(0.04f32+local+mean)
+            let gain = 1.0f32+g.edge*d*(1.0f32-d*d)
+            for c in 0..3u64 { v[c] *= gain }
+        }
+        if s.map.w != 0 {
+            let mid = scatter_at(s.map,s.mid,x,y)
+            let far = scatter_at(s.map,s.far,x,y)
+            let core = p.core[i]
+            let glow = g.bloom*(0.18f32*mid+0.82f32*far)
+            // The broad, deep-red return lies outside the P3 triangle
+            // (small negative green). The short path is more orange.
+            v[0] += g.halo*(0.36f32*core+0.48f32*mid+0.16f32*far)+glow
+            v[1] += g.halo*(0.012f32*core-0.040f32*mid-0.012f32*far)+glow
+            v[2] += glow
+        }
+        let rgb = film_lookup(p.lut,v)
+        if g.fine_gain > 0.0f32 { grain_film(g,g.x+(x.to_f32()+0.5f32)*g.dx,g.y+(y.to_f32()+0.5f32)*g.dy,mut rgb) }
+        let out = transform(g.back,rgb[0],rgb[1],rgb[2])
+        for c in 0..3u64 { row[j+c] = out[c] }
+    }
+}
+
+priv fn film_light(src: [f32], g: FilmGate, y: u64, mut dst: [f32]) {
+    for i in 0..dst.len() {
+        let l = std.f32.max(0.0f32,luminance(g.light,src,3*(y*dst.len()+i)))
+        dst[i] = if g.edge > 0.0f32 { l } else { excess(l,g.threshold) }
+    }
+}
+
+priv fn apply_film(mut img: heme.core.RasterImage, gate: FilmGate, scatter: FilmScatter, lut: [f32])
+    needs { Strips } fails { heme.core.HemeError } {
+    let w = img.meta.width.to_u64()
+    let light = Vec.new<f32>()
+    let core = Vec.new<f32>()
+    if gate.edge > 0.0f32 || scatter.map.w != 0 {
+        light = Vec.filled<f32>(img.meta.bounds().area(),0.0f32)
+        Strips.run(.FilmLight { src: img.tile.f32_data.view_of(),gate },mut light[..],w)
+        if scatter.map.w != 0 {
+            if gate.edge > 0.0f32 {
+                let flux = [excess(l,gate.threshold) for l in light.view_of()]
+                core = gaussian_plane(flux,w,gate.sigma)?
+            } else { core = gaussian_plane(light,w,gate.sigma)? }
+        }
+    }
+    let plan = FilmPass { gate,scatter,lut,core: core.view_of(),light: light.view_of() }
+    Strips.run(.FilmRender { plan },mut img.tile.f32_data[..],w*3)
+}

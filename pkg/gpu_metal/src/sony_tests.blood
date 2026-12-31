@@ -1,10 +1,10 @@
 namespace heme.gpu.metal
 
 // Opt in with HEME_SONY_DIR. Keep the 61 MP fixtures out of the repository.
-priv fn load_raw(path: str) -> heme.core.RasterImage needs { std.sys.Fs,std.tasks.Tasks }
+priv fn load_raw(path: str, auto_orient: bool = false) -> heme.core.RasterImage needs { std.sys.Fs,std.tasks.Tasks }
     fails { heme.core.HemeError,std.sys.IoError } {
     let data = std.sys.Fs.read(path)?
-    let (image,_) = heme.raw.decode_and_render_parallel(data,heme.raw.DecodeOptions {},heme.raw.RenderOptions {})?
+    let (image,_) = heme.raw.decode_and_render_parallel(data,heme.raw.DecodeOptions {},heme.raw.RenderOptions { auto_orient })?
     move image
 }
 
