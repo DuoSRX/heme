@@ -4,7 +4,7 @@ All notable changes to Heme are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Heme adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.7.1] - 2026-12-30
 
 ### Added
 - **Localized SSIM tail metrics (`min_ssim`, `p01_ssim`)** in `heme.ops.compare_images`, `heme diff` (text & `--json`), `heme_diff` Wasm ABI v1, and `https://heme.cc/diff/` to catch localized fine-line and small-text damage that whole-image mean SSIM can mask.

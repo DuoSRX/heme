@@ -19,7 +19,7 @@ pub struct HemeBuffer {
 pub fn heme_abi_version() -> u32 { 1 }
 
 @export("heme_version_string")
-pub fn heme_version_string() -> std.ffi.CStr { c"0.7.0" }
+pub fn heme_version_string() -> std.ffi.CStr { c"0.7.1" }
 
 @export("heme_buffer_free")
 pub fn heme_buffer_free(p: Option<std.ffi.MutPtr<u8>>) needs { Buffers } {
