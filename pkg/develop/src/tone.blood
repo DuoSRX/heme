@@ -24,7 +24,7 @@ priv fn bradford_matrix() -> [f32; 9] {
         0.0389f32,-0.0685f32,1.0296f32]
 }
 
-priv fn adaptation(space: heme.core.ColorSpace, wb: WhiteBalance, ev: f32) -> [f32; 9] {
+pub fn adaptation(space: heme.core.ColorSpace, wb: WhiteBalance, ev: f32) -> [f32; 9] {
     let exposure = std.f32.exp2(ev)
     if (wb == WhiteBalance {}) {
         return [exposure,0.0f32,0.0f32,0.0f32,exposure,0.0f32,0.0f32,0.0f32,exposure]
@@ -248,7 +248,7 @@ priv fn global_gain(t: Tone, value: f32) -> f32 {
 // Sample the global transfer at 512 mantissas per stop from 2^-8
 // (the log offset) through 2^6. Interpolate in linear Y and evaluate
 // directly on small images and over-range speculars.
-priv fn gain_table(t: Tone) -> Vec<f32> {
+pub fn gain_table(t: Tone) -> Vec<f32> {
     let table = Vec.with_capacity<f32>(7169)
     for j in 0..=7168u32 {
         let v = std.f32.from_bits(0x3b800000u32 + (j<<14))
@@ -306,11 +306,11 @@ priv struct ToneGuide {
     radius: u64,
 }
 
-priv fn global_tone(t: Tone) -> bool {
+pub fn global_tone(t: Tone) -> bool {
     t.contrast != 0.0f32 || t.whites != 0.0f32 || t.blacks != 0.0f32
 }
 
-priv fn local_tone(recipe: Recipe) -> bool {
+pub fn local_tone(recipe: Recipe) -> bool {
     recipe.tone.shadows != 0.0f32 || recipe.tone.highlights != 0.0f32 || recipe.detail.clarity != 0.0f32
 }
 
@@ -337,4 +337,20 @@ priv fn tone_map(mut img: heme.core.RasterImage, recipe: Recipe, frame: Framing,
     let plan = TonePlan { gains: gains.view_of(), light, base, tone: t, matrix: xyz(img.meta.color_space),
         clarity: d.clarity, global, edge_radius: scaled(4,frame.scale) }
     Strips.run(.ToneMap { plan }, mut img.tile.f32_data[..], w*3)
+}
+
+/// Global dehaze needs area reduction *after* adaptation. Generate the
+/// common proxy once so tiled consumers never estimate a per-tile veil.
+pub fn haze_proxy(p: PreparedPostLocal, r: Recipe) -> heme.core.RasterImage
+    needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let img = p.image.clone()
+    let m = img.meta
+    let edge = std.num.max(1u32,(std.num.max(m.width,m.height).to_f32()*p.frame.haze_scale+0.5f32).to_u32())
+    provide { Parallel } {
+        if (r.wb != WhiteBalance {}) || r.tone.exposure_ev != 0.0f32 {
+            let matrix = adaptation(m.color_space,r.wb,r.tone.exposure_ev)
+            Strips.run(.Adapt { matrix },mut img.tile.f32_data[..],12288)
+        }
+        linear_image(img,framing(m,Recipe {},edge)?)?
+    }
 }

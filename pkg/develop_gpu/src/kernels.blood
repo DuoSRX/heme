@@ -1,0 +1,554 @@
+namespace heme.develop.gpu
+
+// Every constant block consists solely of 32-bit scalars. See graph.blood
+// for the corresponding little-endian layouts. No implicit float3 padding.
+priv fn kernels() -> str {
+    r#"#include <metal_stdlib>
+using namespace metal;
+#pragma clang fp contract(off)
+#define IN(T,N,I) device const T *N [[buffer(I)]]
+#define OUT(T,N,I) device T *N [[buffer(I)]]
+#define PARAM(T,I) constant T &p [[buffer(I)]]
+#define XY uint2 xy [[thread_position_in_grid]]
+#define INDEX uint w=uint(p.w),h=uint(p.h),x=xy.x,y=xy.y,i=x+y*w
+#define LERP(a,b,t) ((a)+((b)-(a))*(t))
+
+// Division and libm approximations can flip the first-half-code guard
+// in sharpening. Refine quotients with their fused residual and keep the
+// low part of the logarithm through the power used in the curve transfer.
+float quotient(float x,float y) {
+    float q=x/y;
+    return fma(fma(-q,y,x),1.f/y,q);
+}
+float2 sum2(float x,float y) {
+    float s=x+y,z=s-x;
+    return float2(s,(x-(s-z))+(y-z));
+}
+float2 logPair(float v) {
+    int e=int((as_type<uint>(v)+0x004afb0du)>>23)-127;
+    float m=as_type<float>(as_type<uint>(v)-(uint(e)<<23));
+    // log2(m)=2/ln(2) * atanh((m-1)/(m+1)).
+    float a=m-1, b=m+1, t=a/b;
+    float correction=(fma(-t,b,a)-t*(m-(b-1)))/b;
+    float u=t*t;
+    float poly=fma(u,1.f/13,1.f/11);
+    poly=fma(u,poly,1.f/9);
+    poly=fma(u,poly,1.f/7);
+    poly=fma(u,poly,1.f/5);
+    poly=fma(u,poly,1.f/3);
+    float k=2.8853900817779268f, hi=t*k;
+    float lo=fma(t,k,-hi)+t*3.851925982e-8f+(correction/(1-u)+t*u*poly)*k;
+    float2 result=sum2(float(e),hi);
+    return sum2(result.x,result.y+lo);
+}
+float logRN(float v) { return logPair(v).x; }
+float expPair(float v,float tail) {
+    float n=rint(v),x=v-n;
+    float poly=fma(x,1.0178086009e-7f,1.321548679e-6f);
+    poly=fma(x,poly,1.5252733804e-5f);
+    poly=fma(x,poly,1.5403530393e-4f);
+    poly=fma(x,poly,.0013333558146f);
+    poly=fma(x,poly,.0096181291076f);
+    poly=fma(x,poly,.055504108665f);
+    poly=fma(x,poly,.240226506959f);
+    float k=.6931471805599453f,hi=x*k;
+    float2 q=sum2(1.f,hi);
+    float lo=fma(x,k,-hi)-x*1.9046543e-9f;
+    float z=fma(x*x,poly,lo+q.y);
+    return ldexp(q.x+(z+tail*k*(q.x+z)),int(n));
+}
+float expRN(float v) { return expPair(v,0); }
+float power(float v,float exponent) {
+    float2 l=logPair(v);
+    float hi=l.x*exponent;
+    return expPair(hi,fma(l.x,exponent,-hi)+l.y*exponent);
+}
+float low(float3 v) { return min(v.x,min(v.y,v.z)); }
+float high(float3 v) { return max(v.x,max(v.y,v.z)); }
+float ease(float v) { float t=saturate(v); return t*t*(3-2*t); }
+float3 triple(constant float *m) { return float3(m[0],m[1],m[2]); }
+float lum(constant float *m,float3 v) { return m[0]*v.x+m[1]*v.y+m[2]*v.z; }
+float3 matrix3(constant float *m,float3 v) { return float3(lum(m,v),lum(m+3,v),lum(m+6,v)); }
+uint before(uint a,uint d) { return max(a,d)-d; }
+struct Adapt { float w,h,m[9]; };
+kernel void k_adapt(IN(float4,src,0),OUT(float4,dst,1),PARAM(Adapt,2),XY) {
+    INDEX;
+    dst[i]=float4(matrix3(p.m,src[i].rgb),1);
+}
+struct Light { float w,h,m[3]; };
+kernel void k_light(IN(float4,src,0),OUT(float,dst,1),PARAM(Light,2),XY) {
+    INDEX;
+    dst[i]=logRN(max(0.f,lum(p.m,src[i].rgb))+.00390625f);
+}
+
+struct Grid { float w,h,step,cols,rows,r,eps,phase; };
+kernel void k_moments(IN(float,l,0),IN(float,s,1),OUT(float4,dst,2),PARAM(Grid,3),XY) {
+    uint2 a=xy*uint(p.step), b=min(a+uint(p.step),uint2(p.w,p.h));
+    float4 sum=0;
+    for(uint y=a.y;y<b.y;y++) for(uint x=a.x;x<b.x;x++) {
+        uint i=x+y*uint(p.w);
+        float v=l[i], u=s[i];
+        sum+=float4(v,v*v,u,v*u);
+    }
+    dst[xy.x+xy.y*uint(p.cols)]=sum*(quotient(1.f,float((b.x-a.x)*(b.y-a.y))));
+}
+// Direct local window. Carry the roundoff of the sum and division separately
+// to approximate the CPU's double accumulator without a float prefix image.
+kernel void k_box_x(IN(float4,src,0),OUT(float4,dst,1),PARAM(Grid,2),XY) {
+    uint w=uint(p.cols), r=uint(p.r), a=before(xy.x,r), b=min(w,xy.x+r+1);
+    float4 sum=0,err=0;
+    for(uint x=a;x<b;x++) {
+        float4 v=src[xy.y*w+x], s=sum+v, z=s-sum;
+        err+=(sum-(s-z))+(v-z);
+        sum=s;
+    }
+    float n=float(b-a);
+    float4 q=sum/n;
+    dst[xy.y*w+xy.x]=q+(fma(-q,float4(n),sum)+err)/n;
+}
+// Recompute the first window of each CPU strip, then slide in precisely
+// the same order. phase is the absolute grid row modulo the strip height.
+kernel void k_box_y(IN(float4,src,0),OUT(float4,dst,1),PARAM(Grid,2),XY) {
+    uint w=uint(p.cols), h=uint(p.rows), r=uint(p.r), rows=max(32u,2*r+1);
+    uint start=before(xy.y*rows,uint(p.phase)), end=min(h,(xy.y+1)*rows-uint(p.phase));
+    uint a=before(start,r), b=a;
+    float4 sum=0;
+    for(uint y=start;y<end;y++) {
+        if(a+r<y) sum-=src[xy.x+w*a++];
+        while(b<h && b<=y+r) sum+=src[xy.x+w*b++];
+        float4 v=sum*(quotient(1.f,float(b-a)));
+        if(p.eps>0) {
+            float cov=v.w-v.x*v.z;
+            float slope=quotient(cov,max(0.f,v.y-v.x*v.x)+p.eps);
+            v.xy=float2(slope,v.z-slope*v.x);
+        }
+        dst[xy.x+w*y]=v;
+    }
+}
+kernel void k_guided_filter(IN(float,guide,0),IN(float4,coeff,1),OUT(float,dst,2),PARAM(Grid,3),XY) {
+    INDEX;
+    float2 pos=max(float2(0),(float2(xy)+.5f)/p.step-.5f);
+    uint2 a=uint2(pos), b=min(a+1,uint2(p.cols,p.rows)-1);
+    float2 t=pos-float2(a);
+    uint n=uint(p.cols);
+    float2 top=LERP(coeff[a.y*n+a.x].xy,coeff[a.y*n+b.x].xy,t.x);
+    float2 bot=LERP(coeff[b.y*n+a.x].xy,coeff[b.y*n+b.x].xy,t.x);
+    float2 ab=LERP(top,bot,t.y);
+    dst[i]=ab.x*guide[i]+ab.y;
+}
+struct Radius { float w,h,r; };
+kernel void k_dark(IN(float4,src,0),OUT(float,dst,1),PARAM(Radius,2),XY) {
+    INDEX;
+    float v=1;
+    for(uint k=before(x,uint(p.r));k<=min(w-1,x+uint(p.r));k++) v=min(v,low(src[y*w+k].rgb));
+    dst[i]=saturate(v);
+}
+kernel void k_minimum(IN(float,src,0),OUT(float,dst,1),PARAM(Radius,2),XY) {
+    INDEX;
+    float v=1;
+    for(uint k=before(y,uint(p.r));k<=min(h-1,y+uint(p.r));k++) v=min(v,src[k*w+x]);
+    dst[i]=v;
+}
+struct Haze { float w,h,left,top,fullW,fullH,vw,vh,air[3],amount; };
+kernel void k_dehaze(OUT(float4,rgb,0),IN(float,veil,1),PARAM(Haze,2),XY) {
+    INDEX;
+    float2 uv=float2(xy)+float2(p.left,p.top);
+    float2 dims=float2(p.vw,p.vh), full=float2(p.fullW,p.fullH);
+    float2 pos=all(dims==full)?uv:max(float2(0),(uv+.5f)*dims/full-.5f);
+    uint2 a=uint2(pos), b=min(a+1,uint2(dims)-1);
+    float2 t=pos-float2(a);
+    uint n=uint(p.vw);
+    float top=LERP(veil[a.y*n+a.x],veil[a.y*n+b.x],t.x);
+    float bot=LERP(veil[b.y*n+a.x],veil[b.y*n+b.x],t.x);
+    float3 air=triple(p.air);
+    float fog=saturate(quotient(LERP(top,bot,t.y),low(air)));
+    float loss=p.amount*.9f*fog*(1-.85f*ease((fog-.6f)*2.5f));
+    float3 v=rgb[i].rgb, d=(v-air)*loss, toe=max(0.f,v)*.2f;
+    for(int c=0;c<3;c++) {
+        d[c]=quotient(d[c],1-loss);
+        if(d[c]<-4*toe[c]) d[c]=-5*toe[c]+quotient(toe[c]*toe[c],-d[c]-3*toe[c]);
+        v[c]+=d[c]*(1-ease((v[c]-.8f)*2.5f));
+    }
+    rgb[i]=float4(v,1);
+}
+struct Tone { float w,h,m[3],edge,highlights,shadows,clarity,globalMode,contrast,whites,blacks; };
+kernel void k_tone_map(IN(float4,src,0),IN(float,l,1),IN(float,base,2),IN(float,table,3),
+                       OUT(float4,dst,4),PARAM(Tone,5),XY) {
+    INDEX;
+    float gain=1;
+    if(p.edge>0) {
+        uint d=uint(p.edge);
+        float dx=l[y*w+min(w-1,x+d)]-l[y*w+before(x,d)];
+        float dy=l[min(h-1,y+d)*w+x]-l[before(y,d)*w+x];
+        float b=LERP(base[i],l[i],ease((dx*dx+dy*dy-1)/8));
+        float hi=ease(quotient(b+2.6f,3.2f)), lo=ease(quotient(-b-1.9f,3.4f)), mid=(1-hi)*(1-lo);
+        float detail=clamp(l[i]-b,-.8f,.8f);
+        float recovery=p.highlights<0?.0245f*ease(quotient(b+2.3f,4.3f)):.009f*hi;
+        gain=expRN(p.highlights*recovery+p.shadows*.016f*lo+p.clarity*.01f*mid*detail);
+    }
+    if(p.globalMode>0) {
+        float v=gain*lum(p.m,src[i].rgb);
+        float toe=max(0.f,v)+.00390625f;
+        if(p.globalMode==2 && v<63.99609375f) {
+            uint bits=as_type<uint>(toe)-0x3b800000u, j=bits>>14;
+            gain*=LERP(table[j],table[j+1],float(bits&16383)/16384);
+        } else {
+            float ev=log2(toe)-log2(.18390625f);
+            float contrast=p.contrast*.004f*ev/sqrt(1+ev*ev*.16f);
+            float ends=p.whites*.01f*ease((ev-.6f)/3)+p.blacks*.015f*ease((-ev-.8f)/3.6f);
+            gain*=expRN(contrast+ends);
+        }
+    }
+    dst[i]=float4(src[i].rgb*gain,1);
+}
+struct Blur { float w,h,r,vertical; };
+kernel void k_blur(IN(float,src,0),IN(float,weights,1),OUT(float,dst,2),PARAM(Blur,3),XY) {
+    INDEX;
+    uint r=uint(p.r);
+    float sum=0;
+    for(uint j=0;j<=2*r;j++) {
+        uint k=p.vertical!=0?min(h-1,before(y+j,r))*w+x:y*w+min(w-1,before(x+j,r));
+        sum=fma(src[k],weights[j],sum);
+    }
+    dst[i]=sum;
+}
+struct Texture { float w,h,d,amount; };
+kernel void k_texture(OUT(float4,rgb,0),IN(float,fine,1),IN(float,base,2),PARAM(Texture,3),XY) {
+    INDEX;
+    uint d=uint(p.d);
+    float m=fine[i], a=fine[y*w+before(x,d)], b=fine[y*w+min(w-1,x+d)];
+    float u=fine[before(y,d)*w+x], v=fine[min(h-1,y+d)*w+x];
+    float dx=a-b, dy=u-v, edge=ease((dx*dx+dy*dy-.16f)*1.8f);
+    float bound=min(.35f,4*max(min(abs(m-a),abs(m-b)),min(abs(m-u),abs(m-v))));
+    float band=clamp(m-base[i],-bound,bound);
+    rgb[i].rgb*=expRN(p.amount*band*(1-edge));
+}
+struct Sharp { float w,h,m[3],amount,masking; };
+kernel void k_sharpen(OUT(float4,rgb,0),IN(float,l,1),IN(float,soft,2),PARAM(Sharp,3),XY) {
+    INDEX;
+    uint a=before(x,1), b=min(w-1,x+1), u=before(y,1), v=min(h-1,y+1);
+    float t=p.masking*.003f,gain=p.amount*.01f;
+    if(t>0) {
+        float dx=l[y*w+b]-l[y*w+a],dy=l[v*w+x]-l[u*w+x];
+        gain*=LERP(1.f,ease((sqrt(dx*dx+dy*dy)-t)/t),ease(p.masking*.1f));
+    }
+    if(gain==0) return;
+    float center=l[i],lo=center,hi=center;
+    for(uint j=u;j<=v;j++) for(uint k=a;k<=b;k++) {
+        lo=min(lo,l[j*w+k]); hi=max(hi,l[j*w+k]);
+    }
+    float q=clamp(center+(center-soft[i])*gain,lo,hi),old=lum(p.m,rgb[i].rgb);
+    if(q==center || old<=1.e-6f) return;
+    float ratio=max(0.f,expRN(q)-.00390625f)/old;
+    if(ratio<1) for(int c=0;c<3;c++) if(rgb[i][c]>.000151765f) ratio=max(ratio,.000151765f/rgb[i][c]);
+    rgb[i].rgb*=ratio;
+}
+
+float encode(float v) {
+    float x=abs(v);
+    float y=x<=.0031308f?x*12.92f:1.055f*power(x,1.f/2.4f)-.055f;
+    return v<0?-y:y;
+}
+float decode(float v) {
+    float x=abs(v);
+    float y=x<=.04045f?quotient(x,12.92f):power(quotient(x+.055f,1.055f),2.4f);
+    return v<0?-y:y;
+}
+float chroma2(float3 v) {
+    float3 d=v-v.yzx;
+    return d.x*d.x+d.y*d.y+d.z*d.z;
+}
+float3 display(float3 v) {
+    if(high(v)<=1) return v;
+    float mean=(v.x+v.y+v.z)/3;
+    float k=sqrt(chroma2(min(v,1.f))/max(1.e-20f,chroma2(v)));
+    return LERP(mean,v,k);
+}
+float root(float v) {
+    float x=abs(v);
+    if(x<1.e-30f || x>1.e30f) return copysign(pow(x,1.f/3),v);
+    float y=as_type<float>(as_type<uint>(x)/3+709921077u);
+    for(int j=0;j<2;j++) {
+        float cube=y*y*y;
+        y*=quotient(cube+2*x,2*cube+x);
+    }
+    return v<0?-y:y;
+}
+float3 lab(constant float *m,float3 rgb) {
+    float3 v=matrix3(m,rgb);
+    float l=root(v.x),a=root(v.y),b=root(v.z);
+    return float3(.2104542553f*l+.7936177850f*a-.0040720468f*b,
+        1.9779984951f*l-2.4285922050f*a+.4505937099f*b,
+        .0259040371f*l+.7827717662f*a-.8086757660f*b);
+}
+float3 unlab(constant float *m,float light,float a,float b) {
+    float3 v=float3(light+.3963377774f*a+.2158037573f*b,
+        light-.1055613458f*a-.0638541728f*b,light-.0894841775f*a-1.2914855480f*b);
+    return matrix3(m,v*v*v);
+}
+float curve(device const float *table,float v) {
+    float x=saturate(v)*1023;
+    uint i=min(uint(x),1022u);
+    return LERP(table[i],table[i+1],x-float(i));
+}
+struct Curves { float w,h,active[4]; };
+kernel void k_curves(OUT(float4,rgb,0),IN(float,table,1),PARAM(Curves,2),XY) {
+    INDEX;
+    for(int c=0;c<3;c++) if(p.active[0] || p.active[c+1]) {
+        float v=rgb[i][c], q=encode(saturate(v));
+        if(p.active[0]) q=curve(table,q);
+        if(p.active[c+1]) q=curve(table+1024*(c+1),q);
+        rgb[i][c]=decode(q)+(v-saturate(v));
+    }
+}
+float castOf(float3 v) { return (v.r+v.b)*.5f-v.g; }
+float fringeHighlight(float3 v) {
+    return ease((high(v)-.12f)*5)*ease((low(v)/max(high(v),.01f)-.45f)*4);
+}
+float pairStrength(float3 a,float3 b,float center) {
+    float peak=ease((.85f-max(castOf(a)/center,castOf(b)/center))*2);
+    float hl=max(fringeHighlight(a),fringeHighlight(b));
+    float delta=high(abs(a-b)), level=max(0.f,max(high(a),high(b)));
+    return hl*peak*ease((delta/(.08f+level)-.22f)*2.2f);
+}
+struct Fringe { float w,h,m[9],radius,purple,green; };
+kernel void k_defringe(IN(float4,src,0),OUT(float,fringe,1),PARAM(Fringe,2),XY) {
+    INDEX;
+    float3 v=src[i].rgb;
+    float cast=castOf(v),amount=cast>0?p.purple:p.green;
+    fringe[i]=0;
+    if(amount==0 || abs(cast)<.00001f) return;
+    float edge=0;
+    uint r=uint(p.radius);
+    for(uint k=0;k<3;k++) {
+        uint d=(r<<k)/2;
+        edge=max(edge,pairStrength(src[y*w+before(x,d)].rgb,src[y*w+min(w-1,x+d)].rgb,cast));
+        edge=max(edge,pairStrength(src[before(y,d)*w+x].rgb,src[min(h-1,y+d)*w+x].rgb,cast));
+    }
+    if(edge==0) return;
+    float3 l=lab(p.m,v);
+    float chroma=sqrt(l.y*l.y+l.z*l.z);
+    float projected=cast>0?.73135f*l.y-.68200f*l.z:-.78801f*l.y+.61566f*l.z;
+    float hue=ease((projected/max(chroma,1.e-8f)-.73f)/.18f);
+    if(cast>0 && v.b>max(0.f,v.r)) hue=max(hue,ease((-v.g/cast-.1f)*8));
+    fringe[i]=amount*edge*hue*ease(chroma*60);
+}
+struct Color {
+    float w,h,forward[9],back[9],angular,bw,fringe,fringeOnly,sat,vibrance,grade,wheels[9],balance,width;
+    float size,dim,srgb,displayOut,strength,lo[3],hi[3];
+};
+float3 grade(constant Color &p,float3 rgb,float remove,device const float *table) {
+    if(p.fringeOnly && remove==0) return rgb;
+    bool mono=p.bw || p.sat==0;
+    if(mono || remove>0) rgb=max(rgb,0.f);
+    if(p.bw && !p.grade && rgb.r==rgb.g && rgb.r==rgb.b) return rgb;
+    float3 q=lab(p.forward,rgb);
+    float light=q.x,a=q.y,b=q.z,vibrance=1;
+    if(p.angular) {
+        float chroma=sqrt(a*a+b*b),ax=abs(a),ay=abs(b);
+        float slope=quotient(128*min(ax,ay),max(1.e-20f,max(ax,ay)));
+        float x=ax>=ay?slope:256-slope;
+        if(a<0) x=512-x;
+        if(b<0) x=1024-x;
+        uint j=min(uint(x),1023u);
+        float f=x-float(j);
+        device const float *u=table+j*5;
+        if(p.bw) {
+            float weight=ease(chroma*8)*(1-remove);
+            float lift=expRN(LERP(u[4],u[9],f)*weight);
+            float headroom=1-saturate(light*light*light);
+            light*=1+(lift-1)*headroom*headroom;
+        } else {
+            float re=LERP(u[0],u[5],f),im=LERP(u[1],u[6],f),l=LERP(u[2],u[7],f);
+            if(remove==0 && !p.grade && p.sat==1 && p.vibrance==0 && re==1 && im==0 && l==0) return rgb;
+            a=re*q.y-im*q.z;
+            b=im*q.y+re*q.z;
+            light*=1+l*ease(chroma*40);
+            vibrance+=p.vibrance*LERP(u[3],u[8],f)*(1-ease(chroma/.25f));
+        }
+    }
+    float gain=p.bw?0.f:vibrance*p.sat*(1-remove);
+    a*=gain; b*=gain;
+    if(p.grade) {
+        float l=light+p.balance;
+        float lo=1-ease(quotient(l-.38f,p.width)+.5f),hi=ease(quotient(l-.74f,p.width)+.5f),mid=1-lo-hi;
+        float3 d=ease(light*6)*(lo*triple(p.wheels)+mid*triple(p.wheels+3)+hi*triple(p.wheels+6));
+        light+=d.x; a+=d.y; b+=d.z;
+    }
+    if((mono || remove==1) && a==0 && b==0) return float3(max(0.f,light*light*light));
+    float3 v=unlab(p.back,light,a,b);
+    return p.fringeOnly?max(v,0.f):v;
+}
+float3 lookupCube(constant Color &p,device const float *data,float3 value) {
+    if(!p.dim) return saturate(value);
+    uint n=uint(p.size);
+    float3 x=saturate((value-triple(p.lo))/(triple(p.hi)-triple(p.lo)))*float(n-1);
+    uint3 idx=min(uint3(x),n-2);
+    float3 f=x-float3(idx),q;
+    if(p.dim==1) {
+        for(uint c=0;c<3;c++) {
+            uint j=idx[c]*3+c;
+            q[c]=(1-f[c])*data[j]+f[c]*data[j+3];
+        }
+        return q;
+    }
+    uint3 step=uint3(3,3*n,3*n*n);
+    uint base=3*(idx.x+n*(idx.y+n*idx.z));
+    // Stable descending order selects the two interior vertices.
+    uint a=0,b=1,c=2;
+    if(f[a]<f[b]) { uint t=a;a=b;b=t; }
+    if(f[b]<f[c]) { uint t=b;b=c;c=t; }
+    if(f[a]<f[b]) { uint t=a;a=b;b=t; }
+    uint j=base+step[a],k=j+step[b],end=k+step[c];
+    for(uint t=0;t<3;t++)
+        q[t]=(1-f[a])*data[base+t]+(f[a]-f[b])*data[j+t]+(f[b]-f[c])*data[k+t]+f[c]*data[end+t];
+    return q;
+}
+kernel void k_color_lut(OUT(float4,rgb,0),IN(float,fringe,1),IN(float,angular,2),IN(float,cube,3),PARAM(Color,4),XY) {
+    INDEX;
+    float3 v=grade(p,rgb[i].rgb,p.fringe?fringe[i]:0.f,angular);
+    if(p.size) {
+        float3 lo=triple(p.lo),hi=triple(p.hi);
+        float scale=1;
+        if(p.displayOut) v=display(v);
+        else if(p.srgb) scale=max(1.f,high(v));
+        else for(int c=0;c<3;c++) if(hi[c]>1.e-6f) scale=max(scale,v[c]/hi[c]);
+        float3 vals=v*(1.f/scale),input=vals;
+        if(p.srgb || p.displayOut) input=saturate(input);
+        if(p.srgb) for(int c=0;c<3;c++) input[c]=encode(input[c]);
+        float3 q=lookupCube(p,cube,clamp(input,lo,hi));
+        for(int c=0;c<3;c++) {
+            float mapped=isfinite(q[c])?clamp(q[c],-1.e6f,1.e6f):0.f;
+            float out=p.srgb?decode(mapped):mapped;
+            if(!p.displayOut) out=(out+min(0.f,vals[c]-(p.srgb?max(lo[c],0.f):lo[c])))*scale;
+            v[c]=LERP(v[c],out,p.strength);
+        }
+    }
+    rgb[i]=float4(v,1);
+}
+
+float grainVertex(uint x,uint y,float dx,float dy) {
+    float t=.5f-dx*dx-dy*dy;
+    if(t<=0) return 0;
+    uint v=x*0x9e3779b1u+y*0x85ebca77u+0x632be59bu;
+    v=(v^(v>>16))*0x7feb352du;
+    v=(v^(v>>15))*0x846ca68bu;
+    float a=(v&0x80000000u)?-dx:dx,b=(v&0x40000000u)?-dy:dy;
+    float d=(v&0x20000000u)?.38268343f*a+.92387953f*b:.92387953f*a+.38268343f*b;
+    float t2=t*t;
+    return t2*t2*d;
+}
+float noise(float u,float v) {
+    float skew=(u+v)*.36602540f;
+    uint x=uint(max(0.f,u+skew)),y=uint(max(0.f,v+skew));
+    float g=.21132487f,origin=float(x+y)*g;
+    float a=u-(float(x)-origin),b=v-(float(y)-origin);
+    uint i=a>b?1:0,j=1-i;
+    return 100*(grainVertex(x,y,a,b)+grainVertex(x+i,y+j,a-float(i)+g,b-float(j)+g)+grainVertex(x+1,y+1,a-1+2*g,b-1+2*g));
+}
+struct Finish {
+    float w,h,sx,sy,fullW,fullH,ox,oy,outW,outH,tileW;
+    float left,top,cx,cy,angle,sine,cosine,warp,px,py,kx,ky,den,radial,fit,flipX,flipY,turns;
+    float vignette,grain,fine,coarse,lms[9],convert,m[9],transfer,format,hist;
+};
+float3 sampleRGB(constant Finish &p,device const float4 *src,float2 xy) {
+    float u=xy.x+p.left,v=xy.y+p.top;
+    if(p.angle) {
+        float dx=u-p.cx,dy=v-p.cy;
+        u=p.cx+p.cosine*dx+p.sine*dy;
+        v=p.cy-p.sine*dx+p.cosine*dy;
+    }
+    if(p.warp) {
+        float dx=u-p.px,dy=v-p.py,z=1.f/max(1.f,p.den-p.kx*dx-p.ky*dy);
+        float gain=z*p.fit*(1+p.radial*(dx*dx+dy*dy)*z*z);
+        u=p.px+dx*gain; v=p.py+dy*gain;
+    }
+    bool odd=uint(p.turns)%2==1;
+    float xm=p.fullW-1,ym=p.fullH-1;
+    if(p.flipX) u=(odd?ym:xm)-u;
+    if(p.flipY) v=(odd?xm:ym)-v;
+    float2 q=float2(u,v);
+    if(p.turns==1) q=float2(v,ym-u);
+    if(p.turns==2) q=float2(xm-u,ym-v);
+    if(p.turns==3) q=float2(xm-v,u);
+    q=clamp(q,float2(0),float2(xm,ym))-float2(p.sx,p.sy);
+    uint2 a=uint2(max(q,0.f)),b=min(a+1,uint2(p.w,p.h)-1);
+    uint w=uint(p.w);
+    if(!p.angle && !p.warp) return src[a.y*w+a.x].rgb;
+    float2 t=q-float2(a);
+    float3 top=LERP(src[a.y*w+a.x].rgb,src[a.y*w+b.x].rgb,t.x);
+    float3 bot=LERP(src[b.y*w+a.x].rgb,src[b.y*w+b.x].rgb,t.x);
+    return LERP(top,bot,t.y);
+}
+float3 finishRGB(constant Finish &p,device const float4 *src,uint2 xy) {
+    float2 pos=float2(xy)+float2(p.ox,p.oy);
+    float3 rgb=sampleRGB(p,src,pos);
+    if(p.vignette) {
+        float2 dims=float2(p.outW,p.outH),d=(2*pos+1-dims)/dims;
+        float gain=expRN(p.vignette*.012f*ease((d.x*d.x+d.y*d.y)*.5f));
+        if(gain>1) gain/=1+(gain-1)*saturate(high(rgb));
+        rgb*=gain;
+    }
+    if(p.grain) {
+        float l=lab(p.lms,rgb).x;
+        if(l>0 && l<1) {
+            float u=(pos.x+.5f)*p.grain,v=(pos.y+.5f)*p.grain;
+            float n=p.fine*noise(u,v);
+            if(p.coarse>0) n+=p.coarse*noise(512+.36f*u-.27f*v,.27f*u+.36f*v);
+            float ratio=1+n*l*(1-l)/root(high(rgb));
+            rgb*=ratio*ratio*ratio;
+        }
+    }
+    if(p.convert) rgb=matrix3(p.m,rgb);
+    if(p.transfer) {
+        rgb=display(rgb);
+        for(int c=0;c<3;c++) rgb[c]=p.transfer==2?copysign(pow(abs(rgb[c]),256.f/563),rgb[c]):encode(rgb[c]);
+    }
+    return rgb;
+}
+uchar3 bytes(float3 v) { return uchar3(saturate(v)*255+.5f); }
+kernel void k_geometry_finish(IN(float4,src,0),OUT(uchar,dst,1),PARAM(Finish,2),XY) {
+    uint i=xy.y*uint(p.tileW)+xy.x;
+    float3 v=finishRGB(p,src,xy);
+    if(p.format==4) ((device uchar4*)dst)[i]=uchar4(bytes(v).bgr,255);
+    else if(p.format==3) ((device packed_float3*)dst)[i]=packed_float3(v);
+    else if(p.format==2) {
+        ushort3 q=ushort3(saturate(v)*65535+.5f);
+        for(int c=0;c<3;c++) ((device ushort*)dst)[3*i+c]=q[c];
+    } else {
+        uchar3 q=bytes(v);
+        for(int c=0;c<3;c++) dst[3*i+c]=q[c];
+    }
+}
+kernel void k_surface(IN(float4,src,0),OUT(uchar4,scratch,1),PARAM(Finish,2),
+                      texture2d<float,access::write> tex [[texture(0)]],XY) {
+    uchar3 q=bytes(finishRGB(p,src,xy));
+    if(p.hist) scratch[xy.y*uint(p.tileW)+xy.x]=uchar4(q.bgr,255);
+    tex.write(float4(float3(q)*(1.f/255),1),xy);
+}
+struct Hist { float w,h,format,m[3]; };
+kernel void k_histogram(IN(uchar,src,0),OUT(atomic_uint,hist,1),PARAM(Hist,2),XY,
+                         uint lane [[thread_index_in_threadgroup]]) {
+    threadgroup atomic_uint bins[1026];
+    for(uint j=lane;j<1026;j+=256) atomic_store_explicit(bins+j,0,memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    INDEX;
+    if(x<w && y<h) {
+        float3 v;
+        if(p.format==4) v=float3(((device const uchar4*)src)[i].bgr)*(1.f/255);
+        else if(p.format==3) v=float3(((device const packed_float3*)src)[i]);
+        else for(uint c=0;c<3;c++) v[c]=p.format==2?
+            float(((device const ushort*)src)[3*i+c])*(1.f/65535):float(src[3*i+c])*(1.f/255);
+        uint4 q=uint4(saturate(float4(v,lum(p.m,v)))*255+.5f);
+        for(uint c=0;c<4;c++) atomic_fetch_add_explicit(bins+c*256+q[c],1,memory_order_relaxed);
+        if(low(v)<=0) atomic_fetch_add_explicit(bins+1024,1,memory_order_relaxed);
+        if(high(v)>=1) atomic_fetch_add_explicit(bins+1025,1,memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for(uint j=lane;j<1026;j+=256) {
+        uint v=atomic_load_explicit(bins+j,memory_order_relaxed);
+        if(v) atomic_fetch_add_explicit(hist+j,v,memory_order_relaxed);
+    }
+}
+"#
+}

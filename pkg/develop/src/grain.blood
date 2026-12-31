@@ -41,7 +41,7 @@ priv fn grain_noise(u: f32, v: f32) -> f32 {
 // Approximate the RMS retained by a one-pixel box over the radial
 // gradient kernel at 0.45 lattice units per grain. Near Nyquist the
 // unresolved octave fades, tending to cell_px^1.5 for tiny grains.
-priv fn grain_bandwidth(cell_px: f32) -> f32 {
+pub fn grain_bandwidth(cell_px: f32) -> f32 {
     let q = 1.0f32/(cell_px*cell_px)
     1.0f32/std.f32.sqrt(1.0f32+q*std.f32.sqrt(0.60f32+0.72f32*q))
 }

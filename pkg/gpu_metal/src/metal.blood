@@ -1,0 +1,92 @@
+namespace heme.gpu.metal
+
+shareable extern service Native {
+    fn open() -> u64 = "heme_compute_open"
+    fn close(ctx: u64) = "heme_compute_close"
+    fn count(ctx: u64, kind: u32) -> u64 = "heme_compute_count"
+    fn buffer(ctx: u64, bytes: u64, mut id: u64) -> u32 = "heme_compute_buffer"
+    fn write(ctx: u64, id: u64, src: [u8]) -> u32 = "heme_compute_write"
+    fn floats(ctx: u64, id: u64, src: [f32]) -> u32 = "heme_compute_floats"
+    fn rgb(ctx: u64, id: u64, src: [f32], stride: u64, w: u32, h: u32) -> u32 = "heme_compute_rgb"
+    fn read(ctx: u64, id: u64, mut dst: [u8]) -> u32 = "heme_compute_read"
+    fn read16(ctx: u64, id: u64, mut dst: [u16]) -> u32 = "heme_compute_read16"
+    fn read32(ctx: u64, id: u64, mut dst: [f32]) -> u32 = "heme_compute_read32"
+    fn destroy(ctx: u64, kind: u32, id: u64) = "heme_compute_destroy"
+    fn pipeline(ctx: u64, source: [u8], entry: [u8], x: u32, y: u32, z: u32, mut id: u64) -> u32 = "heme_compute_pipeline"
+    fn begin(ctx: u64, mut id: u64) -> u32 = "heme_compute_begin"
+    fn dispatch(ctx: u64, cmd: u64, pipeline: u64, buffers: [u64], push_bytes: [u8], x: u32, y: u32, z: u32, surface: u64) -> u32 = "heme_compute_dispatch"
+    fn submit(ctx: u64, cmd: u64) -> u32 = "heme_compute_submit"
+    fn wait(ctx: u64, cmd: u64) -> u32 = "heme_compute_wait"
+    fn surface(w: u32, h: u32) -> u64 = "heme_compute_surface"
+    fn busy(ptr: u64) -> u32 = "heme_compute_busy"
+    fn release(ptr: u64) = "heme_compute_release"
+    fn pixels(ptr: u64, mut dst: [u8]) -> u32 = "heme_compute_pixels"
+}
+
+priv fn check(code: u32) fails { heme.develop.gpu.ComputeError } {
+    match code {
+        0 => (),
+        1 => fail .DeviceUnavailable,
+        2 => fail .OutOfMemory,
+        3 => fail .DeviceLost,
+        4 => fail .CompileError,
+        5 => fail .Unsupported,
+        _ => fail .InvalidHandle,
+    }
+}
+
+pub fn iosurface_create_bgra8(w: u32, h: u32) -> u64 needs { Native } fails { heme.develop.gpu.ComputeError } {
+    let ptr = Native.surface(w,h)
+    if ptr == 0 { fail .Unsupported }
+    ptr
+}
+
+pub fn iosurface_is_in_use(ptr: u64) -> bool needs { Native } { Native.busy(ptr) != 0 }
+pub fn iosurface_release(ptr: u64) needs { Native } { Native.release(ptr) }
+
+priv fn open_context() -> u64 needs { Native } { Native.open() }
+priv fn close_context(ctx: u64) needs { Native } { Native.close(ctx) }
+
+pub layer Metal(): heme.develop.gpu.ComputeBackend needs { Native } {
+    let ctx: u64 = open_context()
+    defer close_context(ctx)
+
+    fn live() -> heme.develop.gpu.Live {
+        heme.develop.gpu.Live { buffers: Native.count(ctx,0), pipelines: Native.count(ctx,1), commands: Native.count(ctx,2) }
+    }
+    fn create_buffer(bytes: u64) -> u64 fails { heme.develop.gpu.ComputeError } {
+        let id = 0u64
+        check(Native.buffer(ctx,bytes,mut id))?
+        id
+    }
+    fn write_buffer(id: u64, src: [u8]) fails { heme.develop.gpu.ComputeError } { check(Native.write(ctx,id,src))? }
+    fn write_floats(id: u64, src: [f32]) fails { heme.develop.gpu.ComputeError } { check(Native.floats(ctx,id,src))? }
+    fn write_rgb(id: u64, src: [f32], stride: u64, w: u32, h: u32) fails { heme.develop.gpu.ComputeError } {
+        check(Native.rgb(ctx,id,src,stride,w,h))?
+    }
+    fn read_buffer(id: u64, mut dst: [u8]) fails { heme.develop.gpu.ComputeError } { check(Native.read(ctx,id,mut dst))? }
+    fn read_words(id: u64, mut dst: [u16]) fails { heme.develop.gpu.ComputeError } { check(Native.read16(ctx,id,mut dst))? }
+    fn read_floats(id: u64, mut dst: [f32]) fails { heme.develop.gpu.ComputeError } { check(Native.read32(ctx,id,mut dst))? }
+    fn destroy_buffer(id: u64) { Native.destroy(ctx,0,id) }
+    fn create_pipeline(source: str, entry: str, tg_x: u32, tg_y: u32, tg_z: u32) -> u64 fails { heme.develop.gpu.ComputeError } {
+        let id = 0u64
+        check(Native.pipeline(ctx,source,entry,tg_x,tg_y,tg_z,mut id))?
+        id
+    }
+    fn destroy_pipeline(id: u64) { Native.destroy(ctx,1,id) }
+    fn begin() -> u64 fails { heme.develop.gpu.ComputeError } {
+        let id = 0u64
+        check(Native.begin(ctx,mut id))?
+        id
+    }
+    fn dispatch(cmd: u64, pipeline: u64, buffers: [u64], push_bytes: [u8], x: u32, y: u32, z: u32) fails { heme.develop.gpu.ComputeError } {
+        check(Native.dispatch(ctx,cmd,pipeline,buffers,push_bytes,x,y,z,0))?
+    }
+    fn dispatch_to_iosurface(cmd: u64, pipeline: u64, buffers: [u64], push_bytes: [u8], w: u32, h: u32, surface: u64) fails { heme.develop.gpu.ComputeError } {
+        if surface == 0 { fail .InvalidHandle }
+        check(Native.dispatch(ctx,cmd,pipeline,buffers,push_bytes,w,h,1,surface))?
+    }
+    fn submit(cmd: u64) fails { heme.develop.gpu.ComputeError } { check(Native.submit(ctx,cmd))? }
+    fn wait(cmd: u64) fails { heme.develop.gpu.ComputeError } { check(Native.wait(ctx,cmd))? }
+    fn destroy_command(cmd: u64) { Native.destroy(ctx,2,cmd) }
+}

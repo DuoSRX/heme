@@ -45,7 +45,7 @@ priv fn mix(x: f32, y: f32, t: f32) -> f32 { x + (y - x) * t }
 
 // D65 RGB primary matrices in the same convention as heme.ops. Compose
 // transforms once per frame to avoid gamma round trips in linear filters.
-priv fn xyz(space: heme.core.ColorSpace) -> [f32; 9] {
+pub fn xyz(space: heme.core.ColorSpace) -> [f32; 9] {
     match space.to_linear() {
         .LinearDisplayP3 => [
             0.48657095f32, 0.26566769f32, 0.19821729f32,
@@ -65,7 +65,7 @@ priv fn xyz(space: heme.core.ColorSpace) -> [f32; 9] {
     }
 }
 
-priv fn inverse(m: [f32; 9]) -> [f32; 9] {
+pub fn inverse(m: [f32; 9]) -> [f32; 9] {
     let a = [
         m[4]*m[8]-m[5]*m[7], m[2]*m[7]-m[1]*m[8], m[1]*m[5]-m[2]*m[4],
         m[5]*m[6]-m[3]*m[8], m[0]*m[8]-m[2]*m[6], m[2]*m[3]-m[0]*m[5],
@@ -76,7 +76,7 @@ priv fn inverse(m: [f32; 9]) -> [f32; 9] {
     a
 }
 
-priv fn product(a: [f32; 9], b: [f32; 9]) -> [f32; 9] {
+pub fn product(a: [f32; 9], b: [f32; 9]) -> [f32; 9] {
     let m = [0.0f32; 9]
     for i in 0..3u64 {
         for j in 0..3u64 {

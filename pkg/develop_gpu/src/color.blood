@@ -1,0 +1,103 @@
+namespace heme.develop.gpu
+
+priv fn append(mut dst: Vec<f32>, src: [f32]) {
+    for v in src { dst.push(v) }
+}
+
+priv fn curves(mut s: GpuDevelopSession, cmd: u64, rect: heme.core.TileRect, c: heme.develop.Curves, rgb: u64)
+    needs { ComputeBackend } fails { ComputeError } {
+    let tables = [heme.develop.curve_table(c.master),heme.develop.curve_table(c.red),
+        heme.develop.curve_table(c.green),heme.develop.curve_table(c.blue)]
+    let params = [rect.w.to_f32(),rect.h.to_f32(),0.0f32,0.0f32,0.0f32,0.0f32]
+    let data = Vec.new<f32>()
+    for j in 0..4u64 {
+        if tables[j].is_empty() { continue }
+        if data.is_empty() { data = Vec.filled<f32>(4096,0.0f32) }
+        params[2+j] = 1.0f32
+        let _ = std.slice.copy_from(mut data[j*1024..j*1024+1024],tables[j].view_of())
+    }
+    if data.is_empty() { return }
+    let buf = upload(mut s,CURVES,data)?
+    run(mut s,cmd,"k_curves",[rgb,buf],params,rect.w,rect.h)?
+}
+
+priv fn has_cube(r: heme.develop.Recipe, o: heme.develop.RenderOptions) -> bool {
+    o.lut.is_some() && r.color.lut_strength > 0.0f32
+}
+
+priv fn color(mut s: GpuDevelopSession, cmd: u64, rect: heme.core.TileRect, f: heme.develop.Framing,
+    r: heme.develop.Recipe, o: heme.develop.RenderOptions, rgb: u64)
+    needs { ComputeBackend } fails { ComputeError, heme.core.HemeError } {
+    curves(mut s,cmd,rect,r.curves,rgb)?
+    let c = r.color
+    let g = c.grade
+    let wheels = [heme.develop.wheel(g.shadows),heme.develop.wheel(g.midtones),heme.develop.wheel(g.highlights)]
+    let grade = wheels != [[0.0f32; 3]; 3]
+    let angular = if c.bw { c.bw_mix != heme.develop.BwMix {} }
+        else { (c.hsl != heme.develop.Hsl {}) || c.vibrance != 0.0f32 }
+    let only = !c.bw && !grade && !angular && c.saturation == 0.0f32
+    let fringe = f.fringe_radius != 0
+    if only && !fringe && !has_cube(r,o) { return }
+    let m = heme.develop.lms_matrix(f.dest.color_space)
+    let remove = storage(mut s,A,if fringe { rect.area()*4 } else { 4 })?
+    if fringe {
+        let args: Vec<f32> = [rect.w.to_f32(),rect.h.to_f32()]
+        append(mut args,m)
+        append(mut args,[f.fringe_radius.to_f32(),c.defringe_purple*0.01f32,c.defringe_green*0.01f32])
+        run(mut s,cmd,"k_defringe",[rgb,remove],args,rect.w,rect.h)?
+    }
+    let params: Vec<f32> = [rect.w.to_f32(),rect.h.to_f32()]
+    append(mut params,m)
+    append(mut params,heme.develop.inverse(m))
+    append(mut params,[flag(angular),flag(c.bw),flag(fringe),flag(only),1.0f32+c.saturation*0.01f32,
+        c.vibrance*0.01f32,flag(grade)])
+    for wheel in wheels { append(mut params,wheel) }
+    append(mut params,[g.balance*0.0025f32,0.08f32+g.blending*0.006f32])
+    let values = Vec.new<f32>()
+    if angular {
+        let table = heme.develop.angular_table(c.hsl,c.bw_mix)
+        for row in table.view_of() { append(mut values,row) }
+    }
+    let angles = upload(mut s,ANGULAR,values)?
+    let cube = if has_cube(r,o) && o.lut is .Some(lut) {
+        let identity = lut.validate_table()?
+        let dim = if identity { 0.0f32 } else if lut.is_3d { 3.0f32 } else { 1.0f32 }
+        append(mut params,[lut.size.to_f32(),dim,flag(o.lut_space == .Srgb),
+            flag(!o.output_space.is_linear() || o.output_format != .F32),c.lut_strength])
+        append(mut params,lut.domain_min)
+        append(mut params,lut.domain_max)
+        upload(mut s,CUBE,lut.table)?
+    } else {
+        append(mut params,[0.0f32; 11])
+        storage(mut s,CUBE,4)?
+    }
+    run(mut s,cmd,"k_color_lut",[rgb,remove,angles,cube],params,rect.w,rect.h)?
+}
+
+priv fn finish_params(rect: heme.core.TileRect, out: heme.core.TileRect, f: heme.develop.Framing,
+    r: heme.develop.Recipe, o: heme.develop.RenderOptions, format: u64) -> Vec<f32> {
+    let c = r.crop
+    let d = r.detail
+    let m = heme.develop.mapping(f,c)
+    let p = m.warp
+    let params: Vec<f32> = [rect.w.to_f32(),rect.h.to_f32(),rect.x.to_f32(),rect.y.to_f32(),
+        m.w.to_f32(),m.h.to_f32(),out.x.to_f32(),out.y.to_f32(),f.width.to_f32(),f.height.to_f32(),out.w.to_f32(),
+        m.left.to_f32(),m.top.to_f32(),m.cx,m.cy,c.angle_deg,m.sine,m.cosine,flag(p.active),p.x,p.y,p.px,p.py,
+        p.denominator,p.radial,p.scale,flag(c.flip_h),flag(c.flip_v),c.turns.to_f32(),d.vignette]
+    let size = 0.65f32+d.grain_size*(0.024f32+0.0003f32*d.grain_size)
+    let cell = std.num.max(f.width,f.height).to_f32()*size/1600.0f32
+    let rough = d.grain_roughness*0.008f32
+    let strength = d.grain_amount*0.002f32/std.f32.sqrt(1.0f32-2.0f32*rough*(1.0f32-rough))
+    append(mut params,[if strength == 0.0f32 { 0.0f32 } else { 0.45f32/cell },
+        strength*(1.0f32-rough)*heme.develop.grain_bandwidth(cell),
+        strength*rough*heme.develop.grain_bandwidth(cell/0.45f32)])
+    let space = f.dest.color_space
+    append(mut params,heme.develop.lms_matrix(space))
+    let g = r.color.grade
+    let mono = r.color.bw && !has_cube(r,o) && g.shadows.saturation == 0.0f32
+        && g.midtones.saturation == 0.0f32 && g.highlights.saturation == 0.0f32
+    params.push(flag(!mono && space != o.output_space.to_linear()))
+    append(mut params,heme.develop.product(heme.develop.inverse(heme.develop.xyz(o.output_space)),heme.develop.xyz(space)))
+    append(mut params,[flag(!o.output_space.is_linear())+flag(o.output_space == .AdobeRgb),format.to_f32(),flag(o.compute_histogram)])
+    move params
+}

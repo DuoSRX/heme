@@ -7,6 +7,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- `heme.develop.prepare_post_local_cached` and its parallel variant share validation, passthrough, denoise, spots, masks and airlight preparation with the CPU renderer.
+- `heme.develop.gpu` adds a compute service, a fault-injectable simulator and a budgeted develop session with cached linear pixels and tone guides, tiled export, histograms and CPU fallback.
+- `heme.gpu.metal` provides the macOS Metal backend and BGRA8 IOSurface output. Linux and Windows builds select a portable unsupported backend.
 - `heme.develop.DevelopCache` reuses linear RGB checkpoints, dehaze airlight input and the tone guide across serial and parallel edits. The default budget is 256 MiB.
 - `heme.raw.LensCorrectionOptions.resample` selects bilinear interpolation for faster lens-corrected drafts. Catmull–Rom remains the default.
 

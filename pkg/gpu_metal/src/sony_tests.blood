@@ -1,0 +1,109 @@
+namespace heme.gpu.metal
+
+// Opt in with HEME_SONY_DIR. Keep the 61 MP fixtures out of the repository.
+priv fn load_raw(path: str) -> heme.core.RasterImage needs { std.sys.Fs,std.tasks.Tasks }
+    fails { heme.core.HemeError,std.sys.IoError } {
+    let data = std.sys.Fs.read(path)?
+    let (image,_) = heme.raw.decode_and_render_parallel(data,heme.raw.DecodeOptions {},heme.raw.RenderOptions {})?
+    move image
+}
+
+priv fn preview(img: heme.core.RasterImage) -> heme.core.RasterImage needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let o = heme.develop.RenderOptions { max_edge: 1600,output_space: .LinearDisplayP3,output_format: .F32,compute_histogram: false }
+    heme.develop.process_parallel(img,heme.develop.Recipe {},o)?.image
+}
+
+test "Sony preview parity" {
+    provide { Native, Metal, std.tasks.PoolTasks, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        assert heme.develop.gpu.ComputeBackend.live() == heme.develop.gpu.Live {}
+        let .Some(dir) = std.sys.Env.var_non_empty("HEME_SONY_DIR") else { return }
+        for key in ["DSC06767","DSC01459","DSC07311","DSC05610"] {
+            let proxy = preview(load_raw("$dir/$key.ARW")?)?
+            parity(proxy,key)?
+        }
+    }
+}
+
+test "Sony full export and seam oracle" {
+    provide { Native, Metal, std.tasks.PoolTasks, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        assert heme.develop.gpu.ComputeBackend.live() == heme.develop.gpu.Live {}
+        let .Some(dir) = std.sys.Env.var_non_empty("HEME_SONY_DIR") else { return }
+        let img = load_raw("$dir/DSC07311.ARW")?
+        let r = typical()
+        r.detail.texture = 23.0f32
+        r.detail.sharpen_amount = 45.0f32
+        r.detail.vignette = -22.0f32
+        r.detail.grain_amount = 17.0f32
+        let s = heme.develop.gpu.GpuDevelopSession.new()
+        let cache = heme.develop.DevelopCache.new()
+        let o = heme.develop.RenderOptions {}
+        let start = std.sys.Clock.now()
+        let a = heme.develop.process_cached_parallel(mut cache,"fur",img,r,o)?
+        let mid = std.sys.Clock.now()
+        let b = s.process("fur",img,r,o)?
+        let end = std.sys.Clock.now()
+        let peak = diff(a.image,b.image)
+        std.sys.Stdio.eprintln("export ${img.meta.width}x${img.meta.height} CPU=${mid-start} GPU=${end-mid} peak=$peak stats=${s.stats()}")
+        assert s.stats().fallbacks == 0 && s.stats().tiles > 1 && s.stats().peak_bytes <= 402653184
+        assert peak <= 1.0f32
+        assert b.histogram == .Some(heme.develop.compute_histogram(b.image)?)
+        s.close()
+        assert heme.develop.gpu.ComputeBackend.live() == heme.develop.gpu.Live {}
+    }
+}
+
+priv fn measure(img: heme.core.RasterImage, label: str)
+    needs { heme.develop.gpu.ComputeBackend,std.tasks.Tasks,std.sys.Stdio,std.sys.Clock } fails { heme.core.HemeError } {
+    for mode in 0..5u64 {
+        let r = if mode == 0 { heme.develop.Recipe {} } else if mode == 2 { heavy() } else { typical() }
+        let o = heme.develop.RenderOptions {}
+        if mode == 2 { o.lut = .Some(cube()) }
+        let cpu = heme.develop.DevelopCache.new(201326592)
+        let gpu = heme.develop.gpu.GpuDevelopSession.new()
+        let a = Vec.new<u64>()
+        let b = Vec.new<u64>()
+        for j in 0..10u64 {
+            if mode == 3 { r.tone.highlights = -35.0f32-j.to_f32() }
+            if mode == 4 { r.color.vibrance = 14.0f32+j.to_f32() }
+            let start = std.sys.Clock.now()
+            let expected = heme.develop.process_cached_parallel(mut cpu,label,img,r,o)?
+            let mid = std.sys.Clock.now()
+            let actual = gpu.process(label,img,r,o)?
+            let end = std.sys.Clock.now()
+            assert expected.image.meta == actual.image.meta && gpu.stats().fallbacks == 0
+            if j != 0 { a.push(mid-start); b.push(end-mid) }
+        }
+        a.sort()
+        b.sort()
+        std.sys.Stdio.eprintln("$label mode=$mode CPU_ns=${a[4]} GPU_ns=${b[4]} ${gpu.stats()}")
+        gpu.close()
+    }
+}
+
+// Run separately without the validation layer or concurrent exports.
+// Modes 0..4 are neutral, typical, heavy, highlights and vibrance.
+test "Sony timings" {
+    provide { Native, Metal, std.tasks.PoolTasks, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        assert heme.develop.gpu.ComputeBackend.live() == heme.develop.gpu.Live {}
+        let .Some(path) = std.sys.Env.var_non_empty("HEME_SONY_BENCH") else { return }
+        let frame = heme.raw.decode_frame_parallel(std.sys.Fs.read(path)?,heme.raw.DecodeOptions {})?
+        let opts = heme.raw.RenderOptions {}
+        let proxy = preview(heme.raw.render_parallel(frame,opts)?)?
+        measure(proxy,"1600")?
+        let rect = heme.core.TileRect { x: 3200,y: 2400,w: 2000,h: 1600 }
+        let tile = heme.raw.render_rect_parallel(frame,rect,opts)?
+        measure(tile,"1:1")?
+        assert heme.develop.gpu.ComputeBackend.live() == heme.develop.gpu.Live {}
+    }
+}
+
+// Select a single full-resolution matrix per invocation. Allow a longer
+// timeout than for the regular suite, especially under Metal validation.
+test "Sony native resolution matrix" {
+    provide { Native, Metal, std.tasks.PoolTasks, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        assert heme.develop.gpu.ComputeBackend.live() == heme.develop.gpu.Live {}
+        let .Some(path) = std.sys.Env.var_non_empty("HEME_SONY_FULL") else { return }
+        let img = load_raw(path)?
+        parity(img,path)?
+    }
+}

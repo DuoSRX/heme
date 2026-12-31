@@ -1,0 +1,13 @@
+Package {
+    name: "heme.develop.gpu"
+    caps: [.Fs, .Scheduler]
+    test_caps: [.Fs, .Scheduler, .Stdio, .Clock, .Env]
+    deps: [
+        Dep { name: "heme.core", caps: [.Fs, .Scheduler] }
+        Dep { name: "heme.ops", caps: [.Fs, .Scheduler] }
+        Dep { name: "heme.develop", caps: [.Fs, .Scheduler] }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

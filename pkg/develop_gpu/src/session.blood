@@ -1,0 +1,104 @@
+namespace heme.develop.gpu
+
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    pub uploads: u64 = 0,
+    pub guide_hits: u64 = 0,
+    pub tiles: u64 = 0,
+    pub fallbacks: u64 = 0,
+    pub peak_bytes: u64 = 0,
+    pub last_error: Option<ComputeError> = .None,
+}
+
+@derive(Copy)
+priv struct Storage { id: u64 = 0, size: u64 = 0 }
+priv struct Pipeline { name: str, id: u64 }
+
+/// One session per immutable source stream and ComputeBackend provider.
+/// Call close before leaving the provider. GPU budget covers all storage
+/// buffers, including cached checkpoints, tables and scratch allocations.
+pub struct GpuDevelopSession {
+    cpu: heme.develop.DevelopCache,
+    budget: u64,
+    stats: Stats = Stats {},
+    used: u64 = 0,
+    buffers: [Storage; 20] = [Storage {}; 20],
+    pipes: Vec<Pipeline> = [],
+    generation: u64 = 0,
+    haze: Option<[u32; 5]> = .None,
+    radius: u64 = 0,
+}
+
+pub fn GpuDevelopSession.new(max_bytes: u64 = 402653184, cpu_bytes: u64 = 201326592) -> GpuDevelopSession {
+    GpuDevelopSession { cpu: heme.develop.DevelopCache.new(cpu_bytes),budget: max_bytes }
+}
+
+pub fn GpuDevelopSession.stats(s: GpuDevelopSession) -> Stats { s.stats }
+pub fn GpuDevelopSession.used_bytes(s: GpuDevelopSession) -> u64 { s.used }
+
+priv fn release(mut s: GpuDevelopSession, slot: u64) needs { ComputeBackend } {
+    let b = s.buffers[slot]
+    if b.id != 0 {
+        ComputeBackend.destroy_buffer(b.id)
+        s.buffers[slot] = Storage {}
+        s.used -= b.size
+    }
+}
+
+priv fn clear_buffers(mut s: GpuDevelopSession) needs { ComputeBackend } {
+    for i in 0..20u64 { release(mut s,i) }
+    s.generation = 0
+    s.haze = .None
+    s.radius = 0
+}
+
+priv fn reset(mut s: GpuDevelopSession) needs { ComputeBackend } {
+    clear_buffers(mut s)
+    for p in s.pipes.view_of() { ComputeBackend.destroy_pipeline(p.id) }
+    s.pipes.clear()
+}
+
+pub fn GpuDevelopSession.close(mut s: GpuDevelopSession) needs { ComputeBackend } {
+    reset(mut s)
+    s.cpu.clear()
+}
+
+priv fn storage(mut s: GpuDevelopSession, slot: u64, bytes: u64) -> u64 needs { ComputeBackend } fails { ComputeError } {
+    let old = s.buffers[slot]
+    if old.size >= bytes { return old.id }
+    release(mut s,slot)
+    if bytes > s.budget-s.used { fail .OutOfMemory }
+    let id = ComputeBackend.create_buffer(bytes)?
+    s.buffers[slot] = Storage { id, size: bytes }
+    s.used += bytes
+    s.stats.peak_bytes = std.num.max(s.stats.peak_bytes,s.used)
+    id
+}
+
+priv fn pipeline(mut s: GpuDevelopSession, name: str) -> u64 needs { ComputeBackend } fails { ComputeError } {
+    for p in s.pipes.view_of() { if p.name == name { return p.id } }
+    let row = name == "k_box_y"
+    let id = ComputeBackend.create_pipeline(kernels(),name,if row { 64 } else { 16 },if row { 1 } else { 16 },1)?
+    s.pipes.push(Pipeline { name: name.clone(), id })
+    id
+}
+
+priv fn flag(b: bool) -> f32 { if b { 1.0f32 } else { 0.0f32 } }
+
+priv fn constants(values: [f32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for v in values { b.push_u32_le(v.to_bits()) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn run(mut s: GpuDevelopSession, cmd: u64, name: str, buffers: [u64], params: [f32], w: u32, h: u32)
+    needs { ComputeBackend } fails { ComputeError } {
+    let id = pipeline(mut s,name)?
+    ComputeBackend.dispatch(cmd,id,buffers,constants(params),w,h,1)?
+}
+
+priv fn upload(mut s: GpuDevelopSession, slot: u64, values: [f32]) -> u64 needs { ComputeBackend } fails { ComputeError } {
+    let id = storage(mut s,slot,std.num.max(4u64,values.len()*4))?
+    if !values.is_empty() { ComputeBackend.write_floats(id,values)? }
+    id
+}

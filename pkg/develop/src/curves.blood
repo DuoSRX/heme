@@ -16,7 +16,7 @@ priv fn identity_curve(points: [CurvePoint]) -> bool {
 
 // Fritsch-Carlson monotonicity limiter. Use f64 for the secants so
 // distinct, very closely spaced f32 knots cannot overflow the slope.
-priv fn curve_table(p: [CurvePoint]) -> Vec<f32> {
+pub fn curve_table(p: [CurvePoint]) -> Vec<f32> {
     if identity_curve(p) { return [] }
     let n = p.len()
     let slope = Vec.filled<f64>(n-1, 0.0f64)

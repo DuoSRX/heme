@@ -1,0 +1,25 @@
+Package {
+    name: "heme.gpu.metal"
+    ffi: Ffi {
+        symbols: ["heme_compute_*"]
+        macos: Link {
+            c_sources: ["c/metal_bridge.m"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: ["Metal", "Foundation", "IOSurface", "CoreGraphics"]
+        }
+        linux: Link { c_sources: ["c/metal_stub.c"] }
+        windows: Link { c_sources: ["c/metal_stub.c"] }
+    }
+    caps: [.Fs, .Scheduler]
+    test_caps: [.Fs, .Scheduler, .Stdio, .Clock, .Env]
+    deps: [
+        Dep { name: "heme.core", caps: [.Fs, .Scheduler] }
+        Dep { name: "heme.ops", caps: [.Fs, .Scheduler] }
+        Dep { name: "heme.develop", caps: [.Fs, .Scheduler] }
+        Dep { name: "heme.develop.gpu", caps: [.Fs, .Scheduler] }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+        Dep { name: "heme.raw", caps: [.Fs, .Scheduler] }
+    ]
+}

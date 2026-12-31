@@ -1,0 +1,239 @@
+namespace heme.develop.gpu
+
+/// A surface render returns only the optional histogram. Passthrough,
+/// unavailable devices and unsupported destinations return normal pixels.
+pub enum DisplayResult {
+    Surface(Option<heme.develop.Histogram>),
+    Bgra8 { bytes: Vec<u8>, histogram: Option<heme.develop.Histogram> },
+    Pixels(heme.develop.Output),
+}
+
+priv fn count(bytes: [u8], index: u64) -> u64 {
+    let k = 4*index
+    bytes[k].to_u64() + (bytes[k+1].to_u64()<<8) + (bytes[k+2].to_u64()<<16) + (bytes[k+3].to_u64()<<24)
+}
+
+priv fn histogram(id: u64) -> heme.develop.Histogram needs { ComputeBackend } fails { ComputeError } {
+    let bytes = [0u8; 4104]
+    ComputeBackend.read_buffer(id,mut bytes[..])?
+    let h = heme.develop.Histogram {}
+    for j in 0..256u64 {
+        h.r[j] = count(bytes,j)
+        h.g[j] = count(bytes,256+j)
+        h.b[j] = count(bytes,512+j)
+        h.luma[j] = count(bytes,768+j)
+    }
+    h.clipped_shadows = count(bytes,1024)
+    h.clipped_highlights = count(bytes,1025)
+    move h
+}
+
+priv fn readback(id: u64, mut tile: heme.core.TileBuffer) needs { ComputeBackend } fails { ComputeError } {
+    match tile.format {
+        .U8 => ComputeBackend.read_buffer(id,mut tile.u8_data[..])?,
+        .U16 => ComputeBackend.read_words(id,mut tile.u16_data[..])?,
+        .F32 => ComputeBackend.read_floats(id,mut tile.f32_data[..])?,
+    }
+}
+
+@derive(Copy)
+priv enum SurfaceError { Rejected, Unsupported }
+
+priv fn encode_tile(mut s: GpuDevelopSession, p: heme.develop.PreparedPostLocal, r: heme.develop.Recipe,
+    o: heme.develop.RenderOptions, rect: heme.core.TileRect, out: heme.core.TileRect, proxy: heme.core.TileRect,
+    tiled: bool, surface: u64, bgra: bool) -> u64 needs { ComputeBackend } fails { ComputeError, SurfaceError, heme.core.HemeError } {
+    let f = p.frame
+    let w = rect.w
+    let h = rect.h
+    let n = rect.area()*16
+    let space = f.dest.color_space
+    let local = storage(mut s,LOCAL,n)?
+    let adapt = (r.wb != heme.develop.WhiteBalance {}) || r.tone.exposure_ev != 0.0f32 || r.detail.dehaze != 0.0f32
+    let adapted = if adapt { storage(mut s,HAZE,n)? } else { local }
+    let cmd = ComputeBackend.begin()?
+    defer ComputeBackend.destroy_command(cmd)
+    if tiled || p.generation == 0 || s.generation != p.generation {
+        let stride = p.image.tile.stride_elems
+        let start = rect.y.to_u64()*stride+rect.x.to_u64()*3
+        ComputeBackend.write_rgb(local,p.image.tile.f32_data.view_of()[start..],stride,w,h)?
+        s.stats.uploads += 1
+        s.generation = if tiled { 0 } else { p.generation }
+        s.haze = .None
+    }
+    // Reserve the largest pair before encoding. A later pass must not
+    // replace a buffer still retained by the current command.
+    let grid = tile_grid(rect,f,r)
+    if grid != 0 {
+        let _ = storage(mut s,MOMENTS,grid)?
+        let _ = storage(mut s,BOX,grid)?
+    }
+    let previous_haze = s.haze
+    let previous_radius = s.radius
+    if s.haze != .Some(p.haze_key) {
+        if adapt {
+            let params: Vec<f32> = [w.to_f32(),h.to_f32()]
+            append(mut params,heme.develop.adaptation(space,r.wb,r.tone.exposure_ev))
+            run(mut s,cmd,"k_adapt",[local,adapted],params,w,h)?
+        }
+        if r.detail.dehaze != 0.0f32 {
+            let dims = if proxy.is_empty() { rect } else { proxy }
+            let veil = if proxy.is_empty() {
+                make_veil(mut s,cmd,rect,f.scale,heme.develop.xyz(space),adapted)?
+            } else { s.buffers[VEIL].id }
+            let air = p.airlight
+            run(mut s,cmd,"k_dehaze",[adapted,veil],[w.to_f32(),h.to_f32(),rect.x.to_f32(),rect.y.to_f32(),
+                f.dest.width.to_f32(),f.dest.height.to_f32(),dims.w.to_f32(),dims.h.to_f32(),air[0],air[1],air[2],
+                r.detail.dehaze*0.01f32],w,h)?
+        }
+        s.haze = .Some(p.haze_key)
+        s.radius = 0
+    }
+    // The finish pass only reads its input. Avoid copying either cached
+    // checkpoint if all intervening stages are inactive.
+    let edit = heme.develop.local_tone(r) || heme.develop.global_tone(r.tone) || f.texture_radius > 0
+        || (r.curves != heme.develop.Curves {}) || (r.color != heme.develop.Color {})
+        || has_cube(r,o) || r.detail.sharpen_amount != 0.0f32
+    let rgb = if edit { storage(mut s,WORK,n)? } else { adapted }
+    if edit { tone(mut s,cmd,rect,f,r,adapted,rgb)? }
+    if f.texture_radius > 0 { detail(mut s,cmd,rect,f,r.detail,rgb,true)? }
+    color(mut s,cmd,rect,f,r,o,rgb)?
+    if r.detail.sharpen_amount != 0.0f32 { detail(mut s,cmd,rect,f,r.detail,rgb,false)? }
+    let format = if bgra { 4u64 } else { match o.output_format { .U8 => 1u64, .U16 => 2u64, .F32 => 3u64 } }
+    let bytes = if surface != 0 && !o.compute_histogram { 4u64 }
+        else { out.area()*(if bgra { 4u64 } else if format == 3 { 12u64 } else { 3*format }) }
+    let id = storage(mut s,OUTPUT,bytes)?
+    let params = finish_params(rect,out,f,r,o,format)
+    if surface != 0 {
+        let pipe = pipeline(mut s,"k_surface")?
+        try {
+            ComputeBackend.dispatch_to_iosurface(cmd,pipe,[rgb,id],constants(params),out.w,out.h,surface)?
+        } catch {
+            ComputeError.InvalidHandle => {
+                // The upload completed, but none of this command's haze or
+                // guide writes will run. Keep the last completed checkpoints.
+                s.haze = previous_haze
+                s.radius = previous_radius
+                fail SurfaceError.Rejected
+            },
+            _ => ?,
+        }
+    } else { run(mut s,cmd,"k_geometry_finish",[rgb,id],params,out.w,out.h)? }
+    if o.compute_histogram {
+        let m = heme.develop.xyz(o.output_space)
+        let hist = s.buffers[HIST].id
+        run(mut s,cmd,"k_histogram",[id,hist],[out.w.to_f32(),out.h.to_f32(),format.to_f32(),m[3],m[4],m[5]],
+            (out.w+15)/16*16,(out.h+15)/16*16)?
+    }
+    ComputeBackend.submit(cmd)?
+    ComputeBackend.wait(cmd)?
+    s.stats.tiles += 1
+    id
+}
+
+priv fn execute(mut s: GpuDevelopSession, p: heme.develop.PreparedPostLocal, r: heme.develop.Recipe,
+    o: heme.develop.RenderOptions, surface: u64, bgra: bool, mut pixels: heme.core.TileBuffer)
+    -> Option<heme.develop.Histogram> needs { ComputeBackend, std.tasks.Tasks } fails { ComputeError, SurfaceError, heme.core.HemeError } {
+    let f = p.frame
+    let src = f.dest.bounds()
+    let bounds = heme.core.TileRect.from_size(f.width,f.height)
+    // Three float4 images (48 B), light/base + three scalar scratch planes (20 B),
+    // two decimated guided grids, and output buffer when not writing an IOSurface.
+    let out_bytes = if surface != 0 { 0u64 } else { bounds.area()*(if bgra { 4 } else { 3 })*o.output_format.bytes_per_sample() }
+    let needed = 98304u64+(if o.compute_histogram { 4104 } else { 0 })+out_bytes+68*src.area()+2*tile_grid(src,f,r)
+    let tiled = src.area() > 6291456 || needed > s.budget
+    if bgra && (tiled || o.output_format != .U8) { fail SurfaceError.Unsupported }
+    if tiled || p.generation == 0 || p.generation != s.generation { clear_buffers(mut s) }
+    let proxy = heme.core.TileRect.empty()
+    if r.detail.dehaze != 0.0f32 && (tiled || f.haze_scale < 1.0f32) && s.haze != .Some(p.haze_key) {
+        let small = heme.develop.haze_proxy(p,r)?
+        proxy = small.meta.bounds()
+        proxy_veil(mut s,small,f.scale*f.haze_scale)?
+    }
+    if o.compute_histogram {
+        let hist = storage(mut s,HIST,4104)?
+        ComputeBackend.write_buffer(hist,[0u8; 4104])?
+    }
+    if !tiled {
+        let id = encode_tile(mut s,p,r,o,src,bounds,proxy,false,surface,bgra)?
+        if surface == 0 { readback(id,mut pixels)? }
+    } else {
+        let tiles = export_tiles(s,f,r,o)
+        for t in tiles.view_of() {
+            let id = encode_tile(mut s,p,r,o,t.src,t.out,proxy,true,0,false)?
+            let tile = heme.core.TileBuffer.zeros(t.out,o.output_format,3)?
+            readback(id,mut tile)?
+            pixels.blit_from(tile,t.out)?
+        }
+    }
+    let result: Option<heme.develop.Histogram> = if o.compute_histogram { .Some(histogram(s.buffers[HIST].id)?) } else { .None }
+    if tiled { clear_buffers(mut s) }
+    move result
+}
+
+priv fn render(mut s: GpuDevelopSession, key: str, input: heme.core.RasterImage, r: heme.develop.Recipe,
+    o: heme.develop.RenderOptions, surface: u64, bgra: bool) -> DisplayResult
+    needs { ComputeBackend, std.tasks.Tasks } fails { heme.core.HemeError } {
+    s.stats.last_error = .None
+    let prep = heme.develop.prepare_post_local_cached_parallel(mut s.cpu,key,input,r,o)?
+    let p = match move prep {
+        .Passthrough(out) => { return .Pixels(move out) },
+        .Ready(work) => move work,
+    }
+    let m = p.frame.dest.with_size(p.frame.width,p.frame.height)?.with_format(o.output_format).with_color_space(o.output_space)
+    m.icc = .None
+    let pixels = if surface == 0 { heme.core.TileBuffer.zeros(m.bounds(),m.format,if bgra { 4 } else { 3 })? }
+        else { heme.core.TileBuffer.zeros(heme.core.TileRect.from_size(1,1),.U8,3)? }
+    try {
+        let h = execute(mut s,p,r,o,surface,bgra,mut pixels)?
+        if surface != 0 { return .Surface(move h) }
+        if bgra { return .Bgra8 { bytes: move pixels.u8_data,histogram: move h } }
+        let image = heme.core.RasterImage { meta: m,tile: move pixels }
+        .Pixels(heme.develop.Output { image: move image,histogram: move h })
+    } catch {
+        SurfaceError.Rejected => fallback(mut s,key,input,r,o,.InvalidHandle,true)?,
+        SurfaceError.Unsupported => fallback(mut s,key,input,r,o,.Unsupported,true)?,
+        ComputeError.DeviceUnavailable => fallback(mut s,key,input,r,o,.DeviceUnavailable)?,
+        ComputeError.OutOfMemory => fallback(mut s,key,input,r,o,.OutOfMemory)?,
+        ComputeError.DeviceLost => fallback(mut s,key,input,r,o,.DeviceLost)?,
+        ComputeError.CompileError => fallback(mut s,key,input,r,o,.CompileError)?,
+        ComputeError.Unsupported => fallback(mut s,key,input,r,o,.Unsupported)?,
+        ComputeError.InvalidHandle => fallback(mut s,key,input,r,o,.InvalidHandle)?,
+        err => { reset(mut s); fail err },
+    }
+}
+
+priv fn fallback(mut s: GpuDevelopSession, key: str, input: heme.core.RasterImage, r: heme.develop.Recipe,
+    o: heme.develop.RenderOptions, error: ComputeError, keep_session: bool = false) -> DisplayResult
+    needs { ComputeBackend, std.tasks.Tasks } fails { heme.core.HemeError } {
+    if !keep_session { reset(mut s) }
+    s.stats.last_error = .Some(error)
+    s.stats.fallbacks += 1
+    .Pixels(heme.develop.process_cached_parallel(mut s.cpu,key,input,r,o)?)
+}
+
+/// key has the same immutable-pixel contract as heme.develop.process_cached.
+pub fn GpuDevelopSession.process(mut s: GpuDevelopSession, key: str, input: heme.core.RasterImage,
+    recipe: heme.develop.Recipe, options: heme.develop.RenderOptions = heme.develop.RenderOptions {})
+    -> heme.develop.Output needs { ComputeBackend, std.tasks.Tasks } fails { heme.core.HemeError } {
+    let result = render(mut s,key,input,recipe,options,0,false)?
+    match move result {
+        .Pixels(out) => move out,
+        .Surface(_) | .Bgra8 { .. } => fail .InvalidParameter { detail: "unexpected surface output" },
+    }
+}
+
+/// The caller owns the surface and must retire any active display binding
+/// before reuse. Surface is returned only after completion of the GPU write.
+pub fn GpuDevelopSession.process_to_iosurface(mut s: GpuDevelopSession, key: str, input: heme.core.RasterImage,
+    recipe: heme.develop.Recipe, options: heme.develop.RenderOptions, surface: u64)
+    -> DisplayResult needs { ComputeBackend, std.tasks.Tasks } fails { heme.core.HemeError } {
+    render(mut s,key,input,recipe,options,surface,surface != 0)?
+}
+
+/// Request tightly packed BGRA8 for hosts without surface support. As for
+/// process_to_iosurface, the caller must handle ordinary fallback Pixels.
+pub fn GpuDevelopSession.process_bgra8(mut s: GpuDevelopSession, key: str, input: heme.core.RasterImage,
+    recipe: heme.develop.Recipe, options: heme.develop.RenderOptions)
+    -> DisplayResult needs { ComputeBackend, std.tasks.Tasks } fails { heme.core.HemeError } {
+    render(mut s,key,input,recipe,options,0,true)?
+}

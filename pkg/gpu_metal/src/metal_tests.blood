@@ -1,0 +1,285 @@
+namespace heme.gpu.metal
+
+priv fn smoke() needs { heme.develop.gpu.ComputeBackend } fails { heme.develop.gpu.ComputeError } {
+    let id = heme.develop.gpu.ComputeBackend.create_buffer(4)?
+    defer heme.develop.gpu.ComputeBackend.destroy_buffer(id)
+    let source = r#"#include <metal_stdlib>
+using namespace metal;
+kernel void add(device uchar *p [[buffer(0)]], uint i [[thread_position_in_grid]]) { p[i]++; }"#
+    let pipe = heme.develop.gpu.ComputeBackend.create_pipeline(source,"add",4,1,1)?
+    defer heme.develop.gpu.ComputeBackend.destroy_pipeline(pipe)
+    heme.develop.gpu.ComputeBackend.write_buffer(id,[0,1,2,3])?
+    let cmd = heme.develop.gpu.ComputeBackend.begin()?
+    defer heme.develop.gpu.ComputeBackend.destroy_command(cmd)
+    heme.develop.gpu.ComputeBackend.dispatch(cmd,pipe,[id],[],4,1,1)?
+    heme.develop.gpu.ComputeBackend.submit(cmd)?
+    heme.develop.gpu.ComputeBackend.wait(cmd)?
+    let bytes = [0u8; 4]
+    heme.develop.gpu.ComputeBackend.read_buffer(id,mut bytes[..])?
+    assert bytes == [1u8,2u8,3u8,4u8]
+}
+
+test "compute dispatch and cleanup" {
+    provide { Native, Metal } {
+        try { smoke()? } catch {
+            heme.develop.gpu.ComputeError.Unsupported | heme.develop.gpu.ComputeError.DeviceUnavailable => return,
+            _ => ?,
+        }
+        assert heme.develop.gpu.ComputeBackend.live() == heme.develop.gpu.Live {}
+    }
+}
+
+priv fn ramp(w: u32, h: u32) -> heme.core.RasterImage fails { heme.core.HemeError } {
+    let m = heme.core.ImageMeta.new(w,h,.F32,.LinearDisplayP3,.Rgb)?
+    let img = heme.core.RasterImage.zeros(m)?
+    for i in 0..m.bounds().area() {
+        let x = (i%w.to_u64()).to_f32()/w.to_f32()
+        let y = (i/w.to_u64()).to_f32()/h.to_f32()
+        img.tile.f32_data[3*i] = x*1.2f32-0.1f32
+        img.tile.f32_data[3*i+1] = y*y
+        img.tile.f32_data[3*i+2] = (x+y)*0.5f32
+    }
+    move img
+}
+
+priv fn typical() -> heme.develop.Recipe {
+    let r = heme.develop.Recipe {}
+    r.tone = heme.develop.Tone { exposure_ev: 0.25f32, contrast: 18.0f32, highlights: -43.0f32,
+        shadows: 22.0f32, whites: 8.0f32, blacks: -7.0f32 }
+    r.detail.clarity = 12.0f32
+    r.color.vibrance = 24.0f32
+    move r
+}
+
+priv fn heavy() -> heme.develop.Recipe {
+    let r = typical()
+    r.wb = heme.develop.WhiteBalance { temp: 12.0f32,tint: -7.0f32 }
+    r.detail = heme.develop.Detail { clarity: 25.0f32, dehaze: 15.0f32, texture: 20.0f32, sharpen_amount: 65.0f32,
+        sharpen_masking: 32.0f32, vignette: -27.0f32, grain_amount: 15.0f32 }
+    r.curves.master = [heme.develop.CurvePoint { x: 0.0f32,y: 0.0f32 },heme.develop.CurvePoint { x: 0.6f32,y: 0.68f32 },
+        heme.develop.CurvePoint { x: 1.0f32,y: 1.0f32 }]
+    r.color.saturation = 12.0f32
+    r.color.hsl.orange.hue = -18.0f32
+    r.color.hsl.green.luminance = 22.0f32
+    r.color.defringe_purple = 42.0f32
+    r.color.defringe_green = 33.0f32
+    r.color.bw = true
+    r.color.bw_mix.orange = 20.0f32
+    r.color.grade.shadows = heme.develop.GradeWheel { hue_deg: 240.0f32,saturation: 20.0f32 }
+    r.color.grade.midtones = heme.develop.GradeWheel { hue_deg: 74.0f32,saturation: 6.0f32 }
+    r.color.grade.highlights = heme.develop.GradeWheel { hue_deg: 38.0f32,saturation: 15.0f32 }
+    r.color.lut_strength = 0.65f32
+    r.crop = heme.develop.Crop { angle_deg: 4.0f32, horizontal: -8.0f32, vertical: 12.0f32 }
+    move r
+}
+
+priv fn cube() -> heme.ops.CubeLut {
+    heme.ops.CubeLut { is_3d: true,size: 2,table: [
+        0.0f32,0.0f32,0.0f32, 0.9f32,0.0f32,0.0f32, 0.0f32,0.98f32,0.0f32, 1.0f32,1.0f32,0.0f32,
+        0.0f32,0.0f32,0.95f32, 1.0f32,0.0f32,1.0f32, 0.0f32,1.0f32,1.0f32, 1.0f32,1.0f32,1.0f32] }
+}
+
+priv fn diff(a: heme.core.RasterImage, b: heme.core.RasterImage) -> f32 {
+    assert a.meta == b.meta
+    let peak = 0.0f32
+    match a.meta.format {
+        .U8 => for i in 0..a.meta.total_samples() {
+            peak = std.f32.max(peak,std.f32.abs(a.tile.u8_data[i].to_f32()-b.tile.u8_data[i].to_f32()))
+        },
+        .U16 => for i in 0..a.meta.total_samples() {
+            peak = std.f32.max(peak,std.f32.abs(a.tile.u16_data[i].to_f32()-b.tile.u16_data[i].to_f32()))
+        },
+        .F32 => for i in 0..a.meta.total_samples() {
+            assert std.f32.is_finite(b.tile.f32_data[i])
+            peak = std.f32.max(peak,std.f32.abs(a.tile.f32_data[i]-b.tile.f32_data[i]))
+        },
+    }
+    peak
+}
+
+priv fn parity(img: heme.core.RasterImage, key: str)
+    needs { heme.develop.gpu.ComputeBackend, std.tasks.Tasks, std.sys.Stdio } fails { heme.core.HemeError } {
+    let s = heme.develop.gpu.GpuDevelopSession.new()
+    let cpu = heme.develop.DevelopCache.new()
+    let worst = [0.0f32; 3]
+    let full = img.meta.bounds().area() > 4194304
+    let modes = if full { 3u64 } else { 4u64 }
+    for j in 0..modes {
+        let r = if j == 0 { heme.develop.Recipe {} } else if j == 1 { typical() } else { heavy() }
+        if j == 3 { r.color.bw = false }
+        let peaks = [0.0f32; 3]
+        for space in [heme.core.ColorSpace.Srgb,.DisplayP3] {
+            for k in 0..3u64 {
+                let fmt = [heme.core.PixelFormat.U8,.U16,.F32][k]
+                let o = heme.develop.RenderOptions { output_space: space,output_format: fmt }
+                if j >= 2 { o.lut = .Some(cube()) }
+                let a = heme.develop.process_cached_parallel(mut cpu,key,img,r,o)?
+                let b = s.process(key,img,r,o)?
+                assert s.stats().fallbacks == 0
+                let h = heme.develop.compute_histogram(b.image)?
+                assert b.histogram == .Some(h)
+                let delta = diff(a.image,b.image)
+                if full { std.sys.Stdio.eprintln("$key grade=$j $space $fmt diff=$delta") }
+                peaks[k] = std.f32.max(peaks[k],delta)
+                worst[k] = std.f32.max(worst[k],delta)
+            }
+        }
+        std.sys.Stdio.eprintln("$key grade=$j U8=${peaks[0]} U16=${peaks[1]} F32=${peaks[2]}")
+    }
+    if full { assert s.stats().tiles > 18 && s.stats().peak_bytes <= 402653184 }
+    else { assert s.stats().guide_hits > 0 }
+    s.close()
+    assert heme.develop.gpu.ComputeBackend.live() == heme.develop.gpu.Live {}
+    assert worst[0] <= 1.0f32 && worst[1] <= 2.0f32 && worst[2] < 0.0001f32
+}
+
+test "Metal ramp and exact histogram" {
+    provide { Native, Metal, std.tasks.PoolTasks, std.sys.SystemStdio } {
+        if (try smoke()).is_err() { return }
+        parity(ramp(317,211)?,"ramp")?
+    }
+}
+
+test "IOSurface BGRA8 round trip and retirement" {
+    provide { Native, Metal, std.tasks.PoolTasks } {
+        assert heme.develop.gpu.ComputeBackend.live() == heme.develop.gpu.Live {}
+        if (try smoke()).is_err() { return }
+        let img = ramp(361,219)?
+        let surface = iosurface_create_bgra8(361,219)?
+        defer iosurface_release(surface)
+        assert !iosurface_is_in_use(surface)
+        let s = heme.develop.gpu.GpuDevelopSession.new()
+        let r = heavy()
+        for space in [heme.core.ColorSpace.Srgb,.DisplayP3] {
+            for enabled in [false,true] {
+                let o = heme.develop.RenderOptions { output_space: space,compute_histogram: enabled,lut: .Some(cube()) }
+                let ref = s.process_bgra8("ramp",img,r,o)?
+                let result = s.process_to_iosurface("ramp",img,r,o,surface)?
+                let assert .Surface(h) = result
+                let assert .Bgra8 { bytes,histogram } = ref
+                let got = Vec.filled<u8>(bytes.len(),0)
+                check(Native.pixels(surface,mut got[..]))?
+                assert got == bytes && histogram == h
+                assert !iosurface_is_in_use(surface)
+            }
+        }
+        assert s.stats().uploads == 1 && s.stats().guide_hits == 7
+        s.close()
+        assert heme.develop.gpu.ComputeBackend.live() == heme.develop.gpu.Live {}
+    }
+}
+
+test "100 slider and resize cycles" {
+    provide { Native, Metal, std.tasks.PoolTasks } {
+        assert heme.develop.gpu.ComputeBackend.live() == heme.develop.gpu.Live {}
+        if (try smoke()).is_err() { return }
+        let img = ramp(431,304)?
+        let r = heavy()
+        let s = heme.develop.gpu.GpuDevelopSession.new()
+        for i in 0..100u32 {
+            let o = heme.develop.RenderOptions { max_edge: 250+(i/4)*7,compute_histogram: i%3 == 0 }
+            r.tone.highlights = -i.to_f32()
+            r.color.vibrance = i.to_f32()
+            let b = s.process("ramp",img,r,o)?
+            assert heme.develop.gpu.ComputeBackend.live().commands == 0
+            if i%10 == 0 {
+                let a = heme.develop.process_parallel(img,r,o)?
+                assert diff(a.image,b.image) <= 1.0f32
+            }
+        }
+        assert s.stats().fallbacks == 0 && s.stats().uploads == 25 && s.stats().guide_hits == 75
+        s.close()
+        assert heme.develop.gpu.ComputeBackend.live() == heme.develop.gpu.Live {}
+    }
+}
+
+test "signed linear output, one-dimensional LUT, local edits and conditional guide invalidation" {
+    provide { Native, Metal, std.tasks.PoolTasks } {
+        assert heme.develop.gpu.ComputeBackend.live() == heme.develop.gpu.Live {}
+        if (try smoke()).is_err() { return }
+        let img = ramp(217,139)?
+        let s = heme.develop.gpu.GpuDevelopSession.new()
+        let r = typical()
+        r.denoise.luma = 20.0f32
+        r.denoise.chroma = 25.0f32
+        r.spots = [heme.develop.Spot { mode: .Clone,x: 0.45f32,y: 0.5f32,src_x: 0.8f32,src_y: 0.7f32,radius: 0.1f32 }]
+        let o = heme.develop.RenderOptions { output_space: .LinearDisplayP3,output_format: .F32,
+            lut: .Some(heme.ops.CubeLut { size: 3,is_3d: false,table: [0.0f32,0.0f32,0.0f32,0.45f32,0.5f32,0.55f32,
+                1.0f32,1.0f32,1.0f32] }) }
+        for i in 0..6u64 {
+            if i == 1 { r.tone.highlights = -12.0f32 }
+            if i == 2 { o.lut_space = .Linear }
+            if i == 3 { r.tone.exposure_ev = 0.7f32 }
+            if i == 4 { r.spots[0].x = 0.25f32 }
+            if i == 5 { r.crop = heme.develop.Crop { left: 0.13f32,turns: 1,flip_v: true,distortion: -12.0f32 } }
+            let a = heme.develop.process(img,r,o)?
+            let b = s.process("ramp",img,r,o)?
+            assert diff(a.image,b.image) < 0.0001f32
+            assert b.histogram == .Some(heme.develop.compute_histogram(b.image)?)
+        }
+        assert s.stats().uploads == 3 && s.stats().guide_hits == 2 && s.stats().fallbacks == 0
+        s.close()
+    }
+}
+
+test "rotated heavy U16 export shrinks tiles to fit the GPU budget" {
+    provide { Native, Metal, std.tasks.PoolTasks, std.sys.SystemStdio, std.sys.SystemEnv } {
+        if (try smoke()).is_err() { return }
+        // Both cases exceed their budget with a fixed 1024-pixel edge.
+        let full = std.sys.Env.var_non_empty("HEME_GPU_FULL").is_some()
+        let img = if full { ramp(9504,6336)? } else { ramp(2049,1537)? }
+        let budget = if full { 402653184u64 } else { 134217728u64 }
+        let r = heavy()
+        r.crop = heme.develop.Crop { angle_deg: 45.0f32 }
+        r.detail.sharpen_radius = 3.0f32
+        let o = heme.develop.RenderOptions { output_format: .U16,lut: .Some(cube()) }
+        let s = heme.develop.gpu.GpuDevelopSession.new(budget)
+        let b = s.process("rotated",img,r,o)?
+        let stats = s.stats()
+        s.close()
+        assert heme.develop.gpu.ComputeBackend.live() == heme.develop.gpu.Live {}
+        std.sys.Stdio.eprintln("rotated export $stats")
+        assert stats.fallbacks == 0 && stats.peak_bytes <= budget
+        assert stats.tiles > (if full { 70u64 } else { 6u64 })
+        let a = heme.develop.process_parallel(img,r,o)?
+        let peak = diff(a.image,b.image)
+        std.sys.Stdio.eprintln("rotated export U16 diff=$peak")
+        assert peak <= 2.0f32
+        assert b.histogram == .Some(heme.develop.compute_histogram(b.image)?)
+    }
+}
+
+test "wrong-size IOSurface preserves the warm session and completed guide" {
+    provide { Native, Metal, std.tasks.PoolTasks } {
+        if (try smoke()).is_err() { return }
+        let img = ramp(361,219)?
+        let surface = iosurface_create_bgra8(361,219)?
+        defer iosurface_release(surface)
+        let wrong = iosurface_create_bgra8(360,219)?
+        defer iosurface_release(wrong)
+        let s = heme.develop.gpu.GpuDevelopSession.new()
+        let r = heavy()
+        let o = heme.develop.RenderOptions {}
+        let first = s.process_to_iosurface("ramp",img,r,o,surface)?
+        let assert .Surface(h) = first
+        let warm = heme.develop.gpu.ComputeBackend.live()
+        let bytes = s.used_bytes()
+        assert warm.buffers > 0 && warm.pipelines > 0 && warm.commands == 0
+        // A changed exposure encodes a new haze image and guide. Rejection
+        // must not publish either key for the unsubmitted command.
+        let changed = r.clone()
+        changed.tone.exposure_ev += 1.0f32
+        let rejected = s.process_to_iosurface("ramp",img,changed,o,wrong)?
+        let assert .Pixels(out) = rejected
+        assert out.image == heme.develop.process(img,changed,o)?.image
+        assert s.stats().fallbacks == 1 && s.stats().last_error == .Some(heme.develop.gpu.ComputeError.InvalidHandle)
+        assert s.used_bytes() == bytes && heme.develop.gpu.ComputeBackend.live() == warm
+        let retry = s.process_to_iosurface("ramp",img,r,o,surface)?
+        let assert .Surface(again) = retry
+        assert again == h && s.stats().last_error == .None
+        assert s.stats().uploads == 1 && s.stats().guide_hits == 1
+        assert s.used_bytes() == bytes && heme.develop.gpu.ComputeBackend.live() == warm
+        s.close()
+        assert heme.develop.gpu.ComputeBackend.live() == heme.develop.gpu.Live {}
+    }
+}

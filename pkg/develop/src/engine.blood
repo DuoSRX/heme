@@ -228,7 +228,23 @@ priv fn check_tile(options: RenderOptions) fails { heme.core.HemeError } {
     }
 }
 
-priv fn render(mut cache: DevelopCache, source_key: str, input: heme.core.RasterImage, recipe: Recipe, options: RenderOptions) -> Output
+/// A cache generation is scoped to one DevelopCache. Zero means uncached.
+/// The image is owned and may be mutated without affecting the checkpoint.
+pub struct PreparedPostLocal {
+    pub image: heme.core.RasterImage,
+    pub frame: Framing,
+    pub source_meta: heme.core.ImageMeta,
+    pub airlight: [f32; 3],
+    pub generation: u64,
+    pub haze_key: [u32; 5],
+    resume: Resume,
+    cached: bool,
+    keep: Checkpoints,
+}
+
+pub enum Preparation { Passthrough(Output), Ready(PreparedPostLocal) }
+
+priv fn prepare(stop_local: bool, mut cache: DevelopCache, source_key: str, input: heme.core.RasterImage, recipe: Recipe, options: RenderOptions) -> Preparation
     needs { Strips } fails { heme.core.HemeError } {
     recipe.validate()?
     check_tile(options)?
@@ -244,22 +260,23 @@ priv fn render(mut cache: DevelopCache, source_key: str, input: heme.core.Raster
     let cube = options.lut.is_some() && recipe.color.lut_strength > 0.0f32
     let local = (!recipe.spots.is_empty() || !recipe.masks.is_empty()) && has_local_edits(recipe)
     let passthrough = same && fits && !cube && neutral(recipe)
-    if passthrough && !local { return unedited(input,source,options.compute_histogram) }
+    if passthrough && !local { return .Passthrough(unedited(input,source,options.compute_histogram)) }
     let frame = framing(source,recipe,options.max_edge)?
     // Reject oversized renders before touching the warm preview or allocating a key.
     let bytes = frame.dest.total_samples()*4
     let keep = checkpoints(source,frame,recipe,local)
+    if stop_local { keep.local = true }
     let useful = keep.local || keep.haze || keep.texture
     let cached = useful && bytes+source_key.len() <= cache.max_bytes/2
     let edits = if cached { local_key(recipe,options) } else { Vec.new<u8>() }
     cached = cached && bytes+source_key.len()+edits.len() <= cache.max_bytes/2
     if useful && !cached { cache.counters.bypasses += 1 }
-    let resume = if cached { cache_lookup(mut cache,source_key,source,frame,edits,recipe,options,local,keep)? }
+    let resume = if cached { cache_lookup(mut cache,source_key,source,frame,edits,recipe,options,local,keep,stop_local)? }
         else { Resume.Source }
     let img = if resume == .Texture && cache.c4 is .Some(p) { p.image.clone() }
     else if resume == .Haze && cache.c3 is .Some(p) && p.image is .Some(rgb) { rgb.clone() }
     else if resume == .Local && cache.c2 is .Some(p) && p.image is .Some(rgb) {
-        if !p.changed && passthrough { return unedited(input,source,options.compute_histogram) }
+        if !p.changed && passthrough { return .Passthrough(unedited(input,source,options.compute_histogram)) }
         rgb.clone()
     }
     else if resume == .Linear { linear_image(input,frame)? }
@@ -268,7 +285,7 @@ priv fn render(mut cache: DevelopCache, source_key: str, input: heme.core.Raster
         let changed = false
         let base = if local {
             let work = local_edits(input,recipe,frame,options,recipe.masks.len())?
-            if !cached && !work.changed && passthrough { return unedited(input,source,options.compute_histogram) }
+            if !cached && !work.changed && passthrough { return .Passthrough(unedited(input,source,options.compute_histogram)) }
             changed = work.changed
             plan = .Some(move work.plan)
             if work.window == work.image.meta.bounds() { move work.image }
@@ -277,16 +294,17 @@ priv fn render(mut cache: DevelopCache, source_key: str, input: heme.core.Raster
         } else { denoised_input(input,recipe,frame)? }
         if cached {
             let image: Option<heme.core.RasterImage> = if keep.local { .Some(base.clone()) } else { .None }
+            cache.generation += 1
             cache.c2 = .Some(LocalEntry { source_key: source_key.clone(), source, samples: sampling(frame),
                 edits: move edits, plan: move plan, changed, image: move image })
-            if !changed && passthrough { return unedited(input,source,options.compute_histogram) }
+            if !changed && passthrough { return .Passthrough(unedited(input,source,options.compute_histogram)) }
         }
         move base
     }
-    if resume == .Source || resume == .Linear || resume == .Local {
+    let airlight = if resume == .Source || resume == .Linear || resume == .Local {
         // Estimate dehaze airlight from a small full-frame proxy so cropping
         // out the sky never shifts atmospheric color across the remaining frame.
-        let air = if recipe.detail.dehaze != 0.0f32 {
+        if recipe.detail.dehaze != 0.0f32 {
             let full_frame = framing(source, Recipe {}, 256)?
             let proxy = if cached { airlight_proxy(mut cache,source_key,input,source,full_frame)? }
                 else { linear_image(input,full_frame)? }
@@ -296,6 +314,42 @@ priv fn render(mut cache: DevelopCache, source_key: str, input: heme.core.Raster
             }
             dehaze_airlight(proxy, full_frame.scale)
         } else { [1.0f32; 3] }
+    } else { [1.0f32; 3] }
+    .Ready(PreparedPostLocal { image: move img, source_meta: source, airlight,
+        generation: if cached { cache.generation } else { 0 }, haze_key: haze_key(recipe,frame),
+        frame: move frame, resume, cached, keep })
+}
+
+/// Validate and run through the final post-local checkpoint, even if later
+/// CPU checkpoints exist. Use the same immutable source key as process_cached.
+pub fn prepare_post_local_cached(mut cache: DevelopCache, source_key: str, input: heme.core.RasterImage,
+    recipe: Recipe, options: RenderOptions) -> Preparation fails { heme.core.HemeError } {
+    provide { Serial } { prepare(true,mut cache,source_key,input,recipe,options)? }
+}
+
+pub fn prepare_post_local_cached_parallel(mut cache: DevelopCache, source_key: str, input: heme.core.RasterImage,
+    recipe: Recipe, options: RenderOptions) -> Preparation needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    provide { Parallel } { prepare(true,mut cache,source_key,input,recipe,options)? }
+}
+
+priv fn render(mut cache: DevelopCache, source_key: str, input: heme.core.RasterImage, recipe: Recipe, options: RenderOptions) -> Output
+    needs { Strips } fails { heme.core.HemeError } {
+    let prepared = prepare(false,mut cache,source_key,input,recipe,options)?
+    let p = match move prepared {
+        .Passthrough(out) => { return move out },
+        .Ready(work) => move work,
+    }
+    let frame = move p.frame
+    let img = move p.image
+    let air = p.airlight
+    let resume = p.resume
+    let cached = p.cached
+    let keep = p.keep
+    let bytes = frame.dest.total_samples()*4
+    let space = options.output_space
+    let format = options.output_format
+    let cube = options.lut.is_some() && recipe.color.lut_strength > 0.0f32
+    if resume == .Source || resume == .Linear || resume == .Local {
         adapt_haze(mut img,recipe,frame,air)?
         if cached {
             // C2 and a bare C3 each fit half the budget. Give them

@@ -1,0 +1,122 @@
+namespace heme.develop.gpu
+
+test "simulated transfers and device loss" {
+    provide { ComputeSim } {
+        let b = ComputeBackend.create_buffer(8)?
+        ComputeBackend.write_floats(b,[0.25f32,-0.5f32])?
+        let f = [0.0f32; 2]
+        ComputeBackend.read_floats(b,mut f[..])?
+        assert f == [0.25f32,-0.5f32]
+        SimControl.lose_device()
+        assert (try ComputeBackend.begin()) == .Err(ComputeError.DeviceLost)
+        ComputeBackend.destroy_buffer(b)
+        assert ComputeBackend.live() == Live {}
+    }
+}
+
+test "failure at every fallible graph operation releases all live resources and falls back" {
+    provide { std.tasks.PoolTasks } {
+        let m = heme.core.ImageMeta.new(13,9,.F32,.LinearDisplayP3,.Rgb)?
+        let img = heme.core.RasterImage.from_f32(m,Vec.filled<f32>(m.total_samples(),0.3f32))?
+        let r = heme.develop.Recipe {}
+        r.tone.shadows = 35.0f32
+        r.detail.dehaze = 10.0f32
+        r.detail.texture = 20.0f32
+        r.detail.sharpen_amount = 45.0f32
+        r.color.defringe_green = 50.0f32
+        r.color.vibrance = 25.0f32
+        r.curves.red = [heme.develop.CurvePoint { x: 0.0f32,y: 0.1f32 },heme.develop.CurvePoint { x: 1.0f32,y: 1.0f32 }]
+        let o = heme.develop.RenderOptions {}
+        let expected = heme.develop.process(img,r,o)?
+        let calls = provide { ComputeSim } {
+            let s = GpuDevelopSession.new()
+            let _ = s.process("test",img,r,o)?
+            assert s.stats().fallbacks == 0
+            s.close()
+            assert ComputeBackend.live() == Live {}
+            SimControl.operations()
+        }
+        assert calls > 50
+        for at in 1..=calls {
+            provide { ComputeSim } {
+                let error = [ComputeError.DeviceLost,.OutOfMemory,.CompileError,.Unsupported,.DeviceUnavailable,.InvalidHandle][at%6]
+                SimControl.inject(at,error)
+                let s = GpuDevelopSession.new()
+                let out = s.process("test",img,r,o)?
+                assert s.stats().last_error == .Some(error)
+                assert out.image == expected.image && out.histogram == expected.histogram
+                assert ComputeBackend.live() == Live {} && s.used_bytes() == 0
+                s.close()
+            }
+        }
+        provide { ComputeSim } {
+            let s = GpuDevelopSession.new()
+            let _ = s.process("warm",img,r,o)?
+            SimControl.lose_device()
+            let out = s.process("warm",img,r,o)?
+            assert out.image == expected.image
+            assert s.stats().last_error == .Some(ComputeError.DeviceLost)
+            assert ComputeBackend.live() == Live {}
+            s.close()
+        }
+    }
+}
+
+// Count the successful path first so the sweep includes the final histogram
+// read and faults after earlier tiles have already written to the output.
+priv fn sweep_render_faults(img: heme.core.RasterImage, r: heme.develop.Recipe,
+    o: heme.develop.RenderOptions, budget: u64, surface: u64)
+    needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let expected = heme.develop.process(img,r,o)?
+    let calls = provide { ComputeSim } {
+        let s = GpuDevelopSession.new(budget)
+        if surface == 0 {
+            let _ = s.process("tiles",img,r,o)?
+            assert s.stats().tiles > 1
+        } else {
+            let result = s.process_to_iosurface("surface",img,r,o,surface)?
+            assert result is .Surface(_)
+        }
+        assert s.stats().fallbacks == 0
+        s.close()
+        assert ComputeBackend.live() == Live {}
+        SimControl.operations()
+    }
+    assert calls > 0
+    for at in 1..=calls {
+        provide { ComputeSim } {
+            SimControl.inject(at,.DeviceLost)
+            let s = GpuDevelopSession.new(budget)
+            let result = if surface == 0 { DisplayResult.Pixels(s.process("tiles",img,r,o)?) }
+                else { s.process_to_iosurface("surface",img,r,o,surface)? }
+            let assert .Pixels(out) = result
+            assert SimControl.operations() == at
+            assert s.stats().fallbacks == 1 && s.stats().last_error == .Some(ComputeError.DeviceLost)
+            assert out.image == expected.image && out.histogram == expected.histogram
+            assert ComputeBackend.live() == Live {} && s.used_bytes() == 0
+            s.close()
+        }
+    }
+}
+
+test "faults at every multi-tile operation discard partial U16 readbacks and release the proxy" {
+    provide { std.tasks.PoolTasks } {
+        // A thin raster forces multiple tiles without a large CPU oracle.
+        let m = heme.core.ImageMeta.new(1025,5,.F32,.LinearDisplayP3,.Rgb)?
+        let img = heme.core.RasterImage.from_f32(m,Vec.filled<f32>(m.total_samples(),0.3f32))?
+        let r = heme.develop.Recipe {}
+        r.detail.dehaze = 10.0f32
+        r.tone.shadows = 35.0f32
+        sweep_render_faults(img,r,heme.develop.RenderOptions { output_format: .U16 },450560,0)?
+    }
+}
+
+test "faults at every IOSurface operation return CPU pixels and release all handles" {
+    provide { std.tasks.PoolTasks } {
+        let m = heme.core.ImageMeta.new(13,9,.F32,.LinearDisplayP3,.Rgb)?
+        let img = heme.core.RasterImage.from_f32(m,Vec.filled<f32>(m.total_samples(),0.3f32))?
+        let r = heme.develop.Recipe {}
+        r.tone.shadows = 35.0f32
+        sweep_render_faults(img,r,heme.develop.RenderOptions {},402653184,1)?
+    }
+}

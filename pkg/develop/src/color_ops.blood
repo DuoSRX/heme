@@ -2,7 +2,7 @@ namespace heme.develop
 
 // Compose the Oklab transform with the working primaries. The public
 // heme.ops sRGB helpers expect transferred RGB. Here we already have linear RGB.
-priv fn lms_matrix(space: heme.core.ColorSpace) -> [f32; 9] {
+pub fn lms_matrix(space: heme.core.ColorSpace) -> [f32; 9] {
     let m = [
         0.4122214708f32, 0.5363325363f32, 0.0514459929f32,
         0.2119034982f32, 0.6806995451f32, 0.1073969566f32,
@@ -65,7 +65,7 @@ priv struct ColorPlan {
 // Oklch hue angles for red through magenta. Neighboring raised cosines
 // sum to one, including the interval crossing zero. Store unit rotations
 // to avoid taking sine and cosine per sample.
-priv fn angular_table(h: Hsl, mono: BwMix) -> Vec<[f32; 5]> {
+pub fn angular_table(h: Hsl, mono: BwMix) -> Vec<[f32; 5]> {
     let stops = [29.0f32, 56.0f32, 106.0f32, 145.0f32, 195.0f32, 264.0f32, 304.0f32, 336.0f32, 389.0f32]
     let b = bands(h)
     let levels = mixer(mono)
@@ -107,7 +107,7 @@ priv fn angular_table(h: Hsl, mono: BwMix) -> Vec<[f32; 5]> {
     move out
 }
 
-priv fn wheel(w: GradeWheel) -> [f32; 3] {
+pub fn wheel(w: GradeWheel) -> [f32; 3] {
     heme.ops.oklch_to_oklab([w.luminance*0.0015f32, w.saturation*0.0012f32, w.hue_deg])
 }
 

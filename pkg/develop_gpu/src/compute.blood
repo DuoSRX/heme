@@ -1,0 +1,34 @@
+namespace heme.develop.gpu
+
+@derive(Copy, Eq, Show)
+pub enum ComputeError { DeviceUnavailable, OutOfMemory, DeviceLost, CompileError, Unsupported, InvalidHandle }
+
+@derive(Copy, Eq, Show)
+pub struct Live {
+    pub buffers: u64 = 0,
+    pub pipelines: u64 = 0,
+    pub commands: u64 = 0,
+}
+
+/// Handles are scoped to one provider. Dispatch grids count threads. Buffer
+/// bindings start at zero, push constants follow the final buffer. A command
+/// must be destroyed on every path, including a failed submit or wait.
+pub service ComputeBackend {
+    fn live() -> Live
+    fn create_buffer(bytes: u64) -> u64 fails { ComputeError }
+    fn write_buffer(id: u64, src: [u8]) fails { ComputeError }
+    fn write_floats(id: u64, src: [f32]) fails { ComputeError }
+    fn write_rgb(id: u64, src: [f32], stride: u64, w: u32, h: u32) fails { ComputeError }
+    fn read_buffer(id: u64, mut dst: [u8]) fails { ComputeError }
+    fn read_words(id: u64, mut dst: [u16]) fails { ComputeError }
+    fn read_floats(id: u64, mut dst: [f32]) fails { ComputeError }
+    fn destroy_buffer(id: u64)
+    fn create_pipeline(source: str, entry: str, tg_x: u32, tg_y: u32, tg_z: u32) -> u64 fails { ComputeError }
+    fn destroy_pipeline(id: u64)
+    fn begin() -> u64 fails { ComputeError }
+    fn dispatch(cmd: u64, pipeline: u64, buffers: [u64], push_bytes: [u8], x: u32, y: u32, z: u32) fails { ComputeError }
+    fn dispatch_to_iosurface(cmd: u64, pipeline: u64, buffers: [u64], push_bytes: [u8], w: u32, h: u32, surface: u64) fails { ComputeError }
+    fn submit(cmd: u64) fails { ComputeError }
+    fn wait(cmd: u64) fails { ComputeError }
+    fn destroy_command(cmd: u64)
+}

@@ -1,0 +1,143 @@
+namespace heme.develop.gpu
+
+// Per-session storage slots. Intermediates alias only across ordered
+// dispatches. In particular light/base and the post-haze image survive
+// writes to the working plane on every subsequent slider edit.
+priv const LOCAL: u64 = 0
+priv const HAZE: u64 = 1
+priv const WORK: u64 = 2
+priv const LIGHT: u64 = 3
+priv const BASE: u64 = 4
+priv const A: u64 = 5
+priv const B: u64 = 6
+priv const C: u64 = 7
+priv const MOMENTS: u64 = 8
+priv const BOX: u64 = 9
+priv const VEIL: u64 = 10
+priv const GAINS: u64 = 11
+priv const FINE: u64 = 12
+priv const SHARP: u64 = 13
+priv const CURVES: u64 = 14
+priv const ANGULAR: u64 = 15
+priv const CUBE: u64 = 16
+priv const OUTPUT: u64 = 17
+priv const HIST: u64 = 18
+priv const PROXY: u64 = 19
+
+priv fn step_for(r: u64) -> u64 { if r >= 8 { 4 } else if r >= 4 { 2 } else { 1 } }
+
+priv fn grid_bytes(rect: heme.core.TileRect, radius: u64) -> u64 {
+    if radius == 0 { return 0 }
+    let d = step_for(radius)
+    ((rect.w.to_u64()+d-1)/d)*((rect.h.to_u64()+d-1)/d)*16
+}
+
+priv fn guided(mut s: GpuDevelopSession, cmd: u64, rect: heme.core.TileRect, radius: u64, eps: f32,
+    light: u64, signal: u64, dst: u64) needs { ComputeBackend } fails { ComputeError } {
+    let d = step_for(radius)
+    let cols = (rect.w.to_u64()+d-1)/d
+    let rows = (rect.h.to_u64()+d-1)/d
+    let r = radius/d
+    let strip = std.num.max(32u64,r*2+1)
+    let phase = (rect.y.to_u64()/d)%strip
+    let params = [rect.w.to_f32(),rect.h.to_f32(),d.to_f32(),cols.to_f32(),rows.to_f32(),r.to_f32(),eps,phase.to_f32()]
+    let a = storage(mut s,MOMENTS,cols*rows*16)?
+    let b = storage(mut s,BOX,cols*rows*16)?
+    run(mut s,cmd,"k_moments",[light,signal,a],params,cols.to_u32(),rows.to_u32())?
+    for _ in 0..2u64 {
+        run(mut s,cmd,"k_box_x",[a,b],params,cols.to_u32(),rows.to_u32())?
+        run(mut s,cmd,"k_box_y",[b,a],params,cols.to_u32(),((rows+phase+strip-1)/strip).to_u32())?
+        params[6] = 0.0f32
+    }
+    run(mut s,cmd,"k_guided_filter",[light,a,dst],params,rect.w,rect.h)?
+}
+
+priv fn light_plane(mut s: GpuDevelopSession, cmd: u64, rect: heme.core.TileRect, m: [f32; 9], rgb: u64, dst: u64)
+    needs { ComputeBackend } fails { ComputeError } {
+    run(mut s,cmd,"k_light",[rgb,dst],[rect.w.to_f32(),rect.h.to_f32(),m[3],m[4],m[5]],rect.w,rect.h)?
+}
+
+priv fn make_veil(mut s: GpuDevelopSession, cmd: u64, rect: heme.core.TileRect, scale: f32, m: [f32; 9], rgb: u64)
+    -> u64 needs { ComputeBackend } fails { ComputeError } {
+    let n = rect.area()*4
+    let l = storage(mut s,A,n)?
+    let tmp = storage(mut s,B,n)?
+    let dark = storage(mut s,C,n)?
+    let veil = storage(mut s,VEIL,n)?
+    let params = [rect.w.to_f32(),rect.h.to_f32(),heme.develop.scaled(3,scale).to_f32()]
+    light_plane(mut s,cmd,rect,m,rgb,l)?
+    run(mut s,cmd,"k_dark",[rgb,tmp],params,rect.w,rect.h)?
+    run(mut s,cmd,"k_minimum",[tmp,dark],params,rect.w,rect.h)?
+    guided(mut s,cmd,rect,heme.develop.scaled(16,scale),0.05f32,l,dark,veil)?
+    veil
+}
+
+priv fn proxy_veil(mut s: GpuDevelopSession, proxy: heme.core.RasterImage, scale: f32)
+    needs { ComputeBackend } fails { ComputeError } {
+    let rect = proxy.meta.bounds()
+    let id = storage(mut s,PROXY,rect.area()*16)?
+    ComputeBackend.write_rgb(id,proxy.tile.f32_data.view_of(),proxy.tile.stride_elems,rect.w,rect.h)?
+    let cmd = ComputeBackend.begin()?
+    defer ComputeBackend.destroy_command(cmd)
+    let _ = make_veil(mut s,cmd,rect,scale,heme.develop.xyz(proxy.meta.color_space),id)?
+    ComputeBackend.submit(cmd)?
+    ComputeBackend.wait(cmd)?
+    release(mut s,PROXY)
+}
+
+priv fn blur(mut s: GpuDevelopSession, cmd: u64, rect: heme.core.TileRect, weights: [f32], slot: u64,
+    src: u64, tmp: u64, dst: u64) needs { ComputeBackend } fails { ComputeError } {
+    let kernel = upload(mut s,slot,weights)?
+    let params = [rect.w.to_f32(),rect.h.to_f32(),(weights.len()/2).to_f32(),0.0f32]
+    run(mut s,cmd,"k_blur",[src,kernel,tmp],params,rect.w,rect.h)?
+    params[3] = 1.0f32
+    run(mut s,cmd,"k_blur",[tmp,kernel,dst],params,rect.w,rect.h)?
+}
+
+priv fn tone(mut s: GpuDevelopSession, cmd: u64, rect: heme.core.TileRect, f: heme.develop.Framing,
+    r: heme.develop.Recipe, src: u64, dst: u64) needs { ComputeBackend } fails { ComputeError } {
+    let t = r.tone
+    let m = heme.develop.xyz(f.dest.color_space)
+    let local = heme.develop.local_tone(r)
+    let light = storage(mut s,LIGHT,if local { rect.area()*4 } else { 4 })?
+    let base = storage(mut s,BASE,if local { rect.area()*4 } else { 4 })?
+    let edge = 0.0f32
+    if local {
+        if s.radius == f.tone_radius { s.stats.guide_hits += 1 }
+        else {
+            light_plane(mut s,cmd,rect,m,src,light)?
+            guided(mut s,cmd,rect,f.tone_radius,0.035f32,light,light,base)?
+            s.radius = f.tone_radius
+        }
+        edge = heme.develop.scaled(4,f.scale).to_f32()
+    }
+    let global = heme.develop.global_tone(t)
+    let table = global && f.dest.bounds().area() >= 32768
+    let gains = if table { upload(mut s,GAINS,heme.develop.gain_table(t))? } else { storage(mut s,GAINS,4)? }
+    run(mut s,cmd,"k_tone_map",[src,light,base,gains,dst],[rect.w.to_f32(),rect.h.to_f32(),
+        m[3],m[4],m[5],edge,t.highlights,t.shadows,r.detail.clarity,flag(global)+flag(table),
+        t.contrast,t.whites,t.blacks],rect.w,rect.h)?
+}
+
+priv fn detail(mut s: GpuDevelopSession, cmd: u64, rect: heme.core.TileRect, f: heme.develop.Framing,
+    d: heme.develop.Detail, rgb: u64, texture: bool) needs { ComputeBackend } fails { ComputeError, heme.core.HemeError } {
+    let radius = f.texture_radius
+    let sigma = if texture { std.f32.max(0.65f32,radius.to_f32()*0.16f32) } else { d.sharpen_radius*f.scale }
+    let weights = heme.core.build_gaussian_kernel_1d(sigma)?
+    if !texture && weights[weights.len()/2] == 1.0f32 { return }
+    let n = rect.area()*4
+    let l = storage(mut s,A,n)?
+    let tmp = storage(mut s,B,n)?
+    let soft = storage(mut s,C,n)?
+    let m = heme.develop.xyz(f.dest.color_space)
+    light_plane(mut s,cmd,rect,m,rgb,l)?
+    blur(mut s,cmd,rect,weights,if texture { FINE } else { SHARP },l,tmp,soft)?
+    if texture {
+        guided(mut s,cmd,rect,radius,0.055f32,soft,soft,tmp)?
+        run(mut s,cmd,"k_texture",[rgb,soft,tmp],[rect.w.to_f32(),rect.h.to_f32(),
+            std.num.max(1u64,(radius+2)/4).to_f32(),d.texture*0.01f32],rect.w,rect.h)?
+    } else {
+        run(mut s,cmd,"k_sharpen",[rgb,l,soft],[rect.w.to_f32(),rect.h.to_f32(),m[3],m[4],m[5],
+            d.sharpen_amount,d.sharpen_masking],rect.w,rect.h)?
+    }
+}

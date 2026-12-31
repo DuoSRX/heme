@@ -1,0 +1,94 @@
+namespace heme.develop.gpu
+
+// Vertical box sums restart at strip boundaries. The extra strip of
+// support for each box preserves the same float rounding at tile edges.
+priv fn extra_rows(radius: u64) -> u64 {
+    let step = step_for(radius)
+    let rows = std.num.max(32u64,2*(radius/step)+1)
+    2*rows*step
+}
+
+priv fn margin(f: heme.develop.Framing, r: heme.develop.Recipe) -> u64 {
+    let pad = 2u64
+    if r.detail.sharpen_amount != 0.0f32 {
+        pad += std.f32.ceil(3.0f32*r.detail.sharpen_radius*f.scale).to_u64()
+    }
+    pad += 2*f.fringe_radius
+    if f.texture_radius > 0 {
+        pad += 2*f.texture_radius+8+std.f32.ceil(3.0f32*std.f32.max(0.65f32,f.texture_radius.to_f32()*0.16f32)).to_u64()
+    }
+    if heme.develop.local_tone(r) { pad += 2*f.tone_radius+8 }
+    pad
+}
+
+// The projective/radial map has no interior extrema on the visible
+// domain. Walk every edge pixel, including curved edges, before padding.
+priv fn window(plan: heme.develop.Mapping, out: heme.core.TileRect, pad: u64, extra: u64) -> heme.core.TileRect {
+    let left = plan.w
+    let top = plan.h
+    let right = 0u64
+    let bottom = 0u64
+    let width = out.w.to_u64()
+    let height = out.h.to_u64()
+    for j in 0..2*(width+height) {
+        let x = if j < width*2 { j%width } else if j < width*2+height { 0u64 } else { width-1 }
+        let y = if j >= width*2 { (j-width*2)%height } else if j < width { 0u64 } else { height-1 }
+        let (sx,sy) = heme.develop.source_position(plan,out.x.to_u64()+x,out.y.to_u64()+y)
+        left = std.num.min(left,sx.to_u64())
+        top = std.num.min(top,sy.to_u64())
+        right = std.num.max(right,sx.to_u64()+1)
+        bottom = std.num.max(bottom,sy.to_u64()+1)
+    }
+    left = (std.num.max(left,pad)-pad)/4*4
+    top = (std.num.max(top,pad+extra)-pad-extra)/4*4
+    right = std.num.min(plan.w,right+pad)
+    bottom = std.num.min(plan.h,bottom+pad)
+    heme.core.TileRect { x: left.to_i64(),y: top.to_i64(),w: (right-left).to_u32(),h: (bottom-top).to_u32() }
+}
+
+@derive(Copy)
+priv struct ExportTile { src: heme.core.TileRect, out: heme.core.TileRect }
+
+priv fn tile_grid(rect: heme.core.TileRect, f: heme.develop.Framing, r: heme.develop.Recipe) -> u64 {
+    std.num.max(if heme.develop.local_tone(r) { grid_bytes(rect,f.tone_radius) } else { 0u64 },
+        grid_bytes(rect,f.texture_radius))
+}
+
+// Slots grow independently and survive between tiles. A, B, C and both
+// grids may already be larger than a tile requires after the dehaze proxy.
+priv fn export_tiles(s: GpuDevelopSession, f: heme.develop.Framing, r: heme.develop.Recipe,
+    o: heme.develop.RenderOptions) -> Vec<ExportTile> {
+    let plan = heme.develop.mapping(f,r.crop)
+    let pad = margin(f,r)
+    let extra = if heme.develop.local_tone(r) { extra_rows(f.tone_radius) } else { 0u64 }
+    if f.texture_radius > 0 { extra += extra_rows(f.texture_radius) }
+    // Reserve 96 KiB for gain, curve, angular and Gaussian tables, plus
+    // the actual LUT. The histogram and veil persist for the whole export.
+    let fixed = s.buffers[HIST].size+s.buffers[VEIL].size+98304
+    if has_cube(r,o) && o.lut is .Some(lut) { fixed += lut.table.len()*4 }
+    let tiles = Vec.new<ExportTile>()
+    for edge in [1024u32,768,512,384,256] {
+        tiles.clear()
+        let area = 0u64
+        let grid = s.buffers[MOMENTS].size
+        let output = std.num.min(f.width,edge).to_u64()*std.num.min(f.height,edge).to_u64()*3*o.output_format.bytes_per_sample()
+        for ty in 0..(f.height+edge-1)/edge {
+            for tx in 0..(f.width+edge-1)/edge {
+                let x = tx*edge
+                let y = ty*edge
+                let out = heme.core.TileRect { x: x.to_i64(),y: y.to_i64(),
+                    w: std.num.min(edge,f.width-x),h: std.num.min(edge,f.height-y) }
+                let src = window(plan,out,pad,extra)
+                area = std.num.max(area,src.area())
+                grid = std.num.max(grid,tile_grid(src,f,r))
+                tiles.push(ExportTile { src,out })
+            }
+        }
+        // Three float4 images, light/base, three scratch planes and two
+        // guided grids. Leave 5% headroom. At the minimum edge let storage
+        // enforce the hard limit since a lighter recipe can use fewer slots.
+        let bytes = fixed+output+56*area+3*std.num.max(s.buffers[A].size,4*area)+2*grid
+        if bytes <= s.budget-s.budget/20 { break }
+    }
+    move tiles
+}

@@ -267,6 +267,13 @@ priv fn check_cube(
     if !(intensity >= 0.0f32 && intensity <= 1.0f32) {
         fail .InvalidParameter { detail: "Cube intensity must be in [0, 1]" }
     }
+    let identity = lut.validate_table()?
+    image.meta.format is .F32 && identity
+}
+
+/// Validate the storage and domain before sampling. Returns true for an
+/// exact identity lattice on the unit cube.
+pub fn CubeLut.validate_table(lut: CubeLut) -> bool fails { heme.core.HemeError } {
     let expected = cube_length(lut.size, lut.is_3d)
     if expected == 0 || lut.table.len() != expected || !cube_valid_domain(lut) {
         fail .InvalidParameter { detail: "invalid Cube shape or domain" }
@@ -274,7 +281,7 @@ priv fn check_cube(
     for v in lut.table {
         if !cube_valid_number(v) { fail .InvalidParameter { detail: "invalid Cube sample" } }
     }
-    image.meta.format is .F32 && cube_is_identity(lut)
+    cube_is_identity(lut)
 }
 
 @overflow(wrap)

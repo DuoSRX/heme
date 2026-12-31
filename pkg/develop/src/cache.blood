@@ -46,6 +46,7 @@ priv struct TextureEntry {
 /// its parent's key. Replacing a parent also discards all its descendants.
 pub struct DevelopCache {
     max_bytes: u64,
+    generation: u64 = 0,
     counters: CacheStats = CacheStats {},
     air: Option<AirlightEntry> = .None,
     c2: Option<LocalEntry> = .None,
@@ -61,7 +62,7 @@ pub fn DevelopCache.new(max_bytes: u64 = 268435456) -> DevelopCache {
 
 /// Release all checkpoints and reset statistics, preserving the limit.
 pub fn DevelopCache.clear(mut c: DevelopCache) {
-    c = DevelopCache.new(c.max_bytes)
+    c = DevelopCache { max_bytes: c.max_bytes, generation: c.generation }
 }
 
 pub fn DevelopCache.stats(c: DevelopCache) -> CacheStats { c.counters.clone() }
@@ -141,9 +142,13 @@ priv enum Resume { Source, Linear, Local, Haze, Texture }
 
 // Walk the shared keys once, counting hits only for retained checkpoints.
 priv fn cache_lookup(mut c: DevelopCache, source_key: str, source: heme.core.ImageMeta, frame: Framing,
-    edits: [u8], r: Recipe, o: RenderOptions, local: bool, keep: Checkpoints) -> Resume fails { heme.core.HemeError } {
+    edits: [u8], r: Recipe, o: RenderOptions, local: bool, keep: Checkpoints, stop_local: bool) -> Resume fails { heme.core.HemeError } {
     if c.c2 is .Some(p) && matches_local(p,source_key,source,frame,edits,r,o,local)? {
-        if c.c3 is .Some(h) && h.key == haze_key(r,frame) {
+        if stop_local && p.image.is_some() {
+            c.counters.c2_hits += 1
+            return .Local
+        }
+        if !stop_local && c.c3 is .Some(h) && h.key == haze_key(r,frame) {
             if c.c4 is .Some(t) && t.key == texture_key(r,frame) {
                 c.counters.c4_hits += 1
                 return .Texture
@@ -159,7 +164,8 @@ priv fn cache_lookup(mut c: DevelopCache, source_key: str, source: heme.core.Ima
             if keep.texture { c.counters.c4_misses += 1 }
             if keep.haze { c.counters.c3_misses += 1 }
         }
-        if p.image.is_none() { return .Linear }
+        if p.image.is_none() && !stop_local { return .Linear }
+        if stop_local { c.counters.c2_misses += 1; return .Source }
         c.counters.c2_hits += 1
         return .Local
     }
