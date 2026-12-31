@@ -10,6 +10,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Localized SSIM tail metrics (`min_ssim`, `p01_ssim`)** in `heme.ops.compare_images`, `heme diff` (text & `--json`), `heme_diff` Wasm ABI v1, and `https://heme.cc/diff/` to catch localized fine-line and small-text damage that whole-image mean SSIM can mask.
 
 ### Changed
+- **Upgraded workspace, lockfile, and CI to Blood `0.0.28`** (including explicit `Grant.source` and `tls.Tls` wiring for `heme-server`).
 - **`heme optimize --max-bytes` default quality floor:** When `--max-bytes` is set without an explicit `--min-q`, Heme now searches down to quality 10 (instead of stopping at 30) to fit tight byte budgets.
 
 ## [0.7.0] - 2026-12-30

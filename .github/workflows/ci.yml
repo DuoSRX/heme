@@ -22,10 +22,10 @@ jobs:
         with:
           go-version: '1.23'
 
-      - name: Install Blood 0.0.26
+      - name: Install Blood 0.0.28
         run: |
           set -o pipefail
-          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors https://blood-lang.org/install.sh | sh -s -- --version 0.0.26
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors https://blood-lang.org/install.sh | sh -s -- --version 0.0.28
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
 
@@ -96,7 +96,7 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Install Blood 0.0.26 & lld-23 (wasm-ld-23)
+      - name: Install Blood 0.0.28 & lld-23 (wasm-ld-23)
         run: |
           set -o pipefail
           CODENAME="$(lsb_release -cs)"
@@ -104,7 +104,7 @@ jobs:
           echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-23 main" \
             | sudo tee /etc/apt/sources.list.d/llvm-23.list
           sudo apt-get update && sudo apt-get install -y lld-23
-          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors https://blood-lang.org/install.sh | sh -s -- --version 0.0.26
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors https://blood-lang.org/install.sh | sh -s -- --version 0.0.28
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
 
@@ -129,10 +129,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Blood 0.0.26 (Windows)
+      - name: Install Blood 0.0.28 (Windows)
         shell: pwsh
         run: |
-          $ver = "0.0.26"
+          $ver = "0.0.28"
           $zip = "$env:TEMP\blood-$ver-windows-x86_64.zip"
           $dest = "$env:USERPROFILE\.blood\toolchains\v$ver"
           Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v$ver/blood-$ver-windows-x86_64.zip" -OutFile $zip

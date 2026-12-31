@@ -209,7 +209,7 @@ priv fn fetch_origin_chain(url: str, config: RemoteProxyConfig,
 
 /// HTTP/1.1 with Connection: close. Callers holding just Net, Poll and Clock
 /// can resolve names and stream HTTP. Refuse HTTPS before opening a socket.
-pub fn fetch_remote_image(url: str, config: RemoteProxyConfig) -> Vec<u8>
+priv fn fetch_remote_image(url: str, config: RemoteProxyConfig) -> Vec<u8>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { heme.core.HemeError, std.sys.IoError } {
     let options = http.StreamConfig {
         allow_http: true, allow_private_ips: config.allow_private_ips,
@@ -236,7 +236,7 @@ pub fn fetch_remote_image_with_tls(url: str, config: RemoteProxyConfig) -> Vec<u
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots }
     fails { heme.core.HemeError, std.sys.IoError } {
     let transport = http.ClientFetchConfig { allow_http: true, allow_private_ips: config.allow_private_ips }
-    provide { http.DnsLookup, OriginLookup(config.allow_private_ips), http.ClientFetch(transport) } {
+    provide { http.DnsLookup, OriginLookup(config.allow_private_ips), tls.Unaudited, http.ClientFetch(transport) } {
         fetch_origin_chain(url, config, { req => try http.Client.execute(req) })?
     }
 }
