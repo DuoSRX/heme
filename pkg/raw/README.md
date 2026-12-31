@@ -42,6 +42,23 @@ The decoder selects the largest full-resolution CFA directory in the TIFF tree, 
 
 LinearRaw (including Apple ProRAW), X-Trans, non-RGB planes, floating-point samples, non-default row/column interleaving, subtile blocks, Deflate, lossy JPEG and JPEG XL are unsupported. DNG opcode lists, profile look tables and illuminant interpolation are outside this renderer. DNG files start with an empty `LensProfile`. In particular, a warp with an off-centre origin or tangential terms cannot be represented by the current centred radial curves.
 
+## Linear Bayer planes
+
+```blood
+let planes = heme.raw.extract_bayer_planes(frame)?
+// Process corresponding tiles of planes.r, planes.g1, planes.g2 and planes.b.
+let denoised = heme.raw.apply_bayer_planes(frame, planes)?
+let image = heme.raw.render_parallel(denoised, heme.raw.RenderOptions {})?
+```
+
+`BayerPlanes` covers the **active area** before crop, white balance, orientation, lens corrections or demosaicing. Each row-major F32 vector has `width × height` entries. The dimensions are half the active dimensions rounded up. Plane position (x, y) represents the quad starting at `(active_rect.x + 2*x, active_rect.y + 2*y)`. The existing `BayerPattern` is shifted to that origin. G1 shares the red row and G2 shares the blue row. An unmatched right or bottom site reflects the previous sample of the same phase for inference. Writes to these padded positions are ignored.
+
+The `black` and `white` arrays keep the probe's absolute sensor-site order. Extraction computes `clamp((code - black) / (white - black), 0, 1)` using the local black including DNG row and column deltas. This per-site range gives the model a normalized signal. The downstream DNG renderer still uses its common plane scale.
+
+Apply the edited planes to the original frame. Geometry, phase, base levels and buffer lengths must match. Non-finite samples fail. Edited values are clipped to [0,1], mapped back into the local sensor range and rounded to U16. An unchanged normalized sample retains its exact original code, including values clipped during extraction. The returned frame preserves masked borders and all probe metadata. The input frame stays reusable.
+
+To run the optional Sony identity check, set `HEME_SONY_DIR` to the directory containing `DSC07311.ARW` and run `blood test pkg/raw --release -k 'Bayer planes preserve Sony'`. Without that variable the test uses a generated ARW.
+
 ## Rendering a viewport
 
 Keep the decoded frame while panning. Rectangles use output pixels after the selected crop, demosaic size and optional EXIF orientation. The rectangle must be nonempty and fit inside that output. The returned raster starts at (0, 0) and matches the corresponding slice of a full render bit-for-bit.

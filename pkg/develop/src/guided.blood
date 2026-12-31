@@ -5,6 +5,8 @@ priv struct Grid {
     width: u64,
     height: u64,
     step: u64,
+    dx: u64,
+    dy: u64,
     cols: u64,
     rows: u64,
 }
@@ -13,11 +15,11 @@ priv struct Grid {
 // A block crossing an edge retains its within-block variance.
 @overflow(wrap)
 priv fn moments(g: Grid, guide: [f32], signal: [f32], y: u64, mut row: [f32]) {
-    let top = y * g.step
-    let bottom = std.num.min(g.height, top + g.step)
+    let top = before(y * g.step, g.dy)
+    let bottom = std.num.min(g.height, (y + 1) * g.step - g.dy)
     for x in 0..g.cols {
-        let left = x * g.step
-        let right = std.num.min(g.width, left + g.step)
+        let left = before(x * g.step, g.dx)
+        let right = std.num.min(g.width, (x + 1) * g.step - g.dx)
         let s = [0.0f32; 4]
         for j in top..bottom {
             for i in j*g.width+left..j*g.width+right {
@@ -35,33 +37,43 @@ priv fn moments(g: Grid, guide: [f32], signal: [f32], y: u64, mut row: [f32]) {
 }
 
 // Sliding boxes are truncated and renormalized at the frame edges.
-// Keep the horizontal sum in double precision across long scan lines.
+// Use double sums on long rows and on vertical strips whose starting
+// point can change with a raster mask's viewport.
+@inline
 @overflow(wrap)
-priv fn box_row(src: [f32], y: u64, r: u64, mut row: [f32]) {
-    let w = row.len() / 4
-    let start = y * row.len()
+priv fn box_line(src: [f32], stride: u64, n: u64, first: u64, count: u64, r: u64, mut dst: [f32]) {
     let s = [0.0f64; 4]
-    let left = 0u64
-    let right = 0u64
-    for x in 0..w {
-        if x > r {
-            for c in 0..4u64 { s[c] -= src[start + left*4+c].to_f64() }
+    let left = before(first, r)
+    let right = left
+    for j in 0..count {
+        let x = j + first
+        if left+r < x {
+            for c in 0..4u64 { s[c] -= src[left*stride+c].to_f64() }
             left += 1
         }
-        while right < w && right <= x + r {
-            for c in 0..4u64 { s[c] += src[start + right*4+c].to_f64() }
+        while right < n && right <= x + r {
+            for c in 0..4u64 { s[c] += src[right*stride+c].to_f64() }
             right += 1
         }
         let norm = 1.0f64 / (right-left).to_f64()
-        for c in 0..4u64 { row[4*x+c] = (s[c] * norm).to_f32() }
+        for c in 0..4u64 { dst[j*stride+c] = (s[c] * norm).to_f32() }
     }
 }
 
+priv fn box_row(src: [f32], y: u64, r: u64, mut row: [f32]) {
+    let w = row.len() / 4
+    box_line(src[y*row.len()..], 4, w, 0, w, r, mut row)
+}
+
 @overflow(wrap)
-priv fn box_cols(src: [f32], w: u64, y: u64, r: u64, mut dst: [f32]) {
+priv fn box_cols(src: [f32], w: u64, y: u64, r: u64, precise: bool, mut dst: [f32]) {
     let stride = w * 4
     let h = src.len() / stride
     for x in 0..w {
+        if precise {
+            box_line(src[4*x..], stride, h, y, dst.len()/stride, r, mut dst[4*x..])
+            continue
+        }
         let sum = std.simd.f32x4.splat(0.0f32)
         let top = std.num.max(y, r) - r
         let bottom = top
@@ -84,9 +96,9 @@ priv fn box_cols(src: [f32], w: u64, y: u64, r: u64, mut dst: [f32]) {
 // Amortize the initial vertical window over at least its own height.
 priv fn box_rows(radius: u64) -> u64 { std.num.max(32u64,2*radius+1) }
 
-priv fn box_mean(mut values: [f32], mut scratch: [f32], w: u64, radius: u64) needs { Strips } {
+priv fn box_mean(mut values: [f32], mut scratch: [f32], w: u64, radius: u64, precise: bool) needs { Strips } {
     Strips.run(.BoxRows { src: values, radius }, mut scratch, w * 4)
-    Strips.run(.BoxCols { src: scratch, w, radius }, mut values, w * 4 * box_rows(radius))
+    Strips.run(.BoxCols { src: scratch, w, radius, precise }, mut values, w * 4 * box_rows(radius))
 }
 
 @overflow(wrap)
@@ -114,9 +126,9 @@ priv fn cell(x: u64, n: u64, step: u64) -> (u64, u64, f32) {
 // Full-resolution guidance recovers detail even on the reduced grid.
 @overflow(wrap)
 priv fn reconstruct(g: Grid, guide: [f32], p: [f32], y: u64, mut row: [f32]) {
-    let (y0,y1,fy) = cell(y, g.rows, g.step)
+    let (y0,y1,fy) = cell(y + g.dy, g.rows, g.step)
     for x in 0..g.width {
-        let (x0,x1,fx) = cell(x, g.cols, g.step)
+        let (x0,x1,fx) = cell(x + g.dx, g.cols, g.step)
         let i = (y0*g.cols+x0)*4
         let dx = (x1-x0)*4
         let dy = (y1-y0)*g.cols*4
@@ -129,18 +141,24 @@ priv fn reconstruct(g: Grid, guide: [f32], p: [f32], y: u64, mut row: [f32]) {
     }
 }
 
-priv fn guided(guide: [f32], signal: [f32], width: u64, radius: u64, eps: f32) -> Vec<f32> needs { Strips } {
+priv fn guided(guide: [f32], signal: [f32], width: u64, radius: u64, eps: f32,
+    origin: Option<(u64,u64)> = .None) -> Vec<f32> needs { Strips } {
     let height = guide.len() / width
     let step = if radius >= 8 { 4u64 } else if radius >= 4 { 2u64 } else { 1u64 }
-    let g = Grid { width, height, step, cols: (width+step-1)/step, rows: (height+step-1)/step }
+    // A partial leading cell keeps both the moments and interpolation
+    // aligned to the same global lattice for arbitrary subwindows.
+    let (x,y) = origin ?? (0u64,0u64)
+    let dx = x % step
+    let dy = y % step
+    let g = Grid { width, height, step, dx, dy, cols: (width+dx+step-1)/step, rows: (height+dy+step-1)/step }
     let r = radius / step
     let p = Vec.filled<f32>(g.cols*g.rows*4, 0.0f32)
     Strips.run(.Moments { grid: g, guide, signal }, mut p[..], g.cols*4)
     {
         let scratch = Vec.filled<f32>(p.len(), 0.0f32)
-        box_mean(mut p[..], mut scratch[..], g.cols, r)
+        box_mean(mut p[..], mut scratch[..], g.cols, r, origin.is_some())
         Strips.run(.Coefficients { eps }, mut p[..], 8192)
-        box_mean(mut p[..], mut scratch[..], g.cols, r)
+        box_mean(mut p[..], mut scratch[..], g.cols, r, origin.is_some())
     }
     let out = Vec.filled<f32>(guide.len(), 0.0f32)
     Strips.run(.Reconstruct { grid: g, guide, coeff: p.view_of() }, mut out[..], width)

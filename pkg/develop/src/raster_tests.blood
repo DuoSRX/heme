@@ -1,0 +1,145 @@
+namespace heme.develop
+
+priv fn matte_shape(refine: f32, feather: f32) -> MaskShape {
+    .Raster { width: 4,height: 2,alpha: [0,30,227,255,70,128,201,61],refine,feather }
+}
+
+test "Raster recipe JSON round trip, limits and invalid alpha or strengths" {
+    let defaults = std.json.decode<MaskShape>(r#"{"Raster":{"width":2,"height":1,"alpha":[2,255]}}"#)?
+    assert defaults == MaskShape.Raster { width: 2,height: 1,alpha: [2,255],refine: 50.0f32,feather: 0.0f32 }
+    assert (try std.json.decode<MaskShape>(r#"{"Raster":{"width":1,"height":1,"alpha":[256]}}"#)).is_err()
+    let r = masked(.Raster { width: 2,height: 2,alpha: [0,1,127,255] })
+    assert r == masked(.Raster { width: 2,height: 2,alpha: [0,1,127,255],refine: 50.0f32,feather: 0.0f32 })
+    r.masks[0].components.push(MaskComponent { shape: matte_shape(67.5f32,23.0f32) })
+    r.validate()?
+    assert std.json.decode<Recipe>(std.json.encode(r))? == r
+    masked(.Raster { width: 2048,height: 2048,alpha: Vec.filled<u8>(4194304,255),refine: 100.0f32,feather: 100.0f32 }).validate()?
+    for shape in [MaskShape.Raster { width: 0,height: 2,alpha: [] },
+        .Raster { width: 2,height: 0,alpha: [] },
+        .Raster { width: 2049,height: 1,alpha: Vec.filled<u8>(2049,0) },
+        .Raster { width: 1,height: 2049,alpha: Vec.filled<u8>(2049,0) },
+        .Raster { width: 1,height: 1,alpha: [1,2] },.Raster { width: 2,height: 1,alpha: [1] }] {
+        assert (try masked(shape.clone()).validate()) is .Err(.InvalidParameter { .. })
+    }
+    for v in [std.f32.NAN,std.f32.INFINITY,-std.f32.INFINITY,-0.01f32,100.001f32] {
+        assert (try masked(matte_shape(v,0.0f32)).validate()).is_err()
+        assert (try masked(matte_shape(0.0f32,v)).validate()).is_err()
+    }
+}
+
+test "Raster exact bilinear pixel centers, edge clamping and boolean composition" {
+    let bytes = [(i*73%256).to_u8() for i in 0..97*19u64]
+    let exact = alpha_for(scene(97,19,0.25f32)?,.Raster { width: 97,height: 19,alpha: bytes.clone(),refine: 0.0f32 })?
+    for i in 0..bytes.len() { assert exact[i] == bytes[i].to_f32()/255.0f32 }
+    let img = scene(4,4,0.25f32)?
+    let a = alpha_for(img,.Raster { width: 2,height: 2,alpha: [0,255,255,0],refine: 0.0f32 })?
+    assert a == [0.0f32,0.25f32,0.75f32,1.0f32, 0.25f32,0.375f32,0.625f32,0.75f32,
+        0.75f32,0.625f32,0.375f32,0.25f32, 1.0f32,0.75f32,0.25f32,0.0f32]
+    let r = masked(.Raster { width: 1,height: 1,alpha: [51],refine: 0.0f32 })
+    r.masks[0].components.push(MaskComponent { op: .Add,shape: .Raster { width: 1,height: 1,alpha: [102],refine: 0.0f32 } })
+    r.masks[0].components.push(MaskComponent { op: .Subtract,shape: .Raster { width: 1,height: 1,alpha: [51],refine: 0.0f32 } })
+    r.masks[0].components.push(MaskComponent { op: .Intersect,invert: true,shape: .Raster { width: 1,height: 1,alpha: [51],refine: 0.0f32 } })
+    r.masks[0].invert = true
+    r.masks[0].opacity = 50.0f32
+    let alpha = render_mask_overlay(img,r,0,0)?
+    let photo = edited(img,r)?
+    for i in 0..16u64 {
+        assert std.f32.abs(alpha.tile.f32_data[i]-0.34f32) < 0.000001f32
+        assert photo.tile.f32_data[3*i] == 0.25f32*std.f32.exp2(alpha.tile.f32_data[i])
+    }
+}
+
+test "Raster guidance snaps to a preceding linear edge and blends before Gaussian feather" {
+    let img = scene(96,33,0.05f32)?
+    for i in 0..96*33u64 {
+        if i%96 >= 47 { for c in 0..3u64 { img.tile.f32_data[3*i+c] = 0.95f32 } }
+    }
+    let raw = alpha_for(img,.Raster { width: 4,height: 1,alpha: [0,0,255,255],refine: 0.0f32 })?
+    let mid = alpha_for(img,.Raster { width: 4,height: 1,alpha: [0,0,255,255] })?
+    let edge = alpha_for(img,.Raster { width: 4,height: 1,alpha: [0,0,255,255],refine: 100.0f32 })?
+    let soft = alpha_for(img,.Raster { width: 4,height: 1,alpha: [0,0,255,255],refine: 100.0f32,feather: 25.0f32 })?
+    assert edge[46] < raw[46]-0.1f32 && edge[47] > raw[47]+0.1f32
+    assert soft[46] > edge[46] && soft[47] < edge[47]
+    for i in 0..raw.len() {
+        assert edge[i] >= 0.0f32 && edge[i] <= 1.0f32
+        assert std.f32.abs(mid[i]-(raw[i]+edge[i])*0.5f32) < 0.000001f32
+    }
+    let flat = scene(96,33,0.05f32)?
+    let r = masked(.Raster { width: 96,height: 1,alpha: [if x < 47 { 0u8 } else { 255u8 } for x in 0..96u64],refine: 0.0f32 })
+    r.masks[0].adjustments.exposure_ev = 4.0f32
+    r.masks.push(Mask { enabled: false,components: [MaskComponent { shape: .Raster {
+        width: 4,height: 1,alpha: [0,0,255,255],refine: 100.0f32 } }] })
+    let prior = render_mask_overlay(flat,r,1,0)?
+    assert prior.tile.f32_data[47]-prior.tile.f32_data[46] > 0.3f32
+    r.masks[0].enabled = false
+    let plain = render_mask_overlay(flat,r,1,0)?
+    assert plain.tile.f32_data[47]-plain.tile.f32_data[46] < 0.05f32
+}
+
+test "Raster crop halos preserve every pixel through turns and flips" {
+    let img = noisy(179,141)?
+    for filtered in [false,true] {
+        let r = if filtered { masked(matte_shape(85.0f32,17.0f32)) } else { masked(matte_shape(0.0f32,0.0f32)) }
+        let whole = render_mask_overlay(img,r,0,0)?
+        let reference = scene(179,141,0.0f32)?
+        for i in 0..whole.meta.bounds().area() { reference.tile.f32_data[3*i] = whole.tile.f32_data[i] }
+        for turns in 0..4u8 {
+            for flip_h in [false,true] {
+                for flip_v in [false,true] {
+                    r.crop = Crop { turns,flip_h,flip_v,left: 0.31f32,top: 0.33f32,right: 0.74f32,bottom: 0.77f32 }
+                    let expected = edited(reference,Recipe { crop: r.crop })?
+                    let overlay = render_mask_overlay(img,r,0,0)?
+                    assert overlay.meta.bounds() == expected.meta.bounds()
+                    for i in 0..overlay.meta.bounds().area() {
+                        assert overlay.tile.f32_data[i] == expected.tile.f32_data[3*i]
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "Raster padded 1:1 tile matches full overlay and photo across a misaligned filter lattice" {
+    let img = noisy(329,237)?
+    let rect = heme.core.TileRect { x: 77,y: 59,w: 175,h: 142 }
+    let tile = copy_window(img,rect)?
+    let opts = tile_options(rect,329,237)
+    provide { std.tasks.PoolTasks } {
+        for filtered in [false,true] {
+            let r = if filtered { masked(matte_shape(100.0f32,25.0f32)) } else { masked(matte_shape(0.0f32,0.0f32)) }
+            let pad = if filtered { 44u64 } else { 0u64 }
+            let a = render_mask_overlay(img,r,0,0)?
+            let b = render_mask_overlay_parallel(tile,r,0,opts)?
+            let whole = edited(img,r)?
+            let part = process_parallel(tile,r,opts)?.image
+            for y in pad..142-pad {
+                for x in pad..175-pad {
+                    let i = (y+59)*329+x+77
+                    let j = y*175+x
+                    assert b.tile.f32_data[j] == a.tile.f32_data[i]
+                    for c in 0..3u64 { assert part.tile.f32_data[3*j+c] == whole.tile.f32_data[3*i+c] }
+                }
+            }
+        }
+    }
+}
+
+test "Raster C2 matches uncached output and keys dimensions, bytes, and both raw slider bits" {
+    let img = noisy(83,57)?
+    let c = DevelopCache.new()
+    let opts = linear_options()
+    let shapes: Vec<MaskShape> = [
+        matte_shape(0.0f32,0.0f32),matte_shape(-0.0f32,0.0f32),matte_shape(-0.0f32,-0.0f32),
+        matte_shape(75.0f32,0.0f32),matte_shape(75.0f32,14.0f32),
+        .Raster { width: 4,height: 2,alpha: [0,30,227,255,70,128,201,62],refine: 75.0f32,feather: 14.0f32 },
+        .Raster { width: 2,height: 4,alpha: [0,30,227,255,70,128,201,62],refine: 75.0f32,feather: 14.0f32 }]
+    provide { std.tasks.PoolTasks } {
+        for i in 0..shapes.len() {
+            let r = masked(shapes[i].clone())
+            let expected = process(img,r,opts)?
+            assert same_output(expected,process_cached(mut c,"matte",img,r,opts)?)
+            assert same_output(expected,process_cached_parallel(mut c,"matte",img,r,opts)?)
+            assert c.stats().c2_misses == i+1 && c.stats().c2_hits == i+1
+        }
+    }
+}

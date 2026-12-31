@@ -1,7 +1,7 @@
 Package {
     name: "heme.raw"
     caps: [.Fs, .Scheduler]
-    test_caps: [.Fs, .Scheduler]
+    test_caps: [.Fs, .Scheduler, .Env]
     deps: [
         Dep { name: "heme.core", caps: [.Fs, .Scheduler] }
         Dep { name: "heme.codecs", caps: [.Fs, .Scheduler] }

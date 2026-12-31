@@ -58,6 +58,13 @@ priv fn key_shape(mut b: std.bytes.Bytes, shape: MaskShape) {
             b.push_byte(4)
             key_floats(mut b,[hue_deg,chroma,range,feather])
         },
+        .Raster { width,height,alpha,refine,feather } => {
+            b.push_byte(5)
+            b.push_u32_le(width)
+            b.push_u32_le(height)
+            key_floats(mut b,[refine,feather])
+            b.push_bytes(alpha.view_of())
+        },
     }
 }
 

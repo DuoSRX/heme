@@ -100,9 +100,19 @@ let (hx,hy) = heme.develop.source_to_view(edits.crop,aspect,sx,sy)
 - Apply component inversion first. Add sums coverage up to one, Subtract removes coverage down to zero, and Intersect multiplies. A first Subtract starts from full coverage. Mask inversion and opacity apply last. Disabled, empty, transparent and unadjusted masks are inert.
 - Exposure spans ±4 stops. Each pixel receives `exposure_ev × coverage` stops after the other adjustments blend. Oklch hue shift spans ±180°. Sharpen and luma denoise span 0 to 100. Other adjustments span ±100. Spatial adjustments read the nonzero coverage bounds plus their combined filter margin. Local dehaze uses diffuse white as a stable airlight reference across tiles.
 
+### Raster masks
+
+`MaskShape.Raster` stores one row-major U8 coverage value per texel, with 0 transparent and 255 opaque. Both dimensions must be 1–2048 and the byte count must equal their product. The matte spans the entire oriented, uncropped source. Sampling is bilinear with clamped borders. A minimal v1 shape in JSON is `{"Raster":{"width":2,"height":1,"alpha":[0,255]}}`.
+
+- `refine` defaults to 50. The guided filter uses the preceding linear image's luminance at working resolution. It clamps the result to [0,1] and blends it into the original coverage by `refine / 100`. At 1:1 the radius is 12 pixels and epsilon is 0.0001.
+- `feather` defaults to 0. It applies a separable Gaussian after refinement, with sigma up to 16 source pixels at 100. Both controls take finite percentages from 0 to 100. Preview reduction scales the radius and sigma. Set both controls to zero for direct sampling.
+- For compact external storage such as `matte_png_b64`, wrap the alpha bytes in a tightly packed `.U8`, `.GraySrgb`, `.Gray` raster. Use `heme.codecs.encode_png` with empty metadata, then Base64-encode the PNG. After decoding with `heme.codecs.decode_png`, check the dimensions, layout and format and use `image.tile.u8_data` directly. The bytes represent coverage and need no transfer conversion.
+
 ### Overlays and tiles
 
 `render_mask_overlay(source, edits, index, max_edge)?` and `render_mask_overlay_parallel(source, edits, index, options)?` return F32 GrayLinear coverage, including opacity. They also work for disabled and unadjusted masks. Geometry resamples coverage with the same taps as the photo. Use the displayed render's options for the parallel call. Multiply overlay tint opacity by this value.
+
+For raster components at 1:1, allow 32 pixels on each side when refinement is enabled, plus the Gaussian radius of `ceil(3 × sigma)` when feathering is enabled. A guard of 80 pixels covers both at maximum strength. Take the largest component margin in a mask and sum across successive masks. Crops from a full source include this support automatically.
 
 For a 1:1 viewport, first include the surrounding pixels required by neighborhood filters. Call `spot_tile_bounds(edits.spots.view_of(), full_w, full_h, tile_rect)` with this oriented source rectangle. It returns a rectangle clipped to the full source, including both patches, Heal rings and earlier spots feeding their samples. Extract those pixels. Set `tile_u0`, `tile_v0`, `tile_u1`, `tile_v1` to their normalized outer edges and `full_aspect` to the full oriented source aspect. These options describe the supplied raster. The renderer skips a spot entirely when its required samples are missing. Discard the padding after rendering. Global airlight estimation still requires the full scene.
 

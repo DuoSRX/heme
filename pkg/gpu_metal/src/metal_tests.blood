@@ -283,3 +283,33 @@ test "wrong-size IOSurface preserves the warm session and completed guide" {
         assert heme.develop.gpu.ComputeBackend.live() == heme.develop.gpu.Live {}
     }
 }
+
+test "Raster local masks invalidate GPU uploads and match linear CPU output" {
+    provide { Native, Metal, std.tasks.PoolTasks, std.sys.SystemStdio } {
+        try { smoke()? } catch {
+            heme.develop.gpu.ComputeError.Unsupported | heme.develop.gpu.ComputeError.DeviceUnavailable => return,
+            _ => ?,
+        }
+        let img = ramp(253,167)?
+        let s = heme.develop.gpu.GpuDevelopSession.new()
+        let r = heme.develop.Recipe {}
+        let o = heme.develop.RenderOptions { output_space: .LinearDisplayP3,output_format: .F32 }
+        for i in 0..4u64 {
+            let alpha: Vec<u8> = [0,91,255,223,27,if i == 0 { 44u8 } else { 221u8 }]
+            let shape = heme.develop.MaskShape.Raster { width: 3,height: 2,alpha: move alpha,
+                refine: if i < 2 { 50.0f32 } else { 85.0f32 },feather: if i < 3 { 0.0f32 } else { 25.0f32 } }
+            r.masks = [heme.develop.Mask { components: [heme.develop.MaskComponent { shape: move shape }],
+                adjustments: heme.develop.MaskAdjustments { exposure_ev: 1.0f32 } }]
+            let expected = heme.develop.process(img,r,o)?
+            for _ in 0..2u64 {
+                let out = s.process("raster",img,r,o)?
+                assert diff(expected.image,out.image) == 0.0f32
+                assert out.histogram == expected.histogram
+            }
+            assert s.stats().uploads == i+1 && s.stats().fallbacks == 0
+        }
+        std.sys.Stdio.eprintln("Raster Metal parity ${s.stats()}")
+        s.close()
+        assert heme.develop.gpu.ComputeBackend.live() == heme.develop.gpu.Live {}
+    }
+}

@@ -231,6 +231,29 @@ priv fn range_strip(plan: AlphaPlan, width: u64, r: u64, k: u64, mut dst: [f32])
     }
 }
 
+// UV endpoints are pixel edges. Clamp to the first and last texel
+// centers, including when a matte axis has only one sample.
+@inline
+priv fn texel(x: u64, origin: f32, extent: f32, n: u64) -> (u64,u64,f32) {
+    // Evaluate center * n before rounding the UV to f32. A 1:1 matte
+    // then lands exactly on its texels even for non-power-of-two sizes.
+    let pos = (origin.to_f64()+x.to_f64()+0.5)*n.to_f64()/extent.to_f64()-0.5
+    let p = std.f64.clamp(pos,0.0,(n-1).to_f64())
+    let i = p.to_u64()
+    (i,std.num.min(i+1,n-1),(p-i.to_f64()).to_f32())
+}
+
+@overflow(wrap)
+priv fn raster_row(g: LocalGrid, op: LayerOp, y: u64, w: u64, h: u64, alpha: [u8], mut row: [f32]) {
+    let (y0,y1,fy) = texel(y,g.top,g.height,h)
+    for x in 0..row.len() {
+        let (x0,x1,fx) = texel(x,g.left,g.width,w)
+        let top = mix(alpha[y0*w+x0].to_f32(),alpha[y0*w+x1].to_f32(),fx)
+        let bottom = mix(alpha[y1*w+x0].to_f32(),alpha[y1*w+x1].to_f32(),fx)
+        row[x] = compose(op,row[x],mix(top,bottom,fy)/255.0f32)
+    }
+}
+
 @overflow(wrap)
 priv fn alpha_row(plan: AlphaPlan, y: u64, lab: [f32], mut row: [f32]) {
     let g = plan.grid
@@ -257,6 +280,7 @@ priv fn alpha_row(plan: AlphaPlan, y: u64, lab: [f32], mut row: [f32]) {
                 row[x] = compose(op,row[x],falloff(std.f32.sqrt(a*a+b*b),1.0f32,feather))
             }
         },
+        .Raster { width,height,alpha,.. } => raster_row(g,op,y,width.to_u64(),height.to_u64(),alpha,mut row),
         .Brush { radius,feather,flow,.. } => brush_row(g,op,plan.stroke,radius,feather,flow,v,mut row),
         .LumaRange { low,high,feather } => {
             for x in 0..row.len() {
@@ -284,7 +308,44 @@ priv fn alpha_row(plan: AlphaPlan, y: u64, lab: [f32], mut row: [f32]) {
     }
 }
 
-priv fn mask_alpha(img: heme.core.RasterImage, m: Mask, g: LocalGrid, rect: heme.core.TileRect) -> Vec<f32> needs { Strips } {
+// At 1:1 use a 12-pixel regression radius and up to 16 pixels of
+// Gaussian sigma. Preview reductions shrink both with the source.
+priv fn matte_sigma(feather: f32, scale: f32) -> f32 { feather*0.16f32*scale }
+
+priv fn matte_margin(refine: f32, feather: f32, scale: f32) -> u64 {
+    let guide = if refine > 0.0f32 { 2*scaled(12,scale)+8 } else { 0u64 }
+    guide+std.f64.ceil(3.0*matte_sigma(feather,scale).to_f64()).to_u64()
+}
+
+// Filter each component before boolean operations, inversion and opacity.
+// Raster components always cover the complete working image.
+priv fn filtered_matte(plan: AlphaPlan, space: heme.core.ColorSpace, width: u64,
+    refine: f32, feather: f32, scale: f32, mut alpha: [f32]) needs { Strips } fails { heme.core.HemeError } {
+    let op = LayerOp { op: .Add,first: true,invert: false,final_invert: false,opacity: 1.0f32 }
+    let raw = AlphaPlan { op, grid: plan.grid,shape: plan.shape,stroke: plan.stroke,rgb: plan.rgb,forward: plan.forward }
+    let matte = Vec.filled<f32>(alpha.len(),0.0f32)
+    Strips.run(.Alpha { plan: raw },mut matte[..],width)
+    if refine > 0.0f32 {
+        let light = Vec.filled<f32>(alpha.len(),0.0f32)
+        let matrix = xyz(space)
+        Strips.run(.MatteGuide { rgb: plan.rgb,matrix },mut light[..],width)
+        let origin = (std.f32.round(plan.grid.left).to_u64(),std.f32.round(plan.grid.top).to_u64())
+        let edge = guided(light,matte,width,scaled(12,scale),0.0001f32,.Some(origin))
+        Strips.run(.MatteBlend { src: edge.view_of(),amount: refine*0.01f32 },mut matte[..],width)
+    }
+    let sigma = matte_sigma(feather,scale)
+    if sigma > 0.0f32 {
+        let kernel = heme.core.build_gaussian_kernel_1d(sigma)?
+        let weights = kernel.view_of()
+        let tmp = Vec.filled<f32>(alpha.len(),0.0f32)
+        Strips.run(.Blur { src: matte.view_of(),weights,vertical: false },mut tmp[..],width)
+        Strips.run(.Blur { src: tmp.view_of(),weights,vertical: true },mut matte[..],width)
+    }
+    Strips.run(.MatteCompose { src: matte.view_of(),op: plan.op },mut alpha,width)
+}
+
+priv fn mask_alpha(img: heme.core.RasterImage, m: Mask, g: LocalGrid, rect: heme.core.TileRect, scale: f32)
+    -> Vec<f32> needs { Strips } fails { heme.core.HemeError } {
     let grid = g
     grid.left += rect.x.to_f32()
     grid.top += rect.y.to_f32()
@@ -299,7 +360,9 @@ priv fn mask_alpha(img: heme.core.RasterImage, m: Mask, g: LocalGrid, rect: heme
         let stroke = if c.shape is .Brush { points,radius,.. } { stroke_plan(points,radius,grid,width) }
             else { Stroke { left: 0 } }
         let plan = AlphaPlan { grid,op,shape: c.shape,stroke,rgb: img.tile.f32_data.view_of(),forward }
-        if c.shape is .LumaRange { .. } || c.shape is .ColorRange { .. } {
+        if c.shape is .Raster { refine,feather,.. } && (refine > 0.0f32 || feather > 0.0f32) {
+            filtered_matte(plan,img.meta.color_space,width,refine,feather,scale,mut alpha[..])?
+        } else if c.shape is .LumaRange { .. } || c.shape is .ColorRange { .. } {
             let radius = guide_radius(grid)
             Strips.run(.RangeGuide { plan,width,radius },mut alpha[..],width*box_rows(radius))
         } else {
@@ -480,7 +543,7 @@ priv fn apply_mask(mut img: heme.core.RasterImage, m: Mask, frame: Framing, grid
     -> bool needs { Strips } fails { heme.core.HemeError } {
     let coverage = mask_window(m,grid,img.meta.bounds())
     if coverage.is_empty() { return false }
-    let alpha = mask_alpha(img,m,grid,coverage)
+    let alpha = mask_alpha(img,m,grid,coverage,frame.scale)?
     let active = active_bounds(alpha,coverage)
     if active.is_empty() { return false }
     let a = m.adjustments
@@ -532,13 +595,17 @@ priv fn local_frame(frame: Framing, m: heme.core.ImageMeta, recipe: Recipe, o: R
         let mask = recipe.masks.view_of()[i]
         if i != selected && (empty[i] || !active_mask(mask)) { continue }
         let (margin,_) = mask_margin(mask_filters(mask.adjustments),f,g)
-        pad += margin
+        // Components depend on the same preceding image. Take their
+        // widest support once, then accumulate across consecutive masks.
+        let support = 0u64
         for c in mask.components.view_of() {
             if c.shape is .LumaRange { .. } || c.shape is .ColorRange { .. } {
-                pad += guide_radius(g)
-                break
+                support = std.num.max(support,guide_radius(g))
+            } else if c.shape is .Raster { refine,feather,.. } {
+                support = std.num.max(support,matte_margin(refine,feather,f.scale))
             }
         }
+        pad += margin+support
     }
     let rect = f.dest.bounds()
     let full = grid_bounds(g)
@@ -606,7 +673,7 @@ priv fn overlay(src: heme.core.RasterImage, recipe: Recipe, mask_index: u64, opt
     let frame = framing(source_meta(src.meta)?,recipe,options.max_edge)?
     let work = local_edits(src,recipe,frame,options,mask_index)?
     let img = move work.image
-    let alpha = mask_alpha(img,recipe.masks[mask_index],work.grid,img.meta.bounds())
+    let alpha = mask_alpha(img,recipe.masks[mask_index],work.grid,img.meta.bounds(),frame.scale)?
     let meta = heme.core.ImageMeta.new(frame.width,frame.height,.F32,.GrayLinear,.Gray)?
     meta.orientation = src.meta.orientation
     let plan = mapping(frame,recipe.crop)

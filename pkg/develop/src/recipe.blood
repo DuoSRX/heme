@@ -161,6 +161,8 @@ pub enum MaskShape {
     Brush { points: Vec<BrushPoint>, radius: f32, feather: f32 = 50.0f32, flow: f32 = 100.0f32 },
     LumaRange { low: f32 = 0.0f32, high: f32 = 1.0f32, feather: f32 = 15.0f32 },
     ColorRange { hue_deg: f32 = 0.0f32, chroma: f32 = 0.1f32, range: f32 = 35.0f32, feather: f32 = 25.0f32 },
+    /// Row-major U8 coverage across the uncropped, oriented source.
+    Raster { width: u32, height: u32, alpha: Vec<u8>, refine: f32 = 50.0f32, feather: f32 = 0.0f32 },
 }
 
 @derive(Eq, Show, std.Json)
@@ -299,6 +301,8 @@ priv fn valid_shape(shape: MaskShape) -> bool {
             patch_radius(radius) && percent(feather) && percent(flow)
         },
         .LumaRange { low,high,feather } => low >= 0.0f32 && low <= high && high <= 1.0f32 && percent(feather),
+        .Raster { width,height,alpha,refine,feather } => width >= 1 && height >= 1 && width <= 2048 && height <= 2048
+            && alpha.len() == width.to_u64()*height.to_u64() && percent(refine) && percent(feather),
         .ColorRange { hue_deg,chroma,range,feather } => within(hue_deg,0.0f32,360.0f32)
             && within(chroma,0.0f32,0.5f32) && percent(range) && percent(feather),
     }
@@ -315,6 +319,7 @@ priv fn validate_local(r: Recipe) fails { heme.core.HemeError } {
         }
     }
     let brush_points = 0u64
+    let raster_bytes = 0u64
     for m in r.masks.view_of() {
         if m.name.len() > 80 || !percent(m.opacity) || m.components.len() > 64 {
             fail .InvalidParameter { detail: "invalid mask name, opacity or component count" }
@@ -323,6 +328,10 @@ priv fn validate_local(r: Recipe) fails { heme.core.HemeError } {
             if c.shape is .Brush { points,.. } {
                 brush_points += points.len()
                 if brush_points > 4096 { fail .InvalidParameter { detail: "recipe exceeds 4096 brush points" } }
+            }
+            if c.shape is .Raster { alpha,.. } {
+                raster_bytes += alpha.len()
+                if raster_bytes > 16777216 { fail .InvalidParameter { detail: "recipe exceeds 16 MiB raster mask limit" } }
             }
             if !valid_shape(c.shape) { fail .InvalidParameter { detail: "invalid mask shape" } }
         }

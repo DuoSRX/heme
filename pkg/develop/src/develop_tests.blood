@@ -1890,7 +1890,7 @@ test "local range overlays select perceptual brightness and sky chroma, rejectin
 
 test "local overlays and edits follow the same geometry as source pixels for every shape" {
     let img = noisy(97,63)?
-    let shapes: Vec<MaskShape> = [ramp(),.Radial { cx: 0.5f32,cy: 0.4f32,rx: 0.35f32,ry: 0.55f32 },
+    let shapes: Vec<MaskShape> = [ramp(),matte_shape(80.0f32,10.0f32),.Radial { cx: 0.5f32,cy: 0.4f32,rx: 0.35f32,ry: 0.55f32 },
         .Brush { points: [BrushPoint { x: 0.5f32,y: 0.7f32 }],radius: 0.14f32 },
         .LumaRange { low: 0.7f32 },.ColorRange { hue_deg: 170.0f32,chroma: 0.01f32,range: 6.0f32 } ]
     let crop = Crop { turns: 1,flip_h: true,top: 0.15f32,right: 0.94f32,angle_deg: 7.0f32,

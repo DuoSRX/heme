@@ -1,0 +1,108 @@
+namespace heme.raw
+
+/// Linear, unbalanced active-area planes, one sample per 2x2 quad.
+/// Pattern is relative to active_rect. G1 shares a row with red, G2 with
+/// blue. Black and white retain Probe's absolute sensor-site ordering.
+pub struct BayerPlanes {
+    pub width: u32,
+    pub height: u32,
+    pub active_rect: heme.core.TileRect,
+    pub pattern: BayerPattern,
+    pub black: [f32; 4],
+    pub white: [f32; 4],
+    pub r: Vec<f32>,
+    pub g1: Vec<f32>,
+    pub g2: Vec<f32>,
+    pub b: Vec<f32>,
+}
+
+@inline
+priv fn normalized_site(code: u16, black: f32, white: f32) -> f32 {
+    std.f32.clamp((code.to_f32() - black) / (white - black), 0.0f32, 1.0f32)
+}
+
+// Missing sites at an odd right or bottom edge reflect to the previous
+// sample of the same color and parity. No masked sensor pixels enter.
+priv fn extract_channel(f: Frame, offset: u64) -> Vec<f32> {
+    let a = f.probe.active_rect
+    let x0 = a.x.to_u64() + offset % 2
+    let y0 = a.y.to_u64() + offset / 2
+    let k = site(x0, y0)
+    let w = (a.w.to_u64() + 1) / 2
+    let h = (a.h.to_u64() + 1) / 2
+    let out = Vec.with_capacity<f32>(w * h)
+    for j in 0..h {
+        let y = y0 + 2 * j
+        if y == a.bottom().to_u64() { y -= 2 }
+        for i in 0..w {
+            let x = x0 + 2 * i
+            if x == a.right().to_u64() { x -= 2 }
+            let code = f.cfa[y * f.probe.width.to_u64() + x]
+            out.push(normalized_site(code, black_at(f.probe, k, x, y), f.probe.white_level[k]))
+        }
+    }
+    move out
+}
+
+/// Extract [0,1] samples before white balance, crop, orientation or lens
+/// correction. DNG black deltas participate in each site's black and range.
+pub fn extract_bayer_planes(frame: Frame) -> BayerPlanes fails { heme.core.HemeError } {
+    check_sensor(frame)?
+    let _ = sensor_ranges(frame)?
+    let a = frame.probe.active_rect
+    let pattern = frame.probe.pattern.shifted(a.x.to_u64(), a.y.to_u64())
+    let red = red_site(pattern)
+    BayerPlanes {
+        width: (a.w + 1) / 2, height: (a.h + 1) / 2, active_rect: a, pattern,
+        black: frame.probe.black_level, white: frame.probe.white_level,
+        r: extract_channel(frame, red), g1: extract_channel(frame, red ^ 1),
+        g2: extract_channel(frame, red ^ 2), b: extract_channel(frame, red ^ 3),
+    }
+}
+
+priv fn apply_channel(p: Probe, offset: u64, samples: [f32], mut cfa: [u16]) fails { heme.core.HemeError } {
+    let a = p.active_rect
+    let x0 = a.x.to_u64() + offset % 2
+    let y0 = a.y.to_u64() + offset / 2
+    let k = site(x0, y0)
+    let white = p.white_level[k]
+    let w = (a.w.to_u64() + 1) / 2
+    for j in 0..(a.h.to_u64() + 1) / 2 {
+        let y = y0 + 2 * j
+        for i in 0..w {
+            let sample = samples[j * w + i]
+            if !std.f32.is_finite(sample) { fail .InvalidParameter { detail: "non-finite Bayer sample" } }
+            let x = x0 + 2 * i
+            if x >= a.right().to_u64() || y >= a.bottom().to_u64() { continue }
+            let index = y * p.width.to_u64() + x
+            let black = black_at(p, k, x, y)
+            // Clipping is many-to-one. Keep the original code for unchanged
+            // values, including shadow noise below black and specular peaks.
+            if sample == normalized_site(cfa[index], black, white) { continue }
+            let v = std.f32.clamp(sample, 0.0f32, 1.0f32)
+            cfa[index] = std.f32.round(black + v * (white - black)).to_u16()
+        }
+    }
+}
+
+/// Return a new frame. Only edited, real sites in the active area are
+/// quantized. Padding, optical black, metadata and calibration stay intact.
+pub fn apply_bayer_planes(frame: Frame, planes: BayerPlanes) -> Frame fails { heme.core.HemeError } {
+    check_sensor(frame)?
+    let _ = sensor_ranges(frame)?
+    let a = frame.probe.active_rect
+    let n = planes.width.to_u64() * planes.height.to_u64()
+    if planes.active_rect != a || planes.width != (a.w + 1) / 2 || planes.height != (a.h + 1) / 2
+        || planes.pattern != frame.probe.pattern.shifted(a.x.to_u64(), a.y.to_u64())
+        || planes.black != frame.probe.black_level || planes.white != frame.probe.white_level
+        || planes.r.len() != n || planes.g1.len() != n || planes.g2.len() != n || planes.b.len() != n {
+        fail .InvalidParameter { detail: "Bayer planes do not match frame geometry or calibration" }
+    }
+    let red = red_site(planes.pattern)
+    let cfa = frame.cfa.clone()
+    apply_channel(frame.probe, red, planes.r, mut cfa[..])?
+    apply_channel(frame.probe, red ^ 1, planes.g1, mut cfa[..])?
+    apply_channel(frame.probe, red ^ 2, planes.g2, mut cfa[..])?
+    apply_channel(frame.probe, red ^ 3, planes.b, mut cfa[..])?
+    Frame { probe: frame.probe.clone(), cfa: move cfa }
+}

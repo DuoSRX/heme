@@ -1,0 +1,133 @@
+namespace heme.raw
+
+test "Bayer planes keep all four phases, odd active boundaries, distinct greens and masked borders" {
+    for pattern in [BayerPattern.Rggb, .Bggr, .Grbg, .Gbrg] {
+        for left in 0..2u64 {
+            for top in 0..2u64 {
+                let f = patch(11, 9, pattern, [512,1024,2048])?
+                let a = heme.core.TileRect { x: left.to_i64(), y: top.to_i64(), w: 9, h: 7 }
+                f.probe.active_rect = a
+                f.probe.crop_rect = heme.core.TileRect { x: 2, y: 2, w: 6, h: 4 }
+                f.probe.info.raw_exif = [2,4,6]
+                f.probe.wb_as_shot = [1.9f32,1.0f32,1.2f32]
+                f.probe.lens_profile.vignetting = [1.0f32,1.3f32]
+                for i in 0..f.cfa.len() {
+                    let x = i%11
+                    let y = i/11
+                    if !a.contains_point(x.to_i64(),y.to_i64()) { f.cfa[i] = 65535 }
+                    else if pattern.color_at(x,y) == 1 && pattern.color_at(x^1,y) == 2 { f.cfa[i] += 512 }
+                }
+                let p = extract_bayer_planes(f)?
+                assert p.width == 5 && p.height == 4 && p.active_rect == a
+                assert p.pattern == pattern.shifted(left,top)
+                assert p.black == f.probe.black_level && p.white == f.probe.white_level
+                for i in 0..20u64 {
+                    assert p.r[i] == 0.125f32 && p.g1[i] == 0.25f32
+                    assert p.g2[i] == 0.375f32 && p.b[i] == 0.5f32
+                    p.r[i] = -1.0f32
+                    p.g1[i] = 0.5f32
+                    p.g2[i] = 0.75f32
+                    p.b[i] = 2.0f32
+                }
+                let changed = apply_bayer_planes(f,p)?
+                assert changed.probe == f.probe
+                for i in 0..f.cfa.len() {
+                    let x = i%11
+                    let y = i/11
+                    if !a.contains_point(x.to_i64(),y.to_i64()) { assert changed.cfa[i] == 65535 }
+                    else {
+                        let delta = match pattern.color_at(x,y) {
+                            0 => 0u16,
+                            1 => if pattern.color_at(x^1,y) == 0 { 2048u16 } else { 3072u16 },
+                            _ => 4096u16,
+                        }
+                        assert changed.cfa[i] == f.probe.black_level[site(x,y)].to_u16()+delta
+                    }
+                }
+                assert apply_bayer_planes(f,extract_bayer_planes(f)?)? == f
+            }
+        }
+    }
+}
+
+test "Bayer planes preserve clipped codes and fractional DNG deltas through a localized edit" {
+    let d = dng_fixture(9,7,16,true)
+    active_area(mut d,1,1,7,9)
+    fractions(mut d,0xc61a,5,[21i32],2)
+    fractions(mut d,0xc61b,10,[-3i32,8,1,4,5,6,7,8],2)
+    fractions(mut d,0xc61c,10,[0i32,2,-1,1,0,0],2)
+    dng_tag(mut d,0xc61d,4,1,4095)
+    let f = decode_frame(d,DecodeOptions {})?
+    f.cfa[10] = 1
+    f.cfa[11] = 1500
+    f.cfa[12] = 65535
+    let p = extract_bayer_planes(f)?
+    assert p.pattern == .Rggb && p.r[0] == 0.0f32 && p.r[1] == 1.0f32
+    assert close_to(p.g1[0],(1500.0f32-14.5f32)/(4095.0f32-14.5f32))
+    let restored = apply_bayer_planes(f,p)?
+    assert restored == f
+    provide { std.tasks.PoolTasks } {
+        let opts = RenderOptions {}
+        assert render_parallel(f,opts)? == render_parallel(restored,opts)?
+        let rect = heme.core.TileRect { x: 1, y: 1, w: 4, h: 3 }
+        assert render_rect_parallel(f,rect,opts)? == render_rect_parallel(restored,rect,opts)?
+    }
+    p.g1[0] = 0.5f32
+    let edited = apply_bayer_planes(f,p)?
+    assert f.cfa[11] == 1500
+    f.cfa[11] = 2055
+    assert edited == f
+}
+
+test "Bayer planes reject mismatched geometry, calibration, truncated buffers and nonfinite outputs" {
+    let f = patch(7,5,.Grbg,[1,2,3])?
+    let p = extract_bayer_planes(f)?
+    for i in 0..8u64 {
+        let bad = p.clone()
+        match i {
+            0 => bad.width += 1,
+            1 => bad.height -= 1,
+            2 => bad.pattern = .Rggb,
+            3 => bad.active_rect.x += 1,
+            4 => bad.black[0] += 1.0f32,
+            5 => bad.white[1] = std.f32.NAN,
+            6 => bad.g1.clear(),
+            _ => bad.r.push(0.0f32),
+        }
+        assert (try apply_bayer_planes(f,bad)) is .Err(.InvalidParameter { .. })
+    }
+    for value in [std.f32.NAN,std.f32.INFINITY,-std.f32.INFINITY] {
+        let bad = p.clone()
+        bad.b[11] = value
+        assert (try apply_bayer_planes(f,bad)).is_err()
+        bad.g2[0] = value
+        assert (try apply_bayer_planes(f,bad)).is_err()
+    }
+    f.probe.white_level[0] = f.probe.black_level[0]
+    assert (try extract_bayer_planes(f)).is_err()
+    f.cfa.clear()
+    assert (try extract_bayer_planes(f)).is_err()
+    assert (try apply_bayer_planes(f,p)).is_err()
+}
+
+test "Bayer planes preserve Sony ARW CFA and lens-corrected RCD P3 pixels" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let data = if std.sys.Env.var_non_empty("HEME_SONY_DIR") is .Some(dir) {
+            std.sys.Fs.read("$dir/DSC07311.ARW")?
+        } else {
+            synthetic_arw(81,63,14,1,[((i*37+5)%64).to_u8() for i in 0..81*63*2u64])
+        }
+        let f = decode_frame_parallel(data, DecodeOptions {})?
+        let restored = apply_bayer_planes(f, extract_bayer_planes(f)?)?
+        assert restored == f
+        let o = RenderOptions { auto_orient: true, lens_corrections: LensCorrectionOptions.all() }
+        let expected = render_parallel(f, o)?
+        let actual = render_parallel(restored, o)?
+        assert actual.meta == expected.meta
+        for i in 0..expected.tile.f32_data.len() {
+            assert actual.tile.f32_data[i].to_bits() == expected.tile.f32_data[i].to_bits()
+        }
+        let rect = heme.core.TileRect { x: 13, y: 17, w: 31, h: 39 }
+        assert render_rect_parallel(restored, rect, o)? == render_rect_parallel(f, rect, o)?
+    }
+}

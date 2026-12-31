@@ -61,17 +61,41 @@ priv fn auto_gains(f: Frame, rect: heme.core.TileRect, ranges: [f32; 4]) -> [f32
     [(0.5 * sums[1] / sums[0]).to_f32(), 1.0f32, (0.5 * sums[1] / sums[2]).to_f32()]
 }
 
-priv fn prepare(f: Frame, o: RenderOptions, requested: Option<heme.core.TileRect>)
-    -> Development fails { heme.core.HemeError } {
-    if o.output_format == .U8 && o.output_space.is_linear() {
-        fail .InvalidParameter { detail: "U8 output requires a gamma-encoded color space" }
-    }
+priv fn check_sensor(f: Frame) fails { heme.core.HemeError } {
     let bounds = heme.core.TileRect.from_size(f.probe.width, f.probe.height)
     if f.probe.width > heme.core.MAX_DIMENSION || f.probe.height > heme.core.MAX_DIMENSION
         || f.probe.active_rect.w < 2 || f.probe.active_rect.h < 2 || !bounds.contains_rect(f.probe.active_rect)
         || f.probe.crop_rect.is_empty() || !f.probe.active_rect.contains_rect(f.probe.crop_rect) || f.cfa.len() != bounds.area() {
         fail .InvalidParameter { detail: "inconsistent RAW frame geometry" }
     }
+}
+
+priv fn sensor_ranges(f: Frame) -> [f32; 4] fails { heme.core.HemeError } {
+    let ranges = [0.0f32; 4]
+    let dng = f.probe.brand == .Dng
+    let peak = 0.0f32
+    if dng {
+        peak = dng_max_black(f.probe) ?? fail .InvalidParameter { detail: "invalid DNG black levels" }
+    } else if !f.probe.black_delta_h.is_empty() || !f.probe.black_delta_v.is_empty() {
+        fail .InvalidParameter { detail: "unexpected RAW black deltas" }
+    }
+    for k in 0..4u64 {
+        let b = if dng { peak } else { f.probe.black_level[k] }
+        let w = f.probe.white_level[k]
+        if !std.f32.is_finite(b) || !std.f32.is_finite(w) || (!dng && b < 0.0f32) || w - b < 0.00001f32 || w > 65535.0f32 {
+            fail .InvalidParameter { detail: "invalid RAW black or white level" }
+        }
+        ranges[k] = w - b
+    }
+    ranges
+}
+
+priv fn prepare(f: Frame, o: RenderOptions, requested: Option<heme.core.TileRect>)
+    -> Development fails { heme.core.HemeError } {
+    if o.output_format == .U8 && o.output_space.is_linear() {
+        fail .InvalidParameter { detail: "U8 output requires a gamma-encoded color space" }
+    }
+    check_sensor(f)?
     let rect = if o.apply_crop { f.probe.crop_rect } else { f.probe.active_rect }
     let step = if o.demosaic == .HalfSize { 2u64 } else { 1u64 }
     let width = rect.w.to_u64() / step
@@ -86,24 +110,9 @@ priv fn prepare(f: Frame, o: RenderOptions, requested: Option<heme.core.TileRect
     if viewport.area() > heme.core.MAX_BUFFER_SAMPLES / 3 {
         fail .LimitExceeded { detail: "invalid RAW output dimensions or sample count" }
     }
-    let ranges = [0.0f32; 4]
-    let dng = f.probe.brand == .Dng
-    let peak = 0.0f32
-    if dng {
-        peak = dng_max_black(f.probe) ?? fail .InvalidParameter { detail: "invalid DNG black levels" }
-    } else if !f.probe.black_delta_h.is_empty() || !f.probe.black_delta_v.is_empty() {
-        fail .InvalidParameter { detail: "unexpected RAW black deltas" }
-    }
+    let ranges = sensor_ranges(f)?
     let scale = [0.0f32; 4]
-    for k in 0..4u64 {
-        let b = if dng { peak } else { f.probe.black_level[k] }
-        let w = f.probe.white_level[k]
-        if !std.f32.is_finite(b) || !std.f32.is_finite(w) || (!dng && b < 0.0f32) || w - b < 0.00001f32 || w > 65535.0f32 {
-            fail .InvalidParameter { detail: "invalid RAW black or white level" }
-        }
-        ranges[k] = w - b
-        scale[k] = 1.0f32 / ranges[k]
-    }
+    for k in 0..4u64 { scale[k] = 1.0f32 / ranges[k] }
     let gains = match o.wb {
         .AsShot => f.probe.wb_as_shot,
         .Multipliers { r, g, b } => [r, g, b],

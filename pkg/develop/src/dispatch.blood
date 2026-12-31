@@ -5,6 +5,9 @@ namespace heme.develop
 @derive(Copy)
 priv enum Pass {
     Local { plan: view LocalBlend },
+    MatteGuide { rgb: [f32], matrix: view [f32; 9] },
+    MatteBlend { src: [f32], amount: f32 },
+    MatteCompose { src: [f32], op: view LayerOp },
     Alpha { plan: view AlphaPlan },
     RangeGuide { plan: view AlphaPlan, width: u64, radius: u64 },
     Blur { src: [f32], weights: [f32], vertical: bool },
@@ -31,7 +34,7 @@ priv enum Pass {
     Shrink { src: [f32], low: [f32], threshold: f32, stride: u64 },
     Moments { grid: view Grid, guide: [f32], signal: [f32] },
     BoxRows { src: [f32], radius: u64 },
-    BoxCols { src: [f32], w: u64, radius: u64 },
+    BoxCols { src: [f32], w: u64, radius: u64, precise: bool },
     Coefficients { eps: f32 },
     Reconstruct { grid: view Grid, guide: [f32], coeff: [f32] },
     Linear { input: view heme.core.RasterImage, frame: view Framing },
@@ -41,6 +44,18 @@ priv enum Pass {
 priv fn run_strip(pass: Pass, k: u64, mut dst: [f32]) {
     match pass {
         .Local { plan } => local_row(plan,k,mut dst),
+        .MatteGuide { rgb,matrix } => {
+            for i in 0..dst.len() {
+                let l = std.f32.clamp(finite_sample(luminance(matrix,rgb,3*(k*dst.len()+i))),0.0f32,65536.0f32)
+                dst[i] = std.f32.log2(l+0.00390625f32)*0.125f32
+            }
+        },
+        .MatteBlend { src,amount } => {
+            for i in 0..dst.len() { dst[i] = mix(dst[i],unit(src[k*dst.len()+i]),amount) }
+        },
+        .MatteCompose { src,op } => {
+            for i in 0..dst.len() { dst[i] = compose(op,dst[i],unit(src[k*dst.len()+i])) }
+        },
         .Alpha { plan } => alpha_row(plan,k,[],mut dst),
         .RangeGuide { plan,width,radius } => range_strip(plan,width,radius,k,mut dst),
         .Blur { src, weights, vertical } => blur_row(src, weights, vertical, k, mut dst),
@@ -68,7 +83,7 @@ priv fn run_strip(pass: Pass, k: u64, mut dst: [f32]) {
         .Shrink { src, low, threshold, stride } => shrink(src, low, threshold, stride, k, mut dst),
         .Moments { grid, guide, signal } => moments(grid, guide, signal, k, mut dst),
         .BoxRows { src, radius } => box_row(src, k, radius, mut dst),
-        .BoxCols { src, w, radius } => box_cols(src, w, k * box_rows(radius), radius, mut dst),
+        .BoxCols { src, w, radius, precise } => box_cols(src, w, k * box_rows(radius), radius, precise, mut dst),
         .Coefficients { eps } => coefficients(mut dst, eps),
         .Reconstruct { grid, guide, coeff } => reconstruct(grid, guide, coeff, k, mut dst),
         .Linear { input, frame } => {

@@ -7,6 +7,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- `heme.develop.MaskShape.Raster` accepts U8 alpha mattes up to 2048×2048 with source-aligned bilinear sampling, luminance-guided edge refinement and Gaussian feathering. Overlays, cached renders and GPU sessions share the same local mask pass.
+- `heme.raw.extract_bayer_planes` and `apply_bayer_planes` expose normalized R, G1, G2 and B planes for Sony ARW and Bayer DNG. Unchanged samples retain their original sensor codes, including values outside the black-to-white range.
 - `heme.develop.prepare_post_local_cached` and its parallel variant share validation, passthrough, denoise, spots, masks and airlight preparation with the CPU renderer.
 - `heme.develop.gpu` adds a compute service, a fault-injectable simulator and a budgeted develop session with cached linear pixels and tone guides, tiled export, histograms and CPU fallback.
 - `heme.gpu.metal` provides the macOS Metal backend and BGRA8 IOSurface output. Linux and Windows builds select a portable unsupported backend.
