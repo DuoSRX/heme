@@ -22,6 +22,8 @@ pub struct DiffMetrics {
     pub psnr_rgb: f64,
     pub psnr_luma: f64,
     pub ssim: f64,
+    pub min_ssim: f64,
+    pub p01_ssim: f64,
     pub max_delta_e: f64,
     pub mean_delta_e: f64,
     pub heatmap: Option<heme.core.RasterImage>,
@@ -35,6 +37,9 @@ priv struct DiffStrip {
     alpha_squared: f64 = 0.0,
     luma_squared: f64 = 0.0,
     similarity: f64 = 0.0,
+    min_ssim: f64 = 1.0,
+    windows: u64 = 0,
+    ssim_hist: Vec<u64> = [],
     max_delta: f64 = 0.0,
     sum_delta: f64 = 0.0,
     pixels: Vec<u8> = [],
@@ -179,7 +184,7 @@ priv fn diff_strip(a: heme.core.RasterImage, b: heme.core.RasterImage, plan: Dif
     let top = index * plan.rows
     let end = std.num.min(top + plan.rows, a.meta.height.to_u64())
     if plan.ssim_only { return diff_similarity(a, b, w, top, end)? }
-    let s = DiffStrip {}
+    let s = DiffStrip { ssim_hist: Vec.filled<u64>(1001, 0) }
     if options.generate_heatmap { s.pixels = Vec.filled<u8>((end - top) * w * 3, 0) }
     let y0 = top
     while y0 < end {
@@ -225,7 +230,12 @@ priv fn diff_strip(a: heme.core.RasterImage, b: heme.core.RasterImage, plan: Dif
                 }
             }
             let n = ((x1 - x0) * (y1 - y0)).to_f64()
-            s.similarity += n * window_ssim(win, n)
+            let ws = window_ssim(win, n)
+            s.similarity += n * ws
+            let clamped = std.f64.clamp(ws, 0.0, 1.0)
+            s.min_ssim = std.f64.min(s.min_ssim, clamped)
+            s.windows += 1
+            s.ssim_hist[(clamped * 1000.0 + 0.5).to_u64()] += 1
             x0 = x1
         }
         y0 = y1
@@ -269,9 +279,29 @@ priv fn merge_diff(mut acc: DiffStrip, move s: DiffStrip) {
     acc.alpha_squared += s.alpha_squared
     acc.luma_squared += s.luma_squared
     acc.similarity += s.similarity
+    acc.min_ssim = std.f64.min(acc.min_ssim, s.min_ssim)
+    acc.windows += s.windows
+    if !s.ssim_hist.is_empty() {
+        if acc.ssim_hist.is_empty() { acc.ssim_hist = move s.ssim_hist }
+        else {
+            for i in 0..1001u64 { acc.ssim_hist[i] += s.ssim_hist[i] }
+        }
+    }
     acc.max_delta = std.f64.max(acc.max_delta, s.max_delta)
     acc.sum_delta += s.sum_delta
     acc.pixels.append_move(move s.pixels)
+}
+
+priv fn percentile_ssim(hist: [u64], windows: u64, min_ssim: f64, mean_ssim: f64) -> f64 {
+    if windows == 0 || hist.is_empty() { return mean_ssim }
+    let target = (windows - 1) / 100
+    if target == 0 { return min_ssim }
+    let seen = 0u64
+    for i in 0..hist.len() {
+        seen += hist[i]
+        if seen > target { return std.f64.clamp(i.to_f64() / 1000.0, min_ssim, 1.0) }
+    }
+    1.0
 }
 
 priv fn finish_diff(move acc: DiffStrip, meta: heme.core.ImageMeta, plan: DiffPlan)
@@ -284,12 +314,16 @@ priv fn finish_diff(move acc: DiffStrip, meta: heme.core.ImageMeta, plan: DiffPl
     } else { .None }
     let n = total_pixels.to_f64()
     let samples = n * (if plan.alpha { 4.0f64 } else { 3.0f64 })
+    let mean_ssim = std.f64.clamp(acc.similarity / n, 0.0, 1.0)
+    let min_ssim = if plan.ssim_only { mean_ssim } else { acc.min_ssim }
+    let p01_ssim = if plan.ssim_only { mean_ssim }
+        else { percentile_ssim(acc.ssim_hist.view_of(), acc.windows, min_ssim, mean_ssim) }
     DiffMetrics {
         width, height, total_pixels, diff_pixels: acc.changed, diff_ratio: acc.changed.to_f64() / n,
         max_channel_diff: (acc.peak + 0.5).to_u8(), mae: acc.absolute / samples,
         rmse: std.f64.sqrt((acc.rgb_squared + acc.alpha_squared) / samples),
         psnr_rgb: diff_psnr(acc.rgb_squared / (n * 3.0)), psnr_luma: diff_psnr(acc.luma_squared / n),
-        ssim: std.f64.clamp(acc.similarity / n, 0.0, 1.0),
+        ssim: mean_ssim, min_ssim, p01_ssim,
         max_delta_e: acc.max_delta, mean_delta_e: acc.sum_delta / n, heatmap: move heatmap,
     }
 }

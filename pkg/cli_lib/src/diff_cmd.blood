@@ -10,7 +10,7 @@ priv fn comparison_image(path: str) -> heme.core.RasterImage needs { std.sys.Fs,
 priv struct DiffReport {
     width: u32, height: u32, total_pixels: u64, diff_pixels: u64, diff_ratio: f64,
     max_channel_diff: u8, mae: f64, rmse: f64, psnr_rgb: f64, psnr_luma: f64,
-    ssim: f64, max_delta_e: f64, mean_delta_e: f64, passed: bool,
+    ssim: f64, min_ssim: f64, p01_ssim: f64, max_delta_e: f64, mean_delta_e: f64, passed: bool,
 }
 
 priv fn diff_text(m: DiffReport) -> str {
@@ -20,6 +20,7 @@ priv fn diff_text(m: DiffReport) -> str {
     text.push("  RMSE  ${std.text.fmt_f64_fixed(m.rmse, 4)}")
     text.push("\nPSNR RGB  ${std.text.fmt_f64_fixed(m.psnr_rgb, 3)} dB")
     text.push("  PSNR luma  ${std.text.fmt_f64_fixed(m.psnr_luma, 3)} dB  SSIM  ${std.text.fmt_f64_fixed(m.ssim, 6)}")
+    text.push("  p01  ${std.text.fmt_f64_fixed(m.p01_ssim, 4)}  min  ${std.text.fmt_f64_fixed(m.min_ssim, 4)}")
     text.push("\nMax ΔE  ${std.text.fmt_f64_fixed(m.max_delta_e, 4)}  Mean ΔE  ${std.text.fmt_f64_fixed(m.mean_delta_e, 4)}")
     text.push("\nPassed  ${m.passed}")
     text
@@ -70,7 +71,7 @@ pub fn diff_command_with_exit(args: Vec<str>) -> (str, u8) needs { std.sys.Fs, s
     let report = DiffReport {
         width: m.width, height: m.height, total_pixels: m.total_pixels, diff_pixels: m.diff_pixels,
         diff_ratio: m.diff_ratio, max_channel_diff: m.max_channel_diff, mae: m.mae, rmse: m.rmse,
-        psnr_rgb: m.psnr_rgb, psnr_luma: m.psnr_luma, ssim: m.ssim,
+        psnr_rgb: m.psnr_rgb, psnr_luma: m.psnr_luma, ssim: m.ssim, min_ssim: m.min_ssim, p01_ssim: m.p01_ssim,
         max_delta_e: m.max_delta_e, mean_delta_e: m.mean_delta_e, passed,
     }
     let text = if json { std.json.encode(report) } else { diff_text(report) }
@@ -166,7 +167,7 @@ test "CLI visual diff text, JSON, PNG heatmap and inclusive CI thresholds" {
         let m = std.json.decode<DiffReport>(json)?
         assert status == 1 && !m.passed && m.width == 10 && m.height == 10
         assert m.diff_pixels == 1 && m.diff_ratio == 0.01 && m.max_channel_diff == 255 && m.mae == 0.85
-        assert m.ssim < 1.0 && m.psnr_rgb > 0.0 && m.psnr_luma > 0.0 && m.mean_delta_e > 0.0
+        assert m.ssim < 1.0 && m.min_ssim <= m.p01_ssim && m.p01_ssim <= m.ssim && m.psnr_rgb > 0.0 && m.psnr_luma > 0.0 && m.mean_delta_e > 0.0
         let map = heme.codecs.decode_png(std.sys.Fs.read(out)?, heme.codecs.DecodeOptions {})?.image
         assert map.meta == image.meta && map.tile.u8_data[0] != map.tile.u8_data[1]
         assert map.tile.u8_data[3] == map.tile.u8_data[4]

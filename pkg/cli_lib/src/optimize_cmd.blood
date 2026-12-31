@@ -197,6 +197,7 @@ priv fn optimize_command(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Stdi
     }
     let job = Job { steps: [] }
     let options = heme.codecs.OptimizeOptions {}
+    let custom_min_q = false
     let json = false
     while i < args.len() {
         let flag = args[i]
@@ -215,11 +216,17 @@ priv fn optimize_command(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Stdi
                 options.max_delta_e = v
             },
             "--max-bytes" => options.max_bytes = byte_budget(argument(args, mut i)?)?,
-            "--min-q" => options.min_quality = quality(argument(args, mut i)?)?,
+            "--min-q" => {
+                options.min_quality = quality(argument(args, mut i)?)?
+                custom_min_q = true
+            },
             "--max-q" => options.max_quality = quality(argument(args, mut i)?)?,
             "--json" => json = true,
             _ => fail .InvalidParameter { detail: "invalid optimize option '$flag'" },
         }
+    }
+    if options.max_bytes != 0 && !custom_min_q {
+        options.min_quality = std.num.min(10u8, options.max_quality)
     }
     if options.min_quality > options.max_quality { fail .InvalidParameter { detail: "--min-q exceeds --max-q" } }
     options.strip_metadata = job.encode.strip_metadata

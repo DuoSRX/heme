@@ -6,7 +6,7 @@ test "visual diff identical images and hashes" {
     let m = compare_images(a, b, DiffOptions {})?
     assert m.width == 35 && m.height == 23 && m.total_pixels == 805
     assert m.diff_pixels == 0 && m.diff_ratio == 0.0 && m.max_channel_diff == 0
-    assert m.mae == 0.0 && m.rmse == 0.0 && m.ssim == 1.0
+    assert m.mae == 0.0 && m.rmse == 0.0 && m.ssim == 1.0 && m.min_ssim == 1.0 && m.p01_ssim == 1.0
     assert m.psnr_rgb >= 99.0 && m.psnr_luma >= 99.0
     assert m.mean_delta_e == 0.0 && m.max_delta_e == 0.0
     assert hamming_distance(compute_dhash(a)?, compute_dhash(b)?) == 0
@@ -47,10 +47,21 @@ test "visual diff windowed SSIM weights partial windows across strips" {
         let serial = compare_images(a, b, DiffOptions {})?
         let m = compare_images_parallel(a, b, DiffOptions {})?
         assert m.diff_pixels == 65 && m.max_channel_diff == 255
-        assert m.ssim == serial.ssim && m.heatmap == serial.heatmap
+        assert m.ssim == serial.ssim && m.min_ssim == serial.min_ssim && m.p01_ssim == serial.p01_ssim && m.heatmap == serial.heatmap
         let n = m.total_pixels.to_f64()
         let white_ssim = 6.5025 / (65025.0 + 6.5025)
         assert std.f64.abs(m.ssim - (n - 65.0 + 65.0 * white_ssim) / n) < 1e-12f64
+        assert std.f64.abs(m.min_ssim - white_ssim) < 1e-12f64
+        // 33x34 = 1122 windows, only 2 differ (< 1%), so p01 stays 1.0 while min catches the bad block.
+        assert m.p01_ssim == 1.0
+        // Corrupt 20 full 8x8 windows (> 1% of 1122) so p01_ssim drops to catch localized damage.
+        for bx in 0..20u64 {
+            for y in 0..8u64 {
+                for x in 0..8u64 { b.tile.u8_data[y * 257 + bx * 8 + x] = 255 }
+            }
+        }
+        let localized = compare_images_parallel(a, b, DiffOptions { generate_heatmap: false })?
+        assert localized.ssim > 0.98 && localized.p01_ssim <= 0.01 && localized.min_ssim == m.min_ssim
         assert std.f64.abs(m.psnr_rgb - m.psnr_luma) < 1e-10f64
     }
 }

@@ -331,7 +331,9 @@ function paintScores() {
   $("#telemetry").classList.toggle("busy", busy);
   const [cue, words] = failure ? ["failed", failure] : !m ? ["", "Measuring…"] : fits ? verdictOf(m) : ["", "Sizes differ"];
   $("#verdict").dataset.cue = cue;
-  $("#verdict").textContent = words;
+  const tail = fits && known(m.p01_ssim) && known(m.min_ssim) && m.min_ssim < m.ssim - 0.02
+    ? ` · p01 ${floor(m.p01_ssim, 3)} · min ${floor(m.min_ssim, 3)}` : "";
+  $("#verdict").textContent = words + tail;
   const put = (id, value) => { $(id).textContent = value; };
   put("#ssim", fits && known(m.ssim) ? floor(m.ssim, 4) : dash);
   put("#changed", fits ? share(m.diff_ratio) : dash);
