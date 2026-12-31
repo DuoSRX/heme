@@ -1,23 +1,23 @@
 class Heme < Formula
   desc "Demand-driven streaming image engine and 15 built-in codecs in pure Blood"
   homepage "https://heme.cc/"
-  version "0.7.1"
+  version "0.7.2"
   license "MIT"
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/DuoSRX/heme/releases/download/v0.7.1/heme-v0.7.1-macos-arm64.tar.gz"
-      sha256 "eddb86e747fa6e07a961c2b36f11cab8eddeaacf448ebfca436db617f404e19a"
+      url "https://github.com/DuoSRX/heme/releases/download/v0.7.2/heme-v0.7.2-macos-arm64.tar.gz"
+      sha256 "2f865ab79a729dcc8fcc6123a9b35ae5cf9014fb2df2b503c05ac72b60454c40"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
-      url "https://github.com/DuoSRX/heme/releases/download/v0.7.1/heme-v0.7.1-linux-arm64.tar.gz"
-      sha256 "5703f300939ffbf61bcf13068c2f3830e076b654bca058ab0bdcc8c90bb6bc7f"
+      url "https://github.com/DuoSRX/heme/releases/download/v0.7.2/heme-v0.7.2-linux-arm64.tar.gz"
+      sha256 "fdf5f58af218cf25686c91d4ff96c22d6d64ec8ab34a87c1e6e5bd2c92702b43"
     else
-      url "https://github.com/DuoSRX/heme/releases/download/v0.7.1/heme-v0.7.1-linux-x86_64.tar.gz"
-      sha256 "bc11e6a8e36742de9be3bbcdeb4fb2a2df01f800f401ffcc804766f175b11eb0"
+      url "https://github.com/DuoSRX/heme/releases/download/v0.7.2/heme-v0.7.2-linux-x86_64.tar.gz"
+      sha256 "98dd51ed6d6102bf2dc5696fd6e08dcaf94fe3960aaeb1eb9306fa459e7fb96b"
     end
   end
 
