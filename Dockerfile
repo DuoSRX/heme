@@ -1,9 +1,9 @@
 # Multi-arch production container for Heme CLI + heme-server (linux/amd64 & linux/arm64).
-# Build: docker build --build-arg HEME_VERSION=v0.7.1 -t heme-server .
+# Build: docker build --build-arg HEME_VERSION=v0.7.2 -t heme-server .
 # Run:   docker run --rm -p 8080:8080 -v "$PWD/images:/images:ro" heme-server --root /images --bind 0.0.0.0:8080
 
 FROM debian:bookworm-slim AS fetch
-ARG HEME_VERSION=v0.7.1
+ARG HEME_VERSION=v0.7.2
 ARG TARGETARCH
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl tar \
     && rm -rf /var/lib/apt/lists/*

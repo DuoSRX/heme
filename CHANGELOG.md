@@ -4,6 +4,13 @@ All notable changes to Heme are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Heme adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.2] - 2026-12-31
+
+### Fixed
+- **Low-quality JPEG DC quantizer cap (`pkg/codecs`):** Capped JPEG DC quantization at `32` for luma (`Q < 25`) and chroma (`Q < 27`), eliminating coarse 8×8/16×16 mean shifts, color blocking in smooth gradients/shadows, and non-monotonic low-quality SSIM inversions while leaving `Q >= 27` unchanged.
+- **Byte-budget optimizer ranking and reporting (`pkg/codecs`, `pkg/cli_lib`):** In pure byte-budget mode (`--max-bytes` without `--min-ssim`, or `min_ssim: 0.0` with `max_bytes > 0`), `optimize_image` now ranks fitting candidates by highest SSIM instead of smallest size and retains lossless PNG when it fits the budget; `heme optimize` no longer flags passing budgets as `(target missed)` and reports `(target missed: over budget)` on genuine overruns.
+- **Wasm optimizer byte-budget parity (`pkg/wasm`, `heme-wasm.js`):** `heme_optimize` and `HemeWasm.optimize()` now default to `minSsim = 0` and `minQuality = min(10, maxQuality)` when `maxBytes > 0` without explicit overrides, matching the CLI's Q10 budget floor and target reporting.
+
 ## [0.7.1] - 2026-12-30
 
 ### Added
