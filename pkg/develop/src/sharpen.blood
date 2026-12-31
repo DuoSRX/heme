@@ -59,9 +59,9 @@ priv fn sharp_row(src: [f32], soft: [f32], matrix: [f32; 9], amount: f32, maskin
         // Invert the same log toe used for detail and masking. A single
         // ratio preserves chromaticity and cannot introduce a sign change.
         let old = luminance(matrix,row,3*x)
-        if old <= 1.0e-6f32 { continue }
+        if old <= 5.0e-4f32 { continue }
         let value = std.f32.max(0.0f32,std.f32.exp2(p)-0.00390625f32)
-        let ratio = value/old
+        let ratio = mix(1.0f32,value/old,smooth((old-5.0e-4f32)/3.5e-3f32))
         if ratio < 1.0f32 {
             // Keep a previously visible channel above the first sRGB
             // half-code, even in a neighborhood containing absolute black.

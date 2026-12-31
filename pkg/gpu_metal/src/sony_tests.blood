@@ -47,6 +47,57 @@ test "Sony full export and seam oracle" {
         assert s.stats().fallbacks == 0 && s.stats().tiles > 1 && s.stats().peak_bytes <= 402653184
         assert peak <= 1.0f32
         assert b.histogram == .Some(heme.develop.compute_histogram(b.image)?)
+        // Out-of-gamut blue LEDs near zero luminance under denoise + texture + dehaze + sharpen.
+        let led = load_raw("$dir/DSC06767.ARW")?
+        let lr = heme.develop.Recipe {
+            tone: heme.develop.Tone { exposure_ev: 0.35f32, contrast: 12.0f32 },
+            denoise: heme.develop.Denoise { luma: 15.0f32, chroma: 20.0f32 },
+            detail: heme.develop.Detail { dehaze: 18.0f32, texture: 23.0f32, sharpen_amount: 45.0f32 },
+        }
+        for fmt in [heme.core.PixelFormat.U8, .U16] {
+            let lo = heme.develop.RenderOptions { output_space: .Srgb, output_format: fmt }
+            let la = heme.develop.process_parallel(led,lr,lo)?
+            let lb = s.process("led-$fmt",led,lr,lo)?
+            let lpeak = diff(la.image,lb.image)
+            std.sys.Stdio.eprintln("DSC06767 $fmt peak=$lpeak stats=${s.stats()}")
+            assert s.stats().fallbacks == 0 && lpeak <= (if fmt == .U8 { 1.0f32 } else { 2.0f32 })
+        }
+        s.close()
+        assert heme.develop.gpu.ComputeBackend.live() == heme.develop.gpu.Live {}
+    }
+}
+
+test "sharpen near-zero luminance out-of-gamut blue LED parity" {
+    provide { Native, Metal, std.tasks.PoolTasks } {
+        try { smoke()? } catch {
+            heme.develop.gpu.ComputeError.Unsupported | heme.develop.gpu.ComputeError.DeviceUnavailable => return,
+            _ => ?,
+        }
+        let m = heme.core.ImageMeta.new(64,64,.F32,.LinearDisplayP3,.Rgb)?
+        let img = heme.core.RasterImage.zeros(m)?
+        for y in 0..64u64 {
+            for x in 0..64u64 {
+                let i = y*64+x
+                // Negative red/green cancels blue's positive luminance right across 1e-6..1e-3.
+                let b = 0.08f32+0.02f32*((x+y)%4).to_f32()
+                let lum_target = (x.to_f32()-2.0f32)*2.0e-5f32
+                let r_neg = (lum_target - 0.0791025f32*b) / 0.2289746f32
+                img.tile.f32_data[3*i] = r_neg
+                img.tile.f32_data[3*i+1] = 0.0f32
+                img.tile.f32_data[3*i+2] = b
+            }
+        }
+        let r = heme.develop.Recipe {
+            tone: heme.develop.Tone { exposure_ev: 0.35f32, contrast: 12.0f32 },
+            detail: heme.develop.Detail { texture: 23.0f32, sharpen_amount: 45.0f32 },
+        }
+        let s = heme.develop.gpu.GpuDevelopSession.new()
+        for fmt in [heme.core.PixelFormat.U8, .U16] {
+            let o = heme.develop.RenderOptions { output_space: .Srgb, output_format: fmt }
+            let a = heme.develop.process_parallel(img,r,o)?
+            let b = s.process("led-synth-$fmt",img,r,o)?
+            assert s.stats().fallbacks == 0 && diff(a.image,b.image) <= (if fmt == .U8 { 1.0f32 } else { 2.0f32 })
+        }
         s.close()
         assert heme.develop.gpu.ComputeBackend.live() == heme.develop.gpu.Live {}
     }

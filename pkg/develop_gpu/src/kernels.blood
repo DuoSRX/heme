@@ -238,8 +238,8 @@ kernel void k_sharpen(OUT(float4,rgb,0),IN(float,l,1),IN(float,soft,2),PARAM(Sha
         lo=min(lo,l[j*w+k]); hi=max(hi,l[j*w+k]);
     }
     float q=clamp(center+(center-soft[i])*gain,lo,hi),old=lum(p.m,rgb[i].rgb);
-    if(q==center || old<=1.e-6f) return;
-    float ratio=max(0.f,expRN(q)-.00390625f)/old;
+    if(q==center || old<=5.e-4f) return;
+    float ratio=LERP(1.f,quotient(max(0.f,expRN(q)-.00390625f),old),ease(quotient(old-5.e-4f,3.5e-3f)));
     if(ratio<1) for(int c=0;c<3;c++) if(rgb[i][c]>.000151765f) ratio=max(ratio,.000151765f/rgb[i][c]);
     rgb[i].rgb*=ratio;
 }
