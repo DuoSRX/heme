@@ -277,6 +277,25 @@ priv fn bicubic(v: [f32], window: heme.core.TileRect, border: u64, x: f32, y: f3
     std.f32.clamp(cubic(a[0], a[1], a[2], a[3], ty), low, high)
 }
 
+// Warp points are already clamped in active-grid coordinates. Keep the
+// fractional phase global and never sample the demosaic halo at an edge.
+@inline
+priv fn lens_sample(v: [f32], window: heme.core.TileRect, border: u64, x: f32, y: f32, mode: LensResample) -> f32 {
+    if mode == .CatmullRom { return bicubic(v, window, border, x, y) }
+    let ix = x.to_u64()
+    let iy = y.to_u64()
+    let tx = x - ix.to_f32()
+    let ty = y - iy.to_f32()
+    let width = window.w.to_u64()
+    let stride = width + 2 * border
+    let u = ix - window.x.to_u64()
+    let t = iy - window.y.to_u64()
+    let a = (t + border) * stride + border
+    let b = (std.num.min(t + 1, window.h.to_u64() - 1) + border) * stride + border
+    let right = std.num.min(u + 1, width - 1)
+    mix(mix(v[a + u], v[a + right], tx), mix(v[b + u], v[b + right], tx), ty)
+}
+
 priv fn warp_strip<T: heme.core.FilterSample>(f: Frame, dev: Development, width: u64, y: u64, mut chunk: [T]) {
     let stride = width * 3
     let h = chunk.len() / stride
@@ -291,9 +310,9 @@ priv fn warp_strip<T: heme.core.FilterSample>(f: Frame, dev: Development, width:
         for j in 0..h {
             for i in 0..w {
                 let q = points[j * w + i]
-                let rgb = [bicubic(s.red, window, border, q.x[0], q.y[0]),
-                    bicubic(s.green, window, border, q.x[1], q.y[1]),
-                    bicubic(s.blue, window, border, q.x[2], q.y[2])]
+                let rgb = [lens_sample(s.red, window, border, q.x[0], q.y[0], dev.resample),
+                    lens_sample(s.green, window, border, q.x[1], q.y[1], dev.resample),
+                    lens_sample(s.blue, window, border, q.x[2], q.y[2], dev.resample)]
                 let clip = blend_limit(f.probe.lens_profile, dev, q.x[1], q.y[1])
                 let pixel = finish(rgb, dev, clip)
                 let at = j * stride + 3 * (x + i)

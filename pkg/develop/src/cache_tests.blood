@@ -1,0 +1,366 @@
+namespace heme.develop
+
+priv fn same_output(a: Output, b: Output) -> bool {
+    if a.histogram != b.histogram || a.image != b.image { return false }
+    // Eq treats -0 and +0 as equal. Check the actual F32 representation.
+    for i in 0..a.image.tile.f32_data.len() {
+        if a.image.tile.f32_data[i].to_bits() != b.image.tile.f32_data[i].to_bits() { return false }
+    }
+    true
+}
+
+priv fn toggle(value: f32, amount: f32) -> f32 { if value == 0.0f32 { amount } else { 0.0f32 } }
+
+priv fn cache_edit(mut r: Recipe, mut o: RenderOptions, action: u64, value: f32) fails { heme.core.HemeError } {
+    match action {
+        0 => r.detail.sharpen_amount = toggle(r.detail.sharpen_amount,value),
+        1 => r.detail.clarity = toggle(r.detail.clarity,value),
+        2 => r.detail.dehaze = toggle(r.detail.dehaze,value),
+        3 => r.detail.texture = toggle(r.detail.texture,value),
+        4 => r.color.defringe_green = toggle(r.color.defringe_green,value),
+        5 => r.denoise.luma = toggle(r.denoise.luma,value),
+        6 => r.denoise.chroma = toggle(r.denoise.chroma,value),
+        7 => r.crop.angle_deg = toggle(r.crop.angle_deg,value*0.3f32),
+        8 => r.crop.vertical = toggle(r.crop.vertical,-value),
+        9 => r.crop.horizontal = toggle(r.crop.horizontal,value),
+        10 => r.crop.distortion = toggle(r.crop.distortion,value),
+        11 => {
+            if r.masks.is_empty() {
+                r.masks = [Mask { components: [MaskComponent { shape: ramp() }],
+                    adjustments: MaskAdjustments { shadows: value } },
+                    Mask { components: [MaskComponent { shape: .LumaRange { low: 0.2f32 } }],
+                    adjustments: MaskAdjustments { saturation: -value } }]
+            } else { r.masks = [] }
+        },
+        12 => {
+            if r.spots.is_empty() {
+                r.spots = [dust(),Spot { src_x: 0.48f32,mode: .Clone,..dust() }]
+            } else { r.spots = [] }
+        },
+        13 => {
+            if r.curves.red.is_empty() {
+                r.curves.red = [CurvePoint { x: 0.0f32,y: 0.05f32 },CurvePoint { x: 1.0f32,y: 0.9f32 }]
+            } else { r.curves.red = [] }
+        },
+        14 => {
+            if o.lut.is_some() { o.lut = .None }
+            else { o.lut = .Some(heme.ops.CubeLut.preset("warm_film",3)?) }
+        },
+        15 => r.color.bw = !r.color.bw,
+        16 => r.tone.exposure_ev = toggle(r.tone.exposure_ev,value*0.02f32),
+        17 => r.tone.highlights = toggle(r.tone.highlights,-value),
+        18 => r.crop.flip_v = !r.crop.flip_v,
+        19 => r.crop.turns = (r.crop.turns+1)%4,
+        20 => r.detail.sharpen_radius = 0.5f32+value*0.02f32,
+        21 => o.max_edge = if o.max_edge == 0 { 21u32 } else { 0u32 },
+        _ => r.color.vibrance = toggle(r.color.vibrance,value),
+    }
+}
+
+test "DevelopCache randomized crop, warped tile, reset and downstream edit sequences" {
+    let rng = std.rand.seeded(713911)
+    let formats = [heme.core.PixelFormat.U8,.U16,.F32]
+    let spaces = [heme.core.ColorSpace.Srgb,.DisplayP3]
+    let src = noisy(37,29)?
+    provide { std.tasks.PoolTasks } {
+        for sequence in 0..108u64 {
+            let cache = DevelopCache.new()
+            let o = RenderOptions { output_space: spaces[(sequence/3)%2], output_format: formats[sequence%3] }
+            if sequence%6 == 2 { o = linear_options() }
+            let img = process(src,Recipe {},o)?.image
+            if sequence%6 == 2 {
+                img.tile.f32_data[1512] = std.f32.from_bits(0x7fc00000)
+                img.tile.f32_data[1513] = std.f32.INFINITY
+            }
+            if sequence%4 == 1 || sequence%4 == 2 {
+                o.tile_u0 = 0.25f32
+                o.tile_u1 = 0.75f32
+                o.tile_v0 = 0.15f32
+                o.tile_v1 = 0.85f32
+                o.full_aspect = 1.5f32
+            }
+            let r = Recipe { crop: Crop { left: 0.15f32+rng.unit().to_f32()*0.17f32,
+                top: 0.23f32,right: 0.81f32,bottom: 0.83f32,turns: (sequence%4).to_u8() } }
+            // Each tool transitions on and off. Different permutations
+            // leave different combinations active when padding changes.
+            let order = [0u64;23]
+            for i in 0..23u64 {
+                let j = (rng.unit()*(i+1).to_f64()).to_u64()
+                order[i] = order[j]
+                order[j] = i
+            }
+            for step in 0..52u64 {
+                if step == 47 {
+                    r = Recipe {}
+                    o.lut = .None
+                    o.max_edge = 0
+                } else if step >= 48 {
+                    r.color.vibrance = rng.unit().to_f32()*50.0f32
+                    if step >= 50 { r.tone.highlights = -rng.unit().to_f32()*50.0f32 }
+                } else if step > 0 {
+                    let action = order[(step-1)%23]
+                    cache_edit(mut r,mut o,action,5.0f32+rng.unit().to_f32()*60.0f32)?
+                }
+                if (sequence+step)%5 == 0 {
+                    let reference = process_parallel(img,r,o)?
+                    let result = process_cached_parallel(mut cache,"tile",img,r,o)?
+                    assert same_output(reference,result)
+                } else {
+                    let reference = process(img,r,o)?
+                    let result = process_cached(mut cache,"tile",img,r,o)?
+                    assert same_output(reference,result)
+                }
+                assert cache.used_bytes() <= cache.max_bytes
+            }
+        }
+    }
+}
+
+test "DevelopCache chooses the deepest checkpoint and keeps immutable RGB and lazy guides" {
+    let img = noisy(87,57)?
+    let cache = DevelopCache.new()
+    let r = Recipe { masks: [Mask { components: [MaskComponent { shape: ramp() }],
+        adjustments: MaskAdjustments { exposure_ev: 0.5f32 } }], spots: [dust()] }
+    r.denoise.chroma = 25.0f32
+    r.detail.dehaze = 22.0f32
+    let o = linear_options()
+    let _ = process_cached(mut cache,"one",img,r,o)?
+    assert cache.stats().airlight_misses == 1 && cache.stats().guide_misses == 0
+    for i in 0..4u64 {
+        match i {
+            0 => r.wb.temp = 8.0f32,
+            1 => r.wb.tint = -11.0f32,
+            2 => r.tone.exposure_ev = 1.0f32,
+            _ => r.detail.dehaze = 17.0f32,
+        }
+        assert same_output(process(img,r,o)?,process_cached(mut cache,"one",img,r,o)?)
+        assert cache.stats().c2_hits == i+1 && cache.stats().airlight_hits == i+1
+    }
+    for i in 0..7u64 {
+        match i {
+            0 => r.tone.highlights = -31.0f32,
+            1 => r.tone.shadows = 25.0f32,
+            2 => r.detail.clarity = 21.0f32,
+            3 => r.tone.contrast = 12.0f32,
+            4 => r.tone.whites = 7.0f32,
+            5 => r.tone.blacks = -8.0f32,
+            _ => r.detail.texture = 14.0f32,
+        }
+        assert same_output(process(img,r,o)?,process_cached(mut cache,"one",img,r,o)?)
+        assert cache.stats().c3_hits == i+1 && cache.stats().guide_misses == 1 && cache.stats().guide_hits == i
+    }
+    for i in 0..13u64 {
+        match i {
+            0 => r.curves = full_recipe().curves,
+            1 => r.color.defringe_purple = 2.0f32,
+            2 => r.color.hsl.orange.hue = 16.0f32,
+            3 => r.color.vibrance = 17.0f32,
+            4 => r.color.saturation = -10.0f32,
+            5 => r.color.bw = true,
+            6 => r.color.grade.shadows.saturation = 8.0f32,
+            7 => o.lut = .Some(heme.ops.CubeLut.preset("warm_film",3)?),
+            8 => r.detail.sharpen_amount = 50.0f32,
+            9 => r.detail.vignette = -14.0f32,
+            10 => r.detail.grain_amount = 24.0f32,
+            11 => o.lut_space = .Linear,
+            _ => o = RenderOptions {},
+        }
+        let out = process_cached(mut cache,"one",img,r,o)?
+        assert same_output(process(img,r,o)?,out)
+        if o.output_format == .F32 { out.image.tile.f32_data[0] = 12345.0f32 }
+        assert same_output(process(img,r,o)?,process_cached(mut cache,"one",img,r,o)?)
+        assert cache.stats().c4_hits == 2*(i+1)
+    }
+    cache.clear()
+    assert cache.used_bytes() == 0 && cache.stats() == CacheStats {}
+}
+
+test "DevelopCache respects aggregate and half-entry budgets and leaves previews warm on bypass" {
+    let img = noisy(41,33)?
+    let big = noisy(128,91)?
+    for budget in [0u64, 20000u64, 33000u64, 55000u64, 76000u64, 100000u64] {
+        let c = DevelopCache.new(budget)
+        let r = Recipe { detail: Detail { dehaze: 15.0f32,clarity: 7.0f32 } }
+        for i in 0..16u64 {
+            r.denoise.luma = i.to_f32()
+            let got = process_cached(mut c,"gen$i",img,r)?
+            assert same_output(got,process(img,r,RenderOptions {})?)
+            assert c.used_bytes() <= budget
+        }
+        if budget < 33000 { assert c.stats().bypasses == 16 && c.used_bytes() == 0 }
+        else { assert c.stats().evictions > 0 }
+        let before = c.stats()
+        let retained = c.used_bytes()
+        let _ = process_cached(mut c,"export",big,r)?
+        assert c.used_bytes() == retained && c.stats().bypasses == before.bypasses+1
+        let _ = process_cached(mut c,"gen15",img,r)?
+        if budget == 100000 { assert c.stats().c4_hits == before.c4_hits+1 }
+    }
+}
+
+test "DevelopCache distinguishes signed zeros, metadata, tile coordinates and ordered local edits" {
+    let c = DevelopCache.new()
+    let img = noisy(77,49)?
+    let r = masked(.Brush { points: [BrushPoint { x: 0.45f32,y: 0.5f32 }],radius: 0.12f32 })
+    r.spots = [dust(),Spot { mode: .Clone,src_x: 0.6f32,..dust() }]
+    r.masks.push(Mask { components: [MaskComponent { shape: .ColorRange {} }],
+        adjustments: MaskAdjustments { saturation: 40.0f32 } })
+    let o = RenderOptions {}
+    // Keep both stages active when testing signed-zero key changes.
+    r.tone.exposure_ev = 0.25f32
+    r.tone.whites = 10.0f32
+    let minus = std.f32.from_bits(0x80000000)
+    for i in 0..12u64 {
+        match i {
+            0 => {},
+            1 => r.denoise.luma = minus,
+            2 => o.tile_u0 = minus,
+            3 => o.tile_v0 = 0.1f32,
+            4 => o.tile_u1 = 0.91f32,
+            5 => o.tile_v1 = 0.86f32,
+            6 => o.full_aspect = 1.6f32,
+            7 => r.masks[0].components[0].invert = true,
+            8 => r.masks[0].components[0].shape = .Brush { points: [BrushPoint { x: 0.48f32,y: 0.5f32 }],radius: 0.12f32 },
+            9 => r.masks = [r.masks[1].clone(),r.masks[0].clone()],
+            10 => r.spots = [r.spots[1],r.spots[0]],
+            _ => img.meta.color_space = .LinearDisplayP3,
+        }
+        assert same_output(process(img,r,o)?,process_cached(mut c,"key",img,r,o)?)
+        assert c.stats().c2_misses == i+1
+    }
+    r.wb.tint = minus
+    let _ = process_cached(mut c,"key",img,r,o)?
+    assert c.stats().c2_hits == 1
+    r.tone.contrast = minus
+    let _ = process_cached(mut c,"key",img,r,o)?
+    assert c.stats().c3_hits == 1
+    img.tile.f32_data[42] = 2.0f32
+    assert same_output(process(img,r,o)?,process_cached(mut c,"new generation",img,r,o)?)
+    assert c.stats().c2_misses == 13
+}
+
+test "DevelopCache validates before lookup and preserves finite and unchanged-local passthrough" {
+    let img = noisy(35,29)?
+    img.tile.f32_data[0] = std.f32.INFINITY
+    img.tile.f32_data[1] = std.f32.from_bits(0x7fc00000)
+    img.tile.f32_data[2] = -1.5e8f32
+    let r = masked(.LumaRange { low: 1.0f32,high: 1.0f32,feather: 0.0f32 })
+    let c = DevelopCache.new()
+    let o = linear_options()
+    o.compute_histogram = true
+    let _ = process_cached(mut c,"s",img,r)?
+    for recipe in [Recipe {},r.clone()] {
+        assert same_output(process(img,recipe,o)?,process_cached(mut c,"s",img,recipe,o)?)
+    }
+    assert c.stats().c2_hits == 1
+    let before = c.stats()
+    assert (try process_cached(mut c,"s",img,r,RenderOptions { output_space: .LinearSrgb })).is_err()
+    assert (try process_cached(mut c,"s",img,r,RenderOptions { tile_u1: 0.0f32 })).is_err()
+    r.detail.sharpen_radius = 0.1f32
+    assert (try process_cached(mut c,"s",img,r)).is_err()
+    r.detail.sharpen_radius = 1.0f32
+    img.meta.icc = .Custom
+    assert (try process_cached(mut c,"s",img,r)).is_err()
+    img.meta.icc = .None
+    img.tile.stride_elems = 1
+    assert (try process_cached(mut c,"s",img,r)).is_err()
+    assert c.stats() == before
+}
+
+test "DevelopCache retains the re-planned grid and the unpadded fallback for empty masks" {
+    let img = noisy(193,131)?
+    let r = masked(.Radial { cx: 0.01f32,cy: 0.01f32,rx: 0.003f32,ry: 0.003f32 })
+    r.masks[0].adjustments.clarity = 35.0f32
+    r.crop = Crop { left: 0.33f32,top: 0.32f32,right: 0.67f32,bottom: 0.68f32 }
+    r.denoise.luma = 25.0f32
+    let o = linear_options()
+    let c = DevelopCache.new()
+    for active in [false,true] {
+        if active { r.spots = [Spot { mode: .Clone,src_x: 0.46f32,..dust() }] }
+        let _ = process_cached(mut c,"crop",img,r,o)?
+        if c.c2 is .Some(entry) {
+            assert entry.changed == active
+            if entry.plan is .Some(plan) {
+                if active { assert plan.empty[0] }
+                else { assert plan.window != plan.samples.dest.bounds() }
+            } else { assert false }
+        } else { assert false }
+        r.tone.exposure_ev += 0.5f32
+        assert same_output(process(img,r,o)?,process_cached(mut c,"crop",img,r,o)?)
+    }
+    assert c.stats().c2_hits == 2
+}
+
+test "DevelopCache reuses changed masks, spots and empty masks for linear passthrough" {
+    let img = noisy(68,51)?
+    // An empty mask must preserve the original row layout on both calls.
+    img.meta = img.meta.with_size(67,51)?
+    img.tile.rect = img.meta.bounds()
+    let o = linear_options()
+    o.compute_histogram = true
+    let empty = masked(.LumaRange { low: 1.0f32,high: 1.0f32,feather: 0.0f32 })
+    for r in [masked(ramp()),Recipe { spots: [dust()] },empty.clone()] {
+        let c = DevelopCache.new()
+        let reference = process(img,r,o)?
+        assert (reference.image == img) == (r == empty)
+        assert same_output(reference,process_cached(mut c,"local",img,r,o)?)
+        assert same_output(reference,process_cached(mut c,"local",img,r,o)?)
+        let s = c.stats()
+        assert s.c2_hits == 1 && s.c2_misses == 1 && s.bypasses == 0
+        assert s.c3_hits == 0 && s.c4_hits == 0
+        let packed = img.meta.total_samples()*4
+        assert c.used_bytes() >= packed && c.used_bytes() < 2*packed
+    }
+}
+
+test "DevelopCache invalidates adjacent linear and encoded sRGB sources with the same key" {
+    let c = DevelopCache.new()
+    let img = noisy(43,37)?
+    let r = Recipe { tone: Tone { highlights: -30.0f32 } }
+    let o = linear_options()
+    for space in [heme.core.ColorSpace.LinearSrgb,.Srgb,.LinearSrgb] {
+        img.meta.color_space = space
+        assert same_output(process(img,r,o)?,process_cached(mut c,"shared",img,r,o)?)
+        let s = c.stats()
+        assert s.c2_hits == 0 && s.c3_hits == 0 && s.c4_hits == 0 && s.guide_hits == 0
+    }
+    assert c.stats().guide_misses == 3
+}
+
+test "DevelopCache skips identity RGB copies and keeps guides across linear input edits" {
+    // Leave one extra pixel at the end of each row.
+    let img = noisy(48,39)?
+    img.meta = img.meta.with_size(47,39)?
+    img.tile.rect = img.meta.bounds()
+    img.tile.f32_data[9] = std.f32.from_bits(0x7fc00000)
+    img.tile.f32_data[10] = std.f32.INFINITY
+    img.tile.f32_data[11] = -1.5e8f32
+    let c = DevelopCache.new()
+    assert c.max_bytes == 256*1024*1024
+    let o = linear_options()
+    let r = Recipe {}
+    r.color.vibrance = 12.0f32
+    assert same_output(process(img,r,o)?,process_cached(mut c,"padded",img,r,o)?)
+    assert c.used_bytes() == 0
+    for i in 0..3u64 {
+        match i {
+            0 => r.tone.highlights = -20.0f32,
+            1 => r.tone.shadows = 15.0f32,
+            _ => r.detail.clarity = 10.0f32,
+        }
+        assert same_output(process(img,r,o)?,process_cached(mut c,"padded",img,r,o)?)
+        assert c.stats().guide_hits == i
+        assert c.used_bytes() >= 20*img.meta.bounds().area() && c.used_bytes() < 21*img.meta.bounds().area()
+    }
+    r.color.vibrance = 17.0f32
+    assert same_output(process(img,r,o)?,process_cached(mut c,"padded",img,r,o)?)
+    assert c.stats().c4_hits == 1
+    r.tone.exposure_ev = 0.5f32
+    assert same_output(process(img,r,o)?,process_cached(mut c,"padded",img,r,o)?)
+    r.tone.exposure_ev = 0.0f32
+    assert same_output(process(img,r,o)?,process_cached(mut c,"padded",img,r,o)?)
+    assert c.stats().guide_misses == 3
+    r = Recipe { crop: Crop { left: 0.25f32, right: 0.75f32 } }
+    for _ in 0..2u64 { assert same_output(process(img,r,o)?,process_cached(mut c,"padded",img,r,o)?) }
+    assert c.stats().c2_hits == 1
+}

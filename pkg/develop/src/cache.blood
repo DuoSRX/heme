@@ -1,0 +1,225 @@
+namespace heme.develop
+
+@derive(Eq, Show)
+pub struct CacheStats {
+    pub c2_hits: u64 = 0,
+    pub c2_misses: u64 = 0,
+    pub c3_hits: u64 = 0,
+    pub c3_misses: u64 = 0,
+    pub c4_hits: u64 = 0,
+    pub c4_misses: u64 = 0,
+    pub airlight_hits: u64 = 0,
+    pub airlight_misses: u64 = 0,
+    pub guide_hits: u64 = 0,
+    pub guide_misses: u64 = 0,
+    pub evictions: u64 = 0,
+    pub bypasses: u64 = 0,
+}
+
+priv struct AirlightEntry {
+    source_key: str,
+    source: heme.core.ImageMeta,
+    image: heme.core.RasterImage,
+}
+
+priv struct LocalEntry {
+    source_key: str,
+    source: heme.core.ImageMeta,
+    samples: Sampling,
+    edits: Vec<u8>,
+    plan: Option<LocalPlan>,
+    changed: bool,
+    image: Option<heme.core.RasterImage>,
+}
+
+priv struct HazeEntry {
+    key: [u32; 5],
+    image: Option<heme.core.RasterImage>,
+}
+
+priv struct TextureEntry {
+    key: TextureKey,
+    image: heme.core.RasterImage,
+}
+
+/// One mutable cache per independent render stream. Each checkpoint shares
+/// its parent's key. Replacing a parent also discards all its descendants.
+pub struct DevelopCache {
+    max_bytes: u64,
+    counters: CacheStats = CacheStats {},
+    air: Option<AirlightEntry> = .None,
+    c2: Option<LocalEntry> = .None,
+    c3: Option<HazeEntry> = .None,
+    guide: Option<ToneGuide> = .None,
+    c4: Option<TextureEntry> = .None,
+}
+
+/// Defaults to 256 MiB.
+pub fn DevelopCache.new(max_bytes: u64 = 268435456) -> DevelopCache {
+    DevelopCache { max_bytes }
+}
+
+/// Release all checkpoints and reset statistics, preserving the limit.
+pub fn DevelopCache.clear(mut c: DevelopCache) {
+    c = DevelopCache.new(c.max_bytes)
+}
+
+pub fn DevelopCache.stats(c: DevelopCache) -> CacheStats { c.counters.clone() }
+
+priv fn rgb_bytes(img: heme.core.RasterImage) -> u64 { img.tile.f32_data.len()*4 }
+
+/// Retained sample and variable-length key bytes, excluding the fixed
+/// cache struct and transient working storage owned by the renderer.
+pub fn DevelopCache.used_bytes(c: DevelopCache) -> u64 {
+    let n = 0u64
+    if c.air is .Some(a) { n += rgb_bytes(a.image)+a.source_key.len() }
+    if c.c2 is .Some(p) {
+        n += p.source_key.len()+p.edits.len()
+        if p.image is .Some(img) { n += rgb_bytes(img) }
+    }
+    if c.c3 is .Some(p) && p.image is .Some(img) { n += rgb_bytes(img) }
+    if c.guide is .Some(g) { n += (g.light.len()+g.base.len())*4 }
+    if c.c4 is .Some(p) { n += rgb_bytes(p.image) }
+    n
+}
+
+priv fn drop_texture(mut c: DevelopCache) {
+    if c.c4.is_some() { c.counters.evictions += 1 }
+    c.c4 = .None
+}
+
+priv fn drop_haze(mut c: DevelopCache) {
+    drop_texture(mut c)
+    if c.c3 is .Some(p) && p.image.is_some() { c.counters.evictions += 1 }
+    c.guide = .None
+    c.c3 = .None
+}
+
+priv fn drop_air(mut c: DevelopCache) {
+    if c.air.is_some() { c.counters.evictions += 1 }
+    c.air = .None
+}
+
+// The empty set used to plan the last pass is a deterministic result of
+// the exact source and ordered edits. Replay that plan only after matching
+// the inputs, without evaluating range masks again on different pixels.
+priv fn matches_local(p: LocalEntry, source_key: str, source: heme.core.ImageMeta, frame: Framing,
+    edits: [u8], r: Recipe, o: RenderOptions, local: bool) -> bool fails { heme.core.HemeError } {
+    if source_key != p.source_key || source != p.source || sampling(frame) != p.samples
+        || edits != p.edits.view_of() { return false }
+    if p.plan is .Some(plan) {
+        if !local { return false }
+        let (work,window) = local_frame(frame,source,r,o,r.masks.len(),plan.empty)?
+        return local_plan(work,local_grid(work,source,o),window,plan.empty) == plan
+    }
+    !local
+}
+
+// Identity stages still contribute keys to descendants, but have no RGB
+// checkpoint of their own. Rebuild the working buffer with linear_image so
+// padded rows, crops and non-finite samples follow the normal input path.
+@derive(Copy)
+priv struct Checkpoints {
+    local: bool,
+    haze: bool,
+    texture: bool,
+}
+
+priv fn checkpoints(source: heme.core.ImageMeta, f: Framing, r: Recipe, local: bool) -> Checkpoints {
+    let t = r.tone
+    Checkpoints {
+        local: local || r.denoise.luma != 0.0f32 || r.denoise.chroma != 0.0f32
+            || f.scale != 1.0f32 || source.format != .F32 || source.color_space != f.dest.color_space
+            || source.width != f.dest.width || source.height != f.dest.height,
+        haze: (r.wb != WhiteBalance {}) || t.exposure_ev != 0.0f32 || r.detail.dehaze != 0.0f32,
+        texture: local_tone(r) || global_tone(t) || f.texture_radius > 0,
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Resume { Source, Linear, Local, Haze, Texture }
+
+// Walk the shared keys once, counting hits only for retained checkpoints.
+priv fn cache_lookup(mut c: DevelopCache, source_key: str, source: heme.core.ImageMeta, frame: Framing,
+    edits: [u8], r: Recipe, o: RenderOptions, local: bool, keep: Checkpoints) -> Resume fails { heme.core.HemeError } {
+    if c.c2 is .Some(p) && matches_local(p,source_key,source,frame,edits,r,o,local)? {
+        if c.c3 is .Some(h) && h.key == haze_key(r,frame) {
+            if c.c4 is .Some(t) && t.key == texture_key(r,frame) {
+                c.counters.c4_hits += 1
+                return .Texture
+            }
+            drop_texture(mut c)
+            if keep.texture { c.counters.c4_misses += 1 }
+            if h.image.is_some() {
+                c.counters.c3_hits += 1
+                return .Haze
+            }
+        } else {
+            drop_haze(mut c)
+            if keep.texture { c.counters.c4_misses += 1 }
+            if keep.haze { c.counters.c3_misses += 1 }
+        }
+        if p.image.is_none() { return .Linear }
+        c.counters.c2_hits += 1
+        return .Local
+    }
+    drop_haze(mut c)
+    if c.c2 is .Some(p) && p.image.is_some() { c.counters.evictions += 1 }
+    c.c2 = .None
+    if keep.texture { c.counters.c4_misses += 1 }
+    if keep.haze { c.counters.c3_misses += 1 }
+    if keep.local { c.counters.c2_misses += 1 }
+    .Source
+}
+
+priv fn airlight_proxy(mut c: DevelopCache, source_key: str, input: heme.core.RasterImage,
+    source: heme.core.ImageMeta, full: Framing) -> heme.core.RasterImage needs { Strips } fails { heme.core.HemeError } {
+    if c.air is .Some(a) && source_key == a.source_key && source == a.source {
+        c.counters.airlight_hits += 1
+        return a.image.clone()
+    }
+    c.counters.airlight_misses += 1
+    let proxy = linear_image(input,full)?
+    let bytes = rgb_bytes(proxy)+source_key.len()
+    if bytes <= c.max_bytes/2 {
+        drop_air(mut c)
+        if bytes <= c.max_bytes-c.used_bytes() {
+            c.air = .Some(AirlightEntry { source_key: source_key.clone(), source, image: proxy.clone() })
+            return move proxy
+        }
+    }
+    c.counters.bypasses += 1
+    move proxy
+}
+
+priv fn cache_tone(mut c: DevelopCache, mut img: heme.core.RasterImage, r: Recipe, f: Framing)
+    needs { Strips } {
+    if local_tone(r) {
+        if c.guide is .Some(g) && g.radius == f.tone_radius {
+            c.counters.guide_hits += 1
+            tone_map(mut img,r,f,g.light,g.base)
+            return
+        }
+        c.counters.guide_misses += 1
+        c.guide = .None
+        let guide = tone_guide(img,f.tone_radius)
+        tone_map(mut img,r,f,guide.light,guide.base)
+        let bytes = 8*img.meta.bounds().area()
+        let parent = if c.c3 is .Some(h) && h.image.is_some() { rgb_bytes(img) } else { 0u64 }
+        if parent+bytes <= c.max_bytes/2 && bytes <= c.max_bytes-c.used_bytes() {
+            c.guide = .Some(move guide)
+        } else { c.counters.bypasses += 1 }
+    } else { tone_map(mut img,r,f,[],[]) }
+}
+
+/// source_key must identify immutable input pixels, including the source
+/// generation, tile, decode settings and lens resampling mode.
+pub fn process_cached(mut cache: DevelopCache, source_key: str, input: heme.core.RasterImage, recipe: Recipe,
+    options: RenderOptions = RenderOptions {}) -> Output fails { heme.core.HemeError } {
+    provide { Serial } { render(mut cache,source_key,input,recipe,options)? }
+}
+
+pub fn process_cached_parallel(mut cache: DevelopCache, source_key: str, input: heme.core.RasterImage, recipe: Recipe,
+    options: RenderOptions = RenderOptions {}) -> Output needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    provide { Parallel } { render(mut cache,source_key,input,recipe,options)? }
+}

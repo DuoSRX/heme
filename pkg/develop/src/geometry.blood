@@ -149,7 +149,7 @@ priv fn crop_span(lo: f32, hi: f32, n: u32) -> (u32,u32) {
 
 // Source positions are measured in units of 1/target of a source pixel.
 // Adding a filter margin must never change the sampling phase of a crop.
-@derive(Copy)
+@derive(Copy, Eq)
 priv struct Axis {
     source: u64,
     target: u64,

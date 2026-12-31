@@ -493,7 +493,8 @@ priv fn apply_mask(mut img: heme.core.RasterImage, m: Mask, frame: Framing, grid
         denoise(mut temp,local.denoise,frame.scale)
         // Use a fixed diffuse white for the local veil. The same patch
         // must not change when a brighter object enters the viewport.
-        adjust_tone(mut temp,local,frame,[1.0f32; 3])?
+        adapt_haze(mut temp,local,frame,[1.0f32; 3])?
+        apply_tone(mut temp,local,frame)
         if radius > 0 { texture(mut temp,radius,a.texture)? }
         sharpen(mut temp,local.detail,frame.scale)?
         filtered = move temp.tile.f32_data
@@ -558,6 +559,7 @@ priv struct LocalImage {
     grid: LocalGrid,
     window: heme.core.TileRect,
     changed: bool,
+    plan: LocalPlan,
 }
 
 // Stop just before a selected overlay. Range components therefore see
@@ -568,6 +570,7 @@ priv fn local_edits(src: heme.core.RasterImage, recipe: Recipe, frame: Framing, 
     loop {
         let (work,window) = local_frame(frame,src.meta,recipe,o,end,empty)?
         let grid = local_grid(work,src.meta,o)
+        let plan = local_plan(work,grid,window,empty)
         let img = denoised_input(src,recipe,work)?
         let changed = false
         for s in recipe.spots.view_of() {
@@ -590,7 +593,7 @@ priv fn local_edits(src: heme.core.RasterImage, recipe: Recipe, frame: Framing, 
             let (next,inner) = local_frame(frame,src.meta,recipe,o,end,empty)?
             if inner != window || next.dest != work.dest { continue }
         }
-        return LocalImage { image: move img,grid,window,changed }
+        return LocalImage { image: move img,grid,window,changed,plan: move plan }
     }
 }
 

@@ -1,0 +1,108 @@
+namespace heme.develop
+
+// These are the inputs to linear_image and denoise. Geometry after the
+// filters always uses the current Framing, even when these samples match.
+@derive(Eq)
+priv struct Sampling {
+    horizontal: Axis,
+    vertical: Axis,
+    dest: heme.core.ImageMeta,
+    scale: u32,
+}
+
+priv fn sampling(f: Framing) -> Sampling {
+    Sampling { horizontal: f.horizontal, vertical: f.vertical, dest: f.dest, scale: f.scale.to_bits() }
+}
+
+@derive(Eq)
+priv struct LocalPlan {
+    samples: Sampling,
+    grid: [u32; 6],
+    window: heme.core.TileRect,
+    empty: [bool; 16],
+    radius: u64,
+}
+
+priv fn local_plan(f: Framing, g: LocalGrid, window: heme.core.TileRect, empty: [bool; 16]) -> LocalPlan {
+    LocalPlan { samples: sampling(f), window, empty, radius: f.tone_radius,
+        grid: [g.left.to_bits(), g.top.to_bits(), g.width.to_bits(), g.height.to_bits(), g.sx.to_bits(), g.sy.to_bits()] }
+}
+
+// One slot per stage. Compare the complete, length-delimited key directly.
+// Float equality and JSON both lose the distinction between signed zeros.
+priv fn key_floats(mut b: std.bytes.Bytes, values: [f32]) {
+    for v in values { b.push_u32_le(v.to_bits()) }
+}
+
+priv fn key_shape(mut b: std.bytes.Bytes, shape: MaskShape) {
+    match shape {
+        .Linear { x0,y0,x1,y1 } => {
+            b.push_byte(0)
+            key_floats(mut b,[x0,y0,x1,y1])
+        },
+        .Radial { cx,cy,rx,ry,angle_deg,feather } => {
+            b.push_byte(1)
+            key_floats(mut b,[cx,cy,rx,ry,angle_deg,feather])
+        },
+        .Brush { points,radius,feather,flow } => {
+            b.push_byte(2)
+            key_floats(mut b,[radius,feather,flow])
+            b.push_u64_le(points.len())
+            for p in points.view_of() { key_floats(mut b,[p.x,p.y]) }
+        },
+        .LumaRange { low,high,feather } => {
+            b.push_byte(3)
+            key_floats(mut b,[low,high,feather])
+        },
+        .ColorRange { hue_deg,chroma,range,feather } => {
+            b.push_byte(4)
+            key_floats(mut b,[hue_deg,chroma,range,feather])
+        },
+    }
+}
+
+priv fn local_key(r: Recipe, o: RenderOptions) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    key_floats(mut b,[o.tile_u0,o.tile_v0,o.tile_u1,o.tile_v1,o.full_aspect,
+        r.denoise.chroma,r.denoise.luma,r.denoise.luma_detail])
+    b.push_u64_le(r.spots.len())
+    for s in r.spots.view_of() {
+        b.push_byte(match s.mode { .Heal => 0, .Clone => 1 })
+        key_floats(mut b,[s.x,s.y,s.src_x,s.src_y,s.radius,s.feather,s.opacity])
+    }
+    b.push_u64_le(r.masks.len())
+    for m in r.masks.view_of() {
+        b.push_u64_le(m.name.len())
+        b.push_str(m.name)
+        b.push_byte(if m.enabled { 1 } else { 0 })
+        b.push_byte(if m.invert { 1 } else { 0 })
+        let a = m.adjustments
+        key_floats(mut b,[m.opacity,a.exposure_ev,a.contrast,a.highlights,a.shadows,a.whites,a.blacks,
+            a.temp,a.tint,a.saturation,a.hue_shift,a.clarity,a.texture,a.dehaze,a.sharpen,a.denoise_luma])
+        b.push_u64_le(m.components.len())
+        for c in m.components.view_of() {
+            b.push_byte(match c.op { .Add => 0, .Subtract => 1, .Intersect => 2 })
+            b.push_byte(if c.invert { 1 } else { 0 })
+            key_shape(mut b,c.shape)
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn haze_key(r: Recipe, f: Framing) -> [u32; 5] {
+    [r.wb.temp.to_bits(),r.wb.tint.to_bits(),r.tone.exposure_ev.to_bits(),r.detail.dehaze.to_bits(),f.haze_scale.to_bits()]
+}
+
+@derive(Copy, Eq)
+priv struct TextureKey {
+    sliders: [u32; 7],
+    tone_radius: u64,
+    texture_radius: u64,
+}
+
+priv fn texture_key(r: Recipe, f: Framing) -> TextureKey {
+    let t = r.tone
+    TextureKey { sliders: [t.contrast.to_bits(), t.highlights.to_bits(), t.shadows.to_bits(),
+        t.whites.to_bits(), t.blacks.to_bits(), r.detail.clarity.to_bits(), r.detail.texture.to_bits()],
+        tone_radius: f.tone_radius, texture_radius: f.texture_radius }
+}

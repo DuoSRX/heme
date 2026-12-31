@@ -9,6 +9,7 @@ priv struct Development {
     offset_x: u64,
     offset_y: u64,
     lens: LensMapping,
+    resample: LensResample,
     orientation: heme.core.ExifOrientation,
     method: DemosaicMethod,
     highlights: HighlightMode,
@@ -133,6 +134,7 @@ priv fn prepare(f: Frame, o: RenderOptions, requested: Option<heme.core.TileRect
     let grid_y = rect.y.to_u64() - offset_y * step
     Development { grid_x, grid_y, offset_x, offset_y, viewport, orientation,
         lens: lens_mapping(f.probe, o.lens_corrections, grid_x, grid_y, step)?,
+        resample: o.lens_corrections.resample,
         method: o.demosaic, highlights: o.highlights, output_space: o.output_space, scale,
         matrix: cam_to_working_rgb(f.probe.xyz_to_cam_d65, o.output_space)?, exposure, width, height }
 }

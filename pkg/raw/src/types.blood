@@ -69,6 +69,10 @@ pub fn LensProfile.has_distortion(p: LensProfile) -> bool { !p.distortion.is_emp
 pub fn LensProfile.has_ca(p: LensProfile) -> bool { !p.ca_red.is_empty() && !p.ca_blue.is_empty() }
 pub fn LensProfile.has_any(p: LensProfile) -> bool { p.has_vignetting() || p.has_ca() || p.has_distortion() }
 
+/// Interpolation for the combined distortion and lateral CA warp.
+@derive(Copy, Eq, Show)
+pub enum LensResample { CatmullRom, Bilinear }
+
 /// Corrections are independent and disabled by default. In recommended
 /// mode each selected component also requires its profile recommendation.
 @derive(Copy, Eq, Show)
@@ -77,6 +81,7 @@ pub struct LensCorrectionOptions {
     pub chromatic_aberration: bool = false,
     pub distortion: bool = false,
     pub follow_camera: bool = false,
+    pub resample: LensResample = .CatmullRom,
 }
 
 /// Force distortion and lateral CA without adding shading gain.

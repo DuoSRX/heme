@@ -28,6 +28,23 @@ Provide `std.tasks.PoolTasks` at the application entry point for parallel functi
 - `max_edge: 0` renders at full size. A positive value fits the longer side of the turned crop without upscaling. Reduction integrates each output footprint in linear light, including padding for straightening and spatial filters. Filter radii are specified in source pixels. Previews scale the radii and noise thresholds to the reduction ratio. Nonlinear operations can still differ from a downscaled export.
 - `compute_histogram(image)?` returns four 256-bin `u64` arrays. RGB and primary-weighted luma use the output encoding and round to the nearest byte. `clipped_shadows` counts pixels with any channel at or below zero. `clipped_highlights` counts pixels with any channel at or above one. A saturated primary can count in both. Use `compute_histogram: false` to skip collection.
 
+## Reusing work between edits
+
+Keep one `DevelopCache` per render stream. For example, a preview and a 1:1 tile can each keep their own checkpoints.
+
+```blood
+let cache = heme.develop.DevelopCache.new()
+let first = heme.develop.process_cached(mut cache, source_key, source, edits, options)?
+edits.tone.highlights = -40.0f32
+let next = heme.develop.process_cached(mut cache, source_key, source, edits, options)?
+```
+
+`process_cached_parallel` takes the same arguments and needs `std.tasks.Tasks`. Both default to `RenderOptions {}`. **Change `source_key` whenever the input pixels change**, including the file generation, source rectangle, demosaic method, optics or lens resampling mode. The cache checks metadata and recipe dependencies directly. It does not read pixels to establish identity.
+
+The cache retains post-local RGB (C2), post-dehaze RGB with a lazy tone guide (C3), post-texture RGB (C4) and the pre-adaptation airlight proxy. Identity stages skip the RGB copy. The guide can still be reused when white balance, exposure and dehaze are neutral. Changes to crop or filter support can invalidate the sampling grid. A hit copies the deepest reusable image and reruns the remaining stages, including output conversion and any requested histogram.
+
+`DevelopCache.new(max_bytes)` defaults to 256 MiB. Pass `67108864` for a 64 MiB budget. `used_bytes()` counts retained samples and variable-length keys, excluding transient render buffers and the fixed cache structure. Entries larger than half the budget are bypassed. Oversized exports leave the preview warm. `stats()` reports hits at the deepest reused stage, misses, guide and airlight reuse, evictions and bypasses. `clear()` releases all entries and resets counters.
+
 ## White balance eyedropper
 
 Pass normalized coordinates from the displayed crop. The top left is (0, 0) and the bottom right is (1, 1). Use the returned value as the complete white balance setting.

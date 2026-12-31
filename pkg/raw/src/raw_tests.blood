@@ -1395,3 +1395,49 @@ test "Random lens viewports are exact at clamped edges and on tiny frames" (seed
         exact_slice(full, part, rect)
     }
 }
+
+test "LensResample bilinear preserves affine ramps at active edges and ignores the demosaic halo" {
+    let window = heme.core.TileRect { x: 11,y: 7,w: 5,h: 4 }
+    for border in [0u64,1u64,10u64] {
+        let stride = 5+2*border
+        let v = Vec.filled<f32>(stride*(4+2*border),std.f32.INFINITY)
+        for slope in [0.0f32,0.25f32] {
+            for y in 0..4u64 {
+                for x in 0..5u64 {
+                    v[(border+y)*stride+border+x] = 0.5f32+slope*(x+2*y).to_f32()
+                }
+            }
+            for j in 0..=12u64 {
+                for i in 0..=16u64 {
+                    let x = i.to_f32()*0.25f32
+                    let y = j.to_f32()*0.25f32
+                    let got = lens_sample(v,window,border,x+11.0f32,y+7.0f32,.Bilinear)
+                    assert got == 0.5f32+slope*(x+2.0f32*y)
+                }
+            }
+        }
+    }
+}
+
+test "LensResample draft stays finite and tile exact without changing settled Catmull-Rom" {
+    let f = patch(217,121,.Gbrg,[0u16;3])?
+    for i in 0..f.cfa.len() { f.cfa[i] = ((i*721+i/3)%4811).to_u16() }
+    f.probe.lens_profile = test_profile()
+    f.probe.lens_profile.distortion = [1.2f32,1.2f32]
+    f.probe.lens_profile.distortion_scale = 1.0f32
+    provide { std.tasks.PoolTasks } {
+        for method in [DemosaicMethod.Rcd,.Bilinear,.HalfSize] {
+            let o = RenderOptions { demosaic: method,lens_corrections: LensCorrectionOptions.all() }
+            assert o.lens_corrections.resample == .CatmullRom
+            let settled = render(f,o)?
+            o.lens_corrections.resample = .Bilinear
+            let draft = render_parallel(f,o)?
+            assert draft != settled
+            for value in draft.tile.f32_data.view_of() { assert std.f32.is_finite(value) }
+            let edge = heme.core.TileRect { x: 3,y: 2,w: draft.meta.width-3,h: draft.meta.height-2 }
+            assert exact_slice(draft,render_rect(f,edge,o)?,edge)
+            o.lens_corrections.resample = .CatmullRom
+            assert settled == render_parallel(f,o)?
+        }
+    }
+}

@@ -228,7 +228,7 @@ priv fn check_tile(options: RenderOptions) fails { heme.core.HemeError } {
     }
 }
 
-priv fn render(input: heme.core.RasterImage, recipe: Recipe, options: RenderOptions) -> Output
+priv fn render(mut cache: DevelopCache, source_key: str, input: heme.core.RasterImage, recipe: Recipe, options: RenderOptions) -> Output
     needs { Strips } fails { heme.core.HemeError } {
     recipe.validate()?
     check_tile(options)?
@@ -246,27 +246,76 @@ priv fn render(input: heme.core.RasterImage, recipe: Recipe, options: RenderOpti
     let passthrough = same && fits && !cube && neutral(recipe)
     if passthrough && !local { return unedited(input,source,options.compute_histogram) }
     let frame = framing(source,recipe,options.max_edge)?
-    let img = if local {
-        let work = local_edits(input,recipe,frame,options,recipe.masks.len())?
-        if !work.changed && passthrough { return unedited(input,source,options.compute_histogram) }
-        if work.window == work.image.meta.bounds() { move work.image }
-        else if work.changed { copy_window(work.image,work.window)? }
-        else { denoised_input(input,recipe,frame)? }
-    } else { denoised_input(input,recipe,frame)? }
-    // Estimate dehaze airlight from a small full-frame proxy so cropping
-    // out the sky never shifts atmospheric color across the remaining frame.
-    let air = if recipe.detail.dehaze != 0.0f32 {
-        let full_frame = framing(source, Recipe {}, 256)?
-        let proxy = linear_image(input, full_frame)?
-        if (recipe.wb != WhiteBalance {}) || recipe.tone.exposure_ev != 0.0f32 {
-            let matrix = adaptation(proxy.meta.color_space, recipe.wb, recipe.tone.exposure_ev)
-            Strips.run(.Adapt { matrix }, mut proxy.tile.f32_data[..], 12288)
+    // Reject oversized renders before touching the warm preview or allocating a key.
+    let bytes = frame.dest.total_samples()*4
+    let keep = checkpoints(source,frame,recipe,local)
+    let useful = keep.local || keep.haze || keep.texture
+    let cached = useful && bytes+source_key.len() <= cache.max_bytes/2
+    let edits = if cached { local_key(recipe,options) } else { Vec.new<u8>() }
+    cached = cached && bytes+source_key.len()+edits.len() <= cache.max_bytes/2
+    if useful && !cached { cache.counters.bypasses += 1 }
+    let resume = if cached { cache_lookup(mut cache,source_key,source,frame,edits,recipe,options,local,keep)? }
+        else { Resume.Source }
+    let img = if resume == .Texture && cache.c4 is .Some(p) { p.image.clone() }
+    else if resume == .Haze && cache.c3 is .Some(p) && p.image is .Some(rgb) { rgb.clone() }
+    else if resume == .Local && cache.c2 is .Some(p) && p.image is .Some(rgb) {
+        if !p.changed && passthrough { return unedited(input,source,options.compute_histogram) }
+        rgb.clone()
+    }
+    else if resume == .Linear { linear_image(input,frame)? }
+    else {
+        let plan: Option<LocalPlan> = .None
+        let changed = false
+        let base = if local {
+            let work = local_edits(input,recipe,frame,options,recipe.masks.len())?
+            if !cached && !work.changed && passthrough { return unedited(input,source,options.compute_histogram) }
+            changed = work.changed
+            plan = .Some(move work.plan)
+            if work.window == work.image.meta.bounds() { move work.image }
+            else if work.changed { copy_window(work.image,work.window)? }
+            else { denoised_input(input,recipe,frame)? }
+        } else { denoised_input(input,recipe,frame)? }
+        if cached {
+            let image: Option<heme.core.RasterImage> = if keep.local { .Some(base.clone()) } else { .None }
+            cache.c2 = .Some(LocalEntry { source_key: source_key.clone(), source, samples: sampling(frame),
+                edits: move edits, plan: move plan, changed, image: move image })
+            if !changed && passthrough { return unedited(input,source,options.compute_histogram) }
         }
-        dehaze_airlight(proxy, full_frame.scale)
-    } else { [1.0f32; 3] }
+        move base
+    }
+    if resume == .Source || resume == .Linear || resume == .Local {
+        // Estimate dehaze airlight from a small full-frame proxy so cropping
+        // out the sky never shifts atmospheric color across the remaining frame.
+        let air = if recipe.detail.dehaze != 0.0f32 {
+            let full_frame = framing(source, Recipe {}, 256)?
+            let proxy = if cached { airlight_proxy(mut cache,source_key,input,source,full_frame)? }
+                else { linear_image(input,full_frame)? }
+            if (recipe.wb != WhiteBalance {}) || recipe.tone.exposure_ev != 0.0f32 {
+                let matrix = adaptation(proxy.meta.color_space, recipe.wb, recipe.tone.exposure_ev)
+                Strips.run(.Adapt { matrix }, mut proxy.tile.f32_data[..], 12288)
+            }
+            dehaze_airlight(proxy, full_frame.scale)
+        } else { [1.0f32; 3] }
+        adapt_haze(mut img,recipe,frame,air)?
+        if cached {
+            // C2 and a bare C3 each fit half the budget. Give them
+            // priority over a proxy retained from another render.
+            if keep.haze && bytes > cache.max_bytes-cache.used_bytes() { drop_air(mut cache) }
+            let image: Option<heme.core.RasterImage> = if keep.haze { .Some(img.clone()) } else { .None }
+            cache.c3 = .Some(HazeEntry { key: haze_key(recipe,frame), image: move image })
+        }
+    }
+    if resume != .Texture {
+        if cached { cache_tone(mut cache,mut img,recipe,frame) }
+        else { apply_tone(mut img,recipe,frame) }
+        if frame.texture_radius > 0 { texture(mut img, frame.texture_radius, recipe.detail.texture)? }
+        if cached && keep.texture {
+            if bytes <= cache.max_bytes-cache.used_bytes() {
+                cache.c4 = .Some(TextureEntry { key: texture_key(recipe,frame), image: img.clone() })
+            } else { cache.counters.bypasses += 1 }
+        }
+    }
     let maps = tables(recipe.curves)
-    adjust_tone(mut img, recipe, frame, air)?
-    if frame.texture_radius > 0 { texture(mut img, frame.texture_radius, recipe.detail.texture)? }
     if active(maps) { Strips.run(.Curved { tables: maps }, mut img.tile.f32_data[..], 12288) }
     adjust_color(mut img, recipe.color, frame.fringe_radius)
     let display_out = !space.is_linear() || format != .F32
@@ -294,10 +343,12 @@ priv fn render(input: heme.core.RasterImage, recipe: Recipe, options: RenderOpti
 }
 
 pub fn process(input: heme.core.RasterImage, recipe: Recipe, options: RenderOptions) -> Output fails { heme.core.HemeError } {
-    provide { Serial } { render(input, recipe, options)? }
+    let disabled = DevelopCache.new(0)
+    provide { Serial } { render(mut disabled, "", input, recipe, options)? }
 }
 
 pub fn process_parallel(input: heme.core.RasterImage, recipe: Recipe, options: RenderOptions)
     -> Output needs { std.tasks.Tasks } fails { heme.core.HemeError } {
-    provide { Parallel } { render(input, recipe, options)? }
+    let disabled = DevelopCache.new(0)
+    provide { Parallel } { render(mut disabled, "", input, recipe, options)? }
 }

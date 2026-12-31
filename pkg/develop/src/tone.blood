@@ -289,7 +289,7 @@ priv fn tone_row(plan: TonePlan, y: u64, mut row: [f32]) {
     }
 }
 
-priv fn adjust_tone(mut img: heme.core.RasterImage, recipe: Recipe, frame: Framing, air: [f32; 3])
+priv fn adapt_haze(mut img: heme.core.RasterImage, recipe: Recipe, frame: Framing, air: [f32; 3])
     needs { Strips } fails { heme.core.HemeError } {
     let t = recipe.tone
     let d = recipe.detail
@@ -298,18 +298,43 @@ priv fn adjust_tone(mut img: heme.core.RasterImage, recipe: Recipe, frame: Frami
         Strips.run(.Adapt { matrix }, mut img.tile.f32_data[..], 12288)
     }
     if d.dehaze != 0.0f32 { dehaze(mut img,d.dehaze,frame,air)? }
-    let local = t.shadows != 0.0f32 || t.highlights != 0.0f32 || d.clarity != 0.0f32
-    let global = t.contrast != 0.0f32 || t.whites != 0.0f32 || t.blacks != 0.0f32
-    if !local && !global { return }
+}
+
+priv struct ToneGuide {
+    light: Vec<f32>,
+    base: Vec<f32>,
+    radius: u64,
+}
+
+priv fn global_tone(t: Tone) -> bool {
+    t.contrast != 0.0f32 || t.whites != 0.0f32 || t.blacks != 0.0f32
+}
+
+priv fn local_tone(recipe: Recipe) -> bool {
+    recipe.tone.shadows != 0.0f32 || recipe.tone.highlights != 0.0f32 || recipe.detail.clarity != 0.0f32
+}
+
+priv fn tone_guide(img: heme.core.RasterImage, radius: u64) -> ToneGuide needs { Strips } {
+    let light = light_plane(img)
+    let base = guided(light, light, img.meta.width.to_u64(), radius, 0.035f32)
+    ToneGuide { light: move light, base: move base, radius }
+}
+
+priv fn apply_tone(mut img: heme.core.RasterImage, recipe: Recipe, frame: Framing) needs { Strips } {
+    if local_tone(recipe) {
+        let guide = tone_guide(img,frame.tone_radius)
+        tone_map(mut img,recipe,frame,guide.light,guide.base)
+    } else { tone_map(mut img,recipe,frame,[],[]) }
+}
+
+priv fn tone_map(mut img: heme.core.RasterImage, recipe: Recipe, frame: Framing, light: [f32], base: [f32]) needs { Strips } {
+    let t = recipe.tone
+    let d = recipe.detail
+    let global = global_tone(t)
+    if base.is_empty() && !global { return }
     let w = img.meta.width.to_u64()
-    let light: Vec<f32> = []
-    let base: Vec<f32> = []
-    if local {
-        light = light_plane(img)
-        base = guided(light, light, w, frame.tone_radius, 0.035f32)
-    }
     let gains = if global && img.meta.bounds().area() >= 32768 { gain_table(t) } else { Vec.new<f32>() }
-    let plan = TonePlan { gains: gains.view_of(), light: light.view_of(), base: base.view_of(), tone: t, matrix: xyz(img.meta.color_space),
+    let plan = TonePlan { gains: gains.view_of(), light, base, tone: t, matrix: xyz(img.meta.color_space),
         clarity: d.clarity, global, edge_radius: scaled(4,frame.scale) }
     Strips.run(.ToneMap { plan }, mut img.tile.f32_data[..], w*3)
 }

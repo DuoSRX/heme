@@ -4,6 +4,12 @@ All notable changes to Heme are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Heme adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- `heme.develop.DevelopCache` reuses linear RGB checkpoints, dehaze airlight input and the tone guide across serial and parallel edits. The default budget is 256 MiB.
+- `heme.raw.LensCorrectionOptions.resample` selects bilinear interpolation for faster lens-corrected drafts. Catmull–Rom remains the default.
+
 ## [0.7.2] - 2026-12-31
 
 ### Fixed

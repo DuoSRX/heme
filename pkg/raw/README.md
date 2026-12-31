@@ -80,7 +80,9 @@ let options = heme.raw.RenderOptions {
 
 The optical centre and radius always come from the unrotated `probe.crop_rect` and its half diagonal. With `apply_crop: false`, the same calibration extends into the active margins. Both modes sample real pixels outside the crop and clamp at the active boundary. Half-size samples use the centres of complete quads aligned to the selected output origin.
 
-Shading uses bounded cubic interpolation on the linear sensor samples before demosaicing. The renderer reverses EXIF orientation and combines distortion and CA into one Catmull–Rom warp before color conversion. Each channel stays within the range of its 16 source samples. Each block reads just the required taps and their demosaicing neighbors.
+For interactive drafts, set `options.lens_corrections.resample = .Bilinear` after choosing the corrections. The default `LensResample.CatmullRom` is intended for settled views and exports. Include the resampling mode in tile and overlap reuse keys. It changes only the three camera-plane interpolation calls for distortion and CA. Demosaicing, shading, active-edge clamping and highlight blending are independent of this choice.
+
+Shading uses bounded cubic interpolation on the linear sensor samples before demosaicing. The renderer reverses EXIF orientation and combines distortion and CA into one warp before color conversion. Catmull–Rom bounds each channel to the range of its 16 source samples. Each block reads just the required taps and their demosaicing neighbors.
 
 For a custom `LensProfile`, use 2–256 finite multipliers per curve. Shading accepts [0.125, 8], both CA curves accept [0.98, 1.02], and distortion accepts [0.5, 1.5] with a radial mapping slope in (0, 4]. The scale must be in [0.5, 2]. An enabled malformed component, including an incomplete CA pair, returns `.InvalidParameter`. To fit a custom curve to the crop, set the scale before rendering.
 
