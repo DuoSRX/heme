@@ -231,3 +231,27 @@ test "optimizer reports complete metrics for passing and failing quality probes"
         }
     }
 }
+
+test "optimizer pure byte-budget mode ranks fitting candidates by highest SSIM and keeps lossless PNG" {
+    let image = optimize_photo()?
+    let md = ImageMetadata.empty()
+    let lossless_png = encode_png(image, md, EncodeOptions { lossless: true, compression_level: 8 })?
+    let loose = optimize_image(image, md, OptimizeOptions { formats: [.Png], min_ssim: 0.0, max_bytes: lossless_png.len() + 1024 })?
+    assert loose.best.meets_target && loose.best.lossless && !loose.best.palette && loose.best.ssim == 1.0
+    let tight = optimize_image(image, md, OptimizeOptions { formats: [.Png], min_ssim: 0.0, max_bytes: lossless_png.len() - 1 })?
+    assert tight.best.palette && !tight.best.lossless && tight.best.bytes < lossless_png.len()
+    let multi = optimize_image(image, md, OptimizeOptions {
+        formats: [.Webp, .Jpeg], min_ssim: 0.0, max_bytes: 12000, min_quality: 10, max_quality: 90, try_lossless: false,
+    })?
+    assert multi.best.meets_target && multi.best.bytes <= 12000
+    for c in multi.candidates {
+        if c.meets_target { assert multi.best.ssim >= c.ssim }
+    }
+    let with_de = optimize_image(image, md, OptimizeOptions {
+        formats: [.Webp, .Jpeg], min_ssim: 0.0, max_delta_e: 5.0, max_bytes: 12000, min_quality: 10, max_quality: 90, try_lossless: false,
+    })?
+    assert with_de.best.meets_target
+    for c in with_de.candidates {
+        if c.meets_target { assert with_de.best.ssim >= c.ssim }
+    }
+}

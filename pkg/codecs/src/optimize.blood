@@ -4,7 +4,7 @@ namespace heme.codecs
 pub struct OptimizeOptions {
     /// Empty selects WebP, AVIF and either JPEG (opaque) or PNG (transparent).
     pub formats: Vec<CodecFormat> = [],
-    /// Minimum windowed luma SSIM in (0.5, 1].
+    /// Minimum windowed luma SSIM in (0.5, 1], or 0 to disable when max_bytes is set.
     pub min_ssim: f64 = 0.985,
     /// Maximum mean OKLab delta E, or zero to disable.
     pub max_delta_e: f64 = 0.0,
@@ -42,8 +42,8 @@ pub struct OptimizeResult {
 
 priv fn optimize_formats(image: heme.core.RasterImage, options: OptimizeOptions)
     -> Vec<CodecFormat> fails { heme.core.HemeError } {
-    if !(options.min_ssim > 0.5 && options.min_ssim <= 1.0) {
-        fail .InvalidParameter { detail: "min_ssim must be in (0.5, 1]" }
+    if !(options.min_ssim == 0.0 && options.max_bytes != 0) && !(options.min_ssim > 0.5 && options.min_ssim <= 1.0) {
+        fail .InvalidParameter { detail: "min_ssim must be in (0.5, 1] (or 0 with max_bytes)" }
     }
     if !std.f64.is_finite(options.max_delta_e) || options.max_delta_e < 0.0 {
         fail .InvalidParameter { detail: "max_delta_e must be finite and nonnegative" }
@@ -152,13 +152,14 @@ priv struct OptimizeTrial {
     pending: Option<heme.core.RasterImage> = .None,
 }
 
-// Prefer passing results, then size. On failure prioritize staying inside
-// the budget, then similarity. If nothing fits, minimize the overrun.
-priv fn optimize_prefer(a: OptimizeCandidate, b: OptimizeCandidate, limit: u64) -> bool {
+// Prefer passing results. Under a perceptual floor pick the smallest passing
+// file; in pure byte-budget mode (min_ssim == 0) pick the highest SSIM that
+// fits. On failure prioritize staying inside the budget, then similarity.
+priv fn optimize_prefer(a: OptimizeCandidate, b: OptimizeCandidate, limit: u64, prefer_quality: bool) -> bool {
     if a.meets_target != b.meets_target { return a.meets_target }
     let fits = limit == 0 || a.bytes <= limit
     if fits != (limit == 0 || b.bytes <= limit) { return fits }
-    if a.meets_target || !fits {
+    if (a.meets_target && !prefer_quality) || !fits {
         return a.bytes < b.bytes || (a.bytes == b.bytes && a.ssim > b.ssim)
     }
     a.ssim > b.ssim || (a.ssim == b.ssim && a.bytes < b.bytes)
@@ -279,7 +280,7 @@ priv fn optimize_quality(job: Optimization, format: CodecFormat)
         if trial.score.meets_target {
             if q == opts.min_quality { return move trial }
             hi = q - 1
-            if !(best is .Some(old) && !optimize_prefer(score, old.score, 0)) { best = .Some(move trial) }
+            if !(best is .Some(old) && !optimize_prefer(score, old.score, 0, false)) { best = .Some(move trial) }
         } else {
             if q == opts.max_quality { return move trial }
             lo = q + 1
@@ -300,6 +301,7 @@ priv fn optimize_quality(job: Optimization, format: CodecFormat)
 priv fn optimize_format(job: Optimization, format: CodecFormat)
     -> OptimizeTrial needs { OptimizeExecution } fails { heme.core.HemeError } {
     let opts = job.options
+    let prefer_quality = opts.max_bytes != 0 && opts.min_ssim == 0.0
     let small = job.reference.meta.bounds().area() <= 2000000
     let enc = EncodeOptions { quality: 100, lossless: true, strip_metadata: opts.strip_metadata }
     let best = if format is .Png | .Gif | .Qoi {
@@ -312,20 +314,23 @@ priv fn optimize_format(job: Optimization, format: CodecFormat)
     }
     if !opts.try_lossless || format is .Jpeg | .Gif | .Qoi { return move best }
     if format == .Png {
+        if prefer_quality && best.score.meets_target { return move best }
         enc = EncodeOptions { quality: 100, palette: true, palette_colors: 256, compression_level: 6,
             strip_metadata: opts.strip_metadata }
     } else if best.score.lossless || (best.score.meets_target && (!small || format == .Avif)) {
         return move best
     }
     let data = optimize_encode(job, format, enc)?
-    if best.score.meets_target && data.len() > best.score.bytes { return move best }
+    if !prefer_quality && best.score.meets_target && data.len() > best.score.bytes { return move best }
+    if opts.max_bytes != 0 && best.score.bytes <= opts.max_bytes && data.len() > opts.max_bytes { return move best }
     let extra = optimize_measure(job, format, enc, move data)?
-    if optimize_prefer(extra.score, best.score, opts.max_bytes) { move extra } else { move best }
+    if optimize_prefer(extra.score, best.score, opts.max_bytes, prefer_quality) { move extra } else { move best }
 }
 
 priv fn optimize_run(job: Optimization, formats: [CodecFormat])
     -> OptimizeResult needs { OptimizeExecution } fails { heme.core.HemeError } {
     // Limits differ by codec. Keep the last error until one format succeeds.
+    let prefer_quality = job.options.max_bytes != 0 && job.options.min_ssim == 0.0
     let best: Option<OptimizeTrial> = .None
     let candidates: Vec<OptimizeCandidate> = []
     for i in 0..formats.len() {
@@ -342,7 +347,7 @@ priv fn optimize_run(job: Optimization, formats: [CodecFormat])
                 }
                 trial.pending = .None
                 candidates.push(trial.score)
-                if best is .Some(prev) && !optimize_prefer(trial.score, prev.score, job.options.max_bytes) { continue }
+                if best is .Some(prev) && !optimize_prefer(trial.score, prev.score, job.options.max_bytes, prefer_quality) { continue }
                 best = .Some(move trial)
             },
         }

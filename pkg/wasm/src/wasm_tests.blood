@@ -301,6 +301,17 @@ test "Wasm optimizer reports each competing format and respects quality and byte
         assert json.field("quality")?.as_u64()? == (if limit == 1 { 55u64 } else { 75u64 })
         assert json.field("meets_target")?.as_bool()? == (count.to_u32() <= limit)
     }
+    // Budget-only mode (min_ssim_x10000=0, min_quality=0) uses Q10 floor and passes when fitting.
+    let over_n = heme_optimize(input, b"", b"jpeg", 0, 0, 1, 0, 95, 0, mut out, mut meta)
+    assert over_n > 1
+    let over_end = meta.view_of().find(0, meta.len(), b"\x00")
+    let over_json = std.json.Cursor.new(meta.view_of()[..over_end])
+    assert over_json.field("quality")?.as_u64()? == 10 && !over_json.field("meets_target")?.as_bool()?
+    let ok_n = heme_optimize(input, b"", b"jpeg", 0, 0, 4096, 0, 15, 0, mut out, mut meta)
+    assert ok_n > 1 && ok_n <= 4096
+    let ok_end = meta.view_of().find(0, meta.len(), b"\x00")
+    let ok_json = std.json.Cursor.new(meta.view_of()[..ok_end])
+    assert ok_json.field("meets_target")?.as_bool()?
 }
 
 test "Wasm optimizer rejects invalid UTF-8, formats and thresholds" {

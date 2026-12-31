@@ -80,14 +80,17 @@ priv fn byte_change(ratio: f64) -> str {
     "$sign${std.text.fmt_f64_fixed(std.f64.abs(ratio) * 100.0, 1)}%"
 }
 
-priv fn optimize_text(r: OptimizeReport) -> str {
+priv fn optimize_text(r: OptimizeReport, max_bytes: u64 = 0) -> str {
     let c = r.score
     let line = "${r.output}  ${c.format} q=${c.quality}"
     if c.lossless { line.push(" lossless") }
     if c.palette { line.push(" palette") }
     line.push("  ${r.output_bytes} B (${byte_change(r.saved_ratio)})  SSIM ${std.text.fmt_f64_fixed(c.ssim, 4)}")
     line.push("  dE ${std.text.fmt_f64_fixed(c.mean_delta_e, 2)}")
-    if !c.meets_target { line.push("  (target missed)") }
+    if !c.meets_target {
+        if max_bytes != 0 && r.output_bytes > max_bytes { line.push("  (target missed: over budget)") }
+        else { line.push("  (target missed)") }
+    }
     line
 }
 
@@ -181,7 +184,7 @@ priv fn optimize_batch(input: str, output: str, job: Job, options: heme.codecs.O
     batch.saved_ratio = savings(batch.input_bytes, batch.output_bytes)
     if json { return std.json.encode(batch) }
     let text = ""
-    for file in batch.files { text.push("${optimize_text(file)}\n") }
+    for file in batch.files { text.push("${optimize_text(file, options.max_bytes)}\n") }
     text.push("Processed ${batch.files.len()} images  ${batch.input_bytes} B -> ${batch.output_bytes} B (${byte_change(batch.saved_ratio)})")
     text
 }
@@ -198,6 +201,7 @@ priv fn optimize_command(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Stdi
     let job = Job { steps: [] }
     let options = heme.codecs.OptimizeOptions {}
     let custom_min_q = false
+    let custom_min_ssim = false
     let json = false
     while i < args.len() {
         let flag = args[i]
@@ -209,6 +213,7 @@ priv fn optimize_command(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Stdi
                 let v = std.num.parse_f64(argument(args, mut i)?) ?? fail .InvalidParameter { detail: "invalid SSIM" }
                 if !(v > 0.5 && v <= 1.0) { fail .InvalidParameter { detail: "expected SSIM in (0.5, 1]" } }
                 options.min_ssim = v
+                custom_min_ssim = true
             },
             "--max-delta-e" => {
                 let v = std.num.parse_f64(argument(args, mut i)?) ?? fail .InvalidParameter { detail: "invalid delta E" }
@@ -225,8 +230,9 @@ priv fn optimize_command(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Stdi
             _ => fail .InvalidParameter { detail: "invalid optimize option '$flag'" },
         }
     }
-    if options.max_bytes != 0 && !custom_min_q {
-        options.min_quality = std.num.min(10u8, options.max_quality)
+    if options.max_bytes != 0 {
+        if !custom_min_q { options.min_quality = std.num.min(10u8, options.max_quality) }
+        if !custom_min_ssim { options.min_ssim = 0.0 }
     }
     if options.min_quality > options.max_quality { fail .InvalidParameter { detail: "--min-q exceeds --max-q" } }
     options.strip_metadata = job.encode.strip_metadata
@@ -239,7 +245,7 @@ priv fn optimize_command(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Stdi
     let replace = !is_stdio_path(output) && (auto || options.formats.len() != 1)
     let (file, bytes) = optimize_file(read_file_or_stdin(input)?, input, output, replace, job, options)?
     write_file_or_stdout(file.output, bytes)?
-    let report = if json { std.json.encode(file) } else { optimize_text(file) }
+    let report = if json { std.json.encode(file) } else { optimize_text(file, options.max_bytes) }
     if is_stdio_path(output) {
         std.sys.Stdio.eprintln(report)
         return ""

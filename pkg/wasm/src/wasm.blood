@@ -490,6 +490,8 @@ pub fn heme_optimize(
     if min_ssim_x10000 != 0 {
         if min_ssim_x10000 < 5001 || min_ssim_x10000 > 10000 { return -1 }
         options.min_ssim = min_ssim_x10000.to_f64() / 10000.0
+    } else if options.max_bytes != 0 {
+        options.min_ssim = 0.0
     }
     if max_quality != 0 { options.max_quality = max_quality }
     if min_quality != 0 { options.min_quality = min_quality }

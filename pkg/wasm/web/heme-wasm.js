@@ -167,8 +167,8 @@ export class HemeWasm {
     if (!options || typeof options !== "object" || Array.isArray(options)) {
       throw new TypeError("Expected optimizer options");
     }
-    const { ops = "", formats = [], minSsim = 0.985, maxDeltaE = 0, maxBytes = 0,
-      minQuality = 30, maxQuality = 95, strip = false } = options;
+    const { ops = "", formats = [], maxDeltaE = 0, maxBytes = 0,
+      maxQuality = 95, strip = false } = options;
     if (typeof ops !== "string" || typeof strip !== "boolean") {
       throw new TypeError("Expected a string for ops and a boolean for strip");
     }
@@ -179,18 +179,23 @@ export class HemeWasm {
         throw new TypeError("Invalid optimization format");
       }
     }
-    if (!Number.isFinite(minSsim) || minSsim < 0.5001 || minSsim > 1) {
-      throw new RangeError("minSsim must be between 0.5001 and 1");
+    if (!Number.isInteger(maxBytes) || maxBytes < 0 || maxBytes > 0xffffffff) {
+      throw new RangeError("maxBytes must be an unsigned 32-bit integer");
+    }
+    if (!Number.isInteger(maxQuality) || maxQuality < 1 || maxQuality > 100) {
+      throw new RangeError("Expected integer qualities with 1 <= minQuality <= maxQuality <= 100");
+    }
+    const minSsim = options.minSsim === undefined ? (maxBytes > 0 ? 0 : 0.985) : options.minSsim;
+    const minQuality = options.minQuality === undefined
+      ? (maxBytes > 0 ? Math.min(10, maxQuality) : 30) : options.minQuality;
+    if (!Number.isFinite(minSsim) || ((minSsim !== 0 || maxBytes === 0) && (minSsim < 0.5001 || minSsim > 1))) {
+      throw new RangeError("minSsim must be between 0.5001 and 1 (or 0 with maxBytes)");
     }
     if (!Number.isFinite(maxDeltaE) || maxDeltaE < 0 || maxDeltaE > 0xffffffff / 100 ||
         (maxDeltaE > 0 && Math.round(maxDeltaE * 100) === 0)) {
       throw new RangeError("maxDeltaE must be zero or representable in hundredths");
     }
-    if (!Number.isInteger(maxBytes) || maxBytes < 0 || maxBytes > 0xffffffff) {
-      throw new RangeError("maxBytes must be an unsigned 32-bit integer");
-    }
-    if (!Number.isInteger(minQuality) || !Number.isInteger(maxQuality) ||
-        minQuality < 1 || minQuality > maxQuality || maxQuality > 100) {
+    if (!Number.isInteger(minQuality) || minQuality < 1 || minQuality > maxQuality) {
       throw new RangeError("Expected integer qualities with 1 <= minQuality <= maxQuality <= 100");
     }
     if (!this.#e.heme_optimize) throw new Error("This Heme Wasm build does not support optimize");

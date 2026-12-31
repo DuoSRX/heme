@@ -67,6 +67,10 @@ test("optimize packs thresholds, retries both buffers and returns owned bytes", 
   assert.deepEqual(calls, [args, args]);
   heme.optimize(input.buffer, { formats: "webp,avif" });
   assert.deepEqual(calls.at(-1), ["", "webp,avif", 9850, 0, 0, 30, 95, 0]);
+  heme.optimize(input, { maxBytes: 50000 });
+  assert.deepEqual(calls.at(-1), ["", "", 0, 0, 50000, 10, 95, 0]);
+  heme.optimize(input, { maxBytes: 50000, maxQuality: 8 });
+  assert.deepEqual(calls.at(-1), ["", "", 0, 0, 50000, 8, 8, 0]);
   heme.optimize(input);
   assert.deepEqual(calls.at(-1), ["", "", 9850, 0, 0, 30, 95, 0]);
   assert.equal(allocations.size, 0);
@@ -84,7 +88,7 @@ test("optimize rejects invalid options before allocating and keeps older ABI v1 
     { formats: ["webp", null] }, { formats: "jpg,,png" }, { formats: ["bmp"] }]) {
     assert.throws(() => heme.optimize(input, options), TypeError);
   }
-  for (const options of [{ minSsim: 0.5 }, { minSsim: NaN }, { minSsim: 1.01 },
+  for (const options of [{ minSsim: 0 }, { minSsim: 0.5 }, { minSsim: NaN }, { minSsim: 1.01 },
     { maxDeltaE: -1 }, { maxDeltaE: Infinity }, { maxDeltaE: 0.001 }, { maxDeltaE: 1e9 },
     { maxBytes: 2 ** 32 }, { maxBytes: 1.5 }, { minQuality: 0 }, { maxQuality: 101 },
     { minQuality: 75, maxQuality: 60 }]) {

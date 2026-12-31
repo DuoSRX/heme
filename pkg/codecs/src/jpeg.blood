@@ -2095,7 +2095,9 @@ priv fn jpeg_quantizer(mut dqt: Vec<u8>, slot: u8, base: [u8], quality: u8) -> [
     dqt.push(slot)
     for z in JPEG_ZIG {
         let k = z.to_u64()
-        let value = std.num.clamp((base[k].to_u32() * scale + 50) / 100, 1, 255)
+        // Cap DC quantization at 32 so low-quality encodes avoid 8x8/16x16 mean shifts and banding.
+        let max_q = if k == 0 { 32u32 } else { 255u32 }
+        let value = std.num.clamp((base[k].to_u32() * scale + 50) / 100, 1, max_q)
         dqt.push(value.to_u8())
         inv_q[k] = 0.125f32 / (value.to_f32() * JPEG_AAN[k % 8] * JPEG_AAN[k / 8])
     }
@@ -2675,7 +2677,7 @@ priv fn jpeg_set_lambda(mut table: JpegTrellis, q: [u8], lambda: f32) {
 
 // Choose the strongest rate penalty within the distortion budget of the
 // requested quality. Parseval's identity avoids trial entropy coding and
-// IDCT. DC stays on the ordinary quality curve and cancels in the comparison.
+// IDCT. DC stays on the quality curve (capped at 32) and cancels in the comparison.
 priv fn jpeg_tune(mut q: [u8], mut inv_q: [f32; 64], mut trials: [[f32; 64]], chroma: bool) -> JpegTrellis {
     let table = if chroma { jpeg_trellis_table(JPEG_AC_C, JPEG_VALUES_C) }
         else { jpeg_trellis_table(JPEG_AC_Y, JPEG_VALUES_Y) }

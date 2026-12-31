@@ -45,7 +45,12 @@ test "CLI optimize inferred JPEG, byte constraint, metadata stripping and JSON m
         assert report.score.mean_delta_e == diff.mean_delta_e
         assert report.score.meets_target == (diff.ssim >= 0.9 && diff.mean_delta_e <= 20.0)
         let missed = run(["optimize", src.clone(), out.clone(), "--max-bytes", "1"])?
-        assert missed.contains("target missed") && missed.contains("SSIM") && missed.contains("dE")
+        assert missed.contains("target missed: over budget") && missed.contains("SSIM") && missed.contains("dE")
+        let budget_ok = run(["optimize", src.clone(), out.clone(), "--max-bytes", "2KB", "--max-q", "15"])?
+        assert !budget_ok.contains("target missed")
+        let budget_ssim_miss = run(["optimize", src.clone(), out.clone(), "--max-bytes", "2KB", "--max-q", "15",
+            "--min-ssim", "0.9999"])?
+        assert budget_ssim_miss.contains("target missed") && !budget_ssim_miss.contains("over budget")
         let low = std.json.decode<OptimizeReport>(run(["optimize", src.clone(), out.clone(),
             "--max-bytes", "1", "--json"])?)?
         assert low.score.quality == 10 && !low.score.meets_target

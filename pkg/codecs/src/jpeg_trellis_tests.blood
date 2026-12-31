@@ -249,3 +249,17 @@ test "JPEG trellis accepts single pixels and keeps extreme AC and DC categories 
         }
     }
 }
+
+test "JPEG caps low-quality DC quantizer at 32 for luma (Q<25) and chroma (Q<27)" {
+    for q in [1u8, 10, 15, 24, 25, 26, 27, 30, 50] {
+        let dqt_y: Vec<u8> = []
+        let _ = jpeg_quantizer(mut dqt_y, 0, JPEG_QY, q)
+        let dqt_c: Vec<u8> = []
+        let _ = jpeg_quantizer(mut dqt_c, 1, JPEG_QC, q)
+        assert dqt_y[1] <= 32 && dqt_c[1] <= 32
+        let scale = if q < 50 { 5000u32 / q.to_u32() } else { 200u32 - 2 * q.to_u32() }
+        if q >= 25 { assert dqt_y[1].to_u32() == (JPEG_QY[0].to_u32() * scale + 50) / 100 }
+        if q >= 27 { assert dqt_c[1].to_u32() == (JPEG_QC[0].to_u32() * scale + 50) / 100 }
+        if q == 26 { assert dqt_y[1] == 31 && dqt_c[1] == 32 }
+    }
+}
