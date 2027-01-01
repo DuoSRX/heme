@@ -1,6 +1,6 @@
 # libheme C ABI v1
 
-From the repository root on macOS with Blood 0.0.23, build and test both libraries.
+From the repository root on macOS with Blood 0.0.30, build and test both libraries.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"

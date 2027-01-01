@@ -1,6 +1,6 @@
 # Heme — Blood Language Conventions & Architecture Guide
 
-> **Verified Toolchain:** `blood 0.0.23` (`/Users/xavier/.blood/bin/blood`, store vintage `#ce5d0f30`)
+> **Verified Toolchain:** `blood 0.0.30` (`/Users/xavier/.blood/bin/blood`, store vintage `#0a10e4f8`)
 > **Host:** Apple Silicon macOS (arm64); zero C dependencies, zero `unsafe`, zero GC.
 
 Always ensure Blood is on `PATH` in shell commands:
@@ -35,7 +35,7 @@ blood check && blood test && blood lint
 
 ---
 
-## 2. Verified Blood `v0.0.23` Syntax (Do NOT Write Rust/Zig!)
+## 2. Verified Blood `v0.0.30` Syntax (Do NOT Write Rust/Zig!)
 
 | Write in Blood | NEVER write (Rust/Zig hallucination) |
 |---|---|
@@ -131,7 +131,7 @@ blood check && blood test && blood lint
 
 ```text
 heme/
-  workspace.blood          # Toolchain pin ("0.0.23") + workspace members
+  workspace.blood          # Toolchain pin ("0.0.30") + workspace members
   CONVENTIONS.md           # This file
   pkg/
     core/                  # package "heme.core" — PixelFormat, ColorSpace, TileRect, Halo, TileBuffer, Pipeline DAG, Pull Scheduler

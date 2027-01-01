@@ -86,7 +86,7 @@ To test application code without a native installation, supply `sharp(input, { b
 
 ## Run the live tests
 
-From the repository root on macOS with Blood 0.0.23, Node headers and Clang installed, build the native artifacts in a temporary directory.
+From the repository root on macOS with Blood 0.0.30, Node headers and Clang installed, build the native artifacts in a temporary directory.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"

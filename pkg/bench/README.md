@@ -1,6 +1,6 @@
 # Heme benchmarks
 
-Run from the workspace root with Blood 0.0.23.
+Run from the workspace root with Blood 0.0.30.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"

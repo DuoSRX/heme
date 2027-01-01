@@ -40,10 +40,11 @@ heme-server --root ./public --allow-origin cdn.example.com --key "$KEY" --salt "
 ```
 
 <details>
-<summary>Build from source (requires <code>blood 0.0.23</code>)</summary>
+<summary>Build from source (requires <code>blood 0.0.30</code>)</summary>
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
+blood toolchain install 0.0.30
 blood pkg fetch
 BLOOD_CPU=native blood build heme.cli.main --opt 2 --lto full -o ./heme
 BLOOD_CPU=native blood build heme.server.main --opt 2 --lto full -o ./heme-server
