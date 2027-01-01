@@ -1,23 +1,23 @@
 class HemeServer < Formula
   desc "Standalone imgproxy-style HTTP image CDN powered by Heme"
   homepage "https://heme.cc/"
-  version "0.7.2"
+  version "0.7.4"
   license "MIT"
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/DuoSRX/heme/releases/download/v0.7.2/heme-server-v0.7.2-macos-arm64.tar.gz"
-      sha256 "7f15486f2aa0ab6c9b484f71944298410f2ec7baa6679b5f5d851359fdbbae7d"
+      url "https://github.com/DuoSRX/heme/releases/download/v0.7.4/heme-server-v0.7.4-macos-arm64.tar.gz"
+      sha256 "87448c0a7922c74127fe45befa54b28787497e5bcef6aac6690e97339f8c68ab"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
-      url "https://github.com/DuoSRX/heme/releases/download/v0.7.2/heme-server-v0.7.2-linux-arm64.tar.gz"
-      sha256 "ef8634483035c6bd68f8a651acfa548408e8f1a7652f8851f0afc5569e352142"
+      url "https://github.com/DuoSRX/heme/releases/download/v0.7.4/heme-server-v0.7.4-linux-arm64.tar.gz"
+      sha256 "85f16c26b9d674f084a6d02f775abd8f530cee570ff578abd984edf4a54fb862"
     else
-      url "https://github.com/DuoSRX/heme/releases/download/v0.7.2/heme-server-v0.7.2-linux-x86_64.tar.gz"
-      sha256 "b574ad611ba1104f1ff13aea2f6f3b1740c704424c78309c76a0d49cf17c2ae0"
+      url "https://github.com/DuoSRX/heme/releases/download/v0.7.4/heme-server-v0.7.4-linux-x86_64.tar.gz"
+      sha256 "b63ff0c7a5c4d6c4e5618c7f42c0d42a19039179a6057d5c08c3856379ed2a5f"
     end
   end
 
