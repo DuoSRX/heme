@@ -1,9 +1,9 @@
 # Multi-arch production container for Heme CLI + heme-server (linux/amd64 & linux/arm64).
-# Build: docker build --build-arg HEME_VERSION=v0.7.3 -t heme-server .
-# Run:   docker run --rm -p 8080:8080 -v "$PWD/images:/images:ro" heme-server --root /images --bind 0.0.0.0:8080
+# Build: docker build --build-arg HEME_VERSION=v0.7.4 -t heme-server .
+# Run:   docker run --rm -p 8080:8080 -v "$PWD/images:/images:ro" heme-server --root /images --host 0.0.0.0 --port 8080
 
 FROM debian:bookworm-slim AS fetch
-ARG HEME_VERSION=v0.7.3
+ARG HEME_VERSION=v0.7.4
 ARG TARGETARCH
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl tar \
     && rm -rf /var/lib/apt/lists/*
@@ -29,6 +29,6 @@ USER heme
 WORKDIR /data
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=3s --start-period=3s --retries=3 \
-  CMD ["/bin/bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /healthz HTTP/1.0\r\nHost: localhost\r\n\r\n' >&3 && head -n1 <&3 | grep -q '200'"]
+  CMD ["/bin/bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n' >&3 && head -n1 <&3 | grep -q '200'"]
 ENTRYPOINT ["/usr/local/bin/heme-server"]
-CMD ["--root", "/data", "--bind", "0.0.0.0:8080"]
+CMD ["--root", "/data", "--host", "0.0.0.0", "--port", "8080"]

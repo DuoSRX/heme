@@ -2,7 +2,7 @@
 # Usage:
 #   irm https://heme.cc/install.ps1 | iex
 #   $env:HEME_SERVER = "1"; irm https://heme.cc/install.ps1 | iex
-#   $env:HEME_VERSION = "v0.7.3"; irm https://heme.cc/install.ps1 | iex
+#   $env:HEME_VERSION = "v0.7.4"; irm https://heme.cc/install.ps1 | iex
 
 $ErrorActionPreference = "Stop"
 

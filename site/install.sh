@@ -3,7 +3,7 @@
 # Usage:
 #   curl -fsSL https://heme.cc/install.sh | sh
 #   curl -fsSL https://heme.cc/install.sh | sh -s -- --server
-#   curl -fsSL https://heme.cc/install.sh | sh -s -- --version v0.7.3 --dir ~/.local/bin
+#   curl -fsSL https://heme.cc/install.sh | sh -s -- --version v0.7.4 --dir ~/.local/bin
 
 set -eu
 
@@ -20,7 +20,7 @@ Usage:
   install.sh [--version TAG] [--dir DIR] [--server]
 
 Options:
-  --version TAG   Release tag to install (e.g. v0.7.3). Defaults to latest release.
+  --version TAG   Release tag to install (e.g. v0.7.4). Defaults to latest release.
   --dir DIR       Destination directory (default: ~/.local/bin, or $HEME_INSTALL_DIR).
   --server        Also install the standalone heme-server HTTP CDN binary.
   -h, --help      Show this help message.
