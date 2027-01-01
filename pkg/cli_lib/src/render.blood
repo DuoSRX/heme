@@ -198,18 +198,13 @@ priv fn srgb_transform_for_meta(meta: heme.core.ImageMeta, icc: [u8])
     heme.ops.build_icc_transform(profile, heme.ops.IccProfile.srgb(), heme.ops.IccTransformOptions {})?
 }
 
-priv fn format_supports_icc(fmt: heme.codecs.CodecFormat) -> bool {
-    !(fmt is .Gif | .Ico | .Qoi | .Bmp | .Tga | .Pdf)
-}
-
-priv fn format_supports_cmyk(fmt: heme.codecs.CodecFormat) -> bool {
-    fmt is .Jpeg | .Tiff
-}
-
-priv fn steps_invalidate_icc(meta: heme.core.ImageMeta, job: Job) -> bool {
+priv fn needs_icc_conversion(
+    layout: heme.core.ChannelLayout, job: Job, target: Option<heme.codecs.CodecFormat>, tonemap: bool = false,
+) -> bool {
+    if job.to_srgb || tonemap || job.encode.requires_srgb(target, layout) { return true }
     if job.lut is .Some || job.flatten_after_lut is .Some { return true }
-    let gray = meta.layout is .Gray | .GrayAlpha
-    let alpha = meta.layout.has_alpha()
+    let gray = layout is .Gray | .GrayAlpha
+    let alpha = layout.has_alpha()
     for step in job.steps {
         match step {
             .Flatten(_) => if alpha { return true },
@@ -221,19 +216,6 @@ priv fn steps_invalidate_icc(meta: heme.core.ImageMeta, job: Job) -> bool {
     false
 }
 
-priv fn needs_icc_conversion(
-    meta: heme.core.ImageMeta, job: Job, target: Option<heme.codecs.CodecFormat>, tonemap: bool = false,
-) -> bool {
-    if job.to_srgb || tonemap || job.encode.strip_metadata || steps_invalidate_icc(meta, job) {
-        return true
-    }
-    if target is .Some(fmt) {
-        if !format_supports_icc(fmt) { return true }
-        if meta.layout == .Cmyk && !format_supports_cmyk(fmt) { return true }
-    }
-    false
-}
-
 // Apply the source profile before operations such as flatten, grayscale,
 // resize, or metadata stripping invalidate or discard it. Untagged CMYK
 // uses the standard four-ink conversion in the DAG.
@@ -241,7 +223,7 @@ priv fn prepare_image(
     move image: heme.core.RasterImage, mut metadata: heme.codecs.ImageMetadata, job: Job,
     target: Option<heme.codecs.CodecFormat> = .None, tonemap: bool = false,
 ) -> (heme.core.RasterImage, bool) needs { std.tasks.Tasks } fails { heme.core.HemeError } {
-    let convert = needs_icc_conversion(image.meta, job, target, tonemap)
+    let convert = needs_icc_conversion(image.meta.layout, job, target, tonemap)
     let strict = job.to_srgb || tonemap || job.strict_color
     let converted_from_gray = false
     if !metadata.icc.is_empty() {
@@ -527,18 +509,15 @@ priv fn transform_animated(move data: Vec<u8>, format: heme.codecs.CodecFormat, 
     per_frame.max_pixels = job.max_pixels / count
     // The streaming callback has no container metadata. Build a single
     // transform for all profiled WebP frames, including AVIF destinations.
-    let grayscale = false
-    let flatten = false
     let smart = false
     let trim = false
     for step in job.steps {
-        if step is .Grayscale { grayscale = true }
-        if step is .Flatten { flatten = true }
         if step is .SmartCrop { smart = true }
         if step is .Trim { trim = true }
     }
-    let icc_step = grayscale || flatten || job.to_srgb || job.strict_color || job.encode.strip_metadata
-        || !format_supports_icc(format) || job.lut is .Some
+    // Displayed WebP canvases use RGBA. Route all color-dependent edits
+    // through the same profile decision as the still-image path.
+    let icc_step = job.strict_color || needs_icc_conversion(.Rgba, job, .Some(format))
     let manage_profile = src_fmt == .Webp && icc_step
         && data.view_of().find(0, data.len(), b"ICCP") < data.len()
     if src_fmt == .Avif || format == .Avif || manage_profile || trim {
@@ -548,7 +527,7 @@ priv fn transform_animated(move data: Vec<u8>, format: heme.codecs.CodecFormat, 
             heme.codecs.decode_animated(data, options)?
         }
         let need_convert = !anim.metadata.icc.is_empty()
-            && needs_icc_conversion(anim.frames[0].image.meta, job, .Some(format))
+            && needs_icc_conversion(anim.frames[0].image.meta.layout, job, .Some(format))
         let strict = job.to_srgb || job.strict_color
         let profile: Option<heme.ops.IccTransform> = .None
         if !anim.metadata.icc.is_empty() {
@@ -568,7 +547,7 @@ priv fn transform_animated(move data: Vec<u8>, format: heme.codecs.CodecFormat, 
         let out = heme.codecs.map_animated_frames(anim, { frame =>
             render_animated_frame(animation_image(frame, profile)?, per_frame)?
         })?
-        if need_convert || grayscale { out.metadata.icc.clear() }
+        if need_convert { out.metadata.icc.clear() }
         let bytes = if format == .Avif {
             heme.codecs.encode_avif_animated_full_parallel(out, job.encode)?
         } else {
@@ -633,7 +612,8 @@ priv fn edit_gain_map(move bundle: heme.codecs.GainMapBundle, job: Job)
 
 // Only a requested tone map requires a decodable secondary. Keep errors
 // from subsequent edits and encoding distinct from a broken gain image.
-priv fn read_gain_map(data: [u8], job: Job) -> Option<heme.codecs.GainMapBundle>
+priv fn read_gain_map(data: [u8], job: Job, target: Option<heme.codecs.CodecFormat> = .None)
+    -> Option<heme.codecs.GainMapBundle>
     needs { std.tasks.Tasks } fails { heme.core.HemeError } {
     if (job.page ?? 0u32) != 0 || !heme.codecs.has_gain_map(data) || heme.codecs.is_animated(data) { return .None }
     let decoded = match try heme.codecs.decode_with_gain_map_parallel(data, decode_options(job)) {
@@ -644,7 +624,7 @@ priv fn read_gain_map(data: [u8], job: Job) -> Option<heme.codecs.GainMapBundle>
         },
     }
     let .Some(bundle) = decoded else { return .None }
-    let (base_img, _) = prepare_image(move bundle.base.image, mut bundle.base.metadata, job, .None, job.hdr_tonemap is .Some)?
+    let (base_img, _) = prepare_image(move bundle.base.image, mut bundle.base.metadata, job, target, job.hdr_tonemap is .Some)?
     bundle.base.image = move base_img
     .Some(move bundle)
 }
@@ -659,7 +639,7 @@ priv fn gain_map_product(data: [u8], target: Option<heme.codecs.CodecFormat>, jo
     -> Option<Product> needs { std.tasks.Tasks } fails { heme.core.HemeError } {
     let .Some(format) = target else { return .None }
     if job.hdr_tonemap is .None && !preserve_gain_map(format, job) { return .None }
-    let .Some(bundle) = read_gain_map(data, job)? else { return .None }
+    let .Some(bundle) = read_gain_map(data, job, target)? else { return .None }
     if job.hdr_tonemap is .Some(exposure) {
         let hdr = heme.codecs.apply_gain_map(bundle.base.image, bundle.gain_map, bundle.metadata,
             std.f32.max(bundle.metadata.base_hdr_headroom, bundle.metadata.alternate_hdr_headroom))?
@@ -788,7 +768,7 @@ priv fn windowed_graph(move pipe: heme.core.Pipeline, meta: heme.core.ImageMeta,
     target_fmt: Option<heme.codecs.CodecFormat> = .None) -> FileGraph fails { heme.core.HemeError } {
     let color: Option<WindowColor> = .None
     let out = meta
-    let convert = needs_icc_conversion(meta, job, target_fmt)
+    let convert = needs_icc_conversion(meta.layout, job, target_fmt)
     let strict = job.to_srgb || job.strict_color
     let collapse_gray = false
     if !metadata.icc.is_empty() {

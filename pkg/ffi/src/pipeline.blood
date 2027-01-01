@@ -454,7 +454,8 @@ priv fn steps_invalidate_icc(meta: heme.core.ImageMeta, steps: Vec<Step>) -> boo
     false
 }
 
-priv fn render(input: [u8], ops: [u8], rgba: bool, strip_profile: bool = false, strict_color: bool = false)
+priv fn render(input: [u8], ops: [u8], rgba: bool, strict_color: bool = false,
+    target: Option<heme.codecs.CodecFormat> = .None, encode: heme.codecs.EncodeOptions = heme.codecs.EncodeOptions {})
     -> heme.codecs.DecodedImage needs { std.tasks.Tasks } fails { heme.core.HemeError } {
     if ops.len() > 8192 { fail .LimitExceeded { detail: "ops string too long" } }
     let spec = std.text.from_utf8_slice(ops) ?? fail .InvalidParameter { detail: "ops must be UTF-8" }
@@ -464,7 +465,7 @@ priv fn render(input: [u8], ops: [u8], rgba: bool, strip_profile: bool = false, 
     let decoded = heme.codecs.decode_image_parallel(input, options)?
     // Convert before layout changes, alpha compositing, Lab ops, RGBA output,
     // or metadata stripping discard or invalidate the source profile.
-    let convert_icc = rgba || strip_profile || decoded.image.meta.layout == .Cmyk
+    let convert_icc = rgba || encode.requires_srgb(target, decoded.image.meta.layout)
         || steps_invalidate_icc(decoded.image.meta, steps)
     let converted_from_gray = false
     if !decoded.metadata.icc.is_empty() {

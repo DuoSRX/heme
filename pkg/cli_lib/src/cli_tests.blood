@@ -655,6 +655,10 @@ test "CLI to-srgb converts untagged CMYK and page selects a streamed TIFF direct
         let profiled = heme.codecs.decode_png(std.sys.Fs.read(out)?, heme.codecs.DecodeOptions {})?
         assert profiled.metadata.icc.is_empty()
         assert profiled.image.tile.u8_data.view_of() == b"\xff\xff\xff\x00\x00\x00"
+        let rgb_tiff = temp.join("rgb.tif")?
+        assert execute(["convert", path.clone(), rgb_tiff.clone(), "--strict-color"]) == 0
+        let converted = heme.codecs.decode_tiff(std.sys.Fs.read(rgb_tiff)?, heme.codecs.DecodeOptions {})?
+        assert converted.metadata.icc.is_empty() && converted.image.tile == profiled.image.tile
 
         let data = heme.codecs.encode_tiff(pattern(8)?, md, raw)?
         let first = data.view_of().load_u32_le(4).to_u64()
@@ -825,7 +829,7 @@ test "CLI orient honors late JPEG APP1, preserves camera data and updates dimens
     }
 }
 
-test "CLI animated WebP converts Display P3 before AVIF encoding" {
+test "CLI animated WebP converts Display P3 before color edits and explicit sRGB output" {
     provide { std.tasks.PoolTasks } {
         let anim = cli_animation()?
         anim.metadata.icc = cli_p3_profile()
@@ -839,6 +843,15 @@ test "CLI animated WebP converts Display P3 before AVIF encoding" {
         let job = Job { steps: [], to_srgb: true, format: .Some(.Avif), encode: options }
         let gray = transform(webp.clone(), Job { steps: [.Grayscale], format: .Some(.Webp), encode: options })?
         assert heme.codecs.decode_animated(gray.bytes, heme.codecs.DecodeOptions {})?.metadata.icc.is_empty()
+        for ops in ["lut3d:noir", "sharpen_lab:1:0.8"] {
+            let edit = Job { steps: parse_ops(ops)?, format: .Some(.Webp), encode: options }
+            let actual = transform(webp.clone(), edit)?
+            edit.to_srgb = true
+            let expected = transform(webp.clone(), edit)?
+            let decoded = heme.codecs.decode_animated(actual.bytes, heme.codecs.DecodeOptions {})?
+            assert decoded.metadata.icc.is_empty()
+            assert decoded.frames == heme.codecs.decode_animated(expected.bytes, heme.codecs.DecodeOptions {})?.frames
+        }
         let avif = transform(move webp, job)?
         let frames = heme.codecs.decode_avif_animated(avif.bytes, heme.codecs.DecodeOptions {})?
         assert frames.len() == 2 && frames[0].delay_ms == 90
@@ -1179,6 +1192,9 @@ test "CLI HDR converts JPEG to AVIF and back, reports headroom on stdin and keep
         let out = temp.join("out.jpg")?
         let data = cli_hdr(2, .Normal, true)?
         std.sys.Fs.write(src, data)?
+        assert execute(["convert", src.clone(), out.clone(), "--subsampling", "gray", "--strict-color"]) == 0
+        let mono = cli_read_hdr(out)?
+        assert mono.base.image.meta.layout == .Gray && mono.base.metadata.icc.is_empty()
         assert execute(["convert", src.clone(), avif.clone(), "--to-srgb", "--lossless"]) == 0
         let a = cli_read_hdr(avif)?
         assert a.base.format == .Avif && a.base.metadata.icc.is_empty()
@@ -1416,6 +1432,14 @@ test "CLI converts embedded ICC before flatten, grayscale, strip and strict-colo
         let out_qoi = temp.join("out.qoi")?
         std.sys.Fs.write(src, linear_png)?
 
+        let webp = temp.join("gray.webp")?
+        assert execute(["convert", src.clone(), webp.clone(), "--lossless", "--strict-color"]) == 0
+        assert execute(["convert", src.clone(), out.clone(), "--palette"]) == 0
+        for path in [webp, out.clone()] {
+            let decoded = heme.codecs.decode_image(std.sys.Fs.read(path)?, heme.codecs.DecodeOptions {})?
+            assert decoded.metadata.icc.is_empty() && decoded.image.tile.u8_data == [188u8, 188, 188, 77]
+        }
+
         // Streaming PNG path: --flatten #ff0000 must yield sRGB (235, 57, 57), not raw (217, 39, 39).
         assert execute(["convert", src.clone(), out.clone(), "--flatten", "#ff0000"]) == 0
         let flat_red = heme.codecs.decode_png(std.sys.Fs.read(out)?, heme.codecs.DecodeOptions {})?
@@ -1452,6 +1476,12 @@ test "CLI converts embedded ICC before flatten, grayscale, strip and strict-colo
             heme.codecs.EncodeOptions {},
         )?
         std.sys.Fs.write(p3_src, p3_png)?
+        let jpeg = temp.join("gray.jpg")?
+        assert execute(["convert", p3_src.clone(), jpeg.clone(), "--subsampling", "gray", "--strict-color"]) == 0
+        let mono = heme.codecs.decode_jpeg(std.sys.Fs.read(jpeg)?, heme.codecs.DecodeOptions {})?
+        assert mono.image.meta.layout == .Gray && mono.metadata.icc.is_empty()
+        assert execute(["convert", p3_src.clone(), jpeg.clone(), "--subsampling", "gray", "--to-srgb"]) == 0
+        assert mono.image.tile == heme.codecs.decode_jpeg(std.sys.Fs.read(jpeg)?, heme.codecs.DecodeOptions {})?.image.tile
         assert execute(["convert", p3_src.clone(), out.clone(), "--flatten", "#ff0000"]) == 0
         let p3_flat = heme.codecs.decode_png(std.sys.Fs.read(out)?, heme.codecs.DecodeOptions {})?
         assert p3_flat.metadata.icc.is_empty() && p3_flat.image.tile.u8_data == [220u8, 18, 6]

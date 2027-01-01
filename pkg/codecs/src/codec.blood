@@ -61,6 +61,22 @@ pub fn EncodeOptions.default() -> EncodeOptions {
     EncodeOptions {}
 }
 
+/// Convert tagged samples before a destination drops the profile or changes
+/// its color channels. None means a rendered raster with no selected encoder.
+pub fn EncodeOptions.requires_srgb(o: EncodeOptions, target: Option<CodecFormat>, layout: heme.core.ChannelLayout) -> bool {
+    // The JPEG and TIFF decoders support CMYK, but their encoders do not.
+    if o.strip_metadata || layout == .Cmyk { return true }
+    let .Some(fmt) = target else { return false }
+    let gray = layout is .Gray | .GrayAlpha
+    match fmt {
+        .Gif | .Ico | .Qoi | .Bmp | .Tga | .Pdf => true,
+        .Webp => gray,
+        .Png => gray && o.palette,
+        .Jpeg => if o.subsampling is .Some(s) { gray != (s == .Gray) } else { false },
+        _ => false,
+    }
+}
+
 /// Optional preserved metadata blocks carried alongside a decoded or encoded image.
 @derive(Eq, Show)
 pub struct ImageMetadata {

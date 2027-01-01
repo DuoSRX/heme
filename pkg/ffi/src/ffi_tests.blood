@@ -141,7 +141,7 @@ test "native RGBA converts embedded ICC before operations and preserves straight
         let preview = render(png, b"", true)?
         assert preview.metadata.icc.is_empty() && preview.image.meta.color_space == .Srgb
         assert rgba_bytes(move preview.image) == [188u8, 188, 188, 77]
-        let stripped = render(png, b"", false, true)?
+        let stripped = render(png, b"", false, false, .Some(.Png), heme.codecs.EncodeOptions { strip_metadata: true })?
         assert stripped.metadata.icc.is_empty() && stripped.image.meta.icc == .None
         assert stripped.image.tile.u8_data == [188u8, 188, 188, 77]
         // Flattening alpha composites in sRGB after applying the embedded linear gray ICC.
@@ -164,6 +164,24 @@ test "native RGBA converts embedded ICC before operations and preserves straight
         let opaque_flat = render(opaque_png, b"flatten:#ff0000", false)?
         assert !opaque_flat.metadata.icc.is_empty() && opaque_flat.image.tile.u8_data == [128u8]
         assert (try render(png, b"shlab:1:-1", false)).is_err()
+    }
+}
+
+test "native encoders convert linear gray before expanding to RGB" {
+    provide { Buffers, std.tasks.PoolTasks } {
+        let png = linear_gray_png()?
+        let expected = [188u8, 188, 188, 77]
+        for strict in [0u32, 64u32] {
+            let webp = take_ffi_bytes(heme_transcode(png, b"", b"webp", 85, strict | 1))
+            let palette = take_ffi_bytes(heme_transcode(png, b"", b"png", 85, strict | 4))
+            for encoded in [webp, palette] {
+                let decoded = heme.codecs.decode_image(encoded, heme.codecs.DecodeOptions {})?
+                assert decoded.metadata.icc.is_empty()
+                assert take_ffi_bytes(heme_render_rgba_flags(encoded, b"", 64)) == expected
+            }
+        }
+        let kept = take_ffi_bytes(heme_transcode(png, b"", b"png", 85, 64))
+        assert heme.codecs.decode_png(kept, heme.codecs.DecodeOptions {})?.metadata.icc == linear_gray_icc()
     }
 }
 

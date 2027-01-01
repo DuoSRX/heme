@@ -4,6 +4,12 @@ All notable changes to Heme are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Heme adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- Convert profiled gray samples to sRGB before WebP, indexed PNG, or color JPEG encoding. Grayscale JPEG output now applies the source RGB profile before dropping it. The CLI also converts CMYK for JPEG and TIFF output.
+- Apply embedded profiles before LUT presets and Lab sharpening on animated WebP. Preserve compatible HDR gain maps during strict Wasm transcoding.
+
 ## [0.7.3] - 2027-01-01
 
 ### Added

@@ -204,6 +204,8 @@ priv fn ultra_hdr_jpeg() -> Vec<u8> fails { heme.core.HemeError } {
 
 test "Wasm probes Ultra HDR JPEG and preserves both rasters in lossless AVIF and resized JPEG" {
     let jpg = ultra_hdr_jpeg()?
+    let strict = transcode_image_with_options(jpg, "", "jpeg", 100, TranscodeFlags { strict_color: true })?
+    assert heme.codecs.has_gain_map(strict)
     let avif = transcode_image(jpg, "orient", "avif", 100, true)?
     let small = transcode_image(jpg, "resize:8x8:cover:nearest", "jpg", 100, false)?
     for (data, format, w, h) in [(jpg, heme.codecs.CodecFormat.Jpeg, 32u32, 16u32),
@@ -392,6 +394,18 @@ priv fn linear_gray_png() -> Vec<u8> fails { heme.core.HemeError } {
     let meta = heme.core.ImageMeta.new(1, 1, .U8, .GraySrgb, .GrayAlpha)?
     let img = heme.core.RasterImage.from_u8(meta, [128u8, 77])?
     heme.codecs.encode_png(img, heme.codecs.ImageMetadata { exif: [], icc }, heme.codecs.EncodeOptions {})?
+}
+
+test "Wasm encoders convert linear gray before expanding to RGB" {
+    let png = linear_gray_png()?
+    for fmt in ["webp", "png8", "jpeg-444"] {
+        let encoded = transcode_image_with_options(png, "", fmt, 100,
+            TranscodeFlags { strict_color: true, lossless: fmt == "webp" })?
+        let decoded = heme.codecs.decode_image(encoded, heme.codecs.DecodeOptions {})?
+        assert decoded.metadata.icc.is_empty()
+        let alpha = if fmt == "jpeg-444" { 255u8 } else { 77u8 }
+        assert run_pipeline_rgba(encoded, "", 1, true)?.rgba == [188u8, 188, 188, alpha]
+    }
 }
 
 test "Wasm converts embedded ICC before flatten, grayscale and strict color mode" {

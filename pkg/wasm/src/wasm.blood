@@ -92,13 +92,11 @@ priv fn steps_invalidate_icc(meta: heme.core.ImageMeta, steps: Vec<Step>) -> boo
     false
 }
 
-priv fn decode_frame(
-    input: [u8], options: heme.codecs.DecodeOptions, convert_profile: bool, strict_color: bool = false,
-) -> (heme.codecs.DecodedImage, bool) fails { heme.core.HemeError } {
-    let decoded = heme.codecs.decode_image(input, options)?
+priv fn prepare_icc(mut decoded: heme.codecs.DecodedImage, convert_profile: bool, strict_color: bool)
+    -> bool fails { heme.core.HemeError } {
     let converted_from_gray = false
     if !decoded.metadata.icc.is_empty() {
-        if convert_profile || decoded.image.meta.layout == .Cmyk {
+        if convert_profile {
             let was_gray = decoded.image.meta.layout is .Gray | .GrayAlpha
             if strict_color {
                 decoded.image = try_icc_to_srgb(decoded.image, decoded.metadata.icc)?
@@ -113,36 +111,20 @@ priv fn decode_frame(
             validate_icc_profile(decoded.image.meta, decoded.metadata.icc)?
         }
     }
-    (move decoded, converted_from_gray)
+    converted_from_gray
 }
 
 priv fn render(
-    input: [u8], ops_spec: str, strip_height: u32, preview: bool, strip_profile: bool = false,
-    strict_color: bool = false,
+    input: [u8], ops_spec: str, strip_height: u32, preview: bool, strict_color: bool = false,
+    target: Option<heme.codecs.CodecFormat> = .None, encode: heme.codecs.EncodeOptions = heme.codecs.EncodeOptions {},
 ) -> Frame fails { heme.core.HemeError } {
     let steps = parse_ops(ops_spec)?
     let plan = shrink_plan(input, steps)
     let options = decode_options(input, plan.0)
     let decoded = heme.codecs.decode_image(input, options)?
-    let convert_icc = preview || strip_profile || decoded.image.meta.layout == .Cmyk
+    let convert_icc = preview || encode.requires_srgb(target, decoded.image.meta.layout)
         || steps_invalidate_icc(decoded.image.meta, steps)
-    let converted_from_gray = false
-    if !decoded.metadata.icc.is_empty() {
-        if convert_icc {
-            let was_gray = decoded.image.meta.layout is .Gray | .GrayAlpha
-            if strict_color {
-                decoded.image = try_icc_to_srgb(decoded.image, decoded.metadata.icc)?
-                converted_from_gray = was_gray
-            } else if (try try_icc_to_srgb(decoded.image, decoded.metadata.icc)) is .Ok(converted) {
-                decoded.image = move converted
-                converted_from_gray = was_gray
-            }
-            decoded.image.meta.icc = .None
-            decoded.metadata.icc.clear()
-        } else if strict_color {
-            validate_icc_profile(decoded.image.meta, decoded.metadata.icc)?
-        }
-    }
+    let converted_from_gray = prepare_icc(mut decoded, convert_icc, strict_color)?
     let pipe = heme.core.Pipeline.new()
     let id = pipe.add_raster(move decoded.image)?
     if pipe.meta_of(id)?.layout == .Cmyk { id = pipe.add_convert_color(id, .Srgb)? }
@@ -226,7 +208,7 @@ priv fn telemetry(
 pub fn run_pipeline_rgba(
     input: [u8], ops_spec: str, strip_height: u32, strict_color: bool = false,
 ) -> heme.wasm.api.WasmRenderResult fails { heme.core.HemeError } {
-    let frame = render(input, ops_spec, strip_height, true, false, strict_color)?
+    let frame = render(input, ops_spec, strip_height, true, strict_color)?
     let m = frame.image.meta
     let rgba = rgba_bytes(move frame.image)
     heme.wasm.api.WasmRenderResult { rgba: move rgba, width: m.width, height: m.height, meta_json: move frame.meta_json }
@@ -261,7 +243,8 @@ priv struct ComparisonImage {
 // Preserve source precision and avoid rendering another full raster for an
 // already oriented RGB or grayscale image.
 priv fn comparison_image(input: [u8], auto_orient: bool) -> ComparisonImage fails { heme.core.HemeError } {
-    let (decoded, _) = decode_frame(input, decode_options(input), true)?
+    let decoded = heme.codecs.decode_image(input, decode_options(input))?
+    let _ = prepare_icc(mut decoded, true, false)?
     let image = move decoded.image
     let cmyk = image.meta.layout == .Cmyk
     if cmyk || (auto_orient && image.meta.orientation != .Normal) {
@@ -437,16 +420,17 @@ pub fn transcode_image_with_options(
         },
     }
     options.strip_metadata = flags.strip_metadata
-    if !flags.strip_metadata && !flags.strict_color && (fmt == .Avif || (fmt == .Jpeg && !flags.lossless)) && heme.codecs.has_gain_map(input) {
+    if !flags.strip_metadata && (fmt == .Avif || (fmt == .Jpeg && !flags.lossless)) && heme.codecs.has_gain_map(input) {
         let steps = parse_ops(ops_spec)?
         // A damaged secondary must not prevent rendering a valid primary.
         let decode = decode_options(input)
         if gain_map_compatible(steps) && (try heme.codecs.decode_with_gain_map(input, decode)) is .Ok(.Some(bundle)) {
+            let convert = options.requires_srgb(.Some(fmt), bundle.base.image.meta.layout)
+            let _ = prepare_icc(mut bundle.base, convert, flags.strict_color)?
             return transcode_gain_map(move bundle, decode, steps, fmt, options)?
         }
     }
-    let strip_profile = flags.strip_metadata || fmt is .Gif | .Ico | .Qoi | .Bmp | .Tga | .Pdf
-    let frame = render(input, ops_spec, 64, false, strip_profile, flags.strict_color)?
+    let frame = render(input, ops_spec, 64, false, flags.strict_color, .Some(fmt), options)?
     heme.codecs.update_exif_dimensions(mut frame.metadata.exif, frame.image.meta.width, frame.image.meta.height)
     heme.codecs.encode_image(frame.image, fmt, frame.metadata, options)?
 }
@@ -467,7 +451,8 @@ pub fn optimize_image(
             if fmt is .Gif | .Ico | .Qoi | .Bmp | .Tga | .Pdf { strip_profile = true }
         }
     }
-    let frame = render(input, ops_spec, 64, false, strip_profile, strict_color)?
+    let frame = render(input, ops_spec, 64, false, strict_color, .None,
+        heme.codecs.EncodeOptions { strip_metadata: strip_profile })?
     let m = frame.image.meta
     heme.codecs.update_exif_dimensions(mut frame.metadata.exif, m.width, m.height)
     let result = heme.codecs.optimize_image(frame.image, frame.metadata, options)?

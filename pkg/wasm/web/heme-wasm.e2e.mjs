@@ -44,6 +44,17 @@ test("compiled heme.wasm runs ABI v1, HDR transcoding and optimization with zero
   const instance = await WebAssembly.instantiate(mod, {});
   const heme = new HemeWasm(instance);
 
+  // Gray 128 with an identity ICC transfer curve and alpha 77.
+  const gray = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAOWlDQ1BJQ0MAAHicY2BgmMMABCwMEOAe5BgZERmlwIAEEpOLCxhoBxizQ4KcgfQEIOZJLi0qg0kAAKIOCFepEuo+AAAAC0lEQVR4nGNo8AUAAVAAzgnQ7vQAAAAASUVORK5CYII=",
+    "base64"
+  );
+  const strict = { strictColor: true };
+  for (const fmt of ["webp", "png8"]) {
+    const encoded = heme.transcode(gray, "", fmt, 100, true, strict);
+    assert.deepEqual([...heme.render(encoded.bytes, "", 1, strict).rgba], [188, 188, 188, 77]);
+  }
+
   // 1. Probe SVG
   const svgInfo = heme.probe(SAMPLE_SVG);
   assert.equal(svgInfo.format, "svg");

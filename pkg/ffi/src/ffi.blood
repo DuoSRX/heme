@@ -104,7 +104,7 @@ pub fn heme_render_rgba_flags(input: [u8], ops: [u8], flags: u32) -> HemeBuffer 
         if (flags & ~64u32) != 0u32 { return error("unknown render flags") }
         try {
             let strict_color = (flags & 64u32) != 0u32
-            let frame = render(input, ops, true, false, strict_color)?
+            let frame = render(input, ops, true, strict_color)?
             let m = frame.image.meta
             result(rgba_bytes(move frame.image), m.width, m.height, 1)
         } catch { err => error(std.text.show(err)) }
@@ -131,8 +131,7 @@ pub fn heme_transcode(input: [u8], ops: [u8], format: [u8], quality: u8, flags: 
         try {
             let options = encode_options(quality, flags)?
             let strict_color = (flags & 64) != 0
-            let strip_profile = options.strip_metadata || fmt is .Gif | .Ico | .Qoi | .Bmp | .Tga | .Pdf
-            let frame = render(input, ops, false, strip_profile, strict_color)?
+            let frame = render(input, ops, false, strict_color, .Some(fmt), options)?
             let m = frame.image.meta
             heme.codecs.update_exif_dimensions(mut frame.metadata.exif, m.width, m.height)
             let bytes = heme.codecs.encode_image_parallel(frame.image, fmt, frame.metadata, options)?

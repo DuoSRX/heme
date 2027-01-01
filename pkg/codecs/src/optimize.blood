@@ -167,8 +167,7 @@ priv fn optimize_prefer(a: OptimizeCandidate, b: OptimizeCandidate, limit: u64, 
 
 // Carry the original samples only when the output can describe their profile.
 priv fn optimize_tagged(job: Optimization, format: CodecFormat, enc: EncodeOptions) -> bool {
-    if job.profile is .None || format is .Gif | .Qoi { return false }
-    job.source.meta.channels() >= 3 || !(format == .Webp || enc.palette)
+    job.profile is .Some && !enc.requires_srgb(.Some(format), job.source.meta.layout)
 }
 
 priv fn optimize_encode(job: Optimization, format: CodecFormat, enc: EncodeOptions)
