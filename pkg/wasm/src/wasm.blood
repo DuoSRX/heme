@@ -67,30 +67,87 @@ priv fn try_icc_to_srgb(image: heme.core.RasterImage, icc: [u8])
     heme.ops.apply_icc_transform(image, xform)?
 }
 
-priv fn decode_frame(input: [u8], options: heme.codecs.DecodeOptions, convert_profile: bool)
-    -> heme.codecs.DecodedImage fails { heme.core.HemeError } {
-    let decoded = heme.codecs.decode_image(input, options)?
-    if (convert_profile || decoded.image.meta.layout == .Cmyk) && !decoded.metadata.icc.is_empty() {
-        if (try try_icc_to_srgb(decoded.image, decoded.metadata.icc)) is .Ok(converted) {
-            decoded.image = move converted
-        }
-        decoded.image.meta.icc = .None
-        decoded.metadata.icc.clear()
+priv fn validate_icc_profile(meta: heme.core.ImageMeta, icc: [u8]) fails { heme.core.HemeError } {
+    let profile = heme.ops.parse_icc_profile(icc)?
+    let expected: u8 = match profile.color_space {
+        .Gray => 1u8,
+        .Cmyk => 4u8,
+        _ => 3u8,
     }
-    move decoded
+    let actual = if meta.layout.has_alpha() { meta.channels() - 1u8 } else { meta.channels() }
+    if actual != expected { fail .ChannelMismatch { expected, actual } }
+    let _ = heme.ops.build_icc_transform(profile, heme.ops.IccProfile.srgb(), heme.ops.IccTransformOptions {})?
+}
+
+priv fn steps_invalidate_icc(meta: heme.core.ImageMeta, steps: Vec<Step>) -> bool {
+    let gray = meta.layout is .Gray | .GrayAlpha
+    let alpha = meta.layout.has_alpha()
+    for step in steps {
+        match step {
+            .Flatten(_) => if alpha { return true },
+            .Grayscale => if !gray { return true },
+            _ => {},
+        }
+    }
+    false
+}
+
+priv fn decode_frame(
+    input: [u8], options: heme.codecs.DecodeOptions, convert_profile: bool, strict_color: bool = false,
+) -> (heme.codecs.DecodedImage, bool) fails { heme.core.HemeError } {
+    let decoded = heme.codecs.decode_image(input, options)?
+    let converted_from_gray = false
+    if !decoded.metadata.icc.is_empty() {
+        if convert_profile || decoded.image.meta.layout == .Cmyk {
+            let was_gray = decoded.image.meta.layout is .Gray | .GrayAlpha
+            if strict_color {
+                decoded.image = try_icc_to_srgb(decoded.image, decoded.metadata.icc)?
+                converted_from_gray = was_gray
+            } else if (try try_icc_to_srgb(decoded.image, decoded.metadata.icc)) is .Ok(converted) {
+                decoded.image = move converted
+                converted_from_gray = was_gray
+            }
+            decoded.image.meta.icc = .None
+            decoded.metadata.icc.clear()
+        } else if strict_color {
+            validate_icc_profile(decoded.image.meta, decoded.metadata.icc)?
+        }
+    }
+    (move decoded, converted_from_gray)
 }
 
 priv fn render(
     input: [u8], ops_spec: str, strip_height: u32, preview: bool, strip_profile: bool = false,
+    strict_color: bool = false,
 ) -> Frame fails { heme.core.HemeError } {
     let steps = parse_ops(ops_spec)?
     let plan = shrink_plan(input, steps)
     let options = decode_options(input, plan.0)
-    let decoded = decode_frame(input, options, preview || strip_profile)?
+    let decoded = heme.codecs.decode_image(input, options)?
+    let convert_icc = preview || strip_profile || decoded.image.meta.layout == .Cmyk
+        || steps_invalidate_icc(decoded.image.meta, steps)
+    let converted_from_gray = false
+    if !decoded.metadata.icc.is_empty() {
+        if convert_icc {
+            let was_gray = decoded.image.meta.layout is .Gray | .GrayAlpha
+            if strict_color {
+                decoded.image = try_icc_to_srgb(decoded.image, decoded.metadata.icc)?
+                converted_from_gray = was_gray
+            } else if (try try_icc_to_srgb(decoded.image, decoded.metadata.icc)) is .Ok(converted) {
+                decoded.image = move converted
+                converted_from_gray = was_gray
+            }
+            decoded.image.meta.icc = .None
+            decoded.metadata.icc.clear()
+        } else if strict_color {
+            validate_icc_profile(decoded.image.meta, decoded.metadata.icc)?
+        }
+    }
     let pipe = heme.core.Pipeline.new()
     let id = pipe.add_raster(move decoded.image)?
     if pipe.meta_of(id)?.layout == .Cmyk { id = pipe.add_convert_color(id, .Srgb)? }
     let first = plan.1
+    let collapse_gray = converted_from_gray && !preview
     let original: Option<heme.core.RasterImage> = .None
     for step in steps {
         // Score and crop the same raster. Keep only the first source for
@@ -106,8 +163,17 @@ priv fn render(
             pipe = heme.core.Pipeline.new()
             id = pipe.add_raster(move stage)?
         }
-        let gray = pipe.meta_of(id)?.layout is .Gray | .GrayAlpha
+        let before = pipe.meta_of(id)?
+        let gray = before.layout is .Gray | .GrayAlpha
         id = apply_step(mut pipe, id, step, first, options.max_pixels)?
+        if collapse_gray && before.layout.has_alpha() {
+            if step is .Flatten(rgb) {
+                if rgb[0] == rgb[1] && rgb[1] == rgb[2] {
+                    id = heme.ops.add_grayscale(mut pipe, id)?
+                }
+                collapse_gray = false
+            }
+        }
         let m = pipe.meta_of(id)?
         if gray != (m.layout is .Gray | .GrayAlpha) {
             decoded.metadata.icc.clear()
@@ -158,9 +224,9 @@ priv fn telemetry(
 
 /// Measure the preview against its decoded source, including any JPEG IDCT shrink.
 pub fn run_pipeline_rgba(
-    input: [u8], ops_spec: str, strip_height: u32,
+    input: [u8], ops_spec: str, strip_height: u32, strict_color: bool = false,
 ) -> heme.wasm.api.WasmRenderResult fails { heme.core.HemeError } {
-    let frame = render(input, ops_spec, strip_height, true)?
+    let frame = render(input, ops_spec, strip_height, true, false, strict_color)?
     let m = frame.image.meta
     let rgba = rgba_bytes(move frame.image)
     heme.wasm.api.WasmRenderResult { rgba: move rgba, width: m.width, height: m.height, meta_json: move frame.meta_json }
@@ -195,7 +261,7 @@ priv struct ComparisonImage {
 // Preserve source precision and avoid rendering another full raster for an
 // already oriented RGB or grayscale image.
 priv fn comparison_image(input: [u8], auto_orient: bool) -> ComparisonImage fails { heme.core.HemeError } {
-    let decoded = decode_frame(input, decode_options(input), true)?
+    let (decoded, _) = decode_frame(input, decode_options(input), true)?
     let image = move decoded.image
     let cmyk = image.meta.layout == .Cmyk
     if cmyk || (auto_orient && image.meta.orientation != .Normal) {
@@ -342,8 +408,21 @@ priv fn transcode_gain_map(
     heme.codecs.encode_gain_map_bundle(bundle, fmt, options)?
 }
 
+@derive(Copy, Eq, Show)
+pub struct TranscodeFlags {
+    pub lossless: bool = false,
+    pub strip_metadata: bool = false,
+    pub strict_color: bool = false,
+}
+
 pub fn transcode_image(
     input: [u8], ops_spec: str, out_format: str, quality: u8, lossless: bool,
+) -> Vec<u8> fails { heme.core.HemeError } {
+    transcode_image_with_options(input, ops_spec, out_format, quality, TranscodeFlags { lossless })?
+}
+
+pub fn transcode_image_with_options(
+    input: [u8], ops_spec: str, out_format: str, quality: u8, flags: TranscodeFlags,
 ) -> Vec<u8> fails { heme.core.HemeError } {
     let name = std.text.ascii_lower_str(out_format.trim())
     let (fmt, options) = match name.strip_prefix(".") ?? name {
@@ -354,10 +433,11 @@ pub fn transcode_image(
             let .Some(format) = heme.codecs.format_from_name(out_format) else {
                 fail .UnsupportedFormat { detail: "unknown output format" }
             }
-            (format, heme.codecs.EncodeOptions { quality, lossless })
+            (format, heme.codecs.EncodeOptions { quality, lossless: flags.lossless })
         },
     }
-    if (fmt == .Avif || (fmt == .Jpeg && !lossless)) && heme.codecs.has_gain_map(input) {
+    options.strip_metadata = flags.strip_metadata
+    if !flags.strip_metadata && !flags.strict_color && (fmt == .Avif || (fmt == .Jpeg && !flags.lossless)) && heme.codecs.has_gain_map(input) {
         let steps = parse_ops(ops_spec)?
         // A damaged secondary must not prevent rendering a valid primary.
         let decode = decode_options(input)
@@ -365,8 +445,8 @@ pub fn transcode_image(
             return transcode_gain_map(move bundle, decode, steps, fmt, options)?
         }
     }
-    let strip_profile = fmt is .Gif | .Ico | .Qoi | .Bmp | .Tga | .Pdf
-    let frame = render(input, ops_spec, 64, false, strip_profile)?
+    let strip_profile = flags.strip_metadata || fmt is .Gif | .Ico | .Qoi | .Bmp | .Tga | .Pdf
+    let frame = render(input, ops_spec, 64, false, strip_profile, flags.strict_color)?
     heme.codecs.update_exif_dimensions(mut frame.metadata.exif, frame.image.meta.width, frame.image.meta.height)
     heme.codecs.encode_image(frame.image, fmt, frame.metadata, options)?
 }
@@ -378,9 +458,16 @@ priv fn candidate_fields(mut json: str, c: heme.codecs.OptimizeCandidate) {
 }
 
 /// Compare encodings against the rendered pixels, before preview conversion.
-pub fn optimize_image(input: [u8], ops_spec: str, options: heme.codecs.OptimizeOptions)
-    -> heme.wasm.api.WasmOptimizeResult fails { heme.core.HemeError } {
-    let frame = render(input, ops_spec, 64, false)?
+pub fn optimize_image(
+    input: [u8], ops_spec: str, options: heme.codecs.OptimizeOptions, strict_color: bool = false,
+) -> heme.wasm.api.WasmOptimizeResult fails { heme.core.HemeError } {
+    let strip_profile = options.strip_metadata
+    if !strip_profile {
+        for fmt in options.formats {
+            if fmt is .Gif | .Ico | .Qoi | .Bmp | .Tga | .Pdf { strip_profile = true }
+        }
+    }
+    let frame = render(input, ops_spec, 64, false, strip_profile, strict_color)?
     let m = frame.image.meta
     heme.codecs.update_exif_dimensions(mut frame.metadata.exif, m.width, m.height)
     let result = heme.codecs.optimize_image(frame.image, frame.metadata, options)?
@@ -459,8 +546,16 @@ pub fn heme_diff(
 pub fn heme_render_rgba(
     input: [u8], ops_utf8: [u8], strip_height: u32, mut out_rgba: [u8], mut out_meta_json: [u8],
 ) -> i32 {
+    heme_render_rgba_flags(input, ops_utf8, strip_height, 0u32, mut out_rgba, mut out_meta_json)
+}
+
+@export("heme_render_rgba_flags")
+pub fn heme_render_rgba_flags(
+    input: [u8], ops_utf8: [u8], strip_height: u32, flags: u32, mut out_rgba: [u8], mut out_meta_json: [u8],
+) -> i32 {
+    if (flags & ~64u32) != 0u32 { return -1 }
     let spec = std.text.from_utf8_slice(ops_utf8) ?? return -1
-    let result = run_pipeline_rgba(input, spec, strip_height) ?? return -1
+    let result = run_pipeline_rgba(input, spec, strip_height, (flags & 64u32) != 0u32) ?? return -1
     write_result(result.rgba, result.meta_json, mut out_rgba, mut out_meta_json)
 }
 
@@ -468,9 +563,24 @@ pub fn heme_render_rgba(
 pub fn heme_transcode(
     input: [u8], ops_utf8: [u8], format_utf8: [u8], quality: u8, lossless: u8, mut out_bytes: [u8],
 ) -> i32 {
+    let flags: u32 = if lossless != 0 { 1u32 } else { 0u32 }
+    heme_transcode_flags(input, ops_utf8, format_utf8, quality, flags, mut out_bytes)
+}
+
+@export("heme_transcode_flags")
+pub fn heme_transcode_flags(
+    input: [u8], ops_utf8: [u8], format_utf8: [u8], quality: u8, flags: u32, mut out_bytes: [u8],
+) -> i32 {
+    if (flags & ~(1u32 | 32u32 | 64u32)) != 0u32 { return -1 }
     let spec = std.text.from_utf8_slice(ops_utf8) ?? return -1
     let fmt = std.text.from_utf8_slice(format_utf8) ?? return -1
-    let bytes = transcode_image(input, spec, fmt, quality, lossless != 0) ?? return -1
+    let bytes = transcode_image_with_options(
+        input, spec, fmt, quality, TranscodeFlags {
+            lossless: (flags & 1u32) != 0u32,
+            strip_metadata: (flags & 32u32) != 0u32,
+            strict_color: (flags & 64u32) != 0u32,
+        },
+    ) ?? return -1
     write_bytes(bytes, mut out_bytes)
 }
 

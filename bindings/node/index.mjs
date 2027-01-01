@@ -1,7 +1,7 @@
 import { createRequire } from 'node:module'
 
 const native = createRequire(import.meta.url)('./build/Release/heme.node')
-const flags = ['lossless', 'progressive', 'palette', 'trellis', 'deringing', 'stripMetadata']
+const flags = ['lossless', 'progressive', 'palette', 'trellis', 'deringing', 'stripMetadata', 'strictColor']
 
 function inputBuffer(input) {
   if (!Buffer.isBuffer(input)) throw new TypeError('expected a Buffer')
@@ -79,7 +79,9 @@ export class HemeImage {
   qoi(options) { return this.toFormat('qoi', options) }
   bmp(options) { return this.toFormat('bmp', options) }
 
-  async toRawRgba() {
+  async toRawRgba(options = {}) {
+    const strictColor = Boolean(options && options.strictColor)
+    if (strictColor) return native.run(this.#input, Buffer.from(this.#ops.join(',')), 64)
     return native.run(this.#input, Buffer.from(this.#ops.join(',')))
   }
 

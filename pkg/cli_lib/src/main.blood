@@ -30,6 +30,7 @@ priv fn usage() -> str {
     s.push("  --page N             Output a single GIF/WebP frame or TIFF page, numbered from zero\n")
     s.push("  --max-pixels N       Set the pixel limit (default 268435456)\n")
     s.push("  --to-srgb            Convert embedded ICC or CMYK colors to sRGB and remove the source profile\n")
+    s.push("  --strict-color       Fail on malformed, mismatched or unconvertible ICC profiles instead of dropping them\n")
     s.push("  --lenient            Recover available pixels from truncated JPEG and PNG files\n")
     s.push("  --lut3d FILE         Apply an Adobe/Resolve .cube 1D or 3D LUT (--lut3d-intensity 0..1)\n")
     s.push("Encoding options\n")

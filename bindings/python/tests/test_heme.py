@@ -46,6 +46,45 @@ class TestHeme(unittest.TestCase):
         self.assertTrue(heme.probe(heme.transcode(tagged, "png"))["icc"])
         stripped = heme.transcode(tagged, "png", strip_metadata=True)
         self.assertFalse(heme.probe(stripped)["icc"])
+        # Strict color management rejects malformed ICC profiles rather than silently discarding them.
+        with self.assertRaises(heme.HemeError):
+            heme.transcode(tagged, "png", strict_color=True)
+        with self.assertRaises(heme.HemeError):
+            heme.transcode(tagged, "png", strip_metadata=True, strict_color=True)
+        with self.assertRaises(heme.HemeError):
+            heme.render_rgba(tagged, "", strict_color=True)
+
+    def test_linear_gray_icc_flatten_pixels(self):
+        def png_chunk(tag, data):
+            return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+
+        icc = bytearray(156)
+        struct.pack_into(">I", icc, 0, 156)
+        icc[8] = 4
+        struct.pack_into(">I", icc, 16, 0x47524159)  # GRAY
+        struct.pack_into(">I", icc, 20, 0x58595A20)  # XYZ
+        struct.pack_into(">I", icc, 36, 0x61637370)  # acsp
+        struct.pack_into(">I", icc, 128, 1)
+        struct.pack_into(">I", icc, 132, 0x6B545243)  # kTRC
+        struct.pack_into(">I", icc, 136, 144)
+        struct.pack_into(">I", icc, 140, 12)
+        struct.pack_into(">I", icc, 144, 0x63757276)  # curv identity
+        ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 4, 0, 0, 0)
+        png = (b"\x89PNG\r\n\x1a\n"
+               + png_chunk(b"IHDR", ihdr)
+               + png_chunk(b"iCCP", b"ICC\x00\x00" + zlib.compress(bytes(icc)))
+               + png_chunk(b"IDAT", zlib.compress(b"\x00\x80\x4d"))
+               + png_chunk(b"IEND", b""))
+        self.assertEqual(list(heme.render_rgba(png, "", strict_color=True).data), [188, 188, 188, 77])
+        flat_red = heme.transcode(png, "png", "flatten:#ff0000", strict_color=True)
+        self.assertFalse(heme.probe(flat_red)["icc"])
+        self.assertEqual(list(heme.render_rgba(flat_red).data), [235, 57, 57, 255])
+        flat_white = heme.transcode(png, "png", "flatten:white", strict_color=True)
+        self.assertFalse(heme.probe(flat_white)["icc"])
+        self.assertEqual(heme.probe(flat_white)["channels"], 1)
+        self.assertEqual(list(heme.render_rgba(flat_white).data), [235, 235, 235, 255])
+        flat_mid = heme.transcode(png, "png", "flatten:#808080", strict_color=True)
+        self.assertEqual(list(heme.render_rgba(flat_mid).data), [146, 146, 146, 255])
 
     def test_errors(self):
         with self.assertRaisesRegex(heme.HemeError, "magic"):

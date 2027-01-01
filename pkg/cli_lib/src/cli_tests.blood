@@ -1043,7 +1043,7 @@ test "CLI page selection skips unrelated damaged animation payloads" {
         assert b + 8 < webp.len()
         webp[b + 8] = 0
         assert (try heme.codecs.decode_animated(webp, heme.codecs.DecodeOptions {})).is_err()
-        let (first, _) = decode_owned(move webp, Job { steps: [], page: .Some(0) })?
+        let (first, _, _) = decode_owned(move webp, Job { steps: [], page: .Some(0) })?
         assert first.image == anim.frames[0].image
         let gif = heme.codecs.encode_animated(anim, .Gif, options)?
         let at = gif.view_of().find(0, gif.len(), b"\x2c\x00\x00\x00\x00\x10\x00\x10\x00")
@@ -1052,7 +1052,7 @@ test "CLI page selection skips unrelated damaged animation payloads" {
         let table = if flags & 128 != 0 { 6u64 << (flags & 7).to_u64() } else { 0u64 }
         gif[at + 10 + table] = 255
         assert (try heme.codecs.decode_animated(gif, heme.codecs.DecodeOptions {})).is_err()
-        let (last, _) = decode_owned(move gif, Job { steps: [], page: .Some(1) })?
+        let (last, _, _) = decode_owned(move gif, Job { steps: [], page: .Some(1) })?
         assert last.image == anim.frames[1].image
     }
 }
@@ -1383,5 +1383,93 @@ test "CLI HDR tone mapping converts Display P3 before dropping ICC and uses the 
             let explicit = Job { to_srgb: true, ..job }
             assert transform(move bytes, explicit)?.bytes == product.bytes
         }
+    }
+}
+
+priv fn cli_linear_gray_icc() -> Vec<u8> {
+    let icc = Vec.filled<u8>(156, 0)
+    icc.put_u32_be(0, 156)
+    icc[8] = 4
+    icc.put_u32_be(16, 0x47524159)
+    icc.put_u32_be(20, 0x58595a20)
+    icc.put_u32_be(36, 0x61637370)
+    icc.put_u32_be(128, 1)
+    icc.put_u32_be(132, 0x6b545243)
+    icc.put_u32_be(136, 144)
+    icc.put_u32_be(140, 12)
+    icc.put_u32_be(144, 0x63757276)
+    move icc
+}
+
+test "CLI converts embedded ICC before flatten, grayscale, strip and strict-color enforces errors" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let gray_meta = heme.core.ImageMeta.new(1, 1, .U8, .GraySrgb, .GrayAlpha)?
+        let linear_png = heme.codecs.encode_png(
+            heme.core.RasterImage.from_u8(gray_meta, [128u8, 77])?,
+            heme.codecs.ImageMetadata { exif: [], icc: cli_linear_gray_icc() },
+            heme.codecs.EncodeOptions {},
+        )?
+        let src = temp.join("linear.png")?
+        let out = temp.join("out.png")?
+        let out_qoi = temp.join("out.qoi")?
+        std.sys.Fs.write(src, linear_png)?
+
+        // Streaming PNG path: --flatten #ff0000 must yield sRGB (235, 57, 57), not raw (217, 39, 39).
+        assert execute(["convert", src.clone(), out.clone(), "--flatten", "#ff0000"]) == 0
+        let flat_red = heme.codecs.decode_png(std.sys.Fs.read(out)?, heme.codecs.DecodeOptions {})?
+        assert flat_red.metadata.icc.is_empty() && flat_red.image.meta.layout == .Rgb
+        assert flat_red.image.tile.u8_data == [235u8, 57, 57]
+        // In-memory transform must produce identical pixels.
+        let mem_red = transform(linear_png.clone(), Job { steps: [.Flatten([255u8, 0, 0])], format: .Some(.Png) })?
+        assert heme.codecs.decode_png(mem_red.bytes, heme.codecs.DecodeOptions {})?.image.tile.u8_data == [235u8, 57, 57]
+
+        // Neutral gray flatten yields 1-channel GraySrgb with ICC converted first.
+        assert execute(["convert", src.clone(), out.clone(), "--flatten", "white"]) == 0
+        let flat_white = heme.codecs.decode_png(std.sys.Fs.read(out)?, heme.codecs.DecodeOptions {})?
+        assert flat_white.metadata.icc.is_empty() && flat_white.image.meta.layout == .Gray
+        assert flat_white.image.tile.u8_data == [235u8]
+
+        assert execute(["convert", src.clone(), out.clone(), "--flatten", "#808080"]) == 0
+        let flat_mid = heme.codecs.decode_png(std.sys.Fs.read(out)?, heme.codecs.DecodeOptions {})?
+        assert flat_mid.metadata.icc.is_empty() && flat_mid.image.tile.u8_data == [146u8]
+
+        // --strip and ICC-incapable QOI convert linear gray ICC to sRGB before dropping metadata.
+        assert execute(["convert", src.clone(), out.clone(), "--strip"]) == 0
+        let stripped = heme.codecs.decode_png(std.sys.Fs.read(out)?, heme.codecs.DecodeOptions {})?
+        assert stripped.metadata.icc.is_empty() && stripped.image.tile.u8_data == [188u8, 188, 188, 77]
+        assert execute(["convert", src.clone(), out_qoi.clone()]) == 0
+        let qoi = heme.codecs.decode_qoi(std.sys.Fs.read(out_qoi)?, heme.codecs.DecodeOptions {})?
+        assert qoi.image.tile.u8_data == [188u8, 188, 188, 77]
+
+        // Display P3 RGB -> grayscale and RGBA -> flatten:#ff0000 match --to-srgb pixel-for-pixel.
+        let p3_src = temp.join("p3.png")?
+        let p3_img = heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgba_u8(1, 1)?, [128u8, 64, 32, 77])?
+        let p3_png = heme.codecs.encode_png(
+            p3_img,
+            heme.codecs.ImageMetadata { exif: [], icc: cli_p3_profile() },
+            heme.codecs.EncodeOptions {},
+        )?
+        std.sys.Fs.write(p3_src, p3_png)?
+        assert execute(["convert", p3_src.clone(), out.clone(), "--flatten", "#ff0000"]) == 0
+        let p3_flat = heme.codecs.decode_png(std.sys.Fs.read(out)?, heme.codecs.DecodeOptions {})?
+        assert p3_flat.metadata.icc.is_empty() && p3_flat.image.tile.u8_data == [220u8, 18, 6]
+        assert execute(["pipeline", p3_src.clone(), out.clone(), "--ops", "grayscale"]) == 0
+        let p3_gray = heme.codecs.decode_png(std.sys.Fs.read(out)?, heme.codecs.DecodeOptions {})?
+        assert p3_gray.metadata.icc.is_empty() && p3_gray.image.tile.u8_data == [83u8, 77]
+
+        // --strict-color succeeds on valid profiles and fails on malformed ICC profiles.
+        assert execute(["convert", src.clone(), out.clone(), "--flatten", "#ff0000", "--strict-color"]) == 0
+        let bad_src = temp.join("bad_icc.png")?
+        let bad_png = heme.codecs.encode_png(
+            p3_img,
+            heme.codecs.ImageMetadata { exif: [], icc: [1u8, 2, 3, 4] },
+            heme.codecs.EncodeOptions {},
+        )?
+        std.sys.Fs.write(bad_src, bad_png)?
+        assert execute(["convert", bad_src.clone(), out.clone(), "--flatten", "#ff0000"]) == 0
+        assert execute(["convert", bad_src.clone(), out.clone(), "--flatten", "#ff0000", "--strict-color"]) != 0
+        assert execute(["convert", bad_src, out, "--strict-color"]) != 0
     }
 }

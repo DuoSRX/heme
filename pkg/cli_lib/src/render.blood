@@ -10,6 +10,7 @@ pub struct Job {
     pub page: Option<u32> = .None,
     pub lenient: bool = false,
     pub to_srgb: bool = false,
+    pub strict_color: bool = false,
     pub strip_gain_map: bool = false,
     pub hdr_tonemap: Option<f32> = .None,
     /// Search the negotiated format after rendering a single frame.
@@ -184,25 +185,95 @@ priv fn srgb_transform(icc: [u8]) -> heme.ops.IccTransform fails { heme.core.Hem
         heme.ops.IccTransformOptions {})?
 }
 
-// Apply the source profile before operations such as resize assume a transfer
-// curve. Untagged CMYK uses the standard four-ink conversion in the DAG.
-priv fn prepare_image(move image: heme.core.RasterImage, mut metadata: heme.codecs.ImageMetadata, job: Job,
-    tonemap: bool = false) -> heme.core.RasterImage needs { std.tasks.Tasks } fails { heme.core.HemeError } {
-    if !job.to_srgb && !tonemap { return move image }
-    if !metadata.icc.is_empty() {
-        let transform = srgb_transform(metadata.icc)?
-        let out = heme.ops.apply_icc_transform_parallel(image, transform)?
-        metadata.icc.clear()
-        out.meta.icc = .None
-        return move out
+priv fn srgb_transform_for_meta(meta: heme.core.ImageMeta, icc: [u8])
+    -> heme.ops.IccTransform fails { heme.core.HemeError } {
+    let profile = heme.ops.parse_icc_profile(icc)?
+    let expected: u8 = match profile.color_space {
+        .Gray => 1u8,
+        .Cmyk => 4u8,
+        _ => 3u8,
     }
-    if image.meta.color_space != .Cmyk { return move image }
+    let actual = if meta.layout.has_alpha() { meta.channels() - 1u8 } else { meta.channels() }
+    if actual != expected { fail .ChannelMismatch { expected, actual } }
+    heme.ops.build_icc_transform(profile, heme.ops.IccProfile.srgb(), heme.ops.IccTransformOptions {})?
+}
+
+priv fn format_supports_icc(fmt: heme.codecs.CodecFormat) -> bool {
+    !(fmt is .Gif | .Ico | .Qoi | .Bmp | .Tga | .Pdf)
+}
+
+priv fn format_supports_cmyk(fmt: heme.codecs.CodecFormat) -> bool {
+    fmt is .Jpeg | .Tiff
+}
+
+priv fn steps_invalidate_icc(meta: heme.core.ImageMeta, job: Job) -> bool {
+    if job.lut is .Some || job.flatten_after_lut is .Some { return true }
+    let gray = meta.layout is .Gray | .GrayAlpha
+    let alpha = meta.layout.has_alpha()
+    for step in job.steps {
+        match step {
+            .Flatten(_) => if alpha { return true },
+            .Grayscale => if !gray { return true },
+            .SharpenLab(_, _, _) | .LutPreset(_, _) => return true,
+            _ => {},
+        }
+    }
+    false
+}
+
+priv fn needs_icc_conversion(
+    meta: heme.core.ImageMeta, job: Job, target: Option<heme.codecs.CodecFormat>, tonemap: bool = false,
+) -> bool {
+    if job.to_srgb || tonemap || job.encode.strip_metadata || steps_invalidate_icc(meta, job) {
+        return true
+    }
+    if target is .Some(fmt) {
+        if !format_supports_icc(fmt) { return true }
+        if meta.layout == .Cmyk && !format_supports_cmyk(fmt) { return true }
+    }
+    false
+}
+
+// Apply the source profile before operations such as flatten, grayscale,
+// resize, or metadata stripping invalidate or discard it. Untagged CMYK
+// uses the standard four-ink conversion in the DAG.
+priv fn prepare_image(
+    move image: heme.core.RasterImage, mut metadata: heme.codecs.ImageMetadata, job: Job,
+    target: Option<heme.codecs.CodecFormat> = .None, tonemap: bool = false,
+) -> (heme.core.RasterImage, bool) needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let convert = needs_icc_conversion(image.meta, job, target, tonemap)
+    let strict = job.to_srgb || tonemap || job.strict_color
+    let converted_from_gray = false
+    if !metadata.icc.is_empty() {
+        if convert {
+            let was_gray = image.meta.layout is .Gray | .GrayAlpha
+            if strict {
+                let transform = srgb_transform_for_meta(image.meta, metadata.icc)?
+                image = heme.ops.apply_icc_transform_parallel(image, transform)?
+                converted_from_gray = was_gray
+            } else if (try srgb_transform_for_meta(image.meta, metadata.icc)) is .Ok(transform) {
+                if (try heme.ops.apply_icc_transform_parallel(image, transform)) is .Ok(out) {
+                    image = move out
+                    converted_from_gray = was_gray
+                }
+            }
+            metadata.icc.clear()
+            image.meta.icc = .None
+            if image.meta.color_space != .Cmyk { return (move image, converted_from_gray) }
+        } else if job.strict_color {
+            let _ = srgb_transform_for_meta(image.meta, metadata.icc)?
+            return (move image, false)
+        } else {
+            return (move image, false)
+        }
+    }
+    if image.meta.color_space != .Cmyk || !convert { return (move image, converted_from_gray) }
     let pipe = heme.core.Pipeline.new()
     let input = pipe.add_raster(move image)?
     let root = pipe.add_convert_color(input, .Srgb)?
     let result = heme.core.render_full(heme.ops.FullBackend.new(), pipe, root, render_config(job))?
     result.0.meta.icc = .None
-    move result.0
+    (move result.0, false)
 }
 
 priv fn keep_animation(data: [u8], src: Option<heme.codecs.CodecFormat>, dst: Option<heme.codecs.CodecFormat>,
@@ -215,8 +286,8 @@ priv fn keep_animation(data: [u8], src: Option<heme.codecs.CodecFormat>, dst: Op
 // Keep the encoded input, source raster and rendered raster in separate
 // scopes so each is released before the next full-size allocation.
 priv fn decode_owned(
-    move data: Vec<u8>, job: Job,
-) -> (heme.codecs.DecodedImage, Option<Size>) needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    move data: Vec<u8>, job: Job, target_fmt: Option<heme.codecs.CodecFormat> = .None,
+) -> (heme.codecs.DecodedImage, Option<Size>, bool) needs { std.tasks.Tasks } fails { heme.core.HemeError } {
     let plan = shrink_plan(data, job.steps)
     let options = decode_options(job, plan.0)
     let detected = heme.codecs.sniff_format(data)
@@ -231,13 +302,16 @@ priv fn decode_owned(
     } else {
         heme.codecs.decode_image_parallel(data, options)?
     }
-    decoded.image = prepare_image(move decoded.image, mut decoded.metadata, job)?
-    (move decoded, plan.1)
+    let effective_fmt: Option<heme.codecs.CodecFormat> = if target_fmt is .Some { target_fmt }
+        else if job.format is .Some { job.format } else { .Some(decoded.format) }
+    let (img, converted_from_gray) = prepare_image(move decoded.image, mut decoded.metadata, job, effective_fmt)?
+    decoded.image = move img
+    (move decoded, plan.1, converted_from_gray)
 }
 
 priv fn render_stage(
     move image: heme.core.RasterImage, mut metadata: heme.codecs.ImageMetadata, target: Option<Size>,
-    steps: Vec<Step>, job: Job,
+    steps: Vec<Step>, job: Job, mut collapse_gray: bool,
 ) -> heme.core.RasterImage needs { std.tasks.Tasks } fails { heme.core.HemeError } {
     if steps.is_empty() { return move image }
     let pipe = heme.core.Pipeline.new()
@@ -245,7 +319,7 @@ priv fn render_stage(
     let id = source
     let first = target
     for step in steps {
-        id = append_step(mut pipe, id, step, mut first, mut metadata, job.max_pixels)?
+        id = append_step(mut pipe, id, step, mut first, mut metadata, job.max_pixels, mut collapse_gray)?
     }
     let config = render_config(job)
     let meta = pipe.meta_of(id)?
@@ -278,12 +352,14 @@ priv fn smartcrop_steps(image: heme.core.RasterImage, w: u32, h: u32, mode: heme
 
 priv fn render_image(
     move image: heme.core.RasterImage, mut metadata: heme.codecs.ImageMetadata, target: Option<Size>, job: Job,
+    collapse_gray: bool = false,
 ) -> heme.core.RasterImage needs { std.tasks.Tasks } fails { heme.core.HemeError } {
     if job.steps.is_empty() && job.lut is .None { return move image }
+    let collapse = collapse_gray
     let out = if job.steps.is_empty() {
         move image
     } else if !has_smartcrop(job.steps) {
-        render_stage(move image, mut metadata, target, job.steps, job)?
+        render_stage(move image, mut metadata, target, job.steps, job, mut collapse)?
     } else {
         let cur = move image
         let pending: Vec<Step> = []
@@ -291,16 +367,16 @@ priv fn render_image(
         for step in job.steps {
             if step is .SmartCrop(w, h, mode, kernel) {
                 if !pending.is_empty() {
-                    cur = render_stage(move cur, mut metadata, first, pending, job)?
+                    cur = render_stage(move cur, mut metadata, first, pending, job, mut collapse)?
                     pending = []
                     first = .None
                 }
                 let sc_steps = smartcrop_steps(cur, w, h, mode, kernel, job.max_pixels)?
-                cur = render_stage(move cur, mut metadata, .None, sc_steps, job)?
+                cur = render_stage(move cur, mut metadata, .None, sc_steps, job, mut collapse)?
                 first = .None
             } else if step is .SharpenLab(sigma, amount, threshold) {
                 if !pending.is_empty() {
-                    cur = render_stage(move cur, mut metadata, first, pending, job)?
+                    cur = render_stage(move cur, mut metadata, first, pending, job, mut collapse)?
                     pending = []
                     first = .None
                 }
@@ -308,7 +384,7 @@ priv fn render_image(
                 first = .None
             } else if step is .LutPreset(preset, intensity) {
                 if !pending.is_empty() {
-                    cur = render_stage(move cur, mut metadata, first, pending, job)?
+                    cur = render_stage(move cur, mut metadata, first, pending, job, mut collapse)?
                     pending = []
                     first = .None
                 }
@@ -320,14 +396,14 @@ priv fn render_image(
             }
         }
         if !pending.is_empty() {
-            cur = render_stage(move cur, mut metadata, first, pending, job)?
+            cur = render_stage(move cur, mut metadata, first, pending, job, mut collapse)?
         }
         move cur
     }
     if job.lut is .Some(lut) {
         out = heme.ops.apply_cube_lut_parallel(out, lut, job.lut_intensity)?
         if job.flatten_after_lut is .Some(rgb) {
-            out = render_stage(move out, mut metadata, .None, [.Flatten(rgb)], job)?
+            out = render_stage(move out, mut metadata, .None, [.Flatten(rgb)], job, mut collapse)?
         }
     }
     move out
@@ -452,14 +528,18 @@ priv fn transform_animated(move data: Vec<u8>, format: heme.codecs.CodecFormat, 
     // The streaming callback has no container metadata. Build a single
     // transform for all profiled WebP frames, including AVIF destinations.
     let grayscale = false
+    let flatten = false
     let smart = false
     let trim = false
     for step in job.steps {
         if step is .Grayscale { grayscale = true }
+        if step is .Flatten { flatten = true }
         if step is .SmartCrop { smart = true }
         if step is .Trim { trim = true }
     }
-    let manage_profile = src_fmt == .Webp && (job.to_srgb || (grayscale && format == .Webp))
+    let icc_step = grayscale || flatten || job.to_srgb || job.strict_color || job.encode.strip_metadata
+        || !format_supports_icc(format) || job.lut is .Some
+    let manage_profile = src_fmt == .Webp && icc_step
         && data.view_of().find(0, data.len(), b"ICCP") < data.len()
     if src_fmt == .Avif || format == .Avif || manage_profile || trim {
         let anim = if src_fmt == .Avif {
@@ -467,15 +547,28 @@ priv fn transform_animated(move data: Vec<u8>, format: heme.codecs.CodecFormat, 
         } else {
             heme.codecs.decode_animated(data, options)?
         }
-        let profile: Option<heme.ops.IccTransform> = if !job.to_srgb || anim.metadata.icc.is_empty() { .None }
-            else { .Some(srgb_transform(anim.metadata.icc)?) }
+        let need_convert = !anim.metadata.icc.is_empty()
+            && needs_icc_conversion(anim.frames[0].image.meta, job, .Some(format))
+        let strict = job.to_srgb || job.strict_color
+        let profile: Option<heme.ops.IccTransform> = .None
+        if !anim.metadata.icc.is_empty() {
+            if need_convert {
+                if strict {
+                    profile = .Some(srgb_transform_for_meta(anim.frames[0].image.meta, anim.metadata.icc)?)
+                } else if (try srgb_transform_for_meta(anim.frames[0].image.meta, anim.metadata.icc)) is .Ok(x) {
+                    profile = .Some(move x)
+                }
+            } else if job.strict_color {
+                let _ = srgb_transform_for_meta(anim.frames[0].image.meta, anim.metadata.icc)?
+            }
+        }
         if smart || trim {
             per_frame.steps = animation_steps(anim.frames[0].image, anim.frames.view_of()[1..], profile, per_frame)?
         }
         let out = heme.codecs.map_animated_frames(anim, { frame =>
             render_animated_frame(animation_image(frame, profile)?, per_frame)?
         })?
-        if profile is .Some || grayscale { out.metadata.icc.clear() }
+        if need_convert || grayscale { out.metadata.icc.clear() }
         let bytes = if format == .Avif {
             heme.codecs.encode_avif_animated_full_parallel(out, job.encode)?
         } else {
@@ -551,7 +644,8 @@ priv fn read_gain_map(data: [u8], job: Job) -> Option<heme.codecs.GainMapBundle>
         },
     }
     let .Some(bundle) = decoded else { return .None }
-    bundle.base.image = prepare_image(move bundle.base.image, mut bundle.base.metadata, job, job.hdr_tonemap is .Some)?
+    let (base_img, _) = prepare_image(move bundle.base.image, mut bundle.base.metadata, job, .None, job.hdr_tonemap is .Some)?
+    bundle.base.image = move base_img
     .Some(move bundle)
 }
 
@@ -588,10 +682,12 @@ priv fn gain_map_product(data: [u8], target: Option<heme.codecs.CodecFormat>, jo
     .Some(Product { bytes, format, width: m.width, height: m.height, measured })
 }
 
-priv fn render_still(move decoded: heme.codecs.DecodedImage, target: Option<Size>, format: heme.codecs.CodecFormat, job: Job)
-    -> Product needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+priv fn render_still(
+    move decoded: heme.codecs.DecodedImage, target: Option<Size>, format: heme.codecs.CodecFormat, job: Job,
+    collapse_gray: bool = false,
+) -> Product needs { std.tasks.Tasks } fails { heme.core.HemeError } {
     let metadata = move decoded.metadata
-    let image = render_image(move decoded.image, mut metadata, target, job)?
+    let image = render_image(move decoded.image, mut metadata, target, job, collapse_gray)?
     let meta = image.meta
     heme.codecs.update_exif_dimensions(mut metadata.exif, meta.width, meta.height)
     if job.min_ssim is .Some(min_ssim) {
@@ -613,17 +709,26 @@ pub fn transform(move data: Vec<u8>, job: Job) -> Product needs { std.tasks.Task
         }
     }
     if gain_map_product(data, target_fmt, job)? is .Some(product) { return move product }
-    let (decoded, target) = decode_owned(move data, job)?
+    let (decoded, target, collapse_gray) = decode_owned(move data, job, target_fmt)?
     let format = job.format ?? decoded.format
-    render_still(move decoded, target, format, job)?
+    render_still(move decoded, target, format, job, collapse_gray)?
 }
 
 priv fn append_step(
     mut pipe: heme.core.Pipeline, input: heme.core.NodeId, step: Step, mut first: Option<Size>,
-    mut metadata: heme.codecs.ImageMetadata, limit: u64,
+    mut metadata: heme.codecs.ImageMetadata, limit: u64, mut collapse_gray: bool,
 ) -> heme.core.NodeId fails { heme.core.HemeError } {
-    let gray = pipe.meta_of(input)?.layout is .Gray | .GrayAlpha
+    let before = pipe.meta_of(input)?
+    let gray = before.layout is .Gray | .GrayAlpha
     let id = apply_step(mut pipe, input, step, first, limit)?
+    if collapse_gray && before.layout.has_alpha() {
+        if step is .Flatten(rgb) {
+            if rgb[0] == rgb[1] && rgb[1] == rgb[2] {
+                id = heme.ops.add_grayscale(mut pipe, id)?
+            }
+            collapse_gray = false
+        }
+    }
     let m = pipe.meta_of(id)?
     if gray != (m.layout is .Gray | .GrayAlpha) {
         metadata.icc.clear()
@@ -667,6 +772,7 @@ priv struct FileGraph {
     png: Option<heme.codecs.PngStreamReader> = .None,
     color: Option<WindowColor> = .None,
     png_prior: Option<heme.core.TileBuffer> = .None,
+    collapse_gray: bool = false,
     metadata: heme.codecs.ImageMetadata,
 }
 
@@ -678,17 +784,37 @@ priv struct WindowColor {
 // A windowed source exposes converted pixels to the pipeline while the
 // reader continues to use the original channel layout and bit depth.
 priv fn windowed_graph(move pipe: heme.core.Pipeline, meta: heme.core.ImageMeta,
-    move metadata: heme.codecs.ImageMetadata, job: Job) -> FileGraph fails { heme.core.HemeError } {
+    move metadata: heme.codecs.ImageMetadata, job: Job,
+    target_fmt: Option<heme.codecs.CodecFormat> = .None) -> FileGraph fails { heme.core.HemeError } {
     let color: Option<WindowColor> = .None
     let out = meta
-    if job.to_srgb && !metadata.icc.is_empty() {
-        color = .Some(WindowColor { source: meta, transform: srgb_transform(metadata.icc)? })
-        metadata.icc.clear()
-        out = meta.with_layout(if meta.layout.has_alpha() { .Rgba } else { .Rgb }).with_color_space(.Srgb)
-        out.icc = .None
+    let convert = needs_icc_conversion(meta, job, target_fmt)
+    let strict = job.to_srgb || job.strict_color
+    let collapse_gray = false
+    if !metadata.icc.is_empty() {
+        if convert {
+            let was_gray = meta.layout is .Gray | .GrayAlpha
+            if strict {
+                color = .Some(WindowColor { source: meta, transform: srgb_transform_for_meta(meta, metadata.icc)? })
+                out = meta.with_layout(if meta.layout.has_alpha() { .Rgba } else { .Rgb }).with_color_space(.Srgb)
+                collapse_gray = was_gray
+            } else if (try srgb_transform_for_meta(meta, metadata.icc)) is .Ok(transform) {
+                color = .Some(WindowColor { source: meta, transform })
+                out = meta.with_layout(if meta.layout.has_alpha() { .Rgba } else { .Rgb }).with_color_space(.Srgb)
+                collapse_gray = was_gray
+            }
+            metadata.icc.clear()
+            out.icc = .None
+        } else if job.strict_color {
+            let _ = srgb_transform_for_meta(meta, metadata.icc)?
+        }
     }
     let source = pipe.add_windowed_source(out)?
-    FileGraph { pipe: move pipe, source, root: source, metadata: move metadata, layout: .None, color: move color }
+    let root = source
+    if out.color_space == .Cmyk && convert {
+        root = pipe.add_convert_color(source, .Srgb)?
+    }
+    FileGraph { pipe: move pipe, source, root, metadata: move metadata, layout: .None, color: move color, collapse_gray }
 }
 
 priv fn FileGraph.set_window(mut g: FileGraph, move tile: heme.core.TileBuffer)

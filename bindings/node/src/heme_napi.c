@@ -53,6 +53,8 @@ static void execute(napi_env env, void *data) {
         j->result = heme_probe(j->input.bytes, j->input.len);
     else if (j->argc == 2)
         j->result = heme_render_rgba(j->input.bytes, j->input.len, j->ops.bytes, j->ops.len);
+    else if (j->argc == 3)
+        j->result = heme_render_rgba_flags(j->input.bytes, j->input.len, j->ops.bytes, j->ops.len, j->flags);
     else
         j->result = heme_transcode(j->input.bytes, j->input.len, j->ops.bytes, j->ops.len,
                                    j->format.bytes, j->format.len, (uint8_t)j->quality, j->flags);
@@ -96,12 +98,12 @@ static void complete(napi_env env, napi_status status, void *data) {
     destroy(env, j);
 }
 
-/* Private overloads: run(input), run(input, ops), run(input, ops, format, quality, flags). */
+/* Private overloads: run(input), run(input, ops), run(input, ops, flags), run(input, ops, format, quality, flags). */
 static napi_value run(napi_env env, napi_callback_info info) {
     napi_value argv[6], promise, name;
     size_t argc = 6;
     if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok ||
-        (argc != 1 && argc != 2 && argc != 5)) {
+        (argc != 1 && argc != 2 && argc != 3 && argc != 5)) {
         napi_throw_type_error(env, NULL, "invalid heme arguments");
         return NULL;
     }
@@ -115,6 +117,11 @@ static napi_value run(napi_env env, napi_callback_info info) {
         (argc >= 2 && !snapshot(env, argv[1], &j->ops)) ||
         (argc == 5 && !snapshot(env, argv[2], &j->format))) {
         destroy(env, j);
+        return NULL;
+    }
+    if (argc == 3 && napi_get_value_uint32(env, argv[2], &j->flags) != napi_ok) {
+        destroy(env, j);
+        napi_throw_range_error(env, NULL, "invalid render flags");
         return NULL;
     }
     if (argc == 5 && (napi_get_value_uint32(env, argv[3], &j->quality) != napi_ok ||

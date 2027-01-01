@@ -47,16 +47,16 @@ test "native staged operations and input validation" {
 
 test "native flags map to codec options" {
     assert encode_options(85, 0)? == heme.codecs.EncodeOptions {}
-    let options = encode_options(100, 63)?
+    let options = encode_options(100, 127)?
     assert options.quality == 100 && options.lossless && options.progressive
     assert options.palette && options.trellis && options.overshoot_deringing && options.strip_metadata
     assert (try encode_options(0, 0)).is_err()
     assert (try encode_options(101, 0)).is_err()
-    assert (try encode_options(85, 64)).is_err()
+    assert (try encode_options(85, 128)).is_err()
 }
 
 // A gray profile with an identity TRC. Linear code 128 encodes as sRGB 188.
-priv fn linear_gray_png() -> Vec<u8> fails { heme.core.HemeError } {
+priv fn linear_gray_icc() -> Vec<u8> {
     let icc = Vec.filled<u8>(156, 0)
     icc.put_u32_be(0, 156)
     icc[8] = 4
@@ -68,9 +68,71 @@ priv fn linear_gray_png() -> Vec<u8> fails { heme.core.HemeError } {
     icc.put_u32_be(136, 144)
     icc.put_u32_be(140, 12)
     icc.put_u32_be(144, 0x63757276)
+    move icc
+}
+
+priv fn linear_gray_png() -> Vec<u8> fails { heme.core.HemeError } {
     let meta = heme.core.ImageMeta.new(1, 1, .U8, .GraySrgb, .GrayAlpha)?
     let img = heme.core.RasterImage.from_u8(meta, [128u8, 77])?
-    heme.codecs.encode_png(img, heme.codecs.ImageMetadata { exif: [], icc }, heme.codecs.EncodeOptions {})?
+    heme.codecs.encode_png(img, heme.codecs.ImageMetadata { exif: [], icc: linear_gray_icc() }, heme.codecs.EncodeOptions {})?
+}
+
+priv fn adobe_rgb_icc() -> Vec<u8> {
+    let icc = Vec.filled<u8>(300, 0)
+    icc.put_u32_be(0, 300)
+    icc[8] = 2
+    icc.put_u32_be(16, 0x52474220) // RGB
+    icc.put_u32_be(20, 0x58595a20) // XYZ
+    icc.put_u32_be(36, 0x61637370) // acsp
+    icc.put_u32_be(64, 1)
+    icc.put_u32_be(68, 0xf6d6)
+    icc.put_u32_be(72, 0x10000)
+    icc.put_u32_be(76, 0xd32d)
+    icc.put_u32_be(128, 6)
+    // D50-adapted Adobe RGB (1998) primaries + gamma 2.19921875 (563/256) TRC
+    let tags: [(u32, u32, u32); 6] = [
+        (0x7258595au32, 204u32, 20u32), // rXYZ
+        (0x6758595au32, 224u32, 20u32), // gXYZ
+        (0x6258595au32, 244u32, 20u32), // bXYZ
+        (0x72545243u32, 264u32, 14u32), // rTRC
+        (0x67545243u32, 264u32, 14u32), // gTRC (shared)
+        (0x62545243u32, 264u32, 14u32), // bTRC (shared)
+    ]
+    for i in 0u64..6u64 {
+        let at = 132 + 12 * i
+        icc.put_u32_be(at, tags[i].0)
+        icc.put_u32_be(at + 4, tags[i].1)
+        icc.put_u32_be(at + 8, tags[i].2)
+    }
+    // rXYZ = (0.60974, 0.31111, 0.01947)
+    icc.put_u32_be(204, 0x58595a20)
+    icc.put_u32_be(212, 39960)
+    icc.put_u32_be(216, 20389)
+    icc.put_u32_be(220, 1276)
+    // gXYZ = (0.20528, 0.62567, 0.06087)
+    icc.put_u32_be(224, 0x58595a20)
+    icc.put_u32_be(232, 13453)
+    icc.put_u32_be(236, 41004)
+    icc.put_u32_be(240, 3989)
+    // bXYZ = (0.14919, 0.06322, 0.74457)
+    icc.put_u32_be(244, 0x58595a20)
+    icc.put_u32_be(252, 9777)
+    icc.put_u32_be(256, 4143)
+    icc.put_u32_be(260, 48796)
+    // curv count=1, gamma=563 (2.19921875)
+    icc.put_u32_be(264, 0x63757276)
+    icc.put_u32_be(272, 1)
+    icc.put_u16_be(276, 563)
+    move icc
+}
+
+priv fn take_ffi_bytes(buf: HemeBuffer) -> Vec<u8> needs { Buffers } {
+    assert buf.status == 1 && !buf.data.is_null()
+    let len = buf.len.to_u64()
+    let out = Vec.filled<u8>(len, 0)
+    if len > 0 { let _ = Buffers.copy_out(mut out[..], buf.data, buf.len) }
+    heme_buffer_free(.Some(buf.data))
+    move out
 }
 
 test "native RGBA converts embedded ICC before operations and preserves straight alpha" {
@@ -82,9 +144,125 @@ test "native RGBA converts embedded ICC before operations and preserves straight
         let stripped = render(png, b"", false, true)?
         assert stripped.metadata.icc.is_empty() && stripped.image.meta.icc == .None
         assert stripped.image.tile.u8_data == [188u8, 188, 188, 77]
-        assert !render(png, b"flatten:white", false)?.metadata.icc.is_empty()
-        assert render(png, b"flatten:#ff0000", false)?.metadata.icc.is_empty()
+        // Flattening alpha composites in sRGB after applying the embedded linear gray ICC.
+        let flat_red = render(png, b"flatten:#ff0000", false)?
+        assert flat_red.metadata.icc.is_empty() && flat_red.image.meta.layout == .Rgb
+        assert flat_red.image.tile.u8_data == [235u8, 57, 57]
+        let flat_white = render(png, b"flatten:white", false)?
+        assert flat_white.metadata.icc.is_empty() && flat_white.image.meta.layout == .Gray
+        assert flat_white.image.tile.u8_data == [235u8]
+        let flat_mid = render(png, b"flatten:#808080", false)?
+        assert flat_mid.metadata.icc.is_empty() && flat_mid.image.meta.layout == .Gray
+        assert flat_mid.image.tile.u8_data == [146u8]
+        // Opaque linear gray image has no alpha so flatten is a no-op and preserves ICC.
+        let opaque_meta = heme.core.ImageMeta.new(1, 1, .U8, .GraySrgb, .Gray)?
+        let opaque_png = heme.codecs.encode_png(
+            heme.core.RasterImage.from_u8(opaque_meta, [128u8])?,
+            heme.codecs.ImageMetadata { exif: [], icc: linear_gray_icc() },
+            heme.codecs.EncodeOptions {},
+        )?
+        let opaque_flat = render(opaque_png, b"flatten:#ff0000", false)?
+        assert !opaque_flat.metadata.icc.is_empty() && opaque_flat.image.tile.u8_data == [128u8]
         assert (try render(png, b"shlab:1:-1", false)).is_err()
+    }
+}
+
+test "native FFI transcode applies ICC before flatten, grayscale, Display P3, Adobe RGB and CMYK" {
+    provide { Buffers, std.tasks.PoolTasks } {
+        let png = linear_gray_png()?
+        // Native FFI transcode must match render_rgba pixels (235, 57, 57) rather than raw (217, 39, 39).
+        let red_png = take_ffi_bytes(heme_transcode(png, b"flatten:#ff0000", b"png", 85, 0))
+        let red_dec = heme.codecs.decode_png(red_png, heme.codecs.DecodeOptions {})?
+        assert red_dec.metadata.icc.is_empty() && red_dec.image.meta.layout == .Rgb
+        assert red_dec.image.tile.u8_data == [235u8, 57, 57]
+        assert take_ffi_bytes(heme_render_rgba(red_png, b"")) == take_ffi_bytes(heme_render_rgba(png, b"flatten:#ff0000"))
+
+        let white_png = take_ffi_bytes(heme_transcode(png, b"flatten:white", b"png", 85, 0))
+        let white_dec = heme.codecs.decode_png(white_png, heme.codecs.DecodeOptions {})?
+        assert white_dec.metadata.icc.is_empty() && white_dec.image.meta.layout == .Gray
+        assert white_dec.image.tile.u8_data == [235u8]
+        assert take_ffi_bytes(heme_render_rgba(white_png, b"")) == [235u8, 235, 235, 255]
+
+        // Display P3 RGB -> grayscale and Display P3 RGBA -> flatten:#ff0000.
+        let p3_png = std.enc.base64_decode_vec("iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAjWlDQ1BQMwAAeJxjYGDUYAACFgYICHJ3UoiIjFJgQAKJycUFDLQDbEVAC4H0GSAWSYewH4DYSRD2FxC7KCTImYGBkQPIVkhHYichsRHubr7PwGC7/////7sRYl77GRg2mjMwcO1EiGlYMDAIcjMwnNhZkFiUCBZiBmKmtDQGhk/LGRh4IxkYhC8A9UQDAGhQI6517DcRAAAADUlEQVR4nGNocFAAIgAG5wHBU4xUgwAAAABJRU5ErkJggg==", .Standard)?
+        let p3_dec = heme.codecs.decode_png(p3_png, heme.codecs.DecodeOptions {})?
+        let p3_gray_png = take_ffi_bytes(heme_transcode(p3_png, b"grayscale", b"png", 85, 0))
+        let p3_gray_dec = heme.codecs.decode_png(p3_gray_png, heme.codecs.DecodeOptions {})?
+        assert p3_gray_dec.metadata.icc.is_empty() && p3_gray_dec.image.tile.u8_data == [83u8, 83]
+        assert take_ffi_bytes(heme_render_rgba(p3_gray_png, b"")) == take_ffi_bytes(heme_render_rgba(p3_png, b"grayscale"))
+
+        let p3_rgba_png = heme.codecs.encode_png(
+            heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgba_u8(1, 1)?, [128u8, 64, 32, 77])?,
+            heme.codecs.ImageMetadata { exif: [], icc: p3_dec.metadata.icc },
+            heme.codecs.EncodeOptions {},
+        )?
+        let p3_flat_png = take_ffi_bytes(heme_transcode(p3_rgba_png, b"flatten:#ff0000", b"png", 85, 0))
+        let p3_flat_dec = heme.codecs.decode_png(p3_flat_png, heme.codecs.DecodeOptions {})?
+        assert p3_flat_dec.metadata.icc.is_empty() && p3_flat_dec.image.tile.u8_data == [220u8, 18, 6]
+        assert take_ffi_bytes(heme_render_rgba(p3_flat_png, b"")) == take_ffi_bytes(heme_render_rgba(p3_rgba_png, b"flatten:#ff0000"))
+
+        // Adobe RGB RGBA -> flatten:#ff0000 and grayscale match render_rgba.
+        let adobe_png = heme.codecs.encode_png(
+            heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgba_u8(1, 1)?, [64u8, 180, 32, 128])?,
+            heme.codecs.ImageMetadata { exif: [], icc: adobe_rgb_icc() },
+            heme.codecs.EncodeOptions {},
+        )?
+        let adobe_flat_png = take_ffi_bytes(heme_transcode(adobe_png, b"flatten:#ff0000", b"png", 85, 0))
+        assert take_ffi_bytes(heme_render_rgba(adobe_flat_png, b"")) == take_ffi_bytes(heme_render_rgba(adobe_png, b"flatten:#ff0000"))
+        let adobe_gray_png = take_ffi_bytes(heme_transcode(adobe_png, b"grayscale", b"png", 85, 0))
+        assert take_ffi_bytes(heme_render_rgba(adobe_gray_png, b"")) == take_ffi_bytes(heme_render_rgba(adobe_png, b"grayscale"))
+
+        // CMYK JPEG -> PNG and grayscale.
+        let cmyk = std.enc.base64_decode_vec("/9j/7gAOQWRvYmUAZAAAAAAC/9sAQwABAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB/9sAQwEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB/8AAFAgAAQACBAERAAIRAQMRAQQRAP/EABUAAQEAAAAAAAAAAAAAAAAAAAkK/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/EABUBAQEAAAAAAAAAAAAAAAAAAAkL/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAA4EAQACEQMRBAAAPwBmCsJ/6/h//9k=", .Standard)?
+        let cmyk_png = take_ffi_bytes(heme_transcode(cmyk, b"", b"png", 85, 0))
+        assert take_ffi_bytes(heme_render_rgba(cmyk_png, b"")) == [255u8, 0, 0, 255, 255, 0, 0, 255]
+    }
+}
+
+test "native strict color management surfaces malformed and mismatched ICC profiles" {
+    provide { Buffers, std.tasks.PoolTasks } {
+        let valid_png = linear_gray_png()?
+        let bad_png = heme.codecs.encode_png(
+            heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgba_u8(1, 1)?, [128u8, 64, 32, 77])?,
+            heme.codecs.ImageMetadata { exif: [], icc: [1u8, 2, 3, 4] },
+            heme.codecs.EncodeOptions {},
+        )?
+        // Mismatched: valid GRAY ICC profile attached to an RGB JPEG.
+        let mismatch_jpg = heme.codecs.encode_jpeg(
+            heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgb_u8(2, 2)?, Vec.filled<u8>(12, 128))?,
+            heme.codecs.ImageMetadata { exif: [], icc: linear_gray_icc() },
+            heme.codecs.EncodeOptions {},
+        )?
+        // Default (lenient) mode succeeds and drops malformed/mismatched profiles.
+        let ok_strip = heme_transcode(bad_png, b"flatten:#ff0000", b"png", 85, 32)
+        defer heme_buffer_free(.Some(ok_strip.data))
+        assert ok_strip.status == 1
+        let ok_rgba = heme_render_rgba_flags(bad_png, b"", 0)
+        defer heme_buffer_free(.Some(ok_rgba.data))
+        assert ok_rgba.status == 1
+
+        // Strict color mode (flag 64) succeeds on valid profiles...
+        let strict_valid = heme_transcode(valid_png, b"flatten:#ff0000", b"png", 85, 64)
+        defer heme_buffer_free(.Some(strict_valid.data))
+        assert strict_valid.status == 1
+        let strict_rgba_ok = heme_render_rgba_flags(valid_png, b"", 64)
+        defer heme_buffer_free(.Some(strict_rgba_ok.data))
+        assert strict_rgba_ok.status == 1
+
+        // ...and rejects malformed or mismatched ICC profiles across passthrough, ops, strip, and RGBA.
+        for bad in [bad_png, mismatch_jpg] {
+            for (ops, flags) in [("", 64u32), ("flatten:#ff0000", 64u32), ("grayscale", 64u32), ("", 96u32)] {
+                let res = heme_transcode(bad, ops, b"png", 85, flags)
+                defer heme_buffer_free(.Some(res.data))
+                assert res.status == -1
+            }
+            let r = heme_render_rgba_flags(bad, b"", 64)
+            defer heme_buffer_free(.Some(r.data))
+            assert r.status == -1
+        }
+        let bad_flag = heme_render_rgba_flags(valid_png, b"", 1)
+        defer heme_buffer_free(.Some(bad_flag.data))
+        assert bad_flag.status == -1
     }
 }
 

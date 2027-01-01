@@ -428,7 +428,33 @@ priv fn try_icc_to_srgb(image: heme.core.RasterImage, icc: [u8])
     heme.ops.apply_icc_transform_parallel(image, xform)?
 }
 
-priv fn render(input: [u8], ops: [u8], rgba: bool, strip_profile: bool = false)
+priv fn validate_icc_profile(meta: heme.core.ImageMeta, icc: [u8]) fails { heme.core.HemeError } {
+    let profile = heme.ops.parse_icc_profile(icc)?
+    let expected: u8 = match profile.color_space {
+        .Gray => 1u8,
+        .Cmyk => 4u8,
+        _ => 3u8,
+    }
+    let actual = if meta.layout.has_alpha() { meta.channels() - 1u8 } else { meta.channels() }
+    if actual != expected { fail .ChannelMismatch { expected, actual } }
+    let _ = heme.ops.build_icc_transform(profile, heme.ops.IccProfile.srgb(), heme.ops.IccTransformOptions {})?
+}
+
+priv fn steps_invalidate_icc(meta: heme.core.ImageMeta, steps: Vec<Step>) -> bool {
+    let gray = meta.layout is .Gray | .GrayAlpha
+    let alpha = meta.layout.has_alpha()
+    for step in steps {
+        match step {
+            .Flatten(_) => if alpha { return true },
+            .Grayscale => if !gray { return true },
+            .SharpenLab(_, _, _) => return true,
+            _ => {},
+        }
+    }
+    false
+}
+
+priv fn render(input: [u8], ops: [u8], rgba: bool, strip_profile: bool = false, strict_color: bool = false)
     -> heme.codecs.DecodedImage needs { std.tasks.Tasks } fails { heme.core.HemeError } {
     if ops.len() > 8192 { fail .LimitExceeded { detail: "ops string too long" } }
     let spec = std.text.from_utf8_slice(ops) ?? fail .InvalidParameter { detail: "ops must be UTF-8" }
@@ -436,14 +462,26 @@ priv fn render(input: [u8], ops: [u8], rgba: bool, strip_profile: bool = false)
     let plan = shrink_plan(input, steps)
     let options = decode_options(input, plan.0)
     let decoded = heme.codecs.decode_image_parallel(input, options)?
-    // Convert before filters or metadata stripping discard the source profile.
-    // Ignore malformed or mismatched profiles so stripping metadata never fails on bad chunks.
-    if (rgba || strip_profile || decoded.image.meta.layout == .Cmyk) && !decoded.metadata.icc.is_empty() {
-        if (try try_icc_to_srgb(decoded.image, decoded.metadata.icc)) is .Ok(converted) {
-            decoded.image = move converted
+    // Convert before layout changes, alpha compositing, Lab ops, RGBA output,
+    // or metadata stripping discard or invalidate the source profile.
+    let convert_icc = rgba || strip_profile || decoded.image.meta.layout == .Cmyk
+        || steps_invalidate_icc(decoded.image.meta, steps)
+    let converted_from_gray = false
+    if !decoded.metadata.icc.is_empty() {
+        if convert_icc {
+            let was_gray = decoded.image.meta.layout is .Gray | .GrayAlpha
+            if strict_color {
+                decoded.image = try_icc_to_srgb(decoded.image, decoded.metadata.icc)?
+                converted_from_gray = was_gray
+            } else if (try try_icc_to_srgb(decoded.image, decoded.metadata.icc)) is .Ok(converted) {
+                decoded.image = move converted
+                converted_from_gray = was_gray
+            }
+            decoded.image.meta.icc = .None
+            decoded.metadata.icc.clear()
+        } else if strict_color {
+            validate_icc_profile(decoded.image.meta, decoded.metadata.icc)?
         }
-        decoded.image.meta.icc = .None
-        decoded.metadata.icc.clear()
     }
     let cmyk = decoded.image.meta.layout == .Cmyk
     if steps.is_empty() && !rgba && !cmyk { return move decoded }
@@ -451,9 +489,19 @@ priv fn render(input: [u8], ops: [u8], rgba: bool, strip_profile: bool = false)
     let id = pipe.add_raster(move decoded.image)?
     if cmyk { id = pipe.add_convert_color(id, .Srgb)? }
     let first = plan.1
+    let collapse_gray = converted_from_gray && !rgba
     for step in steps {
-        let gray = pipe.meta_of(id)?.layout is .Gray | .GrayAlpha
+        let before = pipe.meta_of(id)?
+        let gray = before.layout is .Gray | .GrayAlpha
         id = apply_step(mut pipe, id, step, first, options.max_pixels)?
+        if collapse_gray && before.layout.has_alpha() {
+            if step is .Flatten(rgb) {
+                if rgb[0] == rgb[1] && rgb[1] == rgb[2] {
+                    id = heme.ops.add_grayscale(mut pipe, id)?
+                }
+                collapse_gray = false
+            }
+        }
         let m = pipe.meta_of(id)?
         if gray != (m.layout is .Gray | .GrayAlpha) {
             decoded.metadata.icc.clear()

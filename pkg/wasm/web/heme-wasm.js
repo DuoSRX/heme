@@ -131,11 +131,17 @@ export class HemeWasm {
   }
 
   // Example ops string "orient,smartcrop:800x600:attention:lanczos3,sharpen:1:0.5".
-  render(input, ops = "", stripHeight = 64) {
+  render(input, ops = "", stripHeight = 64, options = {}) {
     if (!Number.isInteger(stripHeight) || stripHeight < 1 || stripHeight > 0xffffffff) {
       throw new RangeError("Invalid strip height");
     }
-    return this.#call(this.#e.heme_render_rgba, [asBytes(input), String(ops), stripHeight],
+    const strictColor = Boolean(options && options.strictColor);
+    const fn = strictColor ? this.#e.heme_render_rgba_flags : this.#e.heme_render_rgba;
+    if (strictColor && !fn) throw new Error("This Heme Wasm build does not support strictColor");
+    const args = strictColor
+      ? [asBytes(input), String(ops), stripHeight, 64]
+      : [asBytes(input), String(ops), stripHeight];
+    return this.#call(fn, args,
       this.#previewSizes, ([pixels, json], elapsed) => {
         const { meta, end } = readMetadata(json);
         // The freestanding runtime may have no monotonic clock.
@@ -149,7 +155,7 @@ export class HemeWasm {
 
   // AVIF takes quality like JPEG. Preset names select encoder options while
   // the returned MIME type describes the actual PNG or JPEG container.
-  transcode(input, ops = "", format = "png", quality = 85, lossless = false) {
+  transcode(input, ops = "", format = "png", quality = 85, lossless = false, options = {}) {
     if (!Number.isInteger(quality) || quality < 0 || quality > 100) {
       throw new RangeError("Quality must be an integer from 0 to 100");
     }
@@ -158,7 +164,16 @@ export class HemeWasm {
     const container = /^(png8|png-palette)$/.test(name) ? "png"
       : /^jpe?g-(trellis|444)$/.test(name) ? "jpeg" : name;
     const data = asBytes(input);
-    return this.#call(this.#e.heme_transcode, [data, String(ops), name, quality, lossless ? 1 : 0],
+    const stripMetadata = Boolean(options && options.stripMetadata);
+    const strictColor = Boolean(options && options.strictColor);
+    const useFlags = stripMetadata || strictColor;
+    const fn = useFlags ? this.#e.heme_transcode_flags : this.#e.heme_transcode;
+    if (useFlags && !fn) throw new Error("This Heme Wasm build does not support transcode flags");
+    const flags = (lossless ? 1 : 0) | (stripMetadata ? 32 : 0) | (strictColor ? 64 : 0);
+    const args = useFlags
+      ? [data, String(ops), name, quality, flags]
+      : [data, String(ops), name, quality, lossless ? 1 : 0];
+    return this.#call(fn, args,
       [Math.max(65536, data.length)], ([out]) => ({ bytes: out.slice(), mime: `image/${container}` }));
   }
 

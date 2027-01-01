@@ -54,6 +54,7 @@ priv fn decode_option(flag: str, args: Vec<str>, mut i: u64, mut job: Job) -> bo
             job.max_dimension = std.num.min(job.max_pixels, heme.core.MAX_DIMENSION.to_u64()).to_u32()
         },
         "--to-srgb" => job.to_srgb = true,
+        "--strict-color" => job.strict_color = true,
         "--lenient" => job.lenient = true,
         "--strip" => job.encode.strip_metadata = true,
         "--strip-gain-map" => job.strip_gain_map = true,
@@ -211,7 +212,7 @@ priv fn write_image(input: str, output: str, job: Job) needs { std.sys.Fs, std.t
     let format = job.format ?? heme.codecs.CodecFormat.Tiff
     let graph = match move probe {
         .Some(tiff) => {
-            let g = windowed_graph(move pipe, tiff.layout.meta(), move tiff.metadata, job)?
+            let g = windowed_graph(move pipe, tiff.layout.meta(), move tiff.metadata, job, .Some(format))?
             g.layout = .Some(move tiff.layout)
             move g
         },
@@ -227,7 +228,7 @@ priv fn write_image(input: str, output: str, job: Job) needs { std.sys.Fs, std.t
                     let meta = png.meta()
                     let metadata = png.metadata()
                     if job.format is .None { format = .Png }
-                    let g = windowed_graph(move pipe, meta, move metadata, job)?
+                    let g = windowed_graph(move pipe, meta, move metadata, job, .Some(format))?
                     g.png = .Some(move png)
                     move g
                 },
@@ -267,7 +268,7 @@ priv fn write_image(input: str, output: str, job: Job) needs { std.sys.Fs, std.t
                                 if meta.total_bytes() >= 4194304u64 {
                                     target = plan.1
                                     if job.format is .None { format = .Jpeg }
-                                    let g = windowed_graph(move pipe, meta, reader.metadata(), job)?
+                                    let g = windowed_graph(move pipe, meta, reader.metadata(), job, .Some(format))?
                                     g.jpeg = .Some(move reader)
                                     move g
                                 } else {
@@ -275,34 +276,35 @@ priv fn write_image(input: str, output: str, job: Job) needs { std.sys.Fs, std.t
                                     let full_tile = reader.read_window(meta.bounds())?
                                     heme.codecs.JpegStreamReader.finish(move reader)?
                                     target = plan.1
-                                    let image = heme.core.RasterImage { meta, tile: move full_tile }
-                                    let source = pipe.add_raster(prepare_image(move image, mut metadata, job)?)?
                                     if job.format is .None { format = .Jpeg }
+                                    let image = heme.core.RasterImage { meta, tile: move full_tile }
+                                    let (prepared, collapse_gray) = prepare_image(move image, mut metadata, job, .Some(format))?
+                                    let source = pipe.add_raster(move prepared)?
                                     FileGraph {
                                         pipe: move pipe, source, root: source, metadata: move metadata,
-                                        layout: .None, jpeg: .None,
+                                        layout: .None, jpeg: .None, collapse_gray,
                                     }
                                 }
                             },
                             .Err(fallback_data) => {
-                                let decoded = decode_owned(move fallback_data, job)?
+                                let decoded = decode_owned(move fallback_data, job, destination)?
                                 target = decoded.1
                                 if job.format is .None { format = decoded.0.format }
                                 let source = pipe.add_raster(move decoded.0.image)?
                                 FileGraph {
                                     pipe: move pipe, source, root: source, metadata: move decoded.0.metadata,
-                                    layout: .None, jpeg: .None,
+                                    layout: .None, jpeg: .None, collapse_gray: decoded.2,
                                 }
                             },
                         }
                     } else {
-                        let decoded = decode_owned(move data, job)?
+                        let decoded = decode_owned(move data, job, destination)?
                         target = decoded.1
                         if job.format is .None { format = decoded.0.format }
                         let source = pipe.add_raster(move decoded.0.image)?
                         FileGraph {
                             pipe: move pipe, source, root: source, metadata: move decoded.0.metadata,
-                            layout: .None, jpeg: .None,
+                            layout: .None, jpeg: .None, collapse_gray: decoded.2,
                         }
                     }
                 },
@@ -316,7 +318,7 @@ priv fn write_image(input: str, output: str, job: Job) needs { std.sys.Fs, std.t
         if (graph.layout is .Some || graph.jpeg is .Some) && (step is .Trim | .Normalize) {
             reduce_global(mut graph, fd, step)?
         } else {
-            graph.root = append_step(mut graph.pipe, graph.root, step, mut target, mut graph.metadata, job.max_pixels)?
+            graph.root = append_step(mut graph.pipe, graph.root, step, mut target, mut graph.metadata, job.max_pixels, mut graph.collapse_gray)?
         }
     }
     if format == .Tiff { return write_tiff_file(mut graph, fd, output, job)? }

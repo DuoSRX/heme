@@ -2,7 +2,7 @@ namespace heme.cli_lib
 
 priv fn comparison_image(path: str) -> heme.core.RasterImage needs { std.sys.Fs, std.tasks.Tasks }
     fails { heme.core.HemeError, std.sys.IoError } {
-    let (decoded, _) = decode_owned(std.sys.Fs.read(path)?, Job { steps: [], to_srgb: true })?
+    let (decoded, _, _) = decode_owned(std.sys.Fs.read(path)?, Job { steps: [], to_srgb: true })?
     move decoded.image
 }
 

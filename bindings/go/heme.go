@@ -38,6 +38,9 @@ type Options struct {
 	Trellis       bool
 	Deringing     bool
 	StripMetadata bool
+	// StrictColor fails on malformed, mismatched or unconvertible ICC profiles
+	// instead of silently discarding them.
+	StrictColor bool
 }
 
 func (o Options) flags() C.uint32_t {
@@ -59,6 +62,9 @@ func (o Options) flags() C.uint32_t {
 	}
 	if o.StripMetadata {
 		flags |= C.HEME_STRIP_METADATA
+	}
+	if o.StrictColor {
+		flags |= C.HEME_STRICT_COLOR
 	}
 	return flags
 }
@@ -110,11 +116,21 @@ func Probe(data []byte) (Metadata, error) {
 
 // RenderRGBA applies comma-separated operations and returns straight-alpha sRGB.
 func RenderRGBA(data []byte, ops string) (*image.NRGBA, error) {
+	return RenderRGBAWithOptions(data, ops, false)
+}
+
+// RenderRGBAWithOptions renders straight-alpha sRGB pixels, optionally failing
+// on malformed or unconvertible ICC profiles when strictColor is true.
+func RenderRGBAWithOptions(data []byte, ops string, strictColor bool) (*image.NRGBA, error) {
 	if err := checkABI(); err != nil {
 		return nil, err
 	}
 	spec := []byte(ops)
-	b := C.heme_render_rgba(ptr(data), C.size_t(len(data)), ptr(spec), C.size_t(len(spec)))
+	var flags C.uint32_t
+	if strictColor {
+		flags |= C.HEME_STRICT_COLOR
+	}
+	b := C.heme_render_rgba_flags(ptr(data), C.size_t(len(data)), ptr(spec), C.size_t(len(spec)), flags)
 	pixels, err := take(b)
 	if err != nil {
 		return nil, err
@@ -174,9 +190,24 @@ func (p *Pipeline) SharpenLab(sigma, amount, threshold float64) *Pipeline {
 	return p.Operation(fmt.Sprintf("sharpen_lab:%g:%g:%g", sigma, amount, threshold))
 }
 
+// Flatten composites alpha onto an sRGB hex color or white/black.
+func (p *Pipeline) Flatten(color string) *Pipeline {
+	return p.Operation("flatten:" + color)
+}
+
+// Grayscale converts the image to single-channel grayscale.
+func (p *Pipeline) Grayscale() *Pipeline {
+	return p.Operation("grayscale")
+}
+
 // RenderRGBA renders the current pipeline to a Go-owned image.
 func (p *Pipeline) RenderRGBA() (*image.NRGBA, error) {
 	return RenderRGBA(p.data, strings.Join(p.ops, ","))
+}
+
+// RenderRGBAWithOptions renders the current pipeline with optional strict color management.
+func (p *Pipeline) RenderRGBAWithOptions(strictColor bool) (*image.NRGBA, error) {
+	return RenderRGBAWithOptions(p.data, strings.Join(p.ops, ","), strictColor)
 }
 
 // Transcode runs the pipeline and returns encoded bytes.

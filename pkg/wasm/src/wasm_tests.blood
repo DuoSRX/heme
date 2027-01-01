@@ -394,12 +394,55 @@ priv fn linear_gray_png() -> Vec<u8> fails { heme.core.HemeError } {
     heme.codecs.encode_png(img, heme.codecs.ImageMetadata { exif: [], icc }, heme.codecs.EncodeOptions {})?
 }
 
-test "Wasm preview converts embedded ICC and flatten retires only incompatible gray profiles" {
+test "Wasm converts embedded ICC before flatten, grayscale and strict color mode" {
     let png = linear_gray_png()?
     let preview = run_pipeline_rgba(png, "", 1)?
     assert preview.rgba == [188u8, 188, 188, 77]
-    assert !render(png, "flatten:white", 1, false)?.metadata.icc.is_empty()
-    assert render(png, "flatten:#ff0000", 1, false)?.metadata.icc.is_empty()
+    let flat_red = render(png, "flatten:#ff0000", 1, false)?
+    assert flat_red.metadata.icc.is_empty() && flat_red.image.meta.layout == .Rgb
+    assert flat_red.image.tile.u8_data == [235u8, 57, 57]
+    let flat_white = render(png, "flatten:white", 1, false)?
+    assert flat_white.metadata.icc.is_empty() && flat_white.image.meta.layout == .Gray
+    assert flat_white.image.tile.u8_data == [235u8]
+    let flat_mid = render(png, "flatten:#808080", 1, false)?
+    assert flat_mid.metadata.icc.is_empty() && flat_mid.image.meta.layout == .Gray
+    assert flat_mid.image.tile.u8_data == [146u8]
+    // Encoded Wasm transcode pixels must match run_pipeline_rgba.
+    let encoded_red = transcode_image(png, "flatten:#ff0000", "png", 85, false)?
+    let dec_red = heme.codecs.decode_png(encoded_red, heme.codecs.DecodeOptions {})?
+    assert dec_red.metadata.icc.is_empty() && dec_red.image.tile.u8_data == [235u8, 57, 57]
+    assert run_pipeline_rgba(encoded_red, "", 1)?.rgba == run_pipeline_rgba(png, "flatten:#ff0000", 1)?.rgba
+
+    // Display P3 RGB -> grayscale and RGBA -> flatten:#ff0000.
+    let p3 = std.enc.base64_decode_vec("iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAjWlDQ1BQMwAAeJxjYGDUYAACFgYICHJ3UoiIjFJgQAKJycUFDLQDbEVAC4H0GSAWSYewH4DYSRD2FxC7KCTImYGBkQPIVkhHYichsRHubr7PwGC7/////7sRYl77GRg2mjMwcO1EiGlYMDAIcjMwnNhZkFiUCBZiBmKmtDQGhk/LGRh4IxkYhC8A9UQDAGhQI6517DcRAAAADUlEQVR4nGNocFAAIgAG5wHBU4xUgwAAAABJRU5ErkJggg==", .Standard)?
+    let p3_gray = transcode_image(p3, "grayscale", "png", 85, false)?
+    let p3_gray_dec = heme.codecs.decode_png(p3_gray, heme.codecs.DecodeOptions {})?
+    assert p3_gray_dec.metadata.icc.is_empty() && p3_gray_dec.image.tile.u8_data == [83u8, 83]
+    let p3_icc = heme.codecs.decode_png(p3, heme.codecs.DecodeOptions {})?.metadata.icc
+    let p3_rgba = heme.codecs.encode_png(
+        heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgba_u8(1, 1)?, [128u8, 64, 32, 77])?,
+        heme.codecs.ImageMetadata { exif: [], icc: p3_icc },
+        heme.codecs.EncodeOptions {},
+    )?
+    let p3_flat = transcode_image(p3_rgba, "flatten:#ff0000", "png", 85, false)?
+    let p3_flat_dec = heme.codecs.decode_png(p3_flat, heme.codecs.DecodeOptions {})?
+    assert p3_flat_dec.metadata.icc.is_empty() && p3_flat_dec.image.tile.u8_data == [220u8, 18, 6]
+
+    // Strict color mode rejects malformed ICC across ABI exports and succeeds on valid profiles.
+    let bad = heme.codecs.encode_png(
+        heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgba_u8(1, 1)?, [128u8, 64, 32, 77])?,
+        heme.codecs.ImageMetadata { exif: [], icc: [1u8, 2, 3, 4] },
+        heme.codecs.EncodeOptions {},
+    )?
+    let out = Vec.filled<u8>(4096, 0)
+    let meta = Vec.filled<u8>(4096, 0)
+    assert heme_transcode_flags(bad, b"flatten:#ff0000", b"png", 85, 0, mut out) > 0
+    assert heme_transcode_flags(bad, b"flatten:#ff0000", b"png", 85, 64, mut out) == -1
+    assert heme_transcode_flags(bad, b"", b"png", 85, 64, mut out) == -1
+    assert heme_render_rgba_flags(bad, b"", 1, 64, mut out, mut meta) == -1
+    assert heme_transcode_flags(png, b"flatten:#ff0000", b"png", 85, 64, mut out) > 0
+    assert heme_render_rgba_flags(png, b"", 1, 64, mut out, mut meta) == 4
+    assert out.slice(0, 4) == [188u8, 188, 188, 77]
 }
 
 test "Wasm honors late EXIF, preserves camera tags and retires RGB ICC on grayscale" {

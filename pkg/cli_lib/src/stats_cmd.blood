@@ -71,7 +71,7 @@ pub fn stats_command(args: Vec<str>) -> str needs { std.sys.Fs, std.tasks.Tasks 
     }
     let fd = std.sys.Fs.open(args[1], .Read)?
     defer std.sys.Fs.close_quiet(move fd)
-    let (decoded, _) = decode_owned(read_input(fd)?, Job { steps: [] })?
+    let (decoded, _, _) = decode_owned(read_input(fd)?, Job { steps: [] })?
     let stats = heme.ops.compute_image_stats(decoded.image, palette_size)?
     if !histograms {
         for channel in mut stats.channel_stats { channel.histogram.clear() }

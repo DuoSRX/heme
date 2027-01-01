@@ -93,10 +93,15 @@ int main(void) {
     reject(heme_render_rgba(BYTES("bad"), NULL, 0));
     reject(heme_render_rgba(input, sizeof input, BYTES("\xff")));
     reject(heme_transcode(BYTES("bad"), NULL, 0, BYTES("png"), 85, 0));
-    reject(heme_transcode(input, sizeof input, NULL, 0, BYTES("png"), 85, 64));
+    reject(heme_transcode(input, sizeof input, NULL, 0, BYTES("png"), 85, 128));
+    reject(heme_render_rgba_flags(input, sizeof input, NULL, 0, 1));
     reject(heme_render_rgba(input, sizeof input, BYTES("resize:0x0")));
     reject(heme_transcode(input, sizeof input, NULL, 0, BYTES("png"), 0, 0));
     reject(heme_transcode(input, sizeof input, NULL, 0, BYTES("bogus"), 85, 0));
+    b = heme_render_rgba_flags(input, sizeof input, NULL, 0, HEME_STRICT_COLOR);
+    check(b, 16, 16);
+    assert(b.len == 1024 && !memcmp(b.data, "\x00\xff\x2a\xff", 4));
+    heme_buffer_free(b.data);
     pthread_t threads[6];
     for (size_t i = 0; i < 6; ++i)
         assert(pthread_create(&threads[i], NULL, worker, NULL) == 0);

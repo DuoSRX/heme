@@ -23,7 +23,8 @@ enum heme_flags {
     HEME_PALETTE = 1u << 2,
     HEME_TRELLIS = 1u << 3,
     HEME_DERINGING = 1u << 4,
-    HEME_STRIP_METADATA = 1u << 5
+    HEME_STRIP_METADATA = 1u << 5,
+    HEME_STRICT_COLOR = 1u << 6
 };
 
 /* Returned by value. On HEME_OK, data holds the requested bytes. On
@@ -52,6 +53,9 @@ void blood_thread_leave(void);
 heme_buffer heme_probe(const uint8_t *input, size_t input_len); /* UTF-8 JSON */
 heme_buffer heme_render_rgba(const uint8_t *input, size_t input_len,
                              const uint8_t *ops, size_t ops_len); /* straight sRGB RGBA8 */
+heme_buffer heme_render_rgba_flags(const uint8_t *input, size_t input_len,
+                                   const uint8_t *ops, size_t ops_len,
+                                   uint32_t flags); /* accepts 0 or HEME_STRICT_COLOR */
 heme_buffer heme_transcode(const uint8_t *input, size_t input_len,
                            const uint8_t *ops, size_t ops_len,
                            const uint8_t *format, size_t format_len,

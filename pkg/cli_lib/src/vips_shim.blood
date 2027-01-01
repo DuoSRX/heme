@@ -353,7 +353,7 @@ priv fn vips_thumbnail(input: VipsTarget, move out: VipsOutput, size: ThumbnailS
         out.finish_steps()
         return write_image(input.path, out.path, out.job)?
     }
-    let (d, _) = decode_owned(std.sys.Fs.read(input.path)?, out.job)?
+    let (d, _, _) = decode_owned(std.sys.Fs.read(input.path)?, out.job)?
     let target = size
     if size.down {
         let m = d.image.meta
@@ -419,7 +419,7 @@ priv fn vips_resize(input: VipsTarget, move out: VipsOutput, a: VipsArgs)
         let product = transform(move data, out.job)?
         return std.sys.Fs.write_atomic(out.path, product.bytes)?
     }
-    let (d, _) = decode_owned(move data, out.job)?
+    let (d, _, _) = decode_owned(move data, out.job)?
     vips_scale(mut out, Size { w: d.image.meta.width, h: d.image.meta.height }, x, y, kernel)?
     vips_save(out, move d.image, move d.metadata)?
 }
@@ -477,7 +477,7 @@ priv fn vips_composite(mut pipe: heme.core.Pipeline, src: heme.core.NodeId, a: V
     let overlay = parse_vips_target(a.pos[1])?
     let job = Job { steps: [] }
     vips_input(overlay, mut job)?
-    let (d, _) = decode_owned(std.sys.Fs.read(overlay.path)?, job)?
+    let (d, _, _) = decode_owned(std.sys.Fs.read(overlay.path)?, job, .Some(.Qoi))?
     let layer_id = pipe.add_raster(move d.image)?
     let base = stamp_canvas(mut pipe, src, true)?
     let over = stamp_canvas(mut pipe, layer_id, false)?
@@ -487,7 +487,8 @@ priv fn vips_composite(mut pipe: heme.core.Pipeline, src: heme.core.NodeId, a: V
 priv fn vips_graph(op: str, input: VipsTarget, move out: VipsOutput, a: VipsArgs)
     needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, heme.core.HemeError } {
     if op == "colourspace" { out.job.to_srgb = true }
-    let (d, _) = decode_owned(std.sys.Fs.read(input.path)?, out.job)?
+    let target_fmt = if op == "composite2" || out.background is .Some { Option<heme.codecs.CodecFormat>.Some(.Qoi) } else { out.job.format }
+    let (d, _, collapse_gray) = decode_owned(std.sys.Fs.read(input.path)?, out.job, target_fmt)?
     let pipe = heme.core.Pipeline.new()
     let source = pipe.add_raster(move d.image)?
     let root = match op {
@@ -496,7 +497,13 @@ priv fn vips_graph(op: str, input: VipsTarget, move out: VipsOutput, a: VipsArgs
         "colourspace" => pipe.add_convert_color(source, .Srgb)?,
         _ => fail .InvalidParameter { detail: "unsupported graph operation '$op'" },
     }
-    if out.background is .Some(rgb) { root = heme.ops.add_flatten(mut pipe, root, rgb)? }
+    if out.background is .Some(rgb) {
+        let had_alpha = pipe.meta_of(root)?.layout.has_alpha()
+        root = heme.ops.add_flatten(mut pipe, root, rgb)?
+        if collapse_gray && had_alpha && rgb[0] == rgb[1] && rgb[1] == rgb[2] {
+            root = heme.ops.add_grayscale(mut pipe, root)?
+        }
+    }
     if pipe.meta_of(root)?.color_space != pipe.meta_of(source)?.color_space { d.metadata.icc.clear() }
     let (image, _) = heme.core.render_full(heme.ops.FullBackend.new(), pipe, root, heme.core.RenderConfig.tiles(192, 64))?
     vips_save(out, move image, move d.metadata)?

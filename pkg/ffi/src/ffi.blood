@@ -3,6 +3,7 @@ namespace heme.ffi
 extern service Buffers {
     fn alloc(n: std.ffi.CSize) -> std.ffi.MutPtr<u8> = "malloc";
     fn copy(dst: std.ffi.MutPtr<u8>, @ptr src: [u8], n: std.ffi.CSize) -> std.ffi.MutPtr<u8> = "memcpy";
+    fn copy_out(@ptr mut dst: [u8], src: std.ffi.MutPtr<u8>, n: std.ffi.CSize) -> std.ffi.MutPtr<u8> = "memcpy";
     fn release(p: std.ffi.MutPtr<u8>) = "free";
 }
 
@@ -94,9 +95,16 @@ priv fn rgba_bytes(move image: heme.core.RasterImage) -> Vec<u8> {
 
 @export("heme_render_rgba")
 pub fn heme_render_rgba(input: [u8], ops: [u8]) -> HemeBuffer {
+    heme_render_rgba_flags(input, ops, 0u32)
+}
+
+@export("heme_render_rgba_flags")
+pub fn heme_render_rgba_flags(input: [u8], ops: [u8], flags: u32) -> HemeBuffer {
     provide { std.tasks.PoolTasks, Buffers } {
+        if (flags & ~64u32) != 0u32 { return error("unknown render flags") }
         try {
-            let frame = render(input, ops, true)?
+            let strict_color = (flags & 64u32) != 0u32
+            let frame = render(input, ops, true, false, strict_color)?
             let m = frame.image.meta
             result(rgba_bytes(move frame.image), m.width, m.height, 1)
         } catch { err => error(std.text.show(err)) }
@@ -105,7 +113,7 @@ pub fn heme_render_rgba(input: [u8], ops: [u8]) -> HemeBuffer {
 
 priv fn encode_options(quality: u8, flags: u32) -> heme.codecs.EncodeOptions fails { heme.core.HemeError } {
     if quality == 0 || quality > 100 { fail .InvalidParameter { detail: "quality must be 1..100" } }
-    if flags > 63 { fail .InvalidParameter { detail: "unknown encoder flags" } }
+    if flags > 127 { fail .InvalidParameter { detail: "unknown encoder flags" } }
     heme.codecs.EncodeOptions {
         quality, lossless: (flags & 1) != 0, progressive: (flags & 2) != 0,
         palette: (flags & 4) != 0, trellis: (flags & 8) != 0,
@@ -122,8 +130,9 @@ pub fn heme_transcode(input: [u8], ops: [u8], format: [u8], quality: u8, flags: 
         if fmt == .Svg { return error("encoding to SVG is not supported") }
         try {
             let options = encode_options(quality, flags)?
+            let strict_color = (flags & 64) != 0
             let strip_profile = options.strip_metadata || fmt is .Gif | .Ico | .Qoi | .Bmp | .Tga | .Pdf
-            let frame = render(input, ops, false, strip_profile)?
+            let frame = render(input, ops, false, strip_profile, strict_color)?
             let m = frame.image.meta
             heme.codecs.update_exif_dimensions(mut frame.metadata.exif, m.width, m.height)
             let bytes = heme.codecs.encode_image_parallel(frame.image, fmt, frame.metadata, options)?

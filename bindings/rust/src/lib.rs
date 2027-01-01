@@ -43,6 +43,7 @@ pub struct Options {
     pub trellis: bool,
     pub deringing: bool,
     pub strip_metadata: bool,
+    pub strict_color: bool,
 }
 
 impl Default for Options {
@@ -55,6 +56,7 @@ impl Default for Options {
             trellis: false,
             deringing: false,
             strip_metadata: false,
+            strict_color: false,
         }
     }
 }
@@ -67,6 +69,7 @@ impl Options {
             | (u32::from(self.trellis) << 3)
             | (u32::from(self.deringing) << 4)
             | (u32::from(self.strip_metadata) << 5)
+            | (u32::from(self.strict_color) << 6)
     }
 }
 
@@ -90,6 +93,13 @@ mod ffi {
         fn heme_probe(input: *const u8, len: usize) -> Buffer;
         fn heme_render_rgba(input: *const u8, len: usize, ops: *const u8, ops_len: usize)
             -> Buffer;
+        fn heme_render_rgba_flags(
+            input: *const u8,
+            len: usize,
+            ops: *const u8,
+            ops_len: usize,
+            flags: u32,
+        ) -> Buffer;
         fn heme_transcode(
             input: *const u8,
             len: usize,
@@ -143,10 +153,13 @@ mod ffi {
         Ok(unsafe { heme_probe(data.as_ptr(), data.len()) })
     }
 
-    pub(super) fn render(data: &[u8], ops: &str) -> Result<Buffer, Error> {
+    pub(super) fn render(data: &[u8], ops: &str, strict_color: bool) -> Result<Buffer, Error> {
         check_abi()?;
+        let flags = u32::from(strict_color) << 6;
         // SAFETY: both immutable input slices remain valid until return.
-        Ok(unsafe { heme_render_rgba(data.as_ptr(), data.len(), ops.as_ptr(), ops.len()) })
+        Ok(unsafe {
+            heme_render_rgba_flags(data.as_ptr(), data.len(), ops.as_ptr(), ops.len(), flags)
+        })
     }
 
     pub(super) fn transcode(
@@ -179,7 +192,12 @@ pub fn probe(data: &[u8]) -> Result<Metadata, Error> {
 
 /// Render comma-separated operations to an owned pixel buffer.
 pub fn render_rgba(data: &[u8], ops: &str) -> Result<Rgba, Error> {
-    let buf = ffi::render(data, ops)?;
+    render_rgba_with_options(data, ops, false)
+}
+
+/// Render comma-separated operations with optional strict ICC color management.
+pub fn render_rgba_with_options(data: &[u8], ops: &str, strict_color: bool) -> Result<Rgba, Error> {
+    let buf = ffi::render(data, ops, strict_color)?;
     Ok(Rgba {
         data: buf.bytes()?.to_vec(),
         width: buf.width,

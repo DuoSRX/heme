@@ -23,6 +23,7 @@ export interface EncodeOptions {
   trellis?: boolean
   deringing?: boolean
   stripMetadata?: boolean
+  strictColor?: boolean
 }
 
 export function probe(input: Buffer): Promise<Metadata>
@@ -46,6 +47,6 @@ export class HemeImage {
   tiff(options?: EncodeOptions): this
   qoi(options?: EncodeOptions): this
   bmp(options?: EncodeOptions): this
-  toRawRgba(): Promise<RawRgba>
+  toRawRgba(options?: { strictColor?: boolean }): Promise<RawRgba>
   toBuffer(): Promise<Buffer>
 }

@@ -142,6 +142,8 @@ priv fn stamp_options(args: Vec<str>, watermark: bool, output: str) -> StampOpti
             "--quality" => o.job.encode.quality = quality(argument(args, mut i)?)?,
             "--compression" => o.job.encode.compression_level = number(argument(args, mut i)?, 0, 9)?.to_u8(),
             "--strip" => o.job.encode.strip_metadata = true,
+            "--to-srgb" => o.job.to_srgb = true,
+            "--strict-color" => o.job.strict_color = true,
             "--lossless" => o.job.encode.lossless = true,
             "--progressive" => o.job.encode.progressive = true,
             "--palette" => o.job.encode.palette = true,
@@ -275,7 +277,8 @@ priv fn stamp_canvas(mut pipe: heme.core.Pipeline, input: heme.core.NodeId, alph
 priv fn stamp_overlay(mut pipe: heme.core.Pipeline, base: heme.core.NodeId, o: StampOptions)
     -> heme.core.NodeId needs { std.sys.Fs, std.tasks.Tasks } fails { heme.core.HemeError, std.sys.IoError } {
     let image = if o.text != "" { stamp_text(o, pipe.meta_of(base)?)? } else {
-        let decoded = decode_owned(std.sys.Fs.read(o.image)?, o.job)?
+        let overlay_job = Job { steps: [], to_srgb: o.job.strict_color || o.job.to_srgb, strict_color: o.job.strict_color }
+        let decoded = decode_owned(std.sys.Fs.read(o.image)?, overlay_job, .Some(.Qoi))?
         move decoded.0.image
     }
     let src = pipe.add_raster(move image)?
@@ -322,7 +325,35 @@ priv fn stamp_tiled(mut pipe: heme.core.Pipeline, base: heme.core.NodeId, overla
 priv fn write_stamp(input: str, output: str, o: StampOptions) -> str needs { std.sys.Fs, std.tasks.Tasks }
     fails { heme.core.HemeError, std.sys.IoError } {
     let format = o.job.format ?? fail .InvalidParameter { detail: "missing output format" }
-    let decoded = decode_owned(std.sys.Fs.read(input)?, o.job)?
+    // Compositing sRGB text/overlay or flattening against an sRGB color requires
+    // converting any embedded ICC profile on the base image before blending.
+    let base_job = o.job.clone()
+    if o.flatten is .Some || o.text != "" || o.image != "" {
+        // Force best-effort ICC conversion via Qoi sentinel unless strict_color/to_srgb is set.
+        let decoded = decode_owned(std.sys.Fs.read(input)?, base_job, .Some(.Qoi))?
+        let metadata = move decoded.0.metadata
+        let pipe = heme.core.Pipeline.new()
+        let src = pipe.add_raster(move decoded.0.image)?
+        let alpha = o.blend is .Clear | .Source | .In | .Out | .DestIn | .DestOut | .DestAtop | .Xor
+        let oriented = heme.ops.add_auto_orient(mut pipe, src)?
+        metadata.normalize_orientation()
+        let base = stamp_canvas(mut pipe, oriented, alpha)?
+        if pipe.meta_of(src)?.color_space != pipe.meta_of(base)?.color_space { metadata.icc.clear() }
+        let overlay = stamp_overlay(mut pipe, base, o)?
+        let id = if o.tile { stamp_tiled(mut pipe, base, overlay, o)? } else {
+            heme.ops.composite_with_gravity(mut pipe, base, overlay, o.gravity, o.margin, o.margin,
+                o.x, o.y, o.blend, o.opacity)?
+        }
+        if o.flatten is .Some(c) {
+            id = heme.ops.add_flatten(mut pipe, id, [c.r, c.g, c.b])?
+        }
+        let result = heme.core.render_full(heme.ops.FullBackend.new(), pipe, id, heme.core.RenderConfig.tiles(256, 64))?
+        heme.codecs.update_exif_dimensions(mut metadata.exif, result.0.meta.width, result.0.meta.height)
+        let bytes = heme.codecs.encode_image_parallel(result.0, format, metadata, o.job.encode)?
+        std.sys.Fs.write_atomic(output, bytes)?
+        return ""
+    }
+    let decoded = decode_owned(std.sys.Fs.read(input)?, base_job, .Some(format))?
     let metadata = move decoded.0.metadata
     let pipe = heme.core.Pipeline.new()
     let src = pipe.add_raster(move decoded.0.image)?

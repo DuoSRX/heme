@@ -110,7 +110,7 @@ priv fn optimize_data(move data: Vec<u8>, job: Job, options: heme.codecs.Optimiz
         }
         return move result
     }
-    let (decoded, _) = decode_owned(move data, job)?
+    let (decoded, _, _) = decode_owned(move data, job)?
     heme.codecs.optimize_image_parallel(decoded.image, decoded.metadata, options)?
 }
 
