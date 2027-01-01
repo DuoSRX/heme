@@ -353,29 +353,58 @@ def read_rgb(np, path):
     return np.frombuffer(data, np.uint8).reshape(h, w, 3)
 
 
-def reference_rgb(np, source, size):
-    """Independent separable, normalized Lanczos3 with half-pixel centers and clamped edges."""
-    data = read_rgb(np, source)
-    if data.shape[:2] == (size, size):
-        return data
-    sharpen = size == 4320
-    if sharpen:
-        data = data[100:-100, 100:-100]
-    scale = data.shape[0] / size
-    radius = math.ceil(3 * scale)
-    center = (np.arange(size) + 0.5) * scale - 0.5
+def srgb_to_linear(np, values):
+    x = np.asarray(values, dtype=np.float64) / 255.0
+    return np.where(x <= 0.04045, x / 12.92, ((x + 0.055) / 1.055) ** 2.4)
+
+
+def linear_to_srgb(np, values):
+    x = np.clip(np.asarray(values, dtype=np.float64), 0.0, 1.0)
+    y = np.where(x <= 0.0031308, x * 12.92, 1.055 * (x ** (1.0 / 2.4)) - 0.055)
+    return y * 255.0
+
+
+def lanczos3_weights(np, src_len, dst_len, boundary="clamp"):
+    """Build separable Lanczos3 tap indices and normalized weights for one axis.
+
+    boundary="clamp":    clamp out-of-bounds indices to [0, src_len - 1] before
+                         applying full-support normalized weights.
+    boundary="truncate": drop out-of-bounds taps (matching Heme's make_span())
+                         and renormalize the remaining in-bounds weights.
+    """
+    if boundary not in ("clamp", "truncate"):
+        raise ValueError(f"unknown boundary mode {boundary!r} (expected 'clamp' or 'truncate')")
+    ratio = src_len / dst_len
+    scale = max(1.0, ratio)
+    radius = math.ceil(3.0 * scale)
+    center = (np.arange(dst_len, dtype=np.float64) + 0.5) * ratio - 0.5
     idx = np.floor(center[:, None]).astype(int) + np.arange(1 - radius, radius + 1)
     x = (idx - center[:, None]) / scale
-    weights = np.sinc(x) * np.sinc(x / 3) * (np.abs(x) < 3)
+    weights = np.sinc(x) * np.sinc(x / 3.0) * (np.abs(x) < 3.0)
+    if boundary == "truncate":
+        in_bounds = (idx >= 0) & (idx < src_len)
+        weights = np.where(in_bounds, weights, 0.0)
     weights /= weights.sum(axis=1, keepdims=True)
-    idx = idx.clip(0, data.shape[0] - 1)
-    # Work in strips to avoid materializing a taps × width × height intermediate.
-    result = np.empty((size, size, 3), dtype=np.uint8)
-    for y in range(0, size, 64):
-        start, end = max(0, y - 3), min(size, y + 67)
+    idx = idx.clip(0, src_len - 1)
+    return idx, weights
+
+
+def lanczos3_resize(np, data, out_w, out_h, boundary="clamp", colorspace="srgb", sharpen=False):
+    """Independent separable Lanczos3 resampler with explicit boundary and transfer modes."""
+    if colorspace not in ("srgb", "linear"):
+        raise ValueError(f"unknown colorspace {colorspace!r} (expected 'srgb' or 'linear')")
+    src_h, src_w = data.shape[:2]
+    if (src_h, src_w) == (out_h, out_w) and not sharpen:
+        return data.copy()
+    work = srgb_to_linear(np, data) if colorspace == "linear" else data.astype(np.float64)
+    idx_y, w_y = lanczos3_weights(np, src_h, out_h, boundary=boundary)
+    idx_x, w_x = lanczos3_weights(np, src_w, out_w, boundary=boundary)
+    result = np.empty((out_h, out_w, 3), dtype=np.uint8)
+    for y in range(0, out_h, 64):
+        start, end = max(0, y - 3), min(out_h, y + 67)
         rows = slice(start, end)
-        vert = np.einsum("jk,jkwc->jwc", weights[rows], data[idx[rows]])
-        block = np.einsum("jk,ijkc->ijc", weights, vert[:, idx])
+        vert = np.einsum("jk,jkwc->jwc", w_y[rows], work[idx_y[rows]])
+        block = np.einsum("jk,ijkc->ijc", w_x, vert[:, idx_x])
         if sharpen:
             # Gaussian unsharp mask, sigma 1, amount 0.8, no threshold.
             kernel = np.exp(-0.5 * np.arange(-3, 4) ** 2)
@@ -386,15 +415,31 @@ def reference_rgb(np, source, size):
                 pad[axis] = (3, 3)
                 windows = np.lib.stride_tricks.sliding_window_view(np.pad(blur, pad, mode="edge"), 7, axis=axis)
                 blur = np.einsum("ijkn,n->ijk", windows, kernel)
-            block += 0.8 * (block - blur)
-        result[y:y+64] = block[y-start:y-start+64].round().clip(0, 255)
+            block = block + 0.8 * (block - blur)
+        strip = block[y - start:y - start + 64]
+        if colorspace == "linear":
+            strip = linear_to_srgb(np, strip)
+        result[y:y + 64] = np.floor(strip.clip(0.0, 255.0) + 0.5).astype(np.uint8)
     return result
 
 
-def quality_metrics(np, reference, path):
+def reference_rgb(np, source, size, boundary="clamp", colorspace="srgb"):
+    """Independent separable, normalized Lanczos3 with explicit boundary and transfer modes."""
+    data = read_rgb(np, source)
+    if data.shape[:2] == (size, size):
+        return data
+    sharpen = size == 4320
+    if sharpen:
+        data = data[100:-100, 100:-100]
+    return lanczos3_resize(np, data, size, size, boundary=boundary, colorspace=colorspace, sharpen=sharpen)
+
+
+def quality_metrics_arrays(np, reference, output):
     """BT.601 luma and RGB PSNR (dB), mean SSIM over nonoverlapping 8×8 luma windows."""
-    output = read_rgb(np, path)
+    if reference.shape != output.shape:
+        raise ValueError(f"shape mismatch: {reference.shape} vs {output.shape}")
     rgb_error = y_error = similarity = 0.0
+    ssim_blocks = 0
     for y in range(0, len(reference), 128):
         a = reference[y:y+128].astype(float)
         b = output[y:y+128].astype(float)
@@ -403,25 +448,36 @@ def quality_metrics(np, reference, path):
         x, z = np.einsum("ijk,k->ij", a, luma), np.einsum("ijk,k->ij", b, luma)
         y_error += np.sum((x - z) ** 2)
 
-        def mean(values):
-            return values.reshape(len(x) // 8, 8, x.shape[1] // 8, 8).mean(axis=(1, 3))
+        bh = (len(x) // 8) * 8
+        bw = (x.shape[1] // 8) * 8
+        if bh > 0 and bw > 0:
+            x8, z8 = x[:bh, :bw], z[:bh, :bw]
+            def mean(values):
+                return values.reshape(bh // 8, 8, bw // 8, 8).mean(axis=(1, 3))
 
-        mx, mz = mean(x), mean(z)
-        vx, vz = mean(x * x) - mx**2, mean(z * z) - mz**2
-        cov = mean(x * z) - mx * mz
-        c1, c2 = 2.55**2, 7.65**2
-        similarity += np.sum((2 * mx * mz + c1) * (2 * cov + c2) /
-                             ((mx**2 + mz**2 + c1) * (vx + vz + c2)))
+            mx, mz = mean(x8), mean(z8)
+            vx, vz = mean(x8 * x8) - mx**2, mean(z8 * z8) - mz**2
+            cov = mean(x8 * z8) - mx * mz
+            c1, c2 = 2.55**2, 7.65**2
+            similarity += np.sum((2 * mx * mz + c1) * (2 * cov + c2) /
+                                 ((mx**2 + mz**2 + c1) * (vx + vz + c2)))
+            ssim_blocks += (bh // 8) * (bw // 8)
 
     def psnr(error, n):
         return round(10 * math.log10(255**2 * n / error), 3) if error else "inf"
 
     pixels = reference.size // 3
+    ssim = round(float(similarity / ssim_blocks), 6) if ssim_blocks else 1.0
     return dict(luma_psnr_db=psnr(y_error, pixels), rgb_psnr_db=psnr(rgb_error, reference.size),
-                ssim=round(float(similarity * 64 / pixels), 6))
+                ssim=ssim)
 
 
-def measure(wl, runs, directory, np):
+def quality_metrics(np, reference, path):
+    """BT.601 luma and RGB PSNR (dB), mean SSIM over nonoverlapping 8×8 luma windows."""
+    return quality_metrics_arrays(np, reference, read_rgb(np, path))
+
+
+def measure(wl, runs, directory, np, boundary="clamp", colorspace="srgb"):
     print(f"\n=== {wl['title']} ===", flush=True)
     times = {name: [] for name, _, _ in wl["tools"]}
     rss = {name: [] for name, _, _ in wl["tools"]}
@@ -435,11 +491,16 @@ def measure(wl, runs, directory, np):
                 times[name].append(dt)
                 rss[name].append(peak)
 
-    report = {"id": wl["id"], "title": wl["title"], "results": {}}
+    report = {"id": wl["id"], "title": wl["title"], "reference_boundary": boundary,
+              "reference_space": colorspace, "results": {}}
     header = f"{'Tool':<14} {'Median ms':>10} {'Min ms':>9} {'Max ms':>9} {'Peak RSS MiB':>13} {'Out KiB':>10}"
-    ref = None
+    refs = {}
     if np is not None and wl["quality"]:
-        ref = reference_rgb(np, directory / wl["source"], wl["expected_dims"][0])
+        modes = ("clamp", "truncate") if boundary == "both" else (boundary,)
+        for mode in modes:
+            refs[mode] = reference_rgb(np, directory / wl["source"], wl["expected_dims"][0],
+                                       boundary=mode, colorspace=colorspace)
+        primary_mode = modes[0]
         header += "   Y PSNR dB  RGB PSNR dB      SSIM"
     print(header)
     print("-" * len(header))
@@ -452,8 +513,13 @@ def measure(wl, runs, directory, np):
                    peak_rss_mib=round(peak, 2), output_bytes=size, output_kib=round(size / 1024, 2),
                    samples_ms=[round(x, 2) for x in samples])
         line = f"{name:<14} {med:>10.2f} {low:>9.2f} {high:>9.2f} {peak:>13.1f} {size/1024:>10.1f}"
-        if ref is not None:
-            row.update(quality_metrics(np, ref, path))
+        if refs:
+            primary_metrics = quality_metrics(np, refs[primary_mode], path)
+            row.update(primary_metrics)
+            if len(refs) > 1:
+                row["quality_by_boundary"] = {
+                    mode: quality_metrics(np, ref_img, path) for mode, ref_img in refs.items()
+                }
             line += f" {row['luma_psnr_db']:>11} {row['rgb_psnr_db']:>12} {row['ssim']:>9.6f}"
         print(line)
         report["results"][name] = row
@@ -470,6 +536,10 @@ def main():
                         help="'synthetic' (default), 'public' (real Yosemite DSLR + Kodak), or path to a real photo")
     parser.add_argument("--json-out", default="", help="Optional JSON output file")
     parser.add_argument("--only", default="", help="Comma-separated workload IDs to run")
+    parser.add_argument("--reference-boundary", choices=("clamp", "truncate", "both"), default="clamp",
+                        help="Lanczos3 boundary convention for quality reference (default: clamp)")
+    parser.add_argument("--reference-space", choices=("srgb", "linear"), default="srgb",
+                        help="Transfer space for quality reference (default: srgb)")
     parser.add_argument("--no-quality", action="store_true", help="Skip untimed NumPy PSNR and SSIM")
     args = parser.parse_args()
     if args.runs < 1:
@@ -489,7 +559,11 @@ def main():
                 import numpy as np
             except ImportError:
                 print("NumPy unavailable, skipping untimed PSNR and SSIM.", file=sys.stderr)
-        results = [measure(wl, args.runs, directory, np) for wl in cases]
+        results = [
+            measure(wl, args.runs, directory, np,
+                    boundary=args.reference_boundary, colorspace=args.reference_space)
+            for wl in cases
+        ]
     if args.json_out:
         Path(args.json_out).write_text(json.dumps(results, indent=2, allow_nan=False))
         print(f"\nSaved JSON report to {args.json_out}")
