@@ -180,6 +180,22 @@ def run_engine_resize(tool: str, binary: str, src_png: Path, dst_png: Path, w: i
 
 
 def run_self_tests(heme_bin: str = ""):
+    # A constant black vs white block has zero variance and covariance.
+    black_white = 2.55**2 / (255**2 + 2.55**2)
+    for h, w in [(1, 1), (7, 7), (8, 8), (75, 100), (129, 9)]:
+        black = np.zeros((h, w, 3), dtype=np.uint8)
+        white = np.full_like(black, 255)
+        assert compare.quality_metrics_arrays(np, black, black)["ssim"] == 1.0
+        assert compare.quality_metrics_arrays(np, black, white)["ssim"] == round(black_white, 6)
+        # Only the last block differs. Partial blocks contribute in proportion
+        # to their area, including the one-pixel corner after a strip boundary.
+        y, x = (h - 1) // 8 * 8, (w - 1) // 8 * 8
+        corner = black.copy()
+        corner[y:, x:] = 255
+        fraction = (h - y) * (w - x) / (h * w)
+        expected = 1.0 - fraction * (1.0 - black_white)
+        assert compare.quality_metrics_arrays(np, black, corner)["ssim"] == round(expected, 6)
+
     src, results = exact_first_column_values()
     srgb_clamp = results[("srgb", "clamp")]["col0_float"]
     srgb_trunc = results[("srgb", "truncate")]["col0_float"]

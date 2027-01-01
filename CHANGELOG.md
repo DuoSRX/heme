@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 - Convert profiled gray samples to sRGB before WebP, indexed PNG, or color JPEG encoding. Grayscale JPEG output now applies the source RGB profile before dropping it. The CLI also converts CMYK for JPEG and TIFF output.
 - Apply embedded profiles before LUT presets and Lab sharpening on animated WebP. Preserve compatible HDR gain maps during strict Wasm transcoding.
+- Include partial edge blocks in benchmark SSIM scores, including images smaller than 8×8.
 
 ## [0.7.3] - 2027-01-01
 

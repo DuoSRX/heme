@@ -435,11 +435,14 @@ def reference_rgb(np, source, size, boundary="clamp", colorspace="srgb"):
 
 
 def quality_metrics_arrays(np, reference, output):
-    """BT.601 luma and RGB PSNR (dB), mean SSIM over nonoverlapping 8×8 luma windows."""
+    """BT.601 luma and RGB PSNR (dB), area-weighted SSIM over 8×8 luma windows."""
     if reference.shape != output.shape:
         raise ValueError(f"shape mismatch: {reference.shape} vs {output.shape}")
+    if reference.ndim != 3 or reference.shape[2] != 3 or not reference.size:
+        raise ValueError("expected nonempty H×W×3 RGB images")
     rgb_error = y_error = similarity = 0.0
-    ssim_blocks = 0
+    cols = np.arange(0, reference.shape[1], 8)
+    widths = np.minimum(8, reference.shape[1] - cols)
     for y in range(0, len(reference), 128):
         a = reference[y:y+128].astype(float)
         b = output[y:y+128].astype(float)
@@ -448,32 +451,33 @@ def quality_metrics_arrays(np, reference, output):
         x, z = np.einsum("ijk,k->ij", a, luma), np.einsum("ijk,k->ij", b, luma)
         y_error += np.sum((x - z) ** 2)
 
-        bh = (len(x) // 8) * 8
-        bw = (x.shape[1] // 8) * 8
-        if bh > 0 and bw > 0:
-            x8, z8 = x[:bh, :bw], z[:bh, :bw]
-            def mean(values):
-                return values.reshape(bh // 8, 8, bw // 8, 8).mean(axis=(1, 3))
+        # The 128-row strips align with the 8×8 grid. The final intervals
+        # include only real pixels, even when the image is smaller than 8×8.
+        rows = np.arange(0, len(x), 8)
+        area = np.minimum(8, len(x) - rows)[:, None] * widths
 
-            mx, mz = mean(x8), mean(z8)
-            vx, vz = mean(x8 * x8) - mx**2, mean(z8 * z8) - mz**2
-            cov = mean(x8 * z8) - mx * mz
-            c1, c2 = 2.55**2, 7.65**2
-            similarity += np.sum((2 * mx * mz + c1) * (2 * cov + c2) /
-                                 ((mx**2 + mz**2 + c1) * (vx + vz + c2)))
-            ssim_blocks += (bh // 8) * (bw // 8)
+        def mean(values):
+            sums = np.add.reduceat(values, cols, axis=1)
+            return np.add.reduceat(sums, rows, axis=0) / area
+
+        mx, mz = mean(x), mean(z)
+        vx, vz = mean(x * x) - mx**2, mean(z * z) - mz**2
+        cov = mean(x * z) - mx * mz
+        c1, c2 = 2.55**2, 7.65**2
+        similarity += np.sum(area * (2 * mx * mz + c1) * (2 * cov + c2) /
+                             ((mx**2 + mz**2 + c1) * (vx + vz + c2)))
 
     def psnr(error, n):
         return round(10 * math.log10(255**2 * n / error), 3) if error else "inf"
 
     pixels = reference.size // 3
-    ssim = round(float(similarity / ssim_blocks), 6) if ssim_blocks else 1.0
+    ssim = round(float(similarity / pixels), 6)
     return dict(luma_psnr_db=psnr(y_error, pixels), rgb_psnr_db=psnr(rgb_error, reference.size),
                 ssim=ssim)
 
 
 def quality_metrics(np, reference, path):
-    """BT.601 luma and RGB PSNR (dB), mean SSIM over nonoverlapping 8×8 luma windows."""
+    """Compare an encoded image against the in-memory RGB reference."""
     return quality_metrics_arrays(np, reference, read_rgb(np, path))
 
 
