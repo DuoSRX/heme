@@ -4,9 +4,11 @@ All notable changes to Heme are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Heme adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.7.3] - 2027-01-01
 
 ### Added
+- **Strict color-management mode (`pkg/ffi`, `pkg/wasm`, `pkg/cli_lib`, bindings):** Added `HEME_STRICT_COLOR` (`1 << 6`) and `heme_render_rgba_flags` to the C ABI (exposed in Go, Python, Node, and Rust bindings), `heme_render_rgba_flags` / `heme_transcode_flags` / `TranscodeFlags` in WebAssembly (`HemeWasm`), and `--strict-color` in the CLI to surface malformed, unsupported, or channel-mismatched ICC profiles as errors instead of silently discarding them.
+- **Explicit Lanczos3 reference boundary & transfer modes (`bench/compare.py`, `bench/lanczos_boundary_study.py`):** Added `--reference-boundary {clamp,truncate,both}` and `--reference-space {srgb,linear}` to distinguish clamp-edge vs. truncated-and-renormalized kernel support from transfer-space and compression differences without altering Heme's resampler.
 - `heme.develop.MaskShape.Raster` accepts U8 alpha mattes up to 2048×2048 with source-aligned bilinear sampling, luminance-guided edge refinement and Gaussian feathering. Overlays, cached renders and GPU sessions share the same local mask pass.
 - `heme.raw.extract_bayer_planes` and `apply_bayer_planes` expose normalized R, G1, G2 and B planes for Sony ARW and Bayer DNG. Unchanged samples retain their original sensor codes, including values outside the black-to-white range.
 - `heme.develop.prepare_post_local_cached` and its parallel variant share validation, passthrough, denoise, spots, masks and airlight preparation with the CPU renderer.
@@ -14,6 +16,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `heme.gpu.metal` provides the macOS Metal backend and BGRA8 IOSurface output. Linux and Windows builds select a portable unsupported backend.
 - `heme.develop.DevelopCache` reuses linear RGB checkpoints, dehaze airlight input and the tone guide across serial and parallel edits. The default budget is 256 MiB.
 - `heme.raw.LensCorrectionOptions.resample` selects bilinear interpolation for faster lens-corrected drafts. Catmull–Rom remains the default.
+
+### Fixed
+- **ICC color corruption during flattening, grayscale conversion, and metadata stripping (`pkg/ffi`, `pkg/wasm`, `pkg/cli_lib`):** Embedded ICC profiles (linear gray, Display P3, Adobe RGB, CMYK, custom) are now converted to sRGB **before** alpha flattening (`flatten`), non-gray `grayscale`, `sharpen_lab`/LUT ops, `--strip`, ICC-incapable output formats, and `composite`/`watermark` instead of discarding or invalidating the profile on unconverted samples (fixing `linear_gray_png()` + `flatten:#ff0000` producing RGB `(217, 39, 39)` instead of `(235, 57, 57)` across native FFI, Go/C/Python bindings, CLI streaming/in-memory paths, and WebAssembly).
+- Smoothly ramped sharpen ratio near zero luminance in `heme.develop` and `heme.develop.gpu`.
 
 ## [0.7.2] - 2026-12-31
 
