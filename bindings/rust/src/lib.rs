@@ -91,8 +91,6 @@ mod ffi {
         fn heme_abi_version() -> u32;
         fn heme_buffer_free(data: *mut u8);
         fn heme_probe(input: *const u8, len: usize) -> Buffer;
-        fn heme_render_rgba(input: *const u8, len: usize, ops: *const u8, ops_len: usize)
-            -> Buffer;
         fn heme_render_rgba_flags(
             input: *const u8,
             len: usize,
